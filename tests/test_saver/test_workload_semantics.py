@@ -129,6 +129,19 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     point = _points()["tier-growing-recall"]
     rows = materialize_canonical_rows(point, _CharacterTokenizer(), request_rate=3.0)
     by_id = {row["request_id"]: row for row in rows}
+    root_blocks = {
+        node.content_id: node.block_count
+        for node in point.nodes
+        if node.parent_id is None
+    }
+    assert root_blocks == {
+        "tier-gpu-a-turn-01": 32,
+        "tier-gpu-b-turn-01": 32,
+        "tier-cpu-c-turn-01": 29,
+        "tier-cpu-d-turn-01": 29,
+        "tier-ssd-e-turn-01": 32,
+        "tier-ssd-f-turn-01": 32,
+    }
     expected_counts = {
         "gpu-fit": 10,
         "cpu-spill": 18,
@@ -159,13 +172,12 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     )
     pressure = manifest["resource_pool"]["tier_pressure_contract"]
     assert pressure["capacity_blocks"] == {"gpu": 160, "cpu": 192, "ssd": 224}
-    assert pressure["working_set_blocks_by_phase"] == {
-        "gpu-fit": 136,
-        "cpu-spill": 336,
-        "cpu-recall": 352,
-        "ssd-spill": 504,
-        "recall": 552,
-    }
+    synthetic_working_set = pressure["working_set_blocks_by_phase"]
+    assert synthetic_working_set["gpu-fit"] <= 160
+    assert 160 < synthetic_working_set["cpu-spill"] <= 352
+    assert 160 < synthetic_working_set["cpu-recall"] <= 352
+    assert 352 < synthetic_working_set["ssd-spill"] <= 576
+    assert 352 < synthetic_working_set["recall"] <= 576
     assert pressure["expected_zone_by_phase"] == {
         "gpu-fit": "gpu",
         "cpu-spill": "cpu",

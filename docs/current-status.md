@@ -78,6 +78,12 @@ turn-06单列为GPU+CPU边界上的`cpu-recall`，再经E/F压力后以turn-07..
 phase为两次recall，output probe允许GPU/CPU/SSD任一真实复用来源。固定点评分不再让过时冻结SLO否决
 容量收益，改为物理连续prefix优先、request/token throughput均至少保留LRU的95%；延迟和资源继续报告。
 
+首次云端Qwen3-4B正式物化在严格manifest检查处停止：CharacterTokenizer单测曾给出
+136/336/352/504/552，但真实Qwen完整token-block path并集为137/341/358/514/563，`cpu-recall=358`
+已越过GPU+CPU的352-block边界。唯一一次同义修复只把C/D root从32缩到29 blocks，48请求、42条
+parent edge、phase顺序、A/B长度和8-block增长均不变；正式期望改为137/335/352/508/557，仍对应
+GPU/CPU/CPU/SSD/SSD。manifest严格检查未放宽，CharacterTokenizer不再作为正式geometry证据。
+
 下一候选为`physical-completion-committed-ssd-recency.v1`。当前SSD在catalog probe、promotion重分类和
 load submit尚未形成物理命中时反复更新LRU，最后一次还遍历无逻辑顺序的set；SSD victim却直接消费
 这个逐key顺序。候选让probe/submit成为纯查询，只有完整payload真实完成GPU load后才按logical position
@@ -90,7 +96,7 @@ load submit尚未形成物理命中时反复更新LRU，最后一次还遍历无
 
 ## 下一步
 
-1. 提交并同步上述benchmark语义修复，云端物化新的canonical tier-growing bundle。
+1. 提交并同步上述一次同义benchmark修复，云端重新物化canonical tier-growing bundle。
 2. 运行唯一FP8 LRU baseline；必须48/48、真实160/192/224 geometry、output/physical/tier资格有效。
 3. baseline若有真实SSD promotion且之后存在SSD replacement，才实现completion-committed recency及聚焦测试。
 4. 唯一candidate Fast要求两次score phase连续prefix总和严格高于baseline、每个score phase不低于

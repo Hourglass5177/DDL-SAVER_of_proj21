@@ -163,7 +163,7 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         for node in _conversation_chain(
             session,
             turns,
-            root_blocks=32,
+            root_blocks=29 if session in cpu_sessions else 32,
             extension_blocks=8,
         )
     )

@@ -18,13 +18,14 @@ python -m experiments.workload_generation \
 完成 barrier。只有显式传入`--request-rate`时才等比例改变 phase 内 arrival。
 
 当前 suite 可用 `--list` 查看，共十个互补点。`tier-growing-recall` 依次进入 nominal GPU、CPU、SSD
-压力区间，并在 manifest 中记录边界和阶段累计工作集；正式 SSD 资格仍要求物理 store/load 事件。
+压力区间，并在 manifest 中记录边界和阶段累计工作集；正式tier资格仍要求真实geometry、CPU/SSD store
+和CPU→SSD store path，具体复用source只作诊断。
 相同 prefix 的行为仅由低压 guardrail 覆盖。独立 root 的首个完整 token block 必须不同；物化器
 发现跨 root 完整块 LCP 时拒绝输出。
 
 | point | 设计语义 |
 |---|---|
-| `tier-growing-recall` | 每阶段增长两条链；Qwen3-4B tokenizer 下累计完整块为 137→341→497→563，跨越 160/192/224-block GPU/CPU/SSD 配置 |
+| `tier-growing-recall` | 48请求/42 parent edge；Qwen3-4B tokenizer下`gpu-fit→cpu-spill→cpu-recall→ssd-spill→recall`累计完整块为137→335→352→508→557，评分`cpu-recall+recall`，跨越160/192/224-block GPU/CPU/CPU/SSD/SSD配置 |
 | `conversation-growing-recall` | 两个会话交错增长，暂停运行干扰会话，再从原 parent 继续 |
 | `agent-branching-recall` | 共享计划分成 search/deploy，经历失败、工具噪声后分别 retry |
 | `low-stable-long-prefix` | 唯一相同 prefix 重复点，12 次低压访问用于回退 guardrail |
@@ -37,8 +38,8 @@ python -m experiments.workload_generation \
 
 parent/depends-on edge 等待父请求终态；同 phase 无依赖请求保持并发。每个点都把测量阶段的显式
 target 输出与同一 server 内串行生成的 salted GPU reference 比较；target 的物理来源只取测量阶段
-已经完成的请求，不能由探针再次访问改写。普通点要求 GPU-local，tier 点的输出资格只要求任一真实
-external恢复，SSD压力由独立tier qualification证明；capacity按当前书面Go解析目标来源。探针不进入
+已经完成的请求，不能由探针再次访问改写。普通点要求 GPU-local，tier 点的输出资格接受任一真实
+GPU-local或CPU/SSD恢复复用，SSD压力由独立tier qualification证明；capacity按当前书面Go解析目标来源。探针不进入
 measured 吞吐、物理 prefix、fallback、tier store 或资源统计。`result.json`中的真实 cache geometry
 必须与 tier manifest 一致。
 

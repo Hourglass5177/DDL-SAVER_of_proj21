@@ -52,6 +52,8 @@ CPU/SSD→GPU load。
 普通点 manifest 的`design_capacity_blocks`是场景设计值，不声称由 runner 执行；正式运行以完整
 argv、run contract 和原生`cache_geometry`为准。`tier-growing-recall`例外：其 manifest 明确要求
 160 GPU / 192 CPU / 224 SSD logical blocks，任一不一致均为不合格。
+Qwen3-4B tokenizer下五个phase累计完整块应为137/335/352/508/557，对应GPU/CPU/CPU/SSD/SSD；
+`cpu-recall`与`recall`共同评分，output probe接受GPU/CPU/SSD任一真实复用来源（`any_reused`）。
 该点最大请求为 1632 tokens，固定使用`--max-model-len 2048`；160 GPU blocks 无法启动声明
 4096-token 上限的 vLLM 服务，runner 会在加载模型前直接报告 geometry 不一致。
 
