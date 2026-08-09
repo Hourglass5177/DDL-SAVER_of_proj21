@@ -462,7 +462,51 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         """
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
-        return self._prepare_cpu_store(keys, req_context)
+        if not self._coordinator.promotion_reciprocal_cpu_victim_enabled:
+            return self._prepare_cpu_store(keys, req_context)
+
+        self._coordinator.begin_backing_request_capture()
+        try:
+            reserved = self._prepare_cpu_store(keys, req_context)
+        except Exception:
+            captured = self._coordinator.finish_backing_request_capture()
+            self._coordinator.commit_backing_requests(captured)
+            raise
+        captured = self._coordinator.finish_backing_request_capture()
+        if reserved is not None:
+            return reserved
+
+        missing = sum(self._policy.get(key) is None for key in keys)
+        needed = max(0, missing - self._get_num_free_blocks())
+        selection = self._coordinator.select_promotion_pressure_release(
+            needed,
+            set(keys),
+        )
+        if selection is None:
+            self._coordinator.commit_backing_requests(captured)
+            return None
+        released = self.release_ready_blocks(selection.victim_keys)
+        if released != len(selection.victim_keys):
+            self._coordinator.commit_backing_requests(captured)
+            return None
+        self._coordinator.complete_reciprocal_selection(
+            selection,
+            selection.victim_keys,
+        )
+        try:
+            reserved = self._prepare_cpu_store(keys, req_context)
+        except Exception:
+            self._coordinator.commit_backing_requests(captured)
+            raise
+        if reserved is None:
+            self._coordinator.commit_backing_requests(captured)
+        self._metrics.record(
+            "promotion_reciprocal_reserve_retry",
+            success=reserved is not None,
+            released_blocks=released,
+            blocks=released,
+        )
+        return reserved
 
     def deferred_backing_candidates(
         self,
@@ -567,6 +611,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
+        promotion_reciprocal_cpu_victim_enabled: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -577,6 +622,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
+        self._promotion_reciprocal_cpu_victim_enabled = bool(
+            promotion_reciprocal_cpu_victim_enabled
+        )
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -1465,7 +1513,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             req_context.req_id, None
         )
         if key_list:
-            self._record_external_gpu_load(
+            physical_complete = self._record_external_gpu_load(
                 "external_gpu_load_completed",
                 req_context.req_id,
                 key_list,
@@ -1473,6 +1521,44 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 None if attribution is None else attribution.logical_position_by_key,
                 "prepare_key_order" if attribution is None else attribution.position_basis,
             )
+            if (
+                physical_complete
+                and self._promotion_reciprocal_cpu_victim_enabled
+                and attribution is not None
+                and self.secondary_tiers
+            ):
+                _positions, groups, _expected, _evidence = (
+                    self._external_gpu_load_groups(
+                        key_list,
+                        attribution.logical_position_by_key,
+                    )
+                )
+                eligible = tuple(
+                    tuple(group)
+                    for group in groups.values()
+                    if all(
+                        attribution.source_by_key[key]["source"]
+                        == "ssd_promotion"
+                        for key in group
+                    )
+                )
+                if eligible:
+                    marked = self.secondary_tiers[
+                        0
+                    ].mark_promoted_groups_reclaimable(eligible)
+                    self._saver_metrics.record(
+                        "promotion_reciprocal_lease_marked",
+                        success=True,
+                        request_id=req_context.req_id,
+                        eligible_groups=len(eligible),
+                        eligible_blocks=sum(len(group) for group in eligible),
+                        marked_groups=(
+                            len(marked) // self._coordinator.expected_kv_groups
+                        ),
+                        marked_blocks=len(marked),
+                        blocks=len(marked),
+                        key_ids=[_key_id(key) for key in marked],
+                    )
 
     def complete_store(
         self,

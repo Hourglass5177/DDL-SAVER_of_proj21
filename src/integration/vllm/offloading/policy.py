@@ -80,6 +80,22 @@ class _SignalState:
 
 
 @dataclass(frozen=True)
+class _ReciprocalPair:
+    lease_keys: tuple[OffloadKey, ...]
+    victim_keys: tuple[OffloadKey, ...]
+    persistent_union_gain_blocks: int
+
+
+@dataclass(frozen=True)
+class ReciprocalSelection:
+    victim_keys: tuple[OffloadKey, ...]
+    lease_keys: tuple[OffloadKey, ...]
+    paired_keys: tuple[OffloadKey, ...]
+    persistent_union_gain_blocks: int
+    reason: str
+
+
+@dataclass(frozen=True)
 class _RecomputeProfile:
     total_cost_us: float
     token_count: int
@@ -100,6 +116,7 @@ class SAVERPolicyCoordinator:
         store_probation_tokens: int | None = None,
         store_frontier_growth_factor: int | None = None,
         expected_kv_groups: int = 1,
+        promotion_reciprocal_cpu_victim_enabled: bool = False,
         max_entries: int = 64_000,
         policy_mode: str = "chain",
     ) -> None:
@@ -126,6 +143,9 @@ class SAVERPolicyCoordinator:
             )
         )
         self.expected_kv_groups = max(1, int(expected_kv_groups))
+        self.promotion_reciprocal_cpu_victim_enabled = bool(
+            promotion_reciprocal_cpu_victim_enabled
+        )
         self.max_entries = max(1, int(max_entries))
         self.policy_mode = str(policy_mode).lower()
         if self.policy_mode not in {"lru", "chain"}:
@@ -156,6 +176,15 @@ class SAVERPolicyCoordinator:
         self._chain_generation_seq = 0
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
         self._inflight_backing: set[OffloadKey] = set()
+        self._cpu_authoritative: set[OffloadKey] = set()
+        self._reciprocal_pairs: OrderedDict[bytes, _ReciprocalPair] = OrderedDict()
+        self._reciprocal_by_lease: dict[OffloadKey, bytes] = {}
+        self._reciprocal_by_victim: dict[OffloadKey, bytes] = {}
+        self._pending_reciprocal_canceled: set[tuple[OffloadKey, ...]] = set()
+        self._pending_reciprocal_by_victim: dict[
+            OffloadKey, tuple[OffloadKey, ...]
+        ] = {}
+        self._captured_backing: OrderedDict[OffloadKey, None] | None = None
         self._recompute_profiles: dict[str, _RecomputeProfile] = {}
         self._step = 0
         self._cpu_pressure: float | None = None
@@ -174,6 +203,116 @@ class SAVERPolicyCoordinator:
             f"{get_offload_block_hash(key).hex()}:"
             f"g{int(get_offload_group_idx(key))}"
         )
+
+    def _complete_group(
+        self, keys: Iterable[OffloadKey]
+    ) -> tuple[OffloadKey, ...] | None:
+        ordered = tuple(sorted(keys, key=get_offload_group_idx))
+        if not ordered:
+            return None
+        content = self.content_id(ordered[0])
+        if (
+            len(ordered) != self.expected_kv_groups
+            or any(self.content_id(key) != content for key in ordered)
+            or {int(get_offload_group_idx(key)) for key in ordered}
+            != set(range(self.expected_kv_groups))
+        ):
+            return None
+        return ordered
+
+    def _discard_reciprocal_pair(self, content: bytes) -> None:
+        pair = self._reciprocal_pairs.pop(content, None)
+        if pair is None:
+            return
+        for key in pair.lease_keys:
+            self._reciprocal_by_lease.pop(key, None)
+        for key in pair.victim_keys:
+            self._reciprocal_by_victim.pop(key, None)
+
+    def _discard_reciprocal_for_key(self, key: OffloadKey) -> None:
+        content = self._reciprocal_by_lease.get(key)
+        if content is None:
+            content = self._reciprocal_by_victim.get(key)
+        if content is not None:
+            self._discard_reciprocal_pair(content)
+
+    def publish_reciprocal_pair_by_id(
+        self,
+        lease_key_ids: Iterable[str],
+        victim_keys: Iterable[OffloadKey],
+        persistent_union_gain_blocks: int = 0,
+    ) -> bool:
+        if not self.promotion_reciprocal_cpu_victim_enabled:
+            return False
+        lease_ids = tuple(lease_key_ids)
+        lease = self._complete_group(
+            self._keys_by_text[key_id]
+            for key_id in lease_ids
+            if key_id in self._keys_by_text
+        )
+        victims = self._complete_group(victim_keys)
+        if (
+            lease is None
+            or victims is None
+            or any(key not in self._cpu_authoritative for key in lease)
+            or any(not self.cpu_is_ready(key) for key in lease)
+            or any(not self.cpu_is_ready(key) for key in victims)
+            or any(not self.ssd_is_ready(key) for key in victims)
+        ):
+            for key_id in lease_ids:
+                key = self._keys_by_text.get(key_id)
+                if key is not None:
+                    self._cpu_authoritative.discard(key)
+            return False
+        for key in (*lease, *victims):
+            self._discard_reciprocal_for_key(key)
+        content = self.content_id(lease[0])
+        pair = _ReciprocalPair(
+            lease, victims, int(persistent_union_gain_blocks)
+        )
+        self._reciprocal_pairs[content] = pair
+        for key in lease:
+            self._reciprocal_by_lease[key] = content
+        for key in victims:
+            self._reciprocal_by_victim[key] = content
+        if self.metrics is not None:
+            self.metrics.record(
+                "promotion_reciprocal_pair_ready",
+                success=True,
+                blocks=len(lease),
+                persistent_union_gain_blocks=pair.persistent_union_gain_blocks,
+                lease_key_ids=[self._key_text(key) for key in lease],
+                victim_key_ids=[self._key_text(key) for key in victims],
+            )
+        return True
+
+    def discard_pending_reciprocal_by_id(
+        self, lease_key_ids: Iterable[str]
+    ) -> None:
+        for key_id in lease_key_ids:
+            key = self._keys_by_text.get(key_id)
+            if key is None:
+                continue
+            self._cpu_authoritative.discard(key)
+            self._discard_reciprocal_for_key(key)
+
+    def register_pending_reciprocal(
+        self, victim_keys: Iterable[OffloadKey]
+    ) -> None:
+        victims = tuple(victim_keys)
+        for key in victims:
+            self._pending_reciprocal_by_victim[key] = victims
+
+    def consume_pending_reciprocal(
+        self, victim_keys: Iterable[OffloadKey]
+    ) -> bool:
+        victims = tuple(victim_keys)
+        canceled = victims in self._pending_reciprocal_canceled
+        self._pending_reciprocal_canceled.discard(victims)
+        for key in victims:
+            if self._pending_reciprocal_by_victim.get(key) == victims:
+                self._pending_reciprocal_by_victim.pop(key)
+        return not canceled
 
     def _state(self, key: OffloadKey) -> _SignalState:
         state = self._states.get(key)
@@ -208,6 +347,8 @@ class SAVERPolicyCoordinator:
                 return
             self._states.pop(victim)
             self._cpu_blocks.pop(victim, None)
+            self._cpu_authoritative.discard(victim)
+            self._discard_reciprocal_for_key(victim)
             self._keys_by_text.pop(self._key_text(victim), None)
             content = self.content_id(victim)
             keys = self._keys_by_content.get(content)
@@ -283,6 +424,11 @@ class SAVERPolicyCoordinator:
             self.begin_request(req_id)
             self._observe_order(key_list, req_id, self.block_tokens)
         for key in key_list:
+            pending = self._pending_reciprocal_by_victim.get(key)
+            if pending is not None:
+                self._pending_reciprocal_canceled.add(pending)
+            if key in self._reciprocal_by_victim:
+                self._discard_reciprocal_for_key(key)
             state = self._state(key)
             if req_id is None:
                 state.reuse_count += int(state.access_count > 0)
@@ -506,7 +652,11 @@ class SAVERPolicyCoordinator:
         if not self.ssd_enabled or self.backing_mode != "deferred":
             return
         for key in keys:
-            if self.should_persist(key) and not self.backing_is_satisfied(key):
+            if (
+                key not in self._cpu_authoritative
+                and self.should_persist(key)
+                and not self.backing_is_satisfied(key)
+            ):
                 self._urgent_backing[key] = None
 
     def complete_content_keys(
@@ -540,6 +690,7 @@ class SAVERPolicyCoordinator:
             and state.cpu_resident
             and not state.ssd_resident
             and key not in self._inflight_backing
+            and key not in self._cpu_authoritative
             and state.ssd_backing_attempts < self.backing_retry_limit
         )
 
@@ -550,18 +701,49 @@ class SAVERPolicyCoordinator:
     def can_evict_without_backing(self, key: OffloadKey) -> bool:
         state = self._state(key)
         return bool(
-            not self.should_persist(key)
-            or state.ssd_resident
-            or state.ssd_backing_attempts >= self.backing_retry_limit
+            key not in self._cpu_authoritative
+            and (
+                not self.should_persist(key)
+                or state.ssd_resident
+                or state.ssd_backing_attempts >= self.backing_retry_limit
+            )
         )
 
     def request_tier_exchange_backing(
         self, keys: Iterable[OffloadKey], *, req_id: str | None = None
     ) -> None:
         del req_id
+        key_list = tuple(keys)
+        if self._captured_backing is not None:
+            for key in key_list:
+                self._captured_backing[key] = None
+            return
+        self.commit_backing_requests(key_list)
+
+    def begin_backing_request_capture(self) -> None:
+        self._captured_backing = OrderedDict()
+
+    def finish_backing_request_capture(self) -> tuple[OffloadKey, ...]:
+        captured = tuple(self._captured_backing or ())
+        self._captured_backing = None
+        return captured
+
+    def commit_backing_requests(self, keys: Iterable[OffloadKey]) -> None:
+        fallback: list[OffloadKey] = []
         for key in keys:
             if self._state(key).cpu_resident:
+                if key in self._cpu_authoritative:
+                    fallback.append(key)
+                    self._discard_reciprocal_for_key(key)
+                self._cpu_authoritative.discard(key)
                 self._urgent_backing[key] = None
+        if fallback and self.metrics is not None:
+            self.metrics.record(
+                "promotion_reciprocal_pair_fallback",
+                success=True,
+                blocks=len(fallback),
+                key_ids=[self._key_text(key) for key in fallback],
+            )
 
     def request_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
         self.request_tier_exchange_backing(keys)
@@ -593,6 +775,8 @@ class SAVERPolicyCoordinator:
         if not resident:
             self._cpu_blocks.pop(key, None)
             self._urgent_backing.pop(key, None)
+            self._cpu_authoritative.discard(key)
+            self._discard_reciprocal_for_key(key)
 
     def cpu_is_ready(self, key: OffloadKey) -> bool:
         state = self._states.get(key)
@@ -601,11 +785,18 @@ class SAVERPolicyCoordinator:
         block = self._cpu_blocks.get(key)
         return block is None or block.is_ready
 
+    def cpu_is_ready_by_id(self, key_id: str) -> bool:
+        key = self._keys_by_text.get(key_id)
+        return key is not None and self.cpu_is_ready(key)
+
     def ssd_is_ready(self, key: OffloadKey) -> bool:
         state = self._states.get(key)
         return state is not None and state.ssd_resident
 
     def mark_ssd_pending(self, key: OffloadKey) -> None:
+        if key in self._reciprocal_by_lease:
+            self._cpu_authoritative.discard(key)
+            self._discard_reciprocal_for_key(key)
         state = self._state(key)
         state.ssd_backing_state = "pending"
         self._inflight_backing.add(key)
@@ -618,8 +809,13 @@ class SAVERPolicyCoordinator:
         if success:
             state.ssd_backing_attempts = 0
             self._urgent_backing.pop(key, None)
+            self._cpu_authoritative.discard(key)
+            if key in self._reciprocal_by_lease:
+                self._discard_reciprocal_for_key(key)
         else:
             state.ssd_backing_attempts += 1
+            if key in self._reciprocal_by_victim:
+                self._discard_reciprocal_for_key(key)
 
     def mark_ssd_skipped(self, key: OffloadKey, *, reason: str) -> None:
         del reason
@@ -628,8 +824,15 @@ class SAVERPolicyCoordinator:
         state.ssd_resident = False
         state.ssd_backing_state = "failed"
         state.ssd_backing_attempts += 1
+        if key in self._reciprocal_by_victim:
+            self._discard_reciprocal_for_key(key)
 
     def observe_ssd_resident(self, key: OffloadKey) -> None:
+        if key in self._reciprocal_by_victim:
+            self._discard_reciprocal_for_key(key)
+        if key in self._reciprocal_by_lease:
+            self._cpu_authoritative.discard(key)
+            self._discard_reciprocal_for_key(key)
         state = self._state(key)
         state.ssd_resident = True
         state.ssd_backing_state = "resident"
@@ -642,11 +845,167 @@ class SAVERPolicyCoordinator:
         state.ssd_backing_state = "not_requested"
         if was_resident:
             state.ssd_backing_attempts = 0
+        if key in self._reciprocal_by_victim:
+            self._discard_reciprocal_for_key(key)
 
     def mark_ssd_absent_by_id(self, key_id: str) -> None:
         key = self._keys_by_text.get(key_id)
         if key is not None:
             self.mark_ssd_absent(key)
+
+    def mark_ssd_lease_consumed_by_id(self, key_id: str) -> None:
+        key = self._keys_by_text.get(key_id)
+        if key is None:
+            return
+        self.mark_ssd_absent(key)
+        if self._state(key).cpu_resident:
+            self._cpu_authoritative.add(key)
+
+    def _reciprocal_pair_ready(
+        self,
+        pair: _ReciprocalPair,
+        protected: set[OffloadKey],
+    ) -> bool:
+        return bool(
+            all(
+                key in self._cpu_authoritative and self.cpu_is_ready(key)
+                for key in pair.lease_keys
+            )
+            and all(
+                key not in protected
+                and self.ssd_is_ready(key)
+                and (block := self._cpu_blocks.get(key)) is not None
+                and block.is_ready
+                and block.ref_cnt == 0
+                for key in pair.victim_keys
+            )
+        )
+
+    def select_reciprocal_victims(
+        self,
+        native_keys: Iterable[OffloadKey],
+        protected: set[OffloadKey],
+        *,
+        reason: str,
+    ) -> ReciprocalSelection | None:
+        if not self.promotion_reciprocal_cpu_victim_enabled:
+            return None
+        native = tuple(native_keys)
+        unsafe = tuple(
+            key for key in native if not self.can_evict_without_backing(key)
+        )
+        if not unsafe:
+            return None
+        pair_contents: list[bytes] = []
+        for key in unsafe:
+            content = self._reciprocal_by_lease.get(key)
+            if content is None:
+                return None
+            if content not in pair_contents:
+                pair_contents.append(content)
+        pairs = tuple(self._reciprocal_pairs[content] for content in pair_contents)
+        lease_keys = tuple(key for pair in pairs for key in pair.lease_keys)
+        paired_keys = tuple(key for pair in pairs for key in pair.victim_keys)
+        if (
+            any(not self._reciprocal_pair_ready(pair, protected) for pair in pairs)
+            or any(key not in native for key in lease_keys)
+        ):
+            return None
+        lease_set = set(lease_keys)
+        victims = tuple(key for key in native if key not in lease_set) + paired_keys
+        if len(victims) != len(native) or len(set(victims)) != len(victims):
+            return None
+        union_gain = sum(pair.persistent_union_gain_blocks for pair in pairs)
+        selection = ReciprocalSelection(
+            victims, lease_keys, paired_keys, union_gain, reason
+        )
+        if self.metrics is not None:
+            self.metrics.record(
+                "promotion_reciprocal_selected",
+                success=True,
+                reason=reason,
+                blocks=len(paired_keys),
+                persistent_union_gain_blocks=union_gain,
+                lease_key_ids=[self._key_text(key) for key in lease_keys],
+                victim_key_ids=[self._key_text(key) for key in paired_keys],
+            )
+        return selection
+
+    def select_promotion_pressure_release(
+        self,
+        needed: int,
+        protected: set[OffloadKey],
+    ) -> ReciprocalSelection | None:
+        if not self.promotion_reciprocal_cpu_victim_enabled or needed <= 0:
+            return None
+        selected: list[_ReciprocalPair] = []
+        blocks = 0
+        for pair in self._reciprocal_pairs.values():
+            if blocks == needed:
+                break
+            if blocks + len(pair.victim_keys) > needed:
+                continue
+            if not self._reciprocal_pair_ready(pair, protected):
+                continue
+            selected.append(pair)
+            blocks += len(pair.victim_keys)
+        if blocks != needed:
+            return None
+        lease_keys = tuple(key for pair in selected for key in pair.lease_keys)
+        paired_keys = tuple(key for pair in selected for key in pair.victim_keys)
+        selection = ReciprocalSelection(
+            paired_keys,
+            lease_keys,
+            paired_keys,
+            sum(pair.persistent_union_gain_blocks for pair in selected),
+            "promotion_pressure",
+        )
+        if self.metrics is not None:
+            self.metrics.record(
+                "promotion_reciprocal_selected",
+                success=True,
+                reason="promotion_pressure",
+                blocks=len(paired_keys),
+                persistent_union_gain_blocks=(
+                    selection.persistent_union_gain_blocks
+                ),
+                lease_key_ids=[self._key_text(key) for key in lease_keys],
+                victim_key_ids=[self._key_text(key) for key in paired_keys],
+            )
+        return selection
+
+    def complete_reciprocal_selection(
+        self,
+        selection: ReciprocalSelection,
+        applied: Iterable[OffloadKey],
+    ) -> bool:
+        applied_keys = tuple(applied)
+        success = applied_keys == selection.victim_keys
+        if not success:
+            return False
+        for key in selection.lease_keys:
+            self._discard_reciprocal_for_key(key)
+        if self.metrics is not None:
+            event = (
+                "promotion_reciprocal_pressure_release_applied"
+                if selection.reason == "promotion_pressure"
+                else "promotion_reciprocal_applied"
+            )
+            self.metrics.record(
+                event,
+                success=True,
+                blocks=len(selection.paired_keys),
+                persistent_union_gain_blocks=(
+                    selection.persistent_union_gain_blocks
+                ),
+                lease_key_ids=[
+                    self._key_text(key) for key in selection.lease_keys
+                ],
+                victim_key_ids=[
+                    self._key_text(key) for key in selection.paired_keys
+                ],
+            )
+        return True
 
     def mark_load_result(
         self, keys: Iterable[OffloadKey], *, success: bool
@@ -774,6 +1133,13 @@ class SAVERPolicyCoordinator:
         self._chain_generations.clear()
         self._urgent_backing.clear()
         self._inflight_backing.clear()
+        self._cpu_authoritative.clear()
+        self._reciprocal_pairs.clear()
+        self._reciprocal_by_lease.clear()
+        self._reciprocal_by_victim.clear()
+        self._pending_reciprocal_canceled.clear()
+        self._pending_reciprocal_by_victim.clear()
+        self._captured_backing = None
         self._recompute_profiles.clear()
         if self.eviction_engine is not None:
             self.eviction_engine.reset()
@@ -884,30 +1250,43 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 )
             if len(candidates) < n:
                 return None
+            reciprocal = None
             if self.coordinator.backing_mode == "deferred":
-                safe = [
-                    candidate
-                    for candidate in candidates
-                    if self.coordinator.can_evict_without_backing(candidate[0])
-                ]
-                if len(safe) < n:
-                    safe_keys = {key for key, _block in safe}
-                    self.coordinator.request_urgent_backing(
-                        key
-                        for key, _block in candidates
-                        if key not in safe_keys
-                    )
-                    return None
-                candidates = safe
-            selected = (
-                self.coordinator.rank_eviction_candidates(
-                    candidates,
-                    n,
-                    generation,
+                native = candidates[:n]
+                reciprocal = self.coordinator.select_reciprocal_victims(
+                    (key for key, _block in native),
+                    protected,
+                    reason="normal_eviction",
                 )
-                if chain_window
-                else [key for key, _block in candidates[:n]]
-            )
+                if reciprocal is not None:
+                    selected = list(reciprocal.victim_keys)
+                else:
+                    safe = [
+                        candidate
+                        for candidate in candidates
+                        if self.coordinator.can_evict_without_backing(candidate[0])
+                    ]
+                    if len(safe) < n:
+                        safe_keys = {key for key, _block in safe}
+                        self.coordinator.request_urgent_backing(
+                            key
+                            for key, _block in candidates
+                            if key not in safe_keys
+                        )
+                        return None
+                    candidates = safe
+            if reciprocal is None:
+                selected = (
+                    self.coordinator.rank_eviction_candidates(
+                        candidates,
+                        n,
+                        generation,
+                    )
+                    if chain_window
+                    else [key for key, _block in candidates[:n]]
+                )
+        if exact_plan is not None:
+            reciprocal = None
 
         victims = [(key, self.blocks[key]) for key in selected]
         applied: list[OffloadKey] = []
@@ -916,6 +1295,8 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             self.coordinator.record_eviction(key)
             applied.append(key)
         self.coordinator.close_eviction(selected, applied, generation)
+        if reciprocal is not None:
+            self.coordinator.complete_reciprocal_selection(reciprocal, applied)
         return victims
 
     def clear(self) -> None:

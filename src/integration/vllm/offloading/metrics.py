@@ -326,6 +326,14 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     cache_geometry: dict[str, Any] | None = None
     cpu_completed_keys: set[str] = set()
     ssd_completed_keys: set[str] = set()
+    lease_marked_blocks = 0
+    lease_selected_blocks = 0
+    pair_ready_blocks = 0
+    reciprocal_selected_blocks = 0
+    reciprocal_applied_blocks = 0
+    pressure_release_applied_blocks = 0
+    pair_fallback_blocks = 0
+    persistent_union_gain_blocks = 0
 
     for event in events:
         name = str(event.get("event") or "unknown")
@@ -383,6 +391,30 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             ssd_completed_keys.update(
                 str(key_id) for key_id in event.get("completed_key_ids", ())
             )
+        if name == "promotion_reciprocal_lease_marked" and event.get("success") is True:
+            lease_marked_blocks += int(event.get("marked_blocks", 0) or 0)
+        if name == "promotion_reciprocal_lease_selected" and event.get("success") is True:
+            leased_blocks = int(event.get("leased_blocks", 0) or 0)
+            lease_selected_blocks += leased_blocks
+        if name == "promotion_reciprocal_pair_ready" and event.get("success") is True:
+            pair_ready_blocks += int(event.get("blocks", 0) or 0)
+        if name == "promotion_reciprocal_selected" and event.get("success") is True:
+            reciprocal_selected_blocks += int(event.get("blocks", 0) or 0)
+        if name == "promotion_reciprocal_applied" and event.get("success") is True:
+            reciprocal_applied_blocks += int(event.get("blocks", 0) or 0)
+            persistent_union_gain_blocks += int(
+                event.get("persistent_union_gain_blocks", 0) or 0
+            )
+        if (
+            name == "promotion_reciprocal_pressure_release_applied"
+            and event.get("success") is True
+        ):
+            pressure_release_applied_blocks += int(event.get("blocks", 0) or 0)
+            persistent_union_gain_blocks += int(
+                event.get("persistent_union_gain_blocks", 0) or 0
+            )
+        if name == "promotion_reciprocal_pair_fallback" and event.get("success") is True:
+            pair_fallback_blocks += int(event.get("blocks", 0) or 0)
 
     external = _completed_external_loads(events)
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
@@ -412,6 +444,16 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             for name in _GPU_APC_FUNNEL_FIELDS
         },
         "external_gpu_loads": external,
+        "promotion_reciprocal_cpu_victim": {
+            "lease_marked_blocks": lease_marked_blocks,
+            "lease_selected_blocks": lease_selected_blocks,
+            "pair_ready_blocks": pair_ready_blocks,
+            "reciprocal_selected_blocks": reciprocal_selected_blocks,
+            "reciprocal_applied_blocks": reciprocal_applied_blocks,
+            "pressure_release_applied_blocks": pressure_release_applied_blocks,
+            "pair_fallback_blocks": pair_fallback_blocks,
+            "persistent_union_gain_blocks": persistent_union_gain_blocks,
+        },
         "cache_geometry": {
             "available": cache_geometry is not None,
             "valid": cache_geometry is not None,

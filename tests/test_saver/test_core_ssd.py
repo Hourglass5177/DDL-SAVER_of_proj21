@@ -9,11 +9,15 @@ from types import SimpleNamespace
 
 import numpy as np
 from vllm.v1.kv_offload.base import ReqContext
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 
 from src.integration.vllm.offloading import ssd_tier as ssd_module
 from src.integration.vllm.offloading.io_executor import CancelDisposition
-from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.integration.vllm.offloading.policy import (
+    SAVERAdvisoryCachePolicy,
+    SAVERPolicyCoordinator,
+)
 from src.integration.vllm.offloading.ssd_tier import SAVERSSDSecondaryTier
 
 
@@ -60,6 +64,209 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
                 return result
         time.sleep(0.005)
     raise AssertionError(f"job {job_id} did not finish")
+
+
+def _lease_coordinator(keys, *, expected_kv_groups: int = 1, metrics=None):
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        metrics=metrics,
+        expected_kv_groups=expected_kv_groups,
+        promotion_reciprocal_cpu_victim_enabled=True,
+    )
+    for key in keys:
+        coordinator.mark_cpu_resident(key, True)
+    return coordinator
+
+
+def test_mark_promoted_group_keeps_catalog_and_slots(tmp_path):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    keys = [_key(71, 0), _key(71, 1)]
+    coordinator = _lease_coordinator(keys, expected_kv_groups=2)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, keys, [0, 1]))
+        assert _finished(tier, 1).success
+        catalog_before = dict(tier._catalog)
+        free_before = tuple(tier._free_slots)
+
+        assert tier.mark_promoted_groups_reclaimable([[keys[0]]]) == ()
+        marked = tier.mark_promoted_groups_reclaimable([keys])
+
+        assert marked == tuple(keys)
+        assert dict(tier._catalog) == catalog_before
+        assert tuple(tier._free_slots) == free_before
+        assert tier.stats()["blocks"] == 2
+        tier.touch([keys[0]], ReqContext("reuse"))
+        assert tier._promotion_ssd_leases == {}
+    finally:
+        tier.shutdown()
+
+
+def test_full_store_consumes_lease_and_preserves_ssd_only_lru_victims(tmp_path):
+    rows = np.arange(8 * 96, dtype=np.uint8).reshape(8, 96)
+    native = [_key(73), _key(74)]
+    leased = [_key(75, 0), _key(75, 1)]
+    incoming = [_key(77, 0), _key(77, 1)]
+    leased_ids = {ssd_module._key_text(key) for key in leased}
+    native_ids = [ssd_module._key_text(key) for key in native]
+    coordinator = _lease_coordinator(leased, expected_kv_groups=2)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=4 * slot_size,
+        coordinator=coordinator,
+    )
+    metrics_path = tier._metrics.path
+    try:
+        tier.submit_store(_job(1, native, [0, 1]))
+        assert _finished(tier, 1).success
+        tier.submit_store(_job(2, leased, [2, 3]))
+        assert _finished(tier, 2).success
+        assert tier.mark_promoted_groups_reclaimable([leased]) == tuple(leased)
+        for key in incoming:
+            coordinator.mark_cpu_resident(key, True)
+
+        tier.submit_store(_job(3, incoming, [4, 5]))
+        assert _finished(tier, 3).success
+
+        assert all(key_id in tier._catalog for key_id in native_ids)
+        assert all(key_id not in tier._catalog for key_id in leased_ids)
+        assert all(ssd_module._key_text(key) in tier._catalog for key in incoming)
+        assert all(coordinator.snapshot(key).cpu_resident for key in leased)
+        assert all(not coordinator.snapshot(key).ssd_resident for key in leased)
+        assert len(coordinator._reciprocal_pairs) == 1
+        pair = next(iter(coordinator._reciprocal_pairs.values()))
+        assert pair.persistent_union_gain_blocks == 2
+    finally:
+        tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+    ]
+    consumed = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_reciprocal_lease_selected"
+    )
+    assert consumed["job_id"] == 3
+    assert consumed["leased_blocks"] == 2
+    assert consumed["success"] is True
+    assert consumed["key_ids"] == [
+        ssd_module._key_text(key) for key in leased
+    ]
+
+
+def test_failed_replacement_store_never_publishes_reciprocal_pair(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    leased = [_key(76, group) for group in (0, 1)]
+    incoming = [_key(77, group) for group in (0, 1)]
+    coordinator = _lease_coordinator(leased, expected_kv_groups=2)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, leased, [0, 1]))
+        assert _finished(tier, 1).success
+        assert tier.mark_promoted_groups_reclaimable([leased]) == tuple(leased)
+        for key in incoming:
+            coordinator.mark_cpu_resident(key, True)
+
+        def fail_store(*_args):
+            raise OSError("injected reciprocal store failure")
+
+        monkeypatch.setattr(ssd_module.os, "pwritev", fail_store)
+        tier.submit_store(_job(2, incoming, [2, 3]))
+        assert tier._jobs[2].reciprocal_pairs[0][2] == 0
+        assert not _finished(tier, 2).success
+
+        assert coordinator._reciprocal_pairs == {}
+        assert all(key in coordinator._cpu_authoritative for key in leased)
+        assert coordinator._pending_reciprocal_by_victim == {}
+        assert coordinator._pending_reciprocal_canceled == set()
+    finally:
+        tier.shutdown()
+
+
+def test_pending_replacement_touch_cancels_pair_publish(tmp_path, monkeypatch):
+    events = []
+
+    class Metrics:
+        def record(self, name, **fields):
+            events.append((name, fields))
+
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    leased = [_key(78, group) for group in (0, 1)]
+    incoming = [_key(79, group) for group in (0, 1)]
+    coordinator = _lease_coordinator(
+        leased, expected_kv_groups=2, metrics=Metrics()
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    release = threading.Event()
+    try:
+        tier.submit_store(_job(1, leased, [0, 1]))
+        assert _finished(tier, 1).success
+        assert tier.mark_promoted_groups_reclaimable([leased]) == tuple(leased)
+        for key in incoming:
+            coordinator.mark_cpu_resident(key, True)
+
+        started = threading.Event()
+        real_store = tier._store_stripe
+
+        def blocked_store(stripe):
+            started.set()
+            assert release.wait(1)
+            return real_store(stripe)
+
+        monkeypatch.setattr(tier, "_store_stripe", blocked_store)
+        tier.submit_store(_job(2, incoming, [2, 3]))
+        assert started.wait(1)
+        coordinator.touch([incoming[0]])
+        release.set()
+        assert _finished(tier, 2).success
+
+        names = [name for name, _fields in events]
+        assert "promotion_reciprocal_pair_ready" not in names
+        assert "promotion_reciprocal_applied" not in names
+        assert coordinator._reciprocal_pairs == {}
+        assert all(key in coordinator._cpu_authoritative for key in leased)
+        assert coordinator.urgent_backing_keys() == ()
+
+        coordinator.ssd_enabled = True
+        coordinator.backing_mode = "deferred"
+        policy = SAVERAdvisoryCachePolicy(2, coordinator)
+        for index, key in enumerate(leased):
+            block = BlockStatus(index)
+            block.ref_cnt = 0
+            policy.insert(key, block)
+        assert policy.evict(2, set()) is None
+        assert set(coordinator.urgent_backing_keys()) == set(leased)
+        assert all(key not in coordinator._cpu_authoritative for key in leased)
+        names = [name for name, _fields in events]
+        assert names.count("promotion_reciprocal_pair_fallback") == 1
+    finally:
+        release.set()
+        tier.shutdown()
 
 
 def test_complete_batch_round_trip_and_run_cleanup(tmp_path):

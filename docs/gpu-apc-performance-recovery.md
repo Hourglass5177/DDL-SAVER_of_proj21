@@ -1167,11 +1167,31 @@ prefix回退只发生在0027的-544和0051的-528 tokens；三个fallback均为
 从活跃代码退役，不重跑或调整lease参数。
 
 下一结构候选只补这个缺失动作，不增加第二套ranker。SSD用B成功覆盖promotion lease I时保留I↔B的
-短生命周期配对；I后来成为CPU eviction blocker时，若对应完整B组已经SSD-ready、CPU-ready、ref0且
-不受保护，CPU policy直接逐出B的CPU副本：I留CPU、B留SSD，并释放同量CPU槽，不写I、不读B、不改变
-三级union。B不可用时严格继承现有demote fallback。真实raw中三批I blocker为29/38/33 blocks；同job B
-在demote前完整发布的批次为29/36/33。坚持整批原子且不等待时，第1和第3批预证62-block reciprocal动作，
-第二批因2块晚72 ms而整批fallback；不需要observe-only模型run。
+短生命周期配对。普通CPU eviction中I成为blocker时，若对应完整B组已经SSD-ready、CPU-ready、ref0且
+不受保护，policy直接逐出B的CPU副本：I留CPU、B留SSD，并释放同量CPU槽，不写I、不读B、不改变三级
+union。B不可用时严格继承现有demote fallback。
+
+真实时序还把根因推进到promotion allocation本身：0027的`cpu_allocation_unavailable`发生在9.601s，
+早于首个I demote request的10.515s；此时前两批66个B已分别在9.312s和9.351s完成SSD发布。因此只在
+后续normal eviction换victim不能修首个fallback。Stage T在`reserve_promotion`首次原子reserve失败时，
+才从ready pair直接取足完整B组，经vLLM CPU allocator owner的窄接口一次性释放B的CPU副本，并在同一
+调用内只重做一次reserve；不足时不partial、不等待、不循环。这不是Stage M对所有SSD-backed内容的
+无条件release/write-around，而是由I→B槽交换建立、只在真实promotion缺槽时闭合的需求驱动事务。
+
+Stage S三批I blocker为29/38/33 blocks；同job B在demote前完整发布为29/36/33。普通eviction坚持整批
+原子时，第1和第3批预证62-block reciprocal动作；promotion failure前另有66个已发布B可供需求驱动
+release，具体ready/ref0数量由owner在同一scheduler线程静态检查，不需要observe-only模型run。
+
+实现保持上述事务边界。SSD pending job保存真实slot覆盖形成的完整I↔B及其union-gain provenance；
+B在pending或ready后被touch都会O(1)取消pair。取消、失败和resource-skipped不提前回写I，I继续
+CPU-authoritative，只有真实normal blocker或promotion reserve failure才提交fallback。normal chain路径
+仍先对完整窗口过滤safe candidate，reciprocal只替换原生前n个blocker；promotion路径捕获第一次失败的
+backing副作用，只调用一次vLLM owner原子release并最多retry一次。owner先全量检查ready/ref0，再统一
+policy remove、归还free list并发布原生removal event，SAVER不触碰allocator私有状态。
+
+最终受影响聚焦回归111项通过；compileall、diff-check、owner patch dry-run及`docs/contest/`零改动检查
+通过。独立终审期间修复了union-gain虚报、chain unsafe排名、pending B touch竞态、取消后提前回写I和
+retry异常丢失captured backing，当前无未解决P0/P1/P2。下一步只同步并运行已写明的唯一Fast。
 
 ## 工作流与所有权
 

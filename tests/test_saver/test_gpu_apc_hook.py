@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,8 +15,35 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
 
 
+PATCH_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "patches/vllm/v0.23.0-gpu-apc-hook.patch"
+)
+
+
 def _key(content: int, group: int = 0) -> bytes:
     return bytes([content]) * 16 + group.to_bytes(4, "big")
+
+
+def test_cpu_owner_release_patch_prechecks_full_group_before_mutation() -> None:
+    patch_source = PATCH_PATH.read_text(encoding="utf-8")
+    manager_patch = patch_source.split(
+        "+++ b/vllm/v1/kv_offload/cpu/manager.py", maxsplit=1
+    )[1]
+    release_source = manager_patch.split(
+        "+    def release_ready_blocks", maxsplit=1
+    )[1].split("+    def _get_load_store_spec", maxsplit=1)[0]
+
+    validation = release_source.index("+        for key in released_keys:")
+    reject = release_source.index("+                return 0")
+    mutation = release_source.index(
+        "+        for key, block in zip(released_keys, blocks):"
+    )
+    remove = release_source.index("+            self._policy.remove(key)")
+    free = release_source.index("+            self._free_block(block)")
+
+    assert validation < reject < mutation < remove < free
+    assert "+        return len(released_keys)" in release_source
 
 
 class _VictimHook:

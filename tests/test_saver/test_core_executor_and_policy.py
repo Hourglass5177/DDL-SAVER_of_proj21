@@ -334,3 +334,83 @@ def test_successful_backing_can_be_evicted_and_staged_again() -> None:
     coordinator.request_urgent_backing((key,))
     assert coordinator.should_schedule_backing(key) is True
     assert coordinator.can_evict_without_backing(key) is False
+
+
+def test_reciprocal_pair_touch_then_atomic_normal_replacement() -> None:
+    events = []
+
+    class Metrics:
+        def record(self, name, **fields):
+            events.append((name, fields))
+
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        metrics=Metrics(),
+        ssd_enabled=True,
+        backing_mode="deferred",
+        expected_kv_groups=2,
+        promotion_reciprocal_cpu_victim_enabled=True,
+    )
+    policy = SAVERAdvisoryCachePolicy(4, coordinator)
+    lease = tuple(_key(44, group) for group in (0, 1))
+    replacement = tuple(_key(45, group) for group in (0, 1))
+    for index, key in enumerate((*lease, *replacement)):
+        policy.insert(key, _block(index))
+    for key in lease:
+        coordinator.mark_ssd_result(key, success=True)
+        coordinator.mark_ssd_lease_consumed_by_id(coordinator._key_text(key))
+    for key in replacement:
+        coordinator.mark_ssd_result(key, success=True)
+    assert coordinator.publish_reciprocal_pair_by_id(
+        (coordinator._key_text(key) for key in lease), replacement
+    )
+
+    coordinator.touch((replacement[0],))
+
+    assert coordinator.select_reciprocal_victims(
+        lease, set(), reason="normal_eviction"
+    ) is None
+    assert coordinator.publish_reciprocal_pair_by_id(
+        (coordinator._key_text(key) for key in lease), replacement
+    )
+
+    victims = policy.evict(2, set())
+
+    assert tuple(key for key, _block_status in victims) == replacement
+    assert all(key in policy.blocks for key in lease)
+    assert [name for name, _fields in events].count(
+        "promotion_reciprocal_selected"
+    ) == 1
+    assert [name for name, _fields in events].count(
+        "promotion_reciprocal_applied"
+    ) == 1
+    applied = next(
+        fields
+        for name, fields in events
+        if name == "promotion_reciprocal_applied"
+    )
+    assert applied["persistent_union_gain_blocks"] == 0
+
+
+def test_chain_rank_cannot_select_deferred_unsafe_candidate() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    keys = tuple(_key(48 + index) for index in range(3))
+    for index, key in enumerate(keys):
+        policy.insert(key, _block(index))
+    coordinator.touch(keys[1:])
+    coordinator.touch(keys[1:])
+    rank_calls = []
+    coordinator.rank_eviction_candidates = lambda *_args: (
+        rank_calls.append(True) or list(keys[1:])
+    )
+
+    assert policy.evict(2, set()) is None
+    assert rank_calls == []
+    assert set(coordinator.urgent_backing_keys()) == set(keys[1:])

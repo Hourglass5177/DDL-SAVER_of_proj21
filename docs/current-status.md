@@ -115,17 +115,32 @@ CPU policy只会把当前I写回SSD再逐出I，丢失了“不同key B刚刚占
 配对；I成为CPU eviction blocker时，若对应完整B组已经SSD-ready、CPU-ready、ref0且不受保护，CPU
 policy直接逐出B的CPU副本。最终I留CPU、B留SSD，释放同量CPU槽，不写I、不读B、不改变三级union；
 B不可用时严格走原demote fallback。只对当前blocker做pair的O(1)查询，不扫描resident、不增加ranker、
-等待、retry、DMA或vLLM修改。
+等待或DMA。
+
+0027的首个fallback发生在9.601s，早于首个normal demote的10.515s；但此时已有66个配对B完成SSD
+发布。故promotion首次原子reserve失败时，候选还会从ready pair取足完整B组，经vLLM allocator owner
+窄接口一次性释放B的CPU副本，并在同一调用内只重做一次reserve。不足时不partial、不等待、不循环。
+该动作由真实I→B槽交换和真实promotion缺槽共同触发，不恢复Stage M对所有SSD-backed内容的无条件
+release/write-around。
 
 - baseline继续只读继承FP8 LRU；候选使用相同codec、页、模型、60请求、3 RPS、trace、字节预算和
   160/372/434 geometry。
 - Stage S raw中三批I blocker为29/38/33 blocks；同job B在demote前完整发布为29/36/33。坚持整批原子、
-  不等待pending，第1/3批预证62-block reciprocal动作，第2批因2块晚72 ms而整批fallback。
+  不等待pending，第1/3批预证62-block normal reciprocal动作；0027 promotion failure前另有66个B已
+  发布，可在owner的ready/ref0检查通过后闭合pressure release。
 - Fast必须`reciprocal_applied_blocks>0`，score prefix严格高于18,672，token/request throughput不低于
   4,403.554 tok/s和2.596435 RPS，fallback=0，SSD load/store不超过3/167和82/2,203；60/60、0025
   真实SSD source、完整GPU load和同boundary输出保持。
 - 任一主条件失败即退役，不把selected、pair-ready或避免回写计为端到端收益，不追加等待、partial、
   参数、rate、seed或capacity。
+
+Stage T实现与终审已闭合。SSD reservation按真实被覆盖slot形成完整I↔B，只有同job B完整payload发布
+才pair-ready；pending期间B被touch、失败或resource-skipped只取消pair并保留I为CPU-authoritative，
+不得提前回写。normal eviction先恢复完整safe过滤，再做整批reciprocal；promotion pressure只调用一次
+vLLM owner原子release并最多retry一次，首次失败的backing意图成功时丢弃、失败或异常时准确提交。
+selected、ready、applied和persistent union gain分开计数，只有alternate lease避免真实SSD-only native
+victim的applied动作计gain。111个受影响聚焦测试、compileall、diff hygiene、owner patch dry-run和
+`docs/contest/`零改动检查通过；独立终审修复4项P1与1项P2后无未解决P0/P1/P2，可以进入唯一Fast。
 
 Stage R `promotion-consumes-ssd-copy.v1`在commit `46eb6a4`完成，工件为
 `/root/autodl-tmp/promotion-consumes-ssd-copy-fast-46eb6a4/lru`。它真实消费并立即释放100个完整SSD槽，

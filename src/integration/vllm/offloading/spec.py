@@ -46,6 +46,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(
             self.extra_config.get("policy_mode", "chain")
         ).lower()
+        self.promotion_reciprocal_cpu_victim_enabled = bool(
+            self.extra_config.get("promotion_reciprocal_cpu_victim_enabled", False)
+        )
         if self.policy_mode not in {"chain", "lru"}:
             raise ValueError("policy_mode must be chain or lru")
         self.promotion_max_owners = int(
@@ -232,6 +235,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_probation_tokens=self.store_probation_tokens,
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
+            promotion_reciprocal_cpu_victim_enabled=(
+                self.promotion_reciprocal_cpu_victim_enabled
+            ),
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,
@@ -296,6 +302,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             coordinator=coordinator,
+            promotion_reciprocal_cpu_victim_enabled=(
+                self.promotion_reciprocal_cpu_victim_enabled
+            ),
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "

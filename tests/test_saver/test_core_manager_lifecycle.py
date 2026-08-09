@@ -15,6 +15,7 @@ from vllm.v1.request import RequestStatus
 import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
+    SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
     _PromotionScan,
 )
@@ -111,6 +112,7 @@ class _Secondary:
         self.jobs = []
         self.finished = []
         self.canceled = []
+        self.leased_groups = []
 
     def lookup(self, key, _context):
         return key in self.resident
@@ -131,6 +133,11 @@ class _Secondary:
     def cancel_load(self, job_id):
         self.canceled.append(job_id)
 
+    def mark_promoted_groups_reclaimable(self, groups):
+        groups = tuple(tuple(group) for group in groups)
+        self.leased_groups.extend(groups)
+        return tuple(key for group in groups for key in group)
+
     def stats(self):
         return {
             "pending_read_jobs": 0,
@@ -148,6 +155,7 @@ def _manager(primary, secondary):
     manager.primary_tier = primary
     manager.secondary_tiers = [secondary]
     manager._coordinator = _Coordinator()
+    manager._promotion_reciprocal_cpu_victim_enabled = False
     manager._saver_metrics = _Metrics()
     manager._saver_hash_block_size = 16
     manager._promotion_max_owners = 2
@@ -558,6 +566,119 @@ def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
     assert {row["source"] for row in event["key_source_classes"]} == {
         "ssd_promotion"
     }
+
+
+def test_completed_gpu_load_marks_promoted_ssd_group_as_lease(monkeypatch):
+    ssd_keys = [_key(39, group) for group in (0, 1)]
+    primary, tier = _Primary(2), _Secondary(ssd_keys)
+    manager = _manager(primary, tier)
+    manager._promotion_reciprocal_cpu_victim_enabled = True
+    context = ReqContext("lease-promotion")
+
+    manager._reserve_scan(_scan(context.req_id, ssd_keys))
+    tier.finish(True)
+    manager._process_finished_jobs()
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.prepare_load(ssd_keys, context)
+    manager.complete_load(ssd_keys, context)
+
+    assert tier.leased_groups == [tuple(ssd_keys)]
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_reciprocal_lease_marked"
+    )
+    assert event["eligible_groups"] == 1
+    assert event["marked_groups"] == 1
+    assert event["marked_blocks"] == 2
+
+
+@pytest.mark.parametrize("outcome", ["success", "unavailable", "retry_error"])
+def test_promotion_pressure_release_is_exact_and_retries_once(outcome):
+    calls = []
+    available = outcome != "unavailable"
+    replacement = (_key(50, 0), _key(50, 1))
+    selection = SimpleNamespace(
+        victim_keys=replacement,
+        lease_keys=(_key(49, 0), _key(49, 1)),
+        paired_keys=replacement,
+        reason="promotion_pressure",
+    )
+
+    class Coordinator:
+        promotion_reciprocal_cpu_victim_enabled = True
+
+        def update_cpu_pressure(self, pressure):
+            calls.append(("pressure", pressure))
+
+        def begin_backing_request_capture(self):
+            calls.append(("capture",))
+
+        def finish_backing_request_capture(self):
+            return (_key(51),)
+
+        def commit_backing_requests(self, keys):
+            calls.append(("commit", keys))
+
+        def select_promotion_pressure_release(self, needed, protected):
+            calls.append(("select", needed, protected))
+            return selection if available else None
+
+        def complete_reciprocal_selection(self, selected, applied):
+            calls.append(("complete", selected, applied))
+            return True
+
+    def prepare(_keys, _context):
+        calls.append(("prepare",))
+        if [call[0] for call in calls].count("prepare") == 1:
+            return None
+        if outcome == "retry_error":
+            raise RuntimeError("retry failed")
+        return object()
+
+    primary = SimpleNamespace(
+        _coordinator=Coordinator(),
+        _num_blocks=4,
+        _policy=SimpleNamespace(get=lambda _key: None),
+        _get_num_free_blocks=lambda: 0,
+        _prepare_cpu_store=prepare,
+        release_ready_blocks=lambda keys: (
+            calls.append(("release", keys)) or len(keys)
+        ),
+        _metrics=_Metrics(),
+    )
+
+    def invoke():
+        return SAVERPrimaryTierOffloadingManager.reserve_promotion(
+            primary, (_key(52, 0), _key(52, 1)), ReqContext("pressure")
+        )
+    if outcome == "retry_error":
+        with pytest.raises(RuntimeError, match="retry failed"):
+            invoke()
+        assert [call[0] for call in calls].count("commit") == 1
+        return
+    result = invoke()
+
+    if available:
+        assert result is not None
+        assert [call[0] for call in calls].count("prepare") == 2
+        assert ("release", replacement) in calls
+        assert all(call[0] != "commit" for call in calls)
+    else:
+        assert result is None
+        assert [call[0] for call in calls].count("prepare") == 1
+        assert all(call[0] != "release" for call in calls)
+        assert [call[0] for call in calls].count("commit") == 1
 
 
 def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):
