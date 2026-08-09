@@ -106,6 +106,16 @@ def _exchange_events(
     ]
 
 
+def _promotion_exchange_events(
+    manager: SAVERPrimaryTierOffloadingManager,
+) -> list[dict[str, object]]:
+    return [
+        fields
+        for event, fields in manager._metrics.events
+        if event == "promotion_exchange_shadow"
+    ]
+
+
 def test_deferred_store_burst_uses_actual_output_and_target_is_read_only() -> None:
     manager = _manager()
     manager._num_allocated_blocks = 0
@@ -268,6 +278,45 @@ def test_interleaved_cpu_eviction_closes_earlier_request_generation(
     assert closed_generations == [earlier_generation]
     assert closed_generations != [later_generation]
     assert manager._policy._pending_eviction_generation is None
+
+
+def test_failed_promotion_reserve_records_exchange_shadow() -> None:
+    manager = _manager(policy_mode="lru")
+    residents = [_key(index) for index in range(CAPACITY)]
+    _insert(manager, residents)
+    manager._coordinator.request_urgent_backing(residents)
+
+    result = manager.reserve_promotion([_key(70)], ReqContext("promotion-owner"))
+
+    assert result is None
+    assert _promotion_exchange_events(manager) == [
+        {
+            "request_id": "promotion-owner",
+            "failure_class": "backing_shortage",
+            "required_evictions": 1,
+            "eligible_eviction_blocks": CAPACITY,
+            "exchangeable_complete_blocks": CAPACITY,
+            "success": True,
+        }
+    ]
+
+
+def test_successful_promotion_reserve_clears_stale_shadow_without_event() -> None:
+    manager = _manager(policy_mode="lru")
+    residents = [_key(index) for index in range(CAPACITY)]
+    _insert(manager, residents)
+    manager._coordinator.request_urgent_backing(residents)
+    assert manager._policy.evict(1, set()) is None
+    released = manager._policy.get(residents[-1])
+    assert released is not None
+    manager._policy.remove(residents[-1])
+    manager._free_block(released)
+
+    result = manager.reserve_promotion([_key(71)], ReqContext("promotion-owner"))
+
+    assert result is not None
+    assert result.keys_to_store == [_key(71)]
+    assert _promotion_exchange_events(manager) == []
 
 
 def test_first_touch_drops_when_full_and_nonchain_path_is_unchanged() -> None:

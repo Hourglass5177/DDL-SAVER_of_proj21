@@ -797,6 +797,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self.cache_capacity = int(cache_capacity)
         self._pending_tier_exchange_plan: TierExchangePlan | None = None
         self._pending_eviction_generation: int | None = None
+        self._eviction_shortfall: dict[str, int | str] | None = None
 
     def stage_eviction_once(
         self,
@@ -811,6 +812,49 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     def discard_staged_eviction(self) -> None:
         self._pending_eviction_generation = None
         self._pending_tier_exchange_plan = None
+
+    def pop_eviction_shortfall(self) -> dict[str, int | str] | None:
+        summary = self._eviction_shortfall
+        self._eviction_shortfall = None
+        return summary
+
+    def _capture_eviction_shortfall(
+        self, n: int, protected: set[OffloadKey]
+    ) -> None:
+        eligible = [
+            key
+            for key, block in self.blocks.items()
+            if block.ref_cnt == 0 and key not in protected
+        ]
+        exchangeable: set[OffloadKey] = set()
+        visited: set[OffloadKey] = set()
+        for key in self.blocks:
+            if key in visited:
+                continue
+            complete_keys = self.coordinator.complete_content_keys(key)
+            if complete_keys is None:
+                continue
+            visited.update(complete_keys)
+            blocks = [self.blocks.get(group_key) for group_key in complete_keys]
+            if all(
+                block is not None
+                and block.is_ready
+                and block.ref_cnt == 0
+                and group_key not in protected
+                and not self.coordinator.can_evict_without_backing(group_key)
+                for group_key, block in zip(complete_keys, blocks)
+            ):
+                exchangeable.update(complete_keys)
+        self._eviction_shortfall = {
+            "failure_class": (
+                "candidate_shortage"
+                if len(eligible) < n
+                else "backing_shortage"
+            ),
+            "required_evictions": n,
+            "eligible_eviction_blocks": len(eligible),
+            "exchangeable_complete_blocks": len(exchangeable),
+        }
 
     def observe_request(
         self,
@@ -839,12 +883,16 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     def evict(
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:
+        self._eviction_shortfall = None
         exact_plan = self._pending_tier_exchange_plan
         generation = self._pending_eviction_generation
         self._pending_tier_exchange_plan = None
         self._pending_eviction_generation = None
         if n == 0:
-            return [] if exact_plan is None else None
+            if exact_plan is None:
+                return []
+            self._capture_eviction_shortfall(n, protected)
+            return None
         self.coordinator.update_cpu_pressure(
             len(self.blocks) / max(1, self.cache_capacity)
         )
@@ -864,6 +912,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 or len(set(selected)) != n
                 or any(key not in candidate_keys for key in selected)
             ):
+                self._capture_eviction_shortfall(n, protected)
                 return None
         else:
             chain_window = (
@@ -883,6 +932,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     )
                 )
             if len(candidates) < n:
+                self._capture_eviction_shortfall(n, protected)
                 return None
             if self.coordinator.backing_mode == "deferred":
                 safe = [
@@ -897,6 +947,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         for key, _block in candidates
                         if key not in safe_keys
                     )
+                    self._capture_eviction_shortfall(n, protected)
                     return None
                 candidates = safe
             selected = (

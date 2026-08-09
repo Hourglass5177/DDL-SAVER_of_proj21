@@ -140,8 +140,9 @@ failure_class`，不记录key、不改变victim或I/O。只有B07稳定满足
 
 ## 下一步
 
-1. 实现上述最小shadow并跑policy/manager聚焦测试；不修改数据路径。
-2. 同Qwen、trace、3 RPS、FP8和160/192/224只运行一次shadow固定点，继承`e94e389`候选结果；必须
+1. 零动作shadow已实现：只在promotion reserve真实失败后汇总candidate/backing shortfall和完整
+   exchangeable blocks，不改victim、I/O或数据路径；policy/manager聚焦测试24项通过。
+2. 提交并同步后，同Qwen、trace、3 RPS、FP8和160/192/224只运行一次shadow固定点，继承`e94e389`候选结果；必须
    48/48且prefix/吞吐/output/physical/tier与候选同义，B07完整可交换块足够才进入数据面实现。
 3. 若动作密度通过，候选Fast要求fallback 1→0、score严格高于5,632、`cpu-recall>=528`、
    `recall>5,104`，且B07内容不得在B08/B09重复SSD读取；否则退役，不追加参数或矩阵。

@@ -162,6 +162,66 @@ def test_lru_policy_skips_referenced_and_protected_blocks() -> None:
     assert keys[0] in policy.blocks and keys[1] in policy.blocks
 
 
+def test_eviction_shortfall_reports_candidate_shortage_and_pop_clears() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+        expected_kv_groups=2,
+    )
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    group = (_key(90, 0), _key(90, 1))
+    referenced = _key(91, 0)
+    policy.insert(group[0], _block(0))
+    policy.insert(group[1], _block(1))
+    policy.insert(referenced, _block(2, refs=1))
+    coordinator.request_urgent_backing(group)
+
+    assert policy.evict(2, {group[0]}) is None
+    assert policy.pop_eviction_shortfall() == {
+        "failure_class": "candidate_shortage",
+        "required_evictions": 2,
+        "eligible_eviction_blocks": 1,
+        "exchangeable_complete_blocks": 0,
+    }
+    assert policy.pop_eviction_shortfall() is None
+
+
+def test_eviction_shortfall_counts_only_exchangeable_complete_groups() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+        expected_kv_groups=2,
+    )
+    policy = SAVERAdvisoryCachePolicy(9, coordinator)
+    unsafe = (_key(100, 0), _key(100, 1))
+    safe = (_key(101, 0), _key(101, 1))
+    protected = (_key(102, 0), _key(102, 1))
+    referenced = (_key(103, 0), _key(103, 1))
+    partial = _key(104, 0)
+    keys = [*unsafe, *safe, *protected, *referenced, partial]
+    for index, key in enumerate(keys):
+        policy.insert(
+            key,
+            _block(index, refs=1 if key in referenced else 0),
+        )
+    coordinator.request_urgent_backing((*unsafe, *protected, *referenced, partial))
+    for key in safe:
+        coordinator.mark_ssd_result(key, success=True)
+
+    assert policy.evict(3, set(protected)) is None
+    assert policy.pop_eviction_shortfall() == {
+        "failure_class": "backing_shortage",
+        "required_evictions": 3,
+        "eligible_eviction_blocks": 5,
+        "exchangeable_complete_blocks": 2,
+    }
+    assert tuple(policy.blocks) == tuple(keys)
+
+
 def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
     engine = EvidenceGatedChainSurvivalEngine()
     candidates = tuple(

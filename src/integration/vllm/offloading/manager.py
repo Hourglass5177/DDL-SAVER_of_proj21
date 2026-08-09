@@ -462,7 +462,22 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         """
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
-        return self._prepare_cpu_store(keys, req_context)
+        self._policy.pop_eviction_shortfall()
+        result = self._prepare_cpu_store(keys, req_context)
+        shortfall = self._policy.pop_eviction_shortfall()
+        if result is None and shortfall is not None:
+            self._metrics.record(
+                "promotion_exchange_shadow",
+                request_id=req_context.req_id,
+                failure_class=shortfall["failure_class"],
+                required_evictions=shortfall["required_evictions"],
+                eligible_eviction_blocks=shortfall["eligible_eviction_blocks"],
+                exchangeable_complete_blocks=shortfall[
+                    "exchangeable_complete_blocks"
+                ],
+                success=True,
+            )
+        return result
 
     def deferred_backing_candidates(
         self,
