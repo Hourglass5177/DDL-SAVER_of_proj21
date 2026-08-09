@@ -158,16 +158,23 @@ SSD promotion。request/token throughput为2.939719 RPS/3,098.464 tok/s，较正
 通过95% guardrail。TTFT/E2E P95为183.255/474.982 ms，较LRU增加19.19%/5.90%；按当前指标优先级
 保留并报告该代价。Fast通过，但仍需一次同commit Candidate重复，不能把单次结果冒充最终容量倍数。
 
+同commit Candidate重复工件为
+`/root/autodl-tmp/tier-growing-fp8-backed-victim-repeat-016cc0e/lru`。连续prefix、score、两次action、
+3次/90块promotion和fallback 0与Fast逐项相同；request/token throughput为2.952265 RPS/
+3,111.687 tok/s，较正式LRU仅-0.1272%。TTFT/E2E P95为145.490/440.336 ms，较LRU降低5.38%/1.82%，
+说明Fast的延迟升高是单次波动，不是稳定退化。Candidate通过并保留；固定点仍不等于容量边界。
+
 ## 下一步
 
-1. 保持云端代码commit `016cc0e`和全部参数不变，只重复一次Candidate固定点；继承Fast和LRU，不重跑
-   baseline，也不改变rate、seed、capacity或geometry。
-2. Candidate必须48/48、output/physical/tier有效，backing-aware action非零、fallback为0、score严格高于
-   5,632、`cpu-recall>=528`、`recall>5,104`，request/token throughput均不低于LRU的95%；B07后续不得
-   重复SSD promotion。满足即保留该结构，波动只按实际值报告。
-3. 若重复点失败，先判断是否有明确同义实现漏洞；没有可修漏洞则退役，不追加参数矩阵。只有真实
-   SSD-backed victim不足时才重新考虑source-slot exchange。
-4. Candidate重复通过后，长于8K的正式有效上下文边界仍需另行书面Go；当前结果不能冒充扩展倍数。
+1. 容量Fast书面Go：用现有`canonical-capacity-960-blocks` family按真实Qwen tokenizer重新物化，固定
+   60请求、五phase、3 RPS；不修改workload family或阈值。
+2. 在clean detached `e0d161a` worktree只运行一次正式LRU，再在clean `016cc0e`运行一次候选；两者均
+   使用同trace/manifest、Qwen、FP8/Triton、GPU 160、CPU 233,570,304 bytes、SSD 272,512,128 bytes和
+   `max-model-len=2048`。候选以LRU result作reference；不使用旧160/372/434 capacity工件。
+3. 主指标为manifest `recall+rerecall`的物理连续复用率。候选必须严格高于LRU且达到既有60%容量门槛，
+   60/60、output/physical有效、fallback不增加、request/token throughput均不低于LRU的95%。任一点
+   不满足则停止容量方向，不追加1200/1440或搜索；满足后才另写正式boundary Go。
+4. 两次运行结束后移除clean detached worktree；结果保留完整argv、commit/dirty、请求和原始事件。
 
 ## 停止条件
 
