@@ -586,12 +586,16 @@ tokens并通过同边界输出比较，fallback和全部event failure为0，2次
 request/token throughput为2.943253 RPS/3,108.075 tok/s，goodput通过；但`recall+rerecall`只有
 9,728/23,040=42.2222%，因此该点是仅因物理连续复用率失败的有效中点。
 
-当前容量括号收紧为480单次通过、720首次失败，旧960只保留更远的失败证据。下一唯一书面Go为
-`reusable-working-set-confirm-480.v1`：只用当前代码重复一次完全相同的480 FP8 LRU点，继承已物化的
-480 trace/manifest；Qwen3-4B、3 RPS、160/192/224 geometry、CPU/SSD字节预算、arrival、dtype和runner
-参数全部不变。通过条件为60/60、output与physical有效、fallback和event failure为0、
-`recall+rerecall`至少60%且request throughput至少2.85 RPS。通过后480才是确认的LRU max-passing、
-720是first-failing；失败则容量边界仍未闭合并只审计run间时序差异，不调任何参数或追加容量点。
+480确认点已在`d1cfa3b`完成，工件为
+`/root/autodl-tmp/reusable-working-set-confirm-480-d1cfa3b/lru`。60/60、output、physical和geometry有效，
+target 0059由`cpu_primary`真实恢复624 tokens并通过同边界输出比较，fallback、source-slot exchange和
+全部event failure均为0。`recall+rerecall`再次得到10,224/15,344=66.6319%，request/token throughput
+为2.986982 RPS/2,198.418 tok/s；与首次480的prefix逐项相同，吞吐差异仅+0.0716%。
+
+当前LRU容量搜索由此正式闭合为confirmed max-passing 480、first-failing 720；它描述固定family的可复用
+工作集边界，不冒充单请求最大上下文长度。下一唯一任务是只读对齐480/720逐请求first-gap与真实
+GPU/CPU/SSD事件，预证明一个能在720挽回至少4,096 scored tokens且不恢复既有No-Go结构的三级placement
+候选。未闭合动作密度、状态所有权和目标请求前，不实现候选、不再运行容量点。
 
 容量与吞吐搜索器另有一个已修测量错误：搜索到maximum仍全通过但没有`first_failing`时，现在保留
 `max_passing`作为删失下界但令`confirmed=false`，scorecard不再发布伪精确倍率；当前reference tuple
