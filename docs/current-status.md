@@ -527,8 +527,25 @@ LRU的480-block点；Qwen3-4B、3 RPS、GPU/CPU/SSD 160/192/224、CPU/SSD字节�
 至少60%且request/token goodput资格通过。失败则该family仍无可用下界，停止容量搜索并重审其pass定义；
 通过才另写当前commit的上界点Go，不能直接把旧960失败与新480拼成正式倍数。
 
-该family测量的是可复用工作集扩展倍数，不是单请求最大上下文长度；当前LRU没有同一commit链上的确认
-通过下界和失败上界，所以该倍数仍为N/A。真正8K+单请求能力仍需独立长parent-chain场景。
+`4641a5f`的480-block LRU工件为
+`/root/autodl-tmp/reusable-working-set-lower-bound-480-4641a5f/lru`。60/60、output、physical和tier来源
+均有效，target 0059由`cpu_primary`真实恢复并与同边界GPU reference一致；fallback为0。GPU/CPU/SSD
+geometry为160/192/224 blocks，`recall+rerecall`连续复用为10,224/15,344=66.6319%，全phase为
+20,656/30,704=67.2746%。request/token throughput为2.984844 RPS/2,196.845 tok/s，原生
+request goodput资格通过。该点由此成为当前数据面的观测通过下界，但单次通过不等于已确认边界，也不产生
+扩展倍数。
+
+下一唯一书面Go为`reusable-working-set-upper-bound-960-current-data-plane.v1`。旧
+`/root/autodl-tmp/source-slot-capacity-960-c4b6ef0/lru`来自direct-to-reserved之前的数据面，只能作为
+历史失败，不能与当前480拼成同实现边界。现在只在当前commit重新物化并运行一次960-block FP8 LRU；
+模型、3 RPS、160/192/224 geometry、CPU/SSD字节预算、suffix、五phase、arrival及全部runner参数与480
+完全相同，唯一变量为可复用root工作集480→960。通过条件仍为60/60、output与physical有效、fallback 0、
+`recall+rerecall`连续复用率至少60%且request/token goodput资格通过。若960通过，它只是当前搜索上限的
+单次通过点；若失败，则形成当前数据面的480-pass/960-fail初始括号，下一轮另写720中点和通过点确认Go。
+不拿候选作为reference、不用同一结果自比较，也不在本run调rate、容量、dtype或geometry。
+
+该family测量的是可复用工作集扩展倍数，不是单请求最大上下文长度；当前LRU仍没有确认后的最大通过点和
+第一失败点，所以该倍数仍为N/A。真正8K+单请求能力仍需独立长parent-chain场景。
 
 ## 停止条件
 
