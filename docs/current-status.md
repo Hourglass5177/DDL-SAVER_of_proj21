@@ -42,8 +42,9 @@ prefix tokens、0034丢1,600，并使live SSD target 0025输出与GPU reference�
 
 独立源码审计定位出更早的P0：vLLM offload worker为FP8 per-token/head raw页注册DMA ref时错误使用
 `real_page_size_bytes`。每层每块只复制32,768/33,792 bytes，Qwen3-4B的36层每个逻辑块少搬36,864
-bytes内联scale区域。SSD的key/size/CRC、active ref和完整发布均闭合，它保存的是已被GPU→CPU截断的
-CPU snapshot，不是SSD slot复用或阶段M release造成的stale payload。
+bytes；缺失的是各层raw页尾部的value/scale混合字节，总量恰等于scale预算。SSD的key/size/CRC、
+active ref和完整发布均闭合，它保存的是已被GPU→CPU截断的CPU snapshot，不是SSD slot复用或阶段M
+release造成的stale payload。
 
 ## 当前唯一任务
 
