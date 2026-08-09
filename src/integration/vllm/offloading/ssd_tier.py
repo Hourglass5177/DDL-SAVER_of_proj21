@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+import numpy as np
+
 from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
@@ -1228,6 +1230,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if result.exchange is not None:
             self._release_keys_locked(result.exchange.victim_key_ids)
 
+    @staticmethod
+    def _copy_source_slot_publish_stripe(
+        staging_rows: np.ndarray,
+        primary_rows: np.ndarray,
+        assignments: tuple[tuple[int, int], ...],
+    ) -> None:
+        for source_index, block_id in assignments:
+            np.copyto(primary_rows[block_id], staging_rows[source_index])
+
     def complete_source_slot_exchange(
         self,
         job_id: int,
@@ -1240,17 +1251,46 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             with self._lock:
                 self._release_source_slot_result_locked(result)
             return
-        staging_view = memoryview(exchange.staging)
-        try:
-            for item, block_id in zip(exchange.incoming_items, block_ids):
-                index = item[0]
-                begin = index * self._block_size
-                destination = int(block_id) * self._block_size
-                self._primary_bytes[
-                    destination : destination + self._block_size
-                ] = staging_view[begin : begin + self._block_size]
-        finally:
-            staging_view.release()
+        assignments = tuple(
+            (item[0], int(block_id))
+            for item, block_id in zip(exchange.incoming_items, block_ids)
+        )
+        staging_rows = np.frombuffer(exchange.staging, dtype=np.uint8).reshape(
+            -1, self._block_size
+        )
+        primary_rows = np.frombuffer(self._primary_bytes, dtype=np.uint8).reshape(
+            -1, self._block_size
+        )
+        block_count = len(assignments)
+        stripe_count = min(4, block_count)
+        stripes = []
+        for index in range(stripe_count):
+            begin = block_count * index // stripe_count
+            end = block_count * (index + 1) // stripe_count
+            stripes.append(assignments[begin:end])
+        if self._executor.can_submit(stripe_count):
+            try:
+                futures = self._executor.submit_batch(
+                    "load",
+                    [
+                        (
+                            self._copy_source_slot_publish_stripe,
+                            (staging_rows, primary_rows, stripe),
+                        )
+                        for stripe in stripes
+                    ],
+                )
+            except RuntimeError:
+                self._copy_source_slot_publish_stripe(
+                    staging_rows, primary_rows, assignments
+                )
+            else:
+                for future in futures:
+                    future.result()
+        else:
+            self._copy_source_slot_publish_stripe(
+                staging_rows, primary_rows, assignments
+            )
         with self._lock:
             self._release_source_slot_result_locked(result)
 
