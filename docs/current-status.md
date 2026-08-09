@@ -164,6 +164,11 @@ SSD promotion。request/token throughput为2.939719 RPS/3,098.464 tok/s，较正
 3,111.687 tok/s，较正式LRU仅-0.1272%。TTFT/E2E P95为145.490/440.336 ms，较LRU降低5.38%/1.82%，
 说明Fast的延迟升高是单次波动，不是稳定退化。Candidate通过并保留；固定点仍不等于容量边界。
 
+容量Fast首次物化在模型启动前发现manifest把960个可复用root blocks写成泛化的
+`working_set_blocks`，而60个固定4-block一次性suffix还会形成恒定240-block压力。trace、请求数、访问
+顺序和容量变量本身正确；只把合同字段更正为`reusable_working_set_blocks`，明确960不包含恒定suffix。
+validator原生支持该字段，workload语义测试9项通过；旧物化bundle不进入正式运行，下一步重新物化。
+
 ## 下一步
 
 1. 容量Fast书面Go：用现有`canonical-capacity-960-blocks` family按真实Qwen tokenizer重新物化，固定

@@ -105,7 +105,7 @@ python -m experiments.run_competition_metrics ab \
 `result.json`与请求明细。
 
 容量 family 只改变 12 个 root 的 block 数；请求数固定为 60，五个 phase 的访问顺序和 arrival
-不变。family 值表示 12 个 root 的唯一 blocks 总数：
+不变。family 值表示 12 个可复用 root 的 blocks 总数；每请求固定的一次性suffix不计入该变量：
 
 ```bash
 python -m experiments.workload_generation \

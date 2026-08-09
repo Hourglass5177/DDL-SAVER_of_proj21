@@ -238,7 +238,7 @@ def test_capacity_family_changes_only_blocks_per_root():
     assert manifest["score_phases"] == ["recall", "rerecall"]
     assert manifest["capacity_experiment"] == {
         "schema_version": "saver.capacity-single-variable.v1",
-        "variable": "working_set_blocks",
+        "variable": "reusable_working_set_blocks",
         "value": 960,
         "invariant_id": "fixed-12-roots-5-phases-v1",
     }

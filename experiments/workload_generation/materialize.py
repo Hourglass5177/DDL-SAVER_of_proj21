@@ -415,7 +415,7 @@ def build_canonical_manifest(
     if point.capacity_experiment is not None:
         manifest["capacity_experiment"] = {
             "schema_version": "saver.capacity-single-variable.v1",
-            "variable": "working_set_blocks",
+            "variable": "reusable_working_set_blocks",
             "value": point.capacity_experiment.value,
             "invariant_id": point.capacity_experiment.invariant_id,
         }
