@@ -1105,6 +1105,20 @@ LRU，不绕过CPU，不新增I/O、pool、codec或热路径查询。
 fallback=0，60/60及0025真实SSD source和同boundary输出必须保持。rewrite若抵消释放槽，或任一收益/
 正确性条件失败，严格No-Go；不扫延迟、水位、rate、seed、capacity或dtype。
 
+唯一Fast在commit `46eb6a4`完成，工件为
+`/root/autodl-tmp/promotion-consumes-ssd-copy-fast-46eb6a4/lru`。动作真实非零：100个完整组全部立即释放，
+无retired slot；但随后100块全部被deferred backing写回。SSD store从baseline 82 jobs/2,203 blocks变为
+78/2,297，说明少了小批任务却多写94块，没有形成净容量。
+
+score连续prefix为16,000，较18,672下降2,672（-14.31%）；全phase由40,368降至37,696。
+token/request throughput为4,373.419 tok/s和2.578667 RPS，均下降0.684%；TTFT/E2E P95分别增加
+33.447/33.115 ms。SSD load降至1 job/100 blocks，但出现4次`cpu_allocation_unavailable` fallback。
+60/60、0025真实SSD source、完整GPU load及同1,600-token boundary输出保持有效。
+
+结论是结构性No-Go：在现有urgent/deferred backing生命周期里，promotion后删除SSD副本只触发同内容
+回写，并扰动后续CPU可分配性；它不是净容量扩展。实现、CLI、summary与专用测试已从活跃树退役；
+不增加延迟、水位、容量、rate或seed继续尝试。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

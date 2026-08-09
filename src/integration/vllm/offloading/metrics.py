@@ -326,12 +326,6 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     cache_geometry: dict[str, Any] | None = None
     cpu_completed_keys: set[str] = set()
     ssd_completed_keys: set[str] = set()
-    consumed_ssd_keys: set[str] = set()
-    consumed_ssd_groups = 0
-    consumed_ssd_blocks = 0
-    released_ssd_slots = 0
-    retired_ssd_slots = 0
-    rewritten_consumed_blocks = 0
 
     for event in events:
         name = str(event.get("event") or "unknown")
@@ -386,20 +380,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 str(key_id) for key_id in event.get("completed_key_ids", ())
             )
         if name == "ssd_store_complete" and event.get("success") is True:
-            completed = {
+            ssd_completed_keys.update(
                 str(key_id) for key_id in event.get("completed_key_ids", ())
-            }
-            ssd_completed_keys.update(completed)
-            rewritten = consumed_ssd_keys & completed
-            rewritten_consumed_blocks += len(rewritten)
-            consumed_ssd_keys.difference_update(rewritten)
-        if name == "promotion_ssd_copy_consumed" and event.get("success") is True:
-            consumed = {str(key_id) for key_id in event.get("key_ids", ())}
-            consumed_ssd_keys.update(consumed)
-            consumed_ssd_groups += int(event.get("consumed_groups", 0) or 0)
-            consumed_ssd_blocks += int(event.get("consumed_blocks", 0) or 0)
-            released_ssd_slots += int(event.get("released_slots", 0) or 0)
-            retired_ssd_slots += int(event.get("retired_slots", 0) or 0)
+            )
 
     external = _completed_external_loads(events)
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
@@ -429,14 +412,6 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             for name in _GPU_APC_FUNNEL_FIELDS
         },
         "external_gpu_loads": external,
-        "promotion_ssd_copy": {
-            "consumed_groups": consumed_ssd_groups,
-            "consumed_blocks": consumed_ssd_blocks,
-            "released_slots": released_ssd_slots,
-            "retired_slots": retired_ssd_slots,
-            "rewritten_blocks": rewritten_consumed_blocks,
-            "remaining_consumed_blocks": len(consumed_ssd_keys),
-        },
         "cache_geometry": {
             "available": cache_geometry is not None,
             "valid": cache_geometry is not None,
