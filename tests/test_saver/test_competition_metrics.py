@@ -763,3 +763,48 @@ def test_fixed_point_uses_role_score_phases_fallback_and_tier() -> None:
     )
     assert tier_failure["tier_qualified"] is False
     assert tier_failure["passed"] is False
+
+
+def test_fixed_point_reports_phase_regression_without_rejecting_score_gain() -> None:
+    def result(recall_tokens: int, recall_rate: float, rerecall_tokens: int) -> dict:
+        total = recall_tokens + rerecall_tokens
+        return {
+            "requests": {
+                "request_throughput": 3.0,
+                "total_token_throughput": 100.0,
+                "failed": 0,
+            },
+            "physical_prefix_reuse": {
+                "valid": True,
+                "continuous_reused_tokens": total,
+                "continuous_reuse_rate": total / 400,
+                "by_phase": {
+                    "recall": {
+                        "continuous_reused_tokens": recall_tokens,
+                        "continuous_reuse_rate": recall_rate,
+                    },
+                    "rerecall": {
+                        "continuous_reused_tokens": rerecall_tokens,
+                        "continuous_reuse_rate": rerecall_tokens / 200,
+                    },
+                },
+            },
+            "output_qualification": {"required": True, "valid": True},
+        }
+
+    summary = fixed_point_summary(
+        result(100, 0.50, 100),
+        result(98, 0.49, 140),
+        score_phases=("recall", "rerecall"),
+    )
+
+    assert summary["prefix_strictly_improved"] is True
+    assert summary["prefix_requirement_met"] is True
+    assert summary["phase_non_regression"] is False
+    assert summary["continuous_reused_tokens_by_phase"]["recall"] == {
+        "lru": 100,
+        "chain": 98,
+        "delta": -2,
+        "reuse_rate_preserved": False,
+    }
+    assert summary["passed"] is True

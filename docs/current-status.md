@@ -283,9 +283,9 @@ comparison/rejection仍各29次，ranked resident victim仍为0。request/token 
 `/root/autodl-tmp/evidence-ranked-tier-growing-heldout-1372485/chain`，继承已闭合且新增source-slot分支
 休眠的`016cc0e` LRU。48/48，正式输出48/48一致，同boundary probe、physical和tier资格有效，fallback
 为0；request/token throughput为2.961204 RPS/3,121.109 tok/s，较LRU均高0.3028%。但`cpu-recall`
-从528降至384 tokens，复用率下降6.6667 pp，超过既有0.25 pp容差；虽然`recall`从6,192增至6,992、
-总score和全phase都净增656，runner仍正确给出`phase_non_regression=false`和No-Go，不能事后用总分覆盖
-逐phase规则。
+从528降至384 tokens，复用率下降6.6667 pp，超过当时内部0.25 pp容差；`recall`从6,192增至6,992、
+总score和全phase都净增656。该逐phase回退仍须如实报告，但赛题没有逐phase全胜要求，因此
+`phase_non_regression=false`只保留为诊断，不能再单独把总目标确有收益的候选自动判失败。
 
 物理根因已闭合：A06不变，B06由LRU的27块SSD+1块CPU连续恢复变成chain的15块SSD+4块CPU，首缺口
 提前9块，精确损失144 tokens；第二个barrier的A07由0增至1,072 CPU-primary tokens，B07不变，A09/
@@ -403,13 +403,42 @@ promotion。保持旧layout只能人为等待、调worker/stripe或另建跨生�
 direct-to-reserved promotion继续保留。
 
 `4766c4c`已完成上述精确退役，core SSD与tier exchange聚焦测试32项通过，本地和云端工作树clean。
-当前没有已批准的性能冲刺或模型run。下一方向必须重新证明一个未被既有No-Go覆盖的placement或迁移动作，
+该检查点没有已批准的性能冲刺或模型run。下一方向必须重新证明一个未被既有No-Go覆盖的placement或迁移动作，
 不能继续压ordinary promotion或source-slot publication热路径。
+
+## 赛题对齐与当前书面Go
+
+赛题正式性能指标是KV命中率、平均访问延迟、有效上下文扩展倍数和吞吐提升；60%复用率、95%吞吐
+保留以及逐phase 0.25 pp容差都是内部实验口径，不是官方规则。固定点继续完整报告phase差异、TTFT/E2E、
+CPU/RSS/SSD和物理来源，但只有总目标、正确性、真实物理load、fallback、吞吐及场景角色决定是否继续。
+现有单点都没有闭合容量边界，有效上下文扩展倍数仍为N/A，禁止用score或命中率替代。FP8容量收益继续
+作为独立压缩模块保留；所有迁移策略A/B使用相同FP8、模型、trace、arrival、字节预算和geometry，压缩
+收益不得计入placement收益。
+
+历史`1372485`在`tier-growing-recall`上总score、全phase prefix和吞吐分别增加656、656和0.3028%，
+说明后期barrier survival可能值得借鉴；其`cpu-recall -144`是真实代价。旧evidence-ranked实现已经退役，
+本轮只把该结果作为目标形态参考，不恢复、不调参，也不据此声称通用优势。
+
+当前唯一书面Go是`source-consumed-recall-second-chance-shadow.v1`。raw只能证明c4中promotion后又发生
+backing copy的重叠上界为807/820次块出现、434个唯一opaque key。admission与CPU complete事件还能证明
+567次块出现、317个唯一key后来离开CPU并重新驻留，其中source-slot路径为320次；但它仍没有ordinary CPU
+eviction的selected/applied事件或LRU窗口，不能证明可配对动作。shadow只在成功source-slot exchange后以内存set
+标记真实被覆盖SSD source slot的完整incoming组；ordinary非promotion驱逐查看既有最旧64窗口，聚合记录
+首批LRU victim中的CPU-only marked blocks以及可替换的完整SSD-backed blocks，不记录key、不改变victim、
+不扫描resident全集。
+
+shadow只运行一次既有c4 960-block固定点，使用Qwen3-4B、3 RPS、FP8/Triton、GPU/CPU/SSD
+160/192/224和既有arrival/字节预算；这是动作密度诊断，不作性能结论。`marked_victim_blocks=0`或
+`pairable_ssd_backed_blocks=0`立即停止该方向。两者均大于0才允许实现一次性second-chance：只在chain
+模式将完整marked CPU-only组换成等量完整SSD-backed CPU副本，动作后清bit；找不到替代时完全继承原路径。
+正式Fast才比较继承的c4 LRU，主要指标为`recall+rerecall`严格高于15,200 tokens；60/60、output、physical、
+tier有效和fallback 0是硬底线，内部吞吐guardrail为LRU的95%。逐phase与资源代价如实报告但不再自动否决。
 
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
-- 不再运行BF16↔FP8或其它dtype/codec压缩实验；策略A/B固定相同FP8页和geometry。
+- 本轮迁移策略不再运行BF16↔FP8或其它dtype/codec扫描；已闭合FP8压缩模块保留，策略A/B固定相同FP8页
+  和geometry，后续压缩研究必须独立归因。
 - 不复制scheduler/allocator，不直接修改GPU/CPU ref count；vLLM继续拥有allocator和物理槽生命周期。
 - source-slot exchange必须先完整读取incoming并保留现有有界staging；catalog发布前失败不得覆盖source，
   catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。

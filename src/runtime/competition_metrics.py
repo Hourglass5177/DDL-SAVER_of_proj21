@@ -645,10 +645,7 @@ def fixed_point_summary(
         if selected_phases
         else aggregate_prefix_strictly_improved
     )
-    prefix_requirement_met = (
-        phase_non_regression
-        and (role == "guardrail" or score_prefix_strictly_improved)
-    )
+    prefix_requirement_met = role == "guardrail" or score_prefix_strictly_improved
     slo_complete = bool(lru["requests"].get("slo_observations_complete")) and bool(
         chain["requests"].get("slo_observations_complete")
     )
@@ -677,7 +674,6 @@ def fixed_point_summary(
         and physical_valid
         and output_qualified
         and prefix_requirement_met
-        and phase_non_regression
         and performance_non_regression
         and fallback_non_regression
         and tier_qualified
