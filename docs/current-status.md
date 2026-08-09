@@ -324,6 +324,27 @@ demotion。`86fe7c1`容量工件的source-slot exact victims中另有93块已SSD
 tier有效、fallback=0，request/token throughput各不低于LRU的95%。实际demotion-recency commit必须非零；
 单次无正收益、任一phase回退或guardrail失败即停止，不追加seed、rate、capacity或参数。
 
+`1dc0d74`原生Fast工件为
+`/root/autodl-tmp/demotion-recency-tier-growing-fast-1dc0d74/lru`。48/48、physical/tier和既有B09
+same-boundary probe有效，fallback及event failure为0；41次actual demotion-recency commit共525块。
+`cpu-recall`从528增至1,280，`recall`从6,192增至7,264，总score从6,720增至8,544，增加1,824/
++27.14%；全phase也增加1,824。request/token throughput为2.946022 RPS/3,105.107 tok/s，较LRU均只
+下降0.2115%，主性能与吞吐guardrail通过。SSD load从3次/90块增至5次/179块，store从86次/719块增至
+91次/857块；收益来自修正SSD victim顺序后保住并恢复更多增长prefix，不是额外容量或dtype变化。
+
+输出正确性尚未闭合，因此当前不能判Fast通过。跨独立server exact text为44/48；差异是A06、B06、
+B07和A08。A06/B06的candidate cached boundary分别从80/448增至384/896，B07虽同为1,088但CPU/SSD
+来源构成改变，A08同为1,216且即时external都是3块CPU。`compare_outputs`和competition合同本来就把
+cross-run text标为`diagnostic_only`；历史FP8 DMA错误也已证明cross-run相同不能替代same-boundary
+reference。因此不能把44/48直接当缓存错误，也不能据既有B09单点probe宣布四条都正确。
+
+本轮只允许一次测量同义修复：对cross-run mismatch动态复用现有measured-target vs serial same-server
+GPU reference，按candidate实际`cached_tokens`分别prime相同boundary；44个已一致请求不追加probe。
+每个probe仍核对请求成功、prompt/output token、cached boundary、正式物理source和最终text，不放宽
+“正式输出正确”底线。修复后只重跑完全相同的candidate一次，LRU不重跑；四项任一same-boundary失败
+则正确性No-Go并停止，全部通过才把cross-run差异保留为FP8/batching数值诊断并继续评估Fast。不得借此
+改变策略、trace、arrival、资源、模型、dtype或性能门槛。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
