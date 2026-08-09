@@ -167,26 +167,57 @@ SSD promotion。request/token throughput为2.939719 RPS/3,098.464 tok/s，较正
 容量Fast首次物化在模型启动前发现manifest把960个可复用root blocks写成泛化的
 `working_set_blocks`，而60个固定4-block一次性suffix还会形成恒定240-block压力。trace、请求数、访问
 顺序和容量变量本身正确；只把合同字段更正为`reusable_working_set_blocks`，明确960不包含恒定suffix。
-validator原生支持该字段，workload语义测试9项通过；旧物化bundle不进入正式运行，下一步重新物化。
+validator原生支持该字段，workload语义测试9项通过。正式bundle为
+`/root/autodl-tmp/backed-victim-capacity-960-4df65f7/workloads/canonical-capacity-960-blocks`：60请求、
+五phase、3 RPS、每个root 1,280 tokens/80 blocks、每请求固定64-token suffix；learn/shift/recall/
+reshift/rerecall末尾累计物理footprint为528/1,056/1,104/1,152/1,200 blocks。
+
+同bundle的唯一LRU容量baseline工件为
+`/root/autodl-tmp/backed-victim-capacity-960-4df65f7/e0d161a-lru`。60/60、physical和tier有效；
+`recall+rerecall`为6,144/30,720 tokens=20%，request/token throughput为2.674332 RPS/
+3,679.881 tok/s，fallback为8。固定output target 0059成功但无真实复用，因此output qualification无效；
+这是容量失败而非测量器错误。LRU只读继承，不再运行。
+
+`4df65f7` backed-victim容量工件为
+`/root/autodl-tmp/backed-victim-capacity-960-4df65f7/4df65f7-candidate`。60/60、physical和tier有效；
+`recall+rerecall`为12,800/30,720=41.6667%，较LRU增加6,656 tokens/+108.33%，但未达到60%；
+request/token throughput为2.662744 RPS/3,663.935 tok/s，较LRU仅-0.433%。固定target 0059仍无复用，
+output qualification无效。该结果保留为当前最佳中间候选，不重跑。
+
+失败漏斗暴露的是可修复结构缺口，而不是无动作空间：0008/0020/0035/0044/0046/0059六次promotion
+reserve均满足`required=safe+unsafe`且`exchangeable_complete=unsafe`，总required/safe/unsafe为
+423/126/297 blocks；每次incoming SSD source slots都足以容纳exact victim。现有全局SSD-backed scan
+在六次都不足，必须把尚无SSD副本的CPU victim写入incoming已经完整读入staging的旧SSD source slot，
+再由vLLM精确evict/free/allocate并把incoming staging发布到CPU。`safe`中还混有CPU-only
+`droppable/retry_exhausted`，所以不能只交换297个unsafe块；exact victim集中所有实际非SSD-resident的
+完整块都必须交换，只有真实SSD-resident victim可直接驱逐。真实交换量由运行时residency决定，静态
+范围为297–423 blocks。
 
 ## 下一步
 
-1. 容量Fast书面Go：用现有`canonical-capacity-960-blocks` family按真实Qwen tokenizer重新物化，固定
-   60请求、五phase、3 RPS；不修改workload family或阈值。
-2. 在clean detached `e0d161a` worktree只运行一次正式LRU，再在clean `016cc0e`运行一次候选；两者均
-   使用同trace/manifest、Qwen、FP8/Triton、GPU 160、CPU 233,570,304 bytes、SSD 272,512,128 bytes和
-   `max-model-len=2048`。候选以LRU result作reference；不使用旧160/372/434 capacity工件。
-3. 主指标为manifest `recall+rerecall`的物理连续复用率。候选必须严格高于LRU且达到既有60%容量门槛，
-   60/60、output/physical有效、fallback不增加、request/token throughput均不低于LRU的95%。任一点
-   不满足则停止容量方向，不追加1200/1440或搜索；满足后才另写正式boundary Go。
-4. 两次运行结束后移除clean detached worktree；结果保留完整argv、commit/dirty、请求和原始事件。
+1. 当前唯一性能冲刺为`promotion-source-slot-exchange.v1`。固定点继续使用上述同一960-root bundle、
+   Qwen、FP8/Triton、GPU 160、CPU 233,570,304 bytes、SSD 272,512,128 bytes、3 RPS和
+   `max-model-len=2048`；不修改trace、阈值、dtype、容量或arrival。
+2. 实现最小事务：pin exact victims；完整读取并校验incoming到现有有界load buffer；把所有CPU-only
+   victim写入对应旧source slots并一次发布catalog；释放pin后让vLLM用exact victims完成原子分配；再把
+   staging复制到新CPU slots并沿现有promotion/GPU load路径完成。SSD-backed victim走普通驱逐。不得
+   新建第二pool、直接改ref count、复制allocator/scheduler、引入partial exchange或新hash。
+3. 本地只跑policy、manager lifecycle、SSD和exchange的聚焦测试、受影响模块compileall及
+   `git diff --check`；独立审计通过后提交推送并同步云端。
+4. 云端只运行一次新候选，继承LRU和`4df65f7`结果。主指标必须达到
+   `recall+rerecall >= 18,432/30,720 tokens`且严格高于LRU和`4df65f7`；两个评分phase都不得退化，
+   至少一个严格提升。60/60、physical/tier/output qualification必须有效；target 0059必须在同边界真实
+   复用且输出一致。request/token throughput均不得低于LRU的95%。
+5. 原六处失败允许因更早交换产生级联而不再触发；每个仍触发的shortfall必须闭合真实exchange，且不得
+   残留`cpu_allocation_unavailable`、rollback、orphan或假命中。通过后才另写正式boundary Go。
 
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
 - 不再运行BF16↔FP8或其它dtype/codec压缩实验；策略A/B固定相同FP8页和geometry。
 - 不复制scheduler/allocator，不直接修改GPU/CPU ref count；vLLM继续拥有allocator和物理槽生命周期。
-- baseline若没有真实SSD promotion或promotion后没有replacement，不实现recency候选；不为它换rate/seed/容量。
-- candidate若没有真实非零完整组recency commit，或不能闭合完整payload GPU load及同boundary输出，立即停止。
-- 原生Fast若有效上下文/prefix没有超过预写最小收益，或吞吐超过预写容忍范围，按实No-Go；只允许
-  同义实现错误修一次，不追加rate、seed、capacity或参数矩阵。
+- source-slot exchange必须先完整读取incoming并保留现有有界staging；catalog发布前失败不得覆盖source，
+  catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。
+- 原生Fast若未达到60%、吞吐低于LRU 95%、输出或物理来源不闭合，且没有可观测同义实现错误，则
+  source-slot exchange No-Go；不追加rate、seed、capacity或参数矩阵。若存在可修复实现缺陷，只允许
+  完整修正一次并重跑原命令，不能把明显bug当作策略结论。
