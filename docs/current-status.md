@@ -417,7 +417,7 @@ CPU/RSS/SSD和物理来源，但只有总目标、正确性、真实物理load�
 
 历史`1372485`在`tier-growing-recall`上总score、全phase prefix和吞吐分别增加656、656和0.3028%，
 说明后期barrier survival可能值得借鉴；其`cpu-recall -144`是真实代价。旧evidence-ranked实现已经退役，
-本轮只把该结果作为目标形态参考，不恢复、不调参，也不据此声称通用优势。
+原退役的唯一硬失败来自现已修正的逐phase门禁，而不是总目标、正确性或数据面失败。
 
 `source-consumed-recall-second-chance-shadow.v1`已在运行模型前由实现测试和独立静态审查证伪，未提交
 实现、未运行云端。它原拟在ordinary驱逐的首批LRU victim含CPU-only marked组、且最旧64中存在足量
@@ -427,9 +427,29 @@ SSD-backed替代组时保留marked组；但当前chain+deferred路径本来就�
 LRU baseline。四文件shadow diff已用`apply_patch`精确撤销，工作树恢复clean。
 
 raw的807/820 backing overlap、567次块重驻留和source-slot路径320次仍是生命周期诊断，不再冒充新动作
-密度。当前没有已批准的模型run；下一轮只审查safe-filter不能表达的动作，例如内容重新backing后仍保留的
-短期recall provenance，但必须先与历史completion aging、evidence-ranked/second-touch和demotion-recency
-去重并证明actual safe-victim密度，再写新Go。
+密度。修订后的“reback后仍保留provenance”确实不被safe-filter覆盖，但只在两个CPU+SSD副本间换位，
+不增加三级union；现有raw也不能证明actual safe-victim pair，且source-slot固定消费深尾组，可能逆着连续
+prefix保护无贡献尾部。因此该方向后置，不先花模型shadow。
+
+当前唯一书面Go恢复`evidence-ranked-protected-tier-exchange.v1`的精简同义实现。修正后的当前评估器对
+既有c4重复与tier-growing heldout离线重算均为`passed=true`；heldout继续报告
+`phase_non_regression=false`，其它正确性、physical、tier、fallback、吞吐和总目标资格全为true。c4两次
+稳定得到score +4,768 tokens/+15.52 pp和吞吐约+2.05%，heldout总score、全phase prefix和吞吐分别
++656、+656和+0.3028%，已有真实动作与跨场景正向证据。
+
+实现不恢复旧`src/saver/engine/tier_exchange.py`、通用second-touch路径、GPU hook或新公开mode；只在现有
+chain Ghost takeover gate打开后，让protected incoming与最旧64内完整、安全的protected resident共享
+同一`(heat,-position)`priority，incoming严格更冷时停止leading admission frontier，否则通过一次exact
+plan替换resident。gate未开仍为hard-LRU，LRU模式完全不变。短事件流须与`337df74`的接受/拒绝和actual
+victim同义，聚焦测试通过后才同步云端。
+
+唯一模型Fast使用当前direct-to-reserved数据面和既有`tier-growing-recall`，继承
+`/root/autodl-tmp/direct-reserved-tier-growing-repeat-ea379fc/lru`，不重跑LRU；Qwen3-4B、3 RPS、
+FP8/Triton、GPU/CPU/SSD 160/192/224及全部trace/arrival/字节预算不变。继续条件为48/48、output/
+physical/tier有效、fallback 0，`cpu-recall+recall`严格高于6,720、全phase physical prefix严格高于
+36,208，request/token throughput均至少保留LRU的95%。phase、TTFT/E2E和资源全部报告但不单独否决。
+失败只允许修一次明确的同义接线错误，不调priority、阈值、rate、capacity、seed或geometry；通过后才
+另写正式有效上下文容量边界Go。
 
 ## 停止条件
 
@@ -441,7 +461,8 @@ raw的807/820 backing overlap、567次块重驻留和source-slot路径320次仍�
   catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
-- evidence-ranked/second-touch placement已由heldout No-Go，禁止恢复、微调或据其容量Fast推进边界搜索。
+- 不恢复旧通用second-touch或整套tier-exchange框架；本轮只允许上述同identity精简同义实现，不得微调
+  priority、Ghost阈值、rate、capacity、seed或geometry。当前heldout通过后才可另写容量边界Go。
 - demotion-recency已由A06/B06 exact-output No-Go，禁止恢复、调参或追加模型run。
 - direct-to-reserved-CPU仅限普通identity promotion；不得把source-slot exchange改成direct read，也不得
   为候选新增staging pool、codec分支、placement动作或容量搜索。
