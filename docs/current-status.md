@@ -419,20 +419,17 @@ CPU/RSS/SSD和物理来源，但只有总目标、正确性、真实物理load�
 说明后期barrier survival可能值得借鉴；其`cpu-recall -144`是真实代价。旧evidence-ranked实现已经退役，
 本轮只把该结果作为目标形态参考，不恢复、不调参，也不据此声称通用优势。
 
-当前唯一书面Go是`source-consumed-recall-second-chance-shadow.v1`。raw只能证明c4中promotion后又发生
-backing copy的重叠上界为807/820次块出现、434个唯一opaque key。admission与CPU complete事件还能证明
-567次块出现、317个唯一key后来离开CPU并重新驻留，其中source-slot路径为320次；但它仍没有ordinary CPU
-eviction的selected/applied事件或LRU窗口，不能证明可配对动作。shadow只在成功source-slot exchange后以内存set
-标记真实被覆盖SSD source slot的完整incoming组；ordinary非promotion驱逐查看既有最旧64窗口，聚合记录
-首批LRU victim中的CPU-only marked blocks以及可替换的完整SSD-backed blocks，不记录key、不改变victim、
-不扫描resident全集。
+`source-consumed-recall-second-chance-shadow.v1`已在运行模型前由实现测试和独立静态审查证伪，未提交
+实现、未运行云端。它原拟在ordinary驱逐的首批LRU victim含CPU-only marked组、且最旧64中存在足量
+SSD-backed替代组时保留marked组；但当前chain+deferred路径本来就对整个最旧64先过滤unsafe，safe数量
+足够时再从safe集合实际驱逐。因此shadow的swap opportunity必然已由现路径完成同类保留，没有新增动作
+空间。只在LRU、窗口外、promotion/exact或partial group上才可能不同，而这些都越过了本候选边界或污染
+LRU baseline。四文件shadow diff已用`apply_patch`精确撤销，工作树恢复clean。
 
-shadow只运行一次既有c4 960-block固定点，使用Qwen3-4B、3 RPS、FP8/Triton、GPU/CPU/SSD
-160/192/224和既有arrival/字节预算；这是动作密度诊断，不作性能结论。`marked_victim_blocks=0`或
-`pairable_ssd_backed_blocks=0`立即停止该方向。两者均大于0才允许实现一次性second-chance：只在chain
-模式将完整marked CPU-only组换成等量完整SSD-backed CPU副本，动作后清bit；找不到替代时完全继承原路径。
-正式Fast才比较继承的c4 LRU，主要指标为`recall+rerecall`严格高于15,200 tokens；60/60、output、physical、
-tier有效和fallback 0是硬底线，内部吞吐guardrail为LRU的95%。逐phase与资源代价如实报告但不再自动否决。
+raw的807/820 backing overlap、567次块重驻留和source-slot路径320次仍是生命周期诊断，不再冒充新动作
+密度。当前没有已批准的模型run；下一轮只审查safe-filter不能表达的动作，例如内容重新backing后仍保留的
+短期recall provenance，但必须先与历史completion aging、evidence-ranked/second-touch和demotion-recency
+去重并证明actual safe-victim密度，再写新Go。
 
 ## 停止条件
 
