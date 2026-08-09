@@ -33,8 +33,10 @@ GPU APC victim、CPU tier-exchange与SSD position-first victim方向均已被原
 不是“SSD victim hook未触发”，而是块位置不能单独代表整条连续prefix的未来价值。当前唯一任务转为
 SSD completion-aging已把物理prefix提高272 tokens，但无差别移动全部625个完成块，额外制造7次SSD
 load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候选按书面guardrail No-Go并
-退役。当前唯一任务是审计completion exact keys的GPU residency，只把GPU+CPU+SSD真三重副本移老，
-避免把仍需CPU承接的双副本降级到SSD；该方向不得恢复冲突热路径的resident扫描。完整历史审计见
+退役。triple-only completion过滤也已被唯一Fast证伪：552个三重组真实移老、67个GPU-absent组跳过，
+但prefix与broad aging逐请求完全相同，仍有7次SSD promotion，吞吐低0.425%、TTFT P95高21.08%。
+completion时的GPU residency不是未来CPU承接价值信号，该动作已退役；当前唯一任务转为依据该结论
+设计不同于membership时机/阈值微调的下一结构候选。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -44,17 +46,12 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
 - completion-aging唯一Fast已完成并No-Go，不重复、不调整LRU位置/预算/水位或阈值。它的48/48、
   output/physical/tier和真实SSD promotion均有效，prefix收益可以采信，但吞吐、TTFT和overlap guardrail
   失败，不能升级Candidate。
-- 新候选只把completion exact keys中的GPU+CPU+SSD真三重完整组移老：vLLM恢复窄只读O(1)
-  `contains_cached_block`，connector只绑定callable且GPU hook仍为`None`；manager在non-promotion完成、
-  `complete_read`后查询，整组GPU-resident才移动，GPU-absent的CPU+SSD双副本保持原位。不扫描resident、
-  不自定义victim、不立即evict，不新增I/O、表、重试、预算或阈值。
-- Fast仍固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
-  `max_model_len=2048`；LRU只读继承，不扫描rate、capacity或membership时机。
-- 继续条件：triple staged和GPU-absent skipped groups都大于0；SSD load completion恰好1次且有真实recall
-  promotion；drop incoming严格低于382；SSD完成写不高于58 jobs/625 blocks、重复写不高于137；48/48
-  且output/physical/tier有效；physical prefix严格高于37,744；goodput不低于2.98213 RPS、token
-  throughput不低于3,196.85 tok/s、TTFT P95不高于95.621 ms。任一失败即退役，不调整membership时机、
-  LRU位置或阈值，不恢复triple selector scan或追加immediate eviction。
+- triple-only completion唯一Fast已完成并No-Go，不重复、不调整membership查询时机、LRU位置或阈值。
+  48/48、output/physical/tier、triple staged和GPU-absent skipped均有效，prefix +272可以采信；但7次SSD
+  load、goodput/token/TTFT guardrail失败，不能升级Candidate。
+- 下一结构候选必须先形成与已失败GPU selector、同步demotion、CPU tier-exchange、SSD victim和两种
+  completion aging不同的单变量动作，并在本节写明固定点、baseline、主指标、guardrail与停止条件后
+  才能运行模型；不得用新阈值、membership时机或同义LRU位置包装旧动作。
 
 ## 下一步
 
@@ -145,6 +142,12 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
     eviction、allocator/refcount、I/O、表、重试或阈值。summary区分attempted、triple-staged与
     GPU-absent-skipped。受影响聚焦测试62项、compileall和diff-check通过；独立审计确认key类型、content
     map authority、完成时序、模式隔离、稳定顺序及锁定vLLM patch正向应用均无P0/P1阻断。
+25. `1b81e6b` triple-only completion唯一Fast已完成并No-Go：48/48且output、physical、tier均有效；
+    56个正式completion事件检查619组，552组实际移老、67组因GPU absent跳过。连续prefix为38,016，
+    比LRU多272且与broad aging逐请求完全相同；SSD promotion仅从8次降到7次。goodput/token throughput
+    为2.96947 RPS/3,183.27 tok/s，比LRU同降0.4247%，TTFT P95为115.780 ms、升21.08%。drop incoming
+    249、SSD store 56 jobs/619 blocks、重复写136均在上限内，但SSD load与端到端性能停止条件失败；
+    production已恢复`c0ed79c`的hook-off与CPU/SSD基线语义。
 
 ## 停止条件
 
@@ -220,6 +223,11 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
   prefix 38,016，比LRU多272；goodput 2.96634 RPS、token throughput 3,179.92 tok/s，均低约0.53%，
   TTFT P95 119.714 ms。SSD完成写58 jobs/625 blocks、load 8 jobs，5个recall请求实际发生SSD promotion；
   drop incoming 240、repeat writes 137，但overlap中位/末值142/150未降。按全部继续条件判定No-Go。
+- triple-only completion Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-triple-completion-1b81e6b`，commit `1b81e6b`、
+  dirty=false；48/48且output、physical和tier资格有效。552个三重组实际stage、67个GPU-absent组跳过，
+  但prefix仍为38,016且逐请求与broad aging相同；7次SSD load、goodput 2.96947 RPS、token throughput
+  3,183.27 tok/s、TTFT P95 115.780 ms均未守住LRU。候选No-Go并退役，不调整membership时机或阈值。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from itertools import chain, islice
 from typing import Any
@@ -410,22 +410,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             req_context.req_id,
         )
 
-    def stage_triple_backing_completion(
-        self,
-        keys: Collection[OffloadKey],
-        gpu_cached_block_query: Callable[[OffloadKey], bool] | None,
-    ) -> tuple[int, int, int, int, int, int] | None:
-        if (
-            self._policy_mode != "chain"
-            or self._coordinator.backing_mode != "deferred"
-            or not isinstance(self._policy, SAVERAdvisoryCachePolicy)
-        ):
-            return None
-        return self._policy.stage_triple_groups_oldest(
-            keys,
-            gpu_cached_block_query,
-        )
-
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._coordinator.finish_request(req_context.req_id)
         super().on_request_finished(req_context)
@@ -611,7 +595,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_gpu_load_attributions: dict[
             str, _ExternalGpuLoadAttribution
         ] = {}
-        self._gpu_cached_block_query: Callable[[OffloadKey], bool] | None = None
         self._external_lookup_summary = {
             "lookups": 0,
             "ready_blocks": 0,
@@ -667,12 +650,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             cpu_bytes=cpu_physical_blocks * self._backing_block_bytes,
             ssd_bytes=sum(int(stats["capacity_bytes"]) for stats in secondary_stats),
         )
-
-    def set_gpu_cached_block_query(
-        self,
-        query: Callable[[OffloadKey], bool],
-    ) -> None:
-        self._gpu_cached_block_query = query
 
     def _next_flight_generation(self) -> int:
         """Return a manager-local generation for one physical promotion flight.
@@ -775,37 +752,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     continue
                 if not metadata.is_promotion:
                     self.primary_tier.complete_read(metadata.keys, metadata.req_context)
-                    if isinstance(
-                        self.primary_tier, SAVERPrimaryTierOffloadingManager
-                    ):
-                        staged = self.primary_tier.stage_triple_backing_completion(
-                            metadata.keys,
-                            self._gpu_cached_block_query,
-                        )
-                        if staged is not None:
-                            (
-                                attempted_blocks,
-                                attempted_groups,
-                                triple_staged_blocks,
-                                triple_staged_groups,
-                                gpu_absent_skipped_blocks,
-                                gpu_absent_skipped_groups,
-                            ) = staged
-                            self._saver_metrics.record(
-                                "ssd_backing_cpu_triple_lru_staged",
-                                success=True,
-                                job_id=job_id,
-                                attempted_blocks=attempted_blocks,
-                                attempted_groups=attempted_groups,
-                                triple_staged_blocks=triple_staged_blocks,
-                                triple_staged_groups=triple_staged_groups,
-                                gpu_absent_skipped_blocks=(
-                                    gpu_absent_skipped_blocks
-                                ),
-                                gpu_absent_skipped_groups=(
-                                    gpu_absent_skipped_groups
-                                ),
-                            )
                     continue
                 token = self._promotion_job_tokens.pop(job_id, None)
                 if token is None:

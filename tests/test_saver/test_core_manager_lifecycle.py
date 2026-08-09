@@ -9,24 +9,17 @@ import numpy as np
 import pytest
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
-from vllm.v1.kv_offload.tiering.base import JobMetadata, JobResult
+from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
-    SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
     _PromotionScan,
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
-from src.integration.vllm.offloading.policy import (
-    SAVERAdvisoryCachePolicy,
-    SAVERDecision,
-    SAVERPolicyCoordinator,
-    Tier,
-)
+from src.integration.vllm.offloading.policy import SAVERDecision, Tier
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
 
 
@@ -168,7 +161,6 @@ def _manager(primary, secondary):
     manager._promotion_key_jobs = {}
     manager._next_promotion_flight_generation = 0
     manager._external_gpu_load_attributions = {}
-    manager._gpu_cached_block_query = None
     manager._external_lookup_summary = {
         "lookups": 0,
         "ready_blocks": 0,
@@ -184,33 +176,6 @@ def _manager(primary, secondary):
     manager._backing_mode = "eager"
     manager._backing_block_bytes = 10
     return manager
-
-
-def _triple_primary(
-    *, policy_mode: str = "chain", expected_kv_groups: int = 1
-):
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        ssd_enabled=True,
-        backing_mode="deferred",
-        expected_kv_groups=expected_kv_groups,
-        policy_mode=policy_mode,
-    )
-    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
-    primary._policy_mode = policy_mode
-    primary._coordinator = coordinator
-    primary._policy = SAVERAdvisoryCachePolicy(8, coordinator)
-    return primary, coordinator, primary._policy
-
-
-def _insert_cpu(policy, keys, *, ref_cnt: int = 0):
-    blocks = []
-    for index, key in enumerate(keys):
-        block = BlockStatus(index)
-        block.ref_cnt = ref_cnt
-        policy.insert(key, block)
-        blocks.append(block)
-    return blocks
 
 
 def test_cache_geometry_and_cpu_store_completion_are_exact():
@@ -234,153 +199,6 @@ def test_cache_geometry_and_cpu_store_completion_are_exact():
     assert geometry["ssd_logical_blocks"] == 4
     assert completion["completed_blocks"] == 2
     assert completion["expected_kv_groups"] == 2
-
-
-def test_triple_completion_stages_group_then_existing_lru_reclaims_it():
-    groups = [
-        [_key(seed, group) for group in (0, 1)]
-        for seed in (50, 51, 52)
-    ]
-    primary, coordinator, policy = _triple_primary(expected_kv_groups=2)
-    blocks = _insert_cpu(policy, [*groups[0], *groups[1], *groups[2]])
-    for key in [*groups[0], *groups[1], *groups[2]]:
-        coordinator.mark_ssd_result(key, success=True)
-    for block in blocks[2:4]:
-        block.ref_cnt = 1
-
-    def complete_read(_keys, _context):
-        assert all(block.ref_cnt == 1 for block in blocks[2:4])
-        for block in blocks[2:4]:
-            block.ref_cnt = 0
-
-    primary.complete_read = complete_read
-    tier = _Secondary([])
-    manager = _manager(primary, tier)
-    manager._gpu_cached_block_query = lambda key: key in groups[1]
-    manager._transfer_jobs[90] = JobMetadata(
-        90,
-        groups[1],
-        np.asarray([2, 3]),
-        False,
-        ReqContext("backing"),
-    )
-    tier.finished.append(JobResult(90, True))
-
-    manager._process_finished_jobs()
-
-    assert list(policy.blocks)[:2] == groups[1]
-    event = next(
-        fields
-        for name, fields in manager._saver_metrics.events
-        if name == "ssd_backing_cpu_triple_lru_staged"
-    )
-    assert event == {
-        "success": True,
-        "job_id": 90,
-        "attempted_blocks": 2,
-        "attempted_groups": 1,
-        "triple_staged_blocks": 2,
-        "triple_staged_groups": 1,
-        "gpu_absent_skipped_blocks": 0,
-        "gpu_absent_skipped_groups": 0,
-    }
-    victims = policy.evict(2, set())
-    assert victims is not None
-    assert [key for key, _block in victims] == groups[1]
-
-
-def test_triple_staging_skips_group_when_one_gpu_sibling_is_absent():
-    oldest = [_key(53, group) for group in (0, 1)]
-    candidate = [_key(54, group) for group in (0, 1)]
-    primary, coordinator, policy = _triple_primary(expected_kv_groups=2)
-    _insert_cpu(policy, [*oldest, *candidate])
-    for key in candidate:
-        coordinator.mark_ssd_result(key, success=True)
-    before = list(policy.blocks)
-
-    result = primary.stage_triple_backing_completion(
-        candidate,
-        lambda key: key == candidate[0],
-    )
-
-    assert result == (2, 1, 0, 0, 2, 1)
-    assert list(policy.blocks) == before
-
-
-def test_touch_restores_triple_staged_block_to_mru():
-    oldest, staged, newest = (_key(seed) for seed in (55, 56, 57))
-    primary, coordinator, policy = _triple_primary()
-    _insert_cpu(policy, [oldest, staged, newest])
-    coordinator.mark_ssd_result(staged, success=True)
-
-    result = primary.stage_triple_backing_completion([staged], lambda _key: True)
-
-    assert result == (1, 1, 1, 1, 0, 0)
-    assert next(iter(policy.blocks)) == staged
-    policy.touch([staged])
-    assert next(reversed(policy.blocks)) == staged
-
-
-@pytest.mark.parametrize(
-    ("policy_mode", "expected_groups", "ref_cnt", "ssd_ready", "has_query"),
-    (
-        ("chain", 1, 0, True, False),
-        ("chain", 1, 0, False, True),
-        ("chain", 1, -1, True, True),
-        ("chain", 1, 1, True, True),
-        ("chain", 2, 0, True, True),
-        ("lru", 1, 0, True, True),
-    ),
-    ids=("query-missing", "failed", "not-ready", "referenced", "incomplete", "lru"),
-)
-def test_triple_staging_ineligible_cases_do_not_reorder(
-    policy_mode, expected_groups, ref_cnt, ssd_ready, has_query
-):
-    oldest, candidate = _key(58), _key(59)
-    primary, coordinator, policy = _triple_primary(
-        policy_mode=policy_mode,
-        expected_kv_groups=expected_groups,
-    )
-    _insert_cpu(policy, [oldest])
-    _insert_cpu(policy, [candidate], ref_cnt=ref_cnt)
-    if ssd_ready:
-        coordinator.mark_ssd_result(candidate, success=True)
-    before = list(policy.blocks)
-    query = (lambda _key: True) if has_query else None
-
-    result = primary.stage_triple_backing_completion([candidate], query)
-
-    assert list(policy.blocks) == before
-    if policy_mode == "lru":
-        assert result is None
-    else:
-        assert result == (1, 1, 0, 0, 0, 0)
-
-
-def test_promotion_completion_does_not_stage_triple_lru():
-    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
-    primary.complete_write = lambda *_args: None
-    primary.stage_triple_backing_completion = lambda *_args: pytest.fail(
-        "promotion staged triple LRU"
-    )
-    tier = _Secondary([])
-    manager = _manager(primary, tier)
-    key = _key(60)
-    manager._transfer_jobs[91] = JobMetadata(
-        91,
-        [key],
-        np.asarray([0]),
-        True,
-        ReqContext("promotion"),
-    )
-    tier.finished.append(JobResult(91, True))
-
-    manager._process_finished_jobs()
-
-    assert all(
-        name != "ssd_backing_cpu_triple_lru_staged"
-        for name, _fields in manager._saver_metrics.events
-    )
 
 
 def _scan(request_id, keys, base=0):
@@ -462,31 +280,22 @@ def test_connector_passes_terminal_disposition_to_cpu_policy():
 
 def test_connector_records_geometry_and_disables_production_gpu_hook():
     calls = []
-    query = lambda key: key == _key(1)
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
         manager=SimpleNamespace(
             record_cache_geometry=lambda blocks: calls.append(
                 ("geometry", blocks)
-            ),
-            set_gpu_cached_block_query=lambda callback: calls.append(
-                ("query", callback)
-            ),
+            )
         )
     )
     pool = SimpleNamespace(
         num_gpu_blocks=727,
-        contains_cached_block=query,
         set_gpu_apc_hook=lambda hook: calls.append(("hook", hook)),
     )
 
     connector.bind_gpu_block_pool(pool)
 
-    assert calls == [
-        ("geometry", 727),
-        ("query", query),
-        ("hook", None),
-    ]
+    assert calls == [("geometry", 727), ("hook", None)]
 
 
 @pytest.mark.parametrize(

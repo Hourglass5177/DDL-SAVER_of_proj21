@@ -579,6 +579,20 @@ all-aging。summary仅记录attempted、triple-staged、GPU-absent-skipped block
 62项、compileall和diff-check通过；独立审计确认OffloadKey与GPU map key运行时同型、content map会随
 GPU eviction更新、动作不触碰allocator/refcount且完整patch可正向应用到干净vLLM 0.23.0。
 
+该唯一Fast同样严格No-Go。`1b81e6b`在固定点48/48成功，output、physical和tier资格有效；正式
+measurement中56个completion事件检查619个组，实际移老552个GPU+CPU+SSD三重组，正确跳过67个
+GPU-absent组，证明membership查询和完整组过滤真实生效。连续物理prefix为38,016，比LRU多272，
+但逐请求结果与无差别completion aging完全相同：仍只有cpu-c08 -16、recall A06 +48、B06 +256和
+A08 -16四处变化。被跳过的67组没有改变任何连续prefix，只让B08从SSD promotion变成直接CPU load。
+
+剩余7次SSD promotion共43 blocks仍发生在cpu-d08/c09/d09和recall A06/B06/A09/B09；completion时的
+GPU membership只能描述当前inclusive副本，不能预测该内容在后续GPU eviction后是否仍需CPU承接。
+因此该过滤把broad aging的8次promotion减少到7次，却没有改变prefix收益，goodput仍为2.96947 RPS、
+token throughput为3,183.27 tok/s，均比LRU低0.4247%；TTFT P95为115.780 ms，比LRU高21.08%。
+drop incoming 249、SSD store 56 jobs/619 blocks、重复写136均满足本轮上限，但SSD load必须恰好1次和
+三项端到端性能guardrail失败，足以判定结构无效。候选已退役；不得调整membership查询时机、LRU位置
+或阈值，也不得把同一completion动作换名重跑。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：
