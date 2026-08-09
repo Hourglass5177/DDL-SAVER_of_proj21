@@ -42,7 +42,9 @@ SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务�
 设计的精确demote-intent handoff也已被唯一Fast证伪：3个完整intent均真实发布并由vLLM allocator
 释放CPU槽，但首个迁移源立即从SSD召回，物理prefix与LRU完全持平，吞吐与TTFT同时回退。该候选已
 退役，CPU/SSD placement方向终止；当前唯一任务转为只读定位下一可控的结构瓶颈，不再组合或微调
-上述placement动作。完整历史审计见
+上述placement动作。该只读审计也已闭合：GPU admission、pre-forward demote、CPU frontier retry及
+三级placement都已有真实原生负结果；SSD job内部已有batch/stripe并发，当前没有独立证据支持跨request
+融合位于关键路径。三级cache control-plane方向正式终止。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -62,6 +64,9 @@ SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务�
   intent/publish/release及free-list增量闭合，但1个迁移源立即recall；prefix仍为37,744，goodput/token
   同降0.131%，TTFT P95升至104.677 ms，SSD load为2次、store为58 jobs。候选已退役，CPU/SSD
   placement方向终止；形成新的结构动作、固定点和停止条件前不运行模型。
+- 三路独立只读审计未找到未被证伪且有非零有效上下文动作密度的新控制面。本轮不再打patch或运行模型。
+  未来只允许在独立profiling先证明相同placement下data movement本身造成关键路径stall后，另立纯吞吐
+  冲刺；不得组合退休placement动作，也不得换workload为失败候选追收益。
 
 ## 下一步
 
@@ -169,6 +174,10 @@ SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务�
     0.131%；TTFT P95为104.677 ms，SSD load为2次，store为58 jobs/608 blocks。逐请求仅cpu C08
     -16、recall B06 +80、A08 -64。六项预写条件失败，candidate不重复、不扩展，production恢复
     `57e456d`的CPU/SSD基线语义。
+28. 最终控制面审计闭合：GPU admission旧Fast bypass 1,980 blocks且prefix -23,696；真实pre-forward
+    demote 7个victim仍无prefix收益；scheduler retry 153个pending已No-Go；SSD内部已有per-job batch和
+    stripe并发。所有同边界placement候选中仅completion aging得到净+17 blocks，却增加6–7次SSD load。
+    exact handoff仅3/2,557 eligible blocks且首个立即recall。当前无资格开启新placement或I/O冲刺。
 
 ## 停止条件
 

@@ -644,7 +644,23 @@ recall六项预写条件，因此严格No-Go并从production退役，不扩展�
 阈值、rate、seed或capacity。该结果证明真实demote intent在当前固定点出现太晚且密度只有3 blocks，
 无法扩大用户可见working set；当前CPU/SSD placement方向终止。
 
-### 阶段K：Candidate与比赛目标
+### 阶段K：三级placement控制面穷尽
+
+Fast后的独立代码与数值审计没有发现可直接实现的新placement候选。GPU admission是唯一发生在新块进入
+APC、即压力形成前的接口，但旧候选实际bypass 1,980 blocks并把prefix降低23,696；GPU victim hook
+只有handle、block ID和key，不带payload，真正pre-forward copy的`26597d7`已复制7个actual victim却
+没有prefix收益。CPU store的partial/nonempty结果会终态推进scheduler frontier，`None`重试又已用153个
+pending被原生Fast证伪。SSD已按job做block batch和stripe并发；跨request融合只可能改变吞吐，不能让
+prefix高于37,744，且当前没有同step多job或store worker位于关键路径的证据。
+
+同边界所有结果中，只有completion aging稳定得到+17 blocks，但需增加6–7次SSD load；每次额外
+promotion对应约0.071–0.076个百分点吞吐损失。精确handoff只有3/2,557 eligible blocks动作密度，且首个
+动作立即召回。换另一个workload为该失败候选寻找更高动作密度会违反固定点停止条件，不能据此继续。
+因此本轮不打新patch、不运行新Fast，三级replacement/placement控制面正式终止。未来只有独立profiling
+先证明“相同placement下，物理提交方式本身造成可测stall”时，才可另立纯data-movement吞吐冲刺；该冲刺
+主指标必须是prefix保持37,744且吞吐严格提高，不能与任何退休placement动作组合或宣传有效上下文收益。
+
+### 阶段L：Candidate与比赛目标
 
 Fast通过后才：
 
