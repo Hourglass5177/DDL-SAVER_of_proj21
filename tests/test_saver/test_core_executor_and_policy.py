@@ -32,6 +32,14 @@ def _block(index: int, *, refs: int = 0) -> BlockStatus:
     return block
 
 
+class _PolicyMetrics:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, object]]] = []
+
+    def record(self, event: str, **fields: object) -> None:
+        self.events.append((event, fields))
+
+
 def _activate_chain(engine: EvidenceGatedChainSurvivalEngine) -> None:
     content = b"recalled"
     key = b"evicted"
@@ -45,6 +53,20 @@ def _activate_chain(engine: EvidenceGatedChainSurvivalEngine) -> None:
     assert engine.complete_access(1, content, reused=False)
     assert engine.finish_chain(1, commit_allowed=True)
     assert engine.state_summary()["takeover"]["active"] is True
+
+
+def _make_chain_content_hot(
+    coordinator: SAVERPolicyCoordinator,
+    key: bytes,
+    generation: int = 2,
+) -> None:
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    content = coordinator.content_id(key)
+    engine.begin_chain(generation)
+    engine.stage_access(generation, content, 0, 1)
+    assert engine.complete_access(generation, content, reused=True) is False
+    assert engine.finish_chain(generation, commit_allowed=True)
 
 
 def test_executor_serves_load_before_queued_store() -> None:
@@ -371,7 +393,165 @@ def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
     assert policy.evict(1, set()) is None
     assert tuple(policy.blocks) == (*window, outside)
     assert policy.pop_promotion_eviction_action() is None
-    assert policy.pop_eviction_shortfall() is not None
+    offer = policy.pop_promotion_source_slot_offer()
+    assert offer is not None
+    assert offer.victim_keys == (window[0],)
+    assert outside not in offer.victim_keys
+    assert policy.pop_eviction_shortfall() is None
+
+
+def test_active_chain_promotion_offers_exact_non_lru_victim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    _activate_chain(engine)
+    oldest, chain_victim, newest = (_key(251), _key(252), _key(253))
+    _make_chain_content_hot(coordinator, oldest)
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    for index, key in enumerate((oldest, chain_victim, newest)):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing((oldest, chain_victim, newest))
+    monkeypatch.setattr(
+        policy,
+        "_capture_eviction_shortfall",
+        lambda *_args, **_kwargs: pytest.fail(
+            "successful exact offer must not scan resident blocks"
+        ),
+    )
+    policy.stage_eviction_once("promotion", promotion=True)
+
+    assert policy.evict(1, set()) is None
+    offer = policy.pop_promotion_source_slot_offer()
+    assert offer == PromotionSourceSlotOffer(
+        victim_keys=(chain_victim,),
+        exchange_keys=(chain_victim,),
+        initial_safe_blocks=0,
+    )
+
+    evicted_before = engine.state_summary()["ghost"][
+        "actual_evicted_physical_blocks"
+    ]
+    policy.stage_eviction_once("promotion", offer, promotion=True)
+    victims = policy.evict(1, set())
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [chain_victim]
+    summary = engine.state_summary()
+    assert (
+        summary["ghost"]["actual_evicted_physical_blocks"]
+        == evicted_before + 1
+    )
+    assert summary["ghost"]["count"] == 1
+
+
+def test_active_chain_promotion_directly_evicts_exact_ssd_backed_victim() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    _activate_chain(engine)
+    oldest, chain_victim = (_key(247), _key(248))
+    _make_chain_content_hot(coordinator, oldest)
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    for index, key in enumerate((oldest, chain_victim)):
+        policy.insert(key, _block(index))
+        coordinator.mark_ssd_result(key, success=True)
+    policy.stage_eviction_once("promotion", promotion=True)
+
+    victims = policy.evict(1, set())
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [chain_victim]
+    assert policy.pop_promotion_source_slot_offer() is None
+
+
+def test_chain_promotion_evidence_fallback_offers_lru_victim() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    residents = (_key(254), _key(255), _key(249))
+    for index, key in enumerate(residents):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(residents)
+    policy.stage_eviction_once("promotion", promotion=True)
+
+    assert policy.evict(1, set()) is None
+    assert policy.pop_promotion_source_slot_offer() == PromotionSourceSlotOffer(
+        victim_keys=(residents[0],),
+        exchange_keys=(residents[0],),
+        initial_safe_blocks=0,
+    )
+
+
+@pytest.mark.parametrize("change", ("ref", "protected", "window"))
+def test_chain_exact_promotion_rechecks_window_and_eligibility(change: str) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(
+        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
+        coordinator,
+    )
+    residents = tuple(
+        _key(150 + index)
+        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1)
+    )
+    for index, key in enumerate(residents):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(residents)
+    policy.stage_eviction_once("promotion", promotion=True)
+    assert policy.evict(1, set()) is None
+    offer = policy.pop_promotion_source_slot_offer()
+    assert offer is not None
+    selected = offer.victim_keys[0]
+
+    protected: set[bytes] = set()
+    if change == "ref":
+        policy.blocks[selected].ref_cnt = 1
+    elif change == "protected":
+        protected.add(selected)
+    else:
+        policy.touch((selected,))
+    policy.stage_eviction_once("promotion", offer, promotion=True)
+
+    assert policy.evict(1, protected) is None
+    assert selected in policy.blocks
+
+
+def test_chain_promotion_larger_than_window_keeps_existing_shortfall_path() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    required = CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1
+    policy = SAVERAdvisoryCachePolicy(required, coordinator)
+    residents = tuple(_key(index) for index in range(required))
+    for index, key in enumerate(residents):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(residents)
+    policy.stage_eviction_once("promotion", promotion=True)
+
+    assert policy.evict(required, set()) is None
+    assert policy.pop_promotion_source_slot_offer() is None
+    assert tuple(policy.blocks) == residents
 
 
 def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
@@ -385,6 +565,54 @@ def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
 
     assert decision.lru_fallback is True
     assert decision.reason == "chain_survival_insufficient_ghost_evidence_hard_lru"
+
+
+def test_chain_shutdown_emits_one_minimal_summary_and_lru_is_silent() -> None:
+    metrics = _PolicyMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        metrics=metrics,
+    )
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    candidate = ChainSurvivalCandidate(b"candidate", (b"physical",), 1)
+    assert engine.select_victims((candidate,), 1, pressure=1.0).lru_fallback
+    _activate_chain(engine)
+    assert not engine.select_victims((candidate,), 1, pressure=1.0).lru_fallback
+    summary = engine.state_summary()
+
+    coordinator.emit_feature_summary()
+
+    assert metrics.events == [
+        (
+            "chain_survival_summary",
+            {
+                "takeover_decision_count": summary["takeover"][
+                    "decision_count"
+                ],
+                "evidence_bypass_decision_count": summary["takeover"][
+                    "evidence_bypass_decision_count"
+                ],
+                "takeover_evidence": summary["takeover"]["evidence"],
+                "ghost_actual_evicted_physical_blocks": summary["ghost"][
+                    "actual_evicted_physical_blocks"
+                ],
+                "ghost_successful_recall_count": summary["ghost"][
+                    "successful_recall_count"
+                ],
+                "ghost_count": summary["ghost"]["count"],
+            },
+        )
+    ]
+
+    lru = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        metrics=metrics,
+    )
+    lru.emit_feature_summary()
+    assert len(metrics.events) == 1
 
 
 @pytest.mark.parametrize(
