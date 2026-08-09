@@ -548,12 +548,17 @@ class SAVERPolicyCoordinator:
         return state.ssd_resident or key in self._inflight_backing
 
     def can_evict_without_backing(self, key: OffloadKey) -> bool:
+        return self.eviction_safety_class(key) != "unsafe"
+
+    def eviction_safety_class(self, key: OffloadKey) -> str:
         state = self._state(key)
-        return bool(
-            not self.should_persist(key)
-            or state.ssd_resident
-            or state.ssd_backing_attempts >= self.backing_retry_limit
-        )
+        if state.ssd_resident:
+            return "ssd_backed"
+        if not self.should_persist(key):
+            return "droppable"
+        if state.ssd_backing_attempts >= self.backing_retry_limit:
+            return "retry_exhausted"
+        return "unsafe"
 
     def request_tier_exchange_backing(
         self, keys: Iterable[OffloadKey], *, req_id: str | None = None
@@ -819,14 +824,29 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         return summary
 
     def _capture_eviction_shortfall(
-        self, n: int, protected: set[OffloadKey]
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        candidates: list[tuple[OffloadKey, BlockStatus]] | None = None,
+        safe: list[tuple[OffloadKey, BlockStatus]] | None = None,
     ) -> None:
-        eligible = [
+        eligible = {
             key
             for key, block in self.blocks.items()
             if block.ref_cnt == 0 and key not in protected
-        ]
-        exchangeable: set[OffloadKey] = set()
+        }
+        safety_class = {
+            key: self.coordinator.eviction_safety_class(key) for key in eligible
+        }
+        safe_eligible = {
+            key for key, safety in safety_class.items() if safety != "unsafe"
+        }
+        unsafe_eligible = eligible - safe_eligible
+        candidate_keys = (
+            {key for key, _block in candidates} if candidates is not None else set()
+        )
+        exchangeable_blocks = 0
+        global_exchangeable_blocks = 0
         visited: set[OffloadKey] = set()
         for key in self.blocks:
             if key in visited:
@@ -835,16 +855,11 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             if complete_keys is None:
                 continue
             visited.update(complete_keys)
-            blocks = [self.blocks.get(group_key) for group_key in complete_keys]
-            if all(
-                block is not None
-                and block.is_ready
-                and block.ref_cnt == 0
-                and group_key not in protected
-                and not self.coordinator.can_evict_without_backing(group_key)
-                for group_key, block in zip(complete_keys, blocks)
-            ):
-                exchangeable.update(complete_keys)
+            if all(group_key in unsafe_eligible for group_key in complete_keys):
+                global_exchangeable_blocks += len(complete_keys)
+                if all(group_key in candidate_keys for group_key in complete_keys):
+                    exchangeable_blocks += len(complete_keys)
+        safe_candidate_blocks = len(safe) if safe is not None else 0
         self._eviction_shortfall = {
             "failure_class": (
                 "candidate_shortage"
@@ -853,7 +868,31 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             ),
             "required_evictions": n,
             "eligible_eviction_blocks": len(eligible),
-            "exchangeable_complete_blocks": len(exchangeable),
+            "safe_candidate_blocks": safe_candidate_blocks,
+            "unsafe_shortfall_blocks": (
+                n - safe_candidate_blocks if safe is not None else 0
+            ),
+            "global_safe_eligible_blocks": len(safe_eligible),
+            "ssd_backed_safe_candidate_blocks": sum(
+                safety_class[key] == "ssd_backed" for key in candidate_keys
+            ),
+            "global_ssd_backed_safe_eligible_blocks": sum(
+                safety == "ssd_backed" for safety in safety_class.values()
+            ),
+            "droppable_safe_candidate_blocks": sum(
+                safety_class[key] == "droppable" for key in candidate_keys
+            ),
+            "global_droppable_safe_eligible_blocks": sum(
+                safety == "droppable" for safety in safety_class.values()
+            ),
+            "retry_exhausted_safe_candidate_blocks": sum(
+                safety_class[key] == "retry_exhausted" for key in candidate_keys
+            ),
+            "global_retry_exhausted_safe_eligible_blocks": sum(
+                safety == "retry_exhausted" for safety in safety_class.values()
+            ),
+            "exchangeable_complete_blocks": exchangeable_blocks,
+            "global_exchangeable_complete_blocks": global_exchangeable_blocks,
         }
 
     def observe_request(
@@ -947,7 +986,12 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         for key, _block in candidates
                         if key not in safe_keys
                     )
-                    self._capture_eviction_shortfall(n, protected)
+                    self._capture_eviction_shortfall(
+                        n,
+                        protected,
+                        candidates,
+                        safe,
+                    )
                     return None
                 candidates = safe
             selected = (

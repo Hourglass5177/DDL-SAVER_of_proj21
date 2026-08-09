@@ -285,17 +285,30 @@ def test_failed_promotion_reserve_records_exchange_shadow() -> None:
     residents = [_key(index) for index in range(CAPACITY)]
     _insert(manager, residents)
     manager._coordinator.request_urgent_backing(residents)
+    manager._coordinator.mark_ssd_result(residents[0], success=True)
 
-    result = manager.reserve_promotion([_key(70)], ReqContext("promotion-owner"))
+    result = manager.reserve_promotion(
+        [_key(70), _key(71)], ReqContext("promotion-owner")
+    )
 
     assert result is None
     assert _promotion_exchange_events(manager) == [
         {
             "request_id": "promotion-owner",
             "failure_class": "backing_shortage",
-            "required_evictions": 1,
+            "required_evictions": 2,
             "eligible_eviction_blocks": CAPACITY,
-            "exchangeable_complete_blocks": CAPACITY,
+            "safe_candidate_blocks": 1,
+            "unsafe_shortfall_blocks": 1,
+            "global_safe_eligible_blocks": 1,
+            "ssd_backed_safe_candidate_blocks": 1,
+            "global_ssd_backed_safe_eligible_blocks": 1,
+            "droppable_safe_candidate_blocks": 0,
+            "global_droppable_safe_eligible_blocks": 0,
+            "retry_exhausted_safe_candidate_blocks": 0,
+            "global_retry_exhausted_safe_eligible_blocks": 0,
+            "exchangeable_complete_blocks": 1,
+            "global_exchangeable_complete_blocks": CAPACITY - 1,
             "success": True,
         }
     ]

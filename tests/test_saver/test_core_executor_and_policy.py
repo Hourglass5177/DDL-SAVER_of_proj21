@@ -183,7 +183,17 @@ def test_eviction_shortfall_reports_candidate_shortage_and_pop_clears() -> None:
         "failure_class": "candidate_shortage",
         "required_evictions": 2,
         "eligible_eviction_blocks": 1,
+        "safe_candidate_blocks": 0,
+        "unsafe_shortfall_blocks": 0,
+        "global_safe_eligible_blocks": 0,
+        "ssd_backed_safe_candidate_blocks": 0,
+        "global_ssd_backed_safe_eligible_blocks": 0,
+        "droppable_safe_candidate_blocks": 0,
+        "global_droppable_safe_eligible_blocks": 0,
+        "retry_exhausted_safe_candidate_blocks": 0,
+        "global_retry_exhausted_safe_eligible_blocks": 0,
         "exchangeable_complete_blocks": 0,
+        "global_exchangeable_complete_blocks": 0,
     }
     assert policy.pop_eviction_shortfall() is None
 
@@ -196,28 +206,41 @@ def test_eviction_shortfall_counts_only_exchangeable_complete_groups() -> None:
         backing_mode="deferred",
         expected_kv_groups=2,
     )
-    policy = SAVERAdvisoryCachePolicy(9, coordinator)
+    policy = SAVERAdvisoryCachePolicy(11, coordinator)
     unsafe = (_key(100, 0), _key(100, 1))
-    safe = (_key(101, 0), _key(101, 1))
+    safe_a = (_key(101, 0), _key(101, 1))
+    safe_b = (_key(105, 0), _key(105, 1))
     protected = (_key(102, 0), _key(102, 1))
     referenced = (_key(103, 0), _key(103, 1))
     partial = _key(104, 0)
-    keys = [*unsafe, *safe, *protected, *referenced, partial]
+    keys = [*unsafe, *safe_a, *safe_b, *protected, *referenced, partial]
     for index, key in enumerate(keys):
         policy.insert(
             key,
             _block(index, refs=1 if key in referenced else 0),
         )
     coordinator.request_urgent_backing((*unsafe, *protected, *referenced, partial))
-    for key in safe:
+    for _ in range(coordinator.backing_retry_limit):
+        coordinator.mark_ssd_result(partial, success=False)
+    for key in safe_a:
         coordinator.mark_ssd_result(key, success=True)
 
     assert policy.evict(3, set(protected)) is None
     assert policy.pop_eviction_shortfall() == {
         "failure_class": "backing_shortage",
         "required_evictions": 3,
-        "eligible_eviction_blocks": 5,
+        "eligible_eviction_blocks": 7,
+        "safe_candidate_blocks": 1,
+        "unsafe_shortfall_blocks": 2,
+        "global_safe_eligible_blocks": 5,
+        "ssd_backed_safe_candidate_blocks": 1,
+        "global_ssd_backed_safe_eligible_blocks": 2,
+        "droppable_safe_candidate_blocks": 0,
+        "global_droppable_safe_eligible_blocks": 2,
+        "retry_exhausted_safe_candidate_blocks": 0,
+        "global_retry_exhausted_safe_eligible_blocks": 1,
         "exchangeable_complete_blocks": 2,
+        "global_exchangeable_complete_blocks": 2,
     }
     assert tuple(policy.blocks) == tuple(keys)
 

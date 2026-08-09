@@ -472,8 +472,34 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 failure_class=shortfall["failure_class"],
                 required_evictions=shortfall["required_evictions"],
                 eligible_eviction_blocks=shortfall["eligible_eviction_blocks"],
+                safe_candidate_blocks=shortfall["safe_candidate_blocks"],
+                unsafe_shortfall_blocks=shortfall["unsafe_shortfall_blocks"],
+                global_safe_eligible_blocks=shortfall[
+                    "global_safe_eligible_blocks"
+                ],
+                ssd_backed_safe_candidate_blocks=shortfall[
+                    "ssd_backed_safe_candidate_blocks"
+                ],
+                global_ssd_backed_safe_eligible_blocks=shortfall[
+                    "global_ssd_backed_safe_eligible_blocks"
+                ],
+                droppable_safe_candidate_blocks=shortfall[
+                    "droppable_safe_candidate_blocks"
+                ],
+                global_droppable_safe_eligible_blocks=shortfall[
+                    "global_droppable_safe_eligible_blocks"
+                ],
+                retry_exhausted_safe_candidate_blocks=shortfall[
+                    "retry_exhausted_safe_candidate_blocks"
+                ],
+                global_retry_exhausted_safe_eligible_blocks=shortfall[
+                    "global_retry_exhausted_safe_eligible_blocks"
+                ],
                 exchangeable_complete_blocks=shortfall[
                     "exchangeable_complete_blocks"
+                ],
+                global_exchangeable_complete_blocks=shortfall[
+                    "global_exchangeable_complete_blocks"
                 ],
                 success=True,
             )
