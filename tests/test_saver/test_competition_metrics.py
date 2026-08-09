@@ -1,4 +1,5 @@
 from argparse import Namespace
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from experiments.run_competition_metrics import (
+    _assess_capacity,
+    _assess_exclusive_staging,
     _build_scorecard,
     _run_ab,
     _run_capacity,
@@ -18,6 +21,8 @@ from src.runtime.competition_metrics import (
     BoundaryResult,
     FROZEN_E2E_SLO_S,
     FROZEN_TTFT_SLO_S,
+    assess_capacity_candidate,
+    assess_exclusive_staging_candidate,
     build_competition_scorecard,
     evaluate_capacity_point,
     evaluate_slo,
@@ -289,6 +294,302 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         score_phases=("recall", "rerecall"),
     )
     assert assessment["checks"]["data_plane_fallback_non_regression"] is False
+
+
+def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
+    tmp_path,
+) -> None:
+    def result(reuse: int, request_throughput: float, token_throughput: float) -> dict:
+        return {
+            "requests": {
+                "duration_s": 1.0,
+                "request_rate": 1.0,
+                "request_throughput": request_throughput,
+                "failed": 0,
+                "total_token_throughput": token_throughput,
+            },
+            "physical_prefix_reuse": {
+                "valid": True,
+                "by_phase": {
+                    "recall": {
+                        "valid": True,
+                        "eligible_tokens": 100,
+                        "continuous_reused_tokens": reuse,
+                    }
+                },
+            },
+            "output_qualification": {"required": True, "valid": True},
+            "saver": {
+                "event_counts": {"promotion_fallback": 1},
+                "cache_geometry": {
+                    "valid": True,
+                    "cpu_logical_blocks": 192,
+                    "ssd_logical_blocks": 224,
+                    "logical_block_bytes": 2048,
+                },
+            },
+        }
+
+    rows = [{
+        "success": True,
+        "ttft_s": 0.1,
+        "e2e_s": 0.2,
+        "slo_ttft_s": 0.1,
+        "slo_e2e_s": 0.2,
+        "dispatch_lag_ms": 0.0,
+    }]
+    reference = result(60, 2.5, 100.0)
+    reference["output_qualification"]["valid"] = False
+    candidate = result(65, 2.375, 95.0)
+    candidate["requests"]["request_rate"] = 3.0
+    assessment = assess_capacity_candidate(
+        candidate,
+        rows,
+        reference,
+        score_phases=("recall",),
+        minimum_cpu_blocks=192,
+        minimum_ssd_blocks=224,
+        maximum_logical_block_bytes=2048,
+    )
+
+    assert assessment["passed"] is True
+    assert assessment["comparison"]["continuous_reuse"]["candidate"][
+        "continuous_reuse_rate"
+    ] == 0.65
+    assert assessment["checks"]["request_throughput"] is True
+    assert assessment["checks"]["token_throughput"] is True
+    assert "goodput" not in assessment["checks"]
+    assert "reference_output_correct" not in assessment["checks"]
+
+    candidate_dir = tmp_path / "candidate"
+    reference_dir = tmp_path / "reference"
+    candidate_dir.mkdir()
+    reference_dir.mkdir()
+    (candidate_dir / "result.json").write_text(json.dumps(candidate), encoding="utf-8")
+    (candidate_dir / "requests.jsonl").write_text(
+        json.dumps(rows[0]) + "\n", encoding="utf-8"
+    )
+    (reference_dir / "result.json").write_text(json.dumps(reference), encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"score_phases": ["recall"]}), encoding="utf-8")
+    cli_assessment = _assess_capacity(
+        Namespace(
+            candidate_result=candidate_dir,
+            candidate_requests=None,
+            reference_result=reference_dir,
+            manifest=manifest,
+            minimum_reuse_rate=0.60,
+            minimum_throughput_ratio=0.95,
+            minimum_cpu_blocks=192,
+            minimum_ssd_blocks=224,
+            maximum_logical_block_bytes=2048,
+        )
+    )
+    assert cli_assessment["passed"] is True
+
+
+def _phase_m_artifacts():
+    requests = {
+        "duration_s": 1.0,
+        "request_rate": 3.0,
+        "request_throughput": 2.5,
+        "failed": 0,
+        "total_token_throughput": 100.0,
+    }
+    physical = {
+        "valid": True,
+        "by_phase": {
+            "recall": {
+                "valid": True,
+                "eligible_tokens": 100,
+                "continuous_reused_tokens": 65,
+            }
+        },
+    }
+    geometry = {
+        "valid": True,
+        "gpu_logical_blocks": 160,
+        "cpu_logical_blocks": 372,
+        "ssd_logical_blocks": 434,
+        "cpu_bytes": 1000,
+        "ssd_bytes": 2000,
+    }
+    reference = {
+        "policy": "lru",
+        "requests": dict(requests),
+        "physical_prefix_reuse": deepcopy(physical),
+        "output_qualification": {"required": True, "valid": False},
+        "run_contract": {"model": "qwen"},
+        "saver": {"event_counts": {}, "cache_geometry": deepcopy(geometry)},
+    }
+    candidate = {
+        "policy": "lru",
+        "requests": dict(requests),
+        "physical_prefix_reuse": deepcopy(physical),
+        "output_qualification": {
+            "required": True,
+            "valid": True,
+            "observed_target_sources": ["ssd_promotion"],
+        },
+        "run_contract": {"model": "qwen", "ssd_exclusive_staging": True},
+        "saver": {
+            "metrics_run_id": "phase-m",
+            "event_counts": {
+                "ssd_exclusive_staging_release": 1,
+                "ssd_exclusive_write_around": 1,
+            },
+            "event_successes": {
+                "ssd_load_complete": 1,
+                "ssd_exclusive_staging_release": 1,
+                "ssd_exclusive_write_around": 1,
+            },
+            "event_blocks": {
+                "ssd_exclusive_staging_release": 2,
+                "ssd_exclusive_write_around": 2,
+            },
+            "cache_geometry": deepcopy(geometry),
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [{
+                    "key_sources": [
+                        {"key_id": "k0", "source": "ssd_promotion"},
+                        {"key_id": "k1", "source": "ssd_promotion"},
+                    ]
+                }],
+            },
+        },
+    }
+    rows = [{
+        "success": True,
+        "ttft_s": 0.1,
+        "e2e_s": 0.2,
+        "slo_ttft_s": 0.1,
+        "slo_e2e_s": 0.2,
+        "dispatch_lag_ms": 0.0,
+    }]
+    events = [{"completed_key_ids": ["k0", "k1"]}]
+    return candidate, reference, rows, events
+
+
+def _phase_m_assessment(candidate, reference, rows, events):
+    return assess_exclusive_staging_candidate(
+        candidate,
+        rows,
+        reference,
+        events,
+        score_phases=("recall",),
+    )
+
+
+def test_exclusive_staging_assessment_enforces_phase_m_contract() -> None:
+    candidate, reference, rows, events = _phase_m_artifacts()
+    assert _phase_m_assessment(candidate, reference, rows, events)["passed"] is True
+
+    throughput = deepcopy(candidate)
+    throughput["requests"]["request_throughput"] *= 0.95
+    throughput["requests"]["total_token_throughput"] *= 0.95
+    failed = _phase_m_assessment(throughput, reference, rows, events)
+    assert failed["checks"]["request_throughput"] is False
+    assert failed["checks"]["token_throughput"] is False
+
+    fallback = deepcopy(candidate)
+    fallback["saver"]["event_counts"] = {"promotion_fallback": 1}
+    assert _phase_m_assessment(fallback, reference, rows, events)["checks"][
+        "fallback_zero"
+    ] is False
+
+    no_actions = deepcopy(candidate)
+    no_actions["saver"]["event_counts"][
+        "ssd_exclusive_staging_release"
+    ] = 0
+    no_actions["saver"]["event_blocks"]["ssd_exclusive_write_around"] = 0
+    failed = _phase_m_assessment(no_actions, reference, rows, events)
+    assert failed["checks"]["release_action"] is False
+    assert failed["checks"]["write_around_action"] is False
+
+    assert _phase_m_assessment(
+        candidate, reference, rows, [{"completed_key_ids": ["other"]}]
+    )["checks"]["ssd_gpu_key_closure"] is False
+
+    contract = deepcopy(candidate)
+    contract["run_contract"]["model"] = "other"
+    assert _phase_m_assessment(contract, reference, rows, events)["checks"][
+        "run_contract"
+    ] is False
+
+    policy = deepcopy(candidate)
+    policy["policy"] = "chain"
+    assert _phase_m_assessment(policy, reference, rows, events)["checks"][
+        "policy_lru"
+    ] is False
+
+    geometry = deepcopy(candidate)
+    geometry["saver"]["cache_geometry"]["cpu_logical_blocks"] += 1
+    assert _phase_m_assessment(geometry, reference, rows, events)["checks"][
+        "cache_geometry"
+    ] is False
+
+    source = deepcopy(candidate)
+    source["output_qualification"]["observed_target_sources"] = ["cpu_primary"]
+    assert _phase_m_assessment(source, reference, rows, events)["checks"][
+        "output_ssd_promotion"
+    ] is False
+
+
+def test_exclusive_staging_cli_ignores_probe_after_frozen_ssd_loads(tmp_path) -> None:
+    candidate, reference, rows, _events = _phase_m_artifacts()
+    candidate_dir = tmp_path / "candidate"
+    reference_dir = tmp_path / "reference"
+    events_dir = candidate_dir / "events"
+    events_dir.mkdir(parents=True)
+    reference_dir.mkdir()
+    candidate["artifacts"] = {"events": str(events_dir)}
+    (candidate_dir / "result.json").write_text(
+        json.dumps(candidate), encoding="utf-8"
+    )
+    (candidate_dir / "requests.jsonl").write_text(
+        json.dumps(rows[0]) + "\n", encoding="utf-8"
+    )
+    (reference_dir / "result.json").write_text(
+        json.dumps(reference), encoding="utf-8"
+    )
+    (events_dir / "phase-m.scheduler.p1.jsonl").write_text(
+        "\n".join(
+            json.dumps(event)
+            for event in (
+                {
+                    "run_id": "phase-m",
+                    "timestamp_ns": 1,
+                    "event": "ssd_load_complete",
+                    "success": True,
+                    "completed_key_ids": ["k0", "k1"],
+                },
+                {
+                    "run_id": "phase-m",
+                    "timestamp_ns": 2,
+                    "event": "ssd_load_complete",
+                    "success": True,
+                    "completed_key_ids": ["probe-only"],
+                },
+            )
+        ) + "\n",
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"score_phases": ["recall"]}), encoding="utf-8")
+
+    assessment = _assess_exclusive_staging(
+        Namespace(
+            candidate_result=candidate_dir,
+            candidate_requests=None,
+            reference_result=reference_dir,
+            manifest=manifest,
+        )
+    )
+
+    assert assessment["passed"] is True
+    assert assessment["measurement_ssd_load_event_count"] == 1
+    assert assessment["ssd_load_completed_key_ids"] == ["k0", "k1"]
 
 
 def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> None:

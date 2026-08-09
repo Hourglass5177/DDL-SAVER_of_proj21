@@ -105,6 +105,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         metrics_dir: str,
         metrics_run_id: str,
         coordinator: SAVERPolicyCoordinator,
+        ssd_exclusive_staging: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, cache_policy="lru", **kwargs)
@@ -112,6 +113,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._policy_mode = policy_mode
         self._admission_enabled = admission_enabled
         self._coordinator = coordinator
+        self._ssd_exclusive_staging = bool(ssd_exclusive_staging)
         self._metrics = OffloadMetrics(
             metrics_dir,
             metrics_run_id,
@@ -311,6 +313,27 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         raw_groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
         for key in key_list:
             raw_groups.setdefault(self._coordinator.content_id(key), []).append(key)
+        if self._ssd_exclusive_staging:
+            expected_groups = int(self._coordinator.expected_kv_groups)
+            expected_indices = set(range(expected_groups))
+            write_around = {
+                key
+                for group in raw_groups.values()
+                if len(group) == expected_groups
+                and {
+                    int(get_offload_group_idx(key)) for key in group
+                } == expected_indices
+                and all(self._coordinator.ssd_is_ready(key) for key in group)
+                for key in group
+            }
+            if write_around:
+                key_list = [key for key in key_list if key not in write_around]
+                self._metrics.record(
+                    "ssd_exclusive_write_around",
+                    success=True,
+                    groups=len(write_around) // expected_groups,
+                    blocks=len(write_around),
+                )
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
         decisions = self._coordinator.decide_store_prefix(
@@ -567,6 +590,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
+        ssd_exclusive_staging: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -577,6 +601,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
+        self._ssd_exclusive_staging = bool(ssd_exclusive_staging)
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -647,6 +672,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             ssd_logical_blocks=ssd_physical_blocks // expected_groups,
             cpu_physical_key_blocks=cpu_physical_blocks,
             ssd_physical_key_blocks=ssd_physical_blocks,
+            physical_key_block_bytes=self._backing_block_bytes,
+            logical_block_bytes=self._backing_block_bytes * expected_groups,
             cpu_bytes=cpu_physical_blocks * self._backing_block_bytes,
             ssd_bytes=sum(int(stats["capacity_bytes"]) for stats in secondary_stats),
         )
@@ -1463,7 +1490,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             req_context.req_id, None
         )
         if key_list:
-            self._record_external_gpu_load(
+            recorded = self._record_external_gpu_load(
                 "external_gpu_load_completed",
                 req_context.req_id,
                 key_list,
@@ -1471,6 +1498,54 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 None if attribution is None else attribution.logical_position_by_key,
                 "prepare_key_order" if attribution is None else attribution.position_basis,
             )
+            if (
+                self._ssd_exclusive_staging
+                and recorded
+                and attribution is not None
+            ):
+                expected_groups = int(self._coordinator.expected_kv_groups)
+                expected_indices = set(range(expected_groups))
+                groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+                for key in key_list:
+                    groups.setdefault(
+                        self._coordinator.content_id(key), []
+                    ).append(key)
+                released_groups = 0
+                released_blocks = 0
+                for group in groups.values():
+                    if (
+                        len(group) != expected_groups
+                        or {
+                            int(get_offload_group_idx(key)) for key in group
+                        } != expected_indices
+                        or len({
+                            (
+                                attribution.source_by_key[key].get("source"),
+                                attribution.source_by_key[key].get("job_id"),
+                                attribution.source_by_key[key].get(
+                                    "flight_generation"
+                                ),
+                            )
+                            for key in group
+                        }) != 1
+                        or attribution.source_by_key[group[0]].get("source")
+                        != "ssd_promotion"
+                        or not all(
+                            self._coordinator.ssd_is_ready(key) for key in group
+                        )
+                    ):
+                        continue
+                    released = self.primary_tier.release_ready_blocks(group)
+                    if released == len(group):
+                        released_groups += 1
+                        released_blocks += released
+                if released_blocks:
+                    self._saver_metrics.record(
+                        "ssd_exclusive_staging_release",
+                        success=True,
+                        groups=released_groups,
+                        blocks=released_blocks,
+                    )
 
     def complete_store(
         self,

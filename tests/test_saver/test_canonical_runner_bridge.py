@@ -37,6 +37,7 @@ from src.runtime.native_runner import (
     replay,
     run_output_isolation,
     run_output_probe,
+    select_output_probe_target,
     validate_native_geometry,
 )
 
@@ -168,7 +169,15 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
+    assert config["kv_connector_extra_config"]["ssd_exclusive_staging"] is False
     assert "metrics_mode" not in config["kv_connector_extra_config"]
+
+    parsed.ssd_exclusive_staging = True
+    command = build_server_command(
+        parsed, metrics_dir=tmp_path / "events", run_id="candidate"
+    )
+    config = json.loads(command[command.index("--kv-transfer-config") + 1])
+    assert config["kv_connector_extra_config"]["ssd_exclusive_staging"] is True
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
@@ -200,6 +209,10 @@ def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
 
     assert manifest["output_probe"]["target_request_id"] == "recall-verified"
     assert manifest["output_probe"]["expected_source"] == "ssd_promotion"
+
+    args.output_probe_request_id = None
+    override_output_probe(manifest, args)
+    assert "target_request_id" not in manifest["output_probe"]
 
 
 def test_gpu_blocks_reaches_vllm_override(tmp_path):
@@ -811,6 +824,51 @@ def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
         "expected_kv_groups": 2,
         "key_sources": sources,
     }
+
+
+def test_output_probe_selects_real_successful_scored_source() -> None:
+    requests = [
+        {"request_id": "learn", "phase": "learn"},
+        {"request_id": "failed", "phase": "recall"},
+        {"request_id": "selected", "phase": "rerecall"},
+    ]
+    results = [
+        {"request_id": "learn", "success": True, "cached_tokens": 16},
+        {"request_id": "failed", "success": False, "cached_tokens": 16},
+        {"request_id": "selected", "success": True, "cached_tokens": 16},
+    ]
+    manifest = {
+        "score_phases": ["recall", "rerecall"],
+        "output_probe": {
+            "required": True,
+            "expected_source": "ssd_promotion",
+        },
+    }
+    metrics = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [
+                _signature("failed", [(0, "ssd_promotion")]),
+                _signature("selected", [(0, "ssd_promotion")]),
+            ],
+        }
+    }
+
+    assert select_output_probe_target(
+        manifest, requests, results, metrics
+    ) == {"target_request_id": "selected"}
+
+    manifest["output_probe"]["target_request_id"] = "learn"
+    assert select_output_probe_target(
+        manifest, requests, results, metrics
+    ) == {
+        "target_request_id": "learn",
+        "error": "probe_target_not_in_score_phase",
+    }
+    manifest["output_probe"]["target_request_id"] = "missing"
+    assert select_output_probe_target(
+        manifest, requests, results, metrics
+    ) == {"target_request_id": "missing", "error": "probe_target_missing"}
 
 
 def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():

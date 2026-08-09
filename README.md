@@ -9,7 +9,7 @@ KV Cache 系统。目标是在 vLLM 上统一控制 GPU、CPU 与 SSD 之间的�
 ```text
 canonical workload -> native runner -> vLLM
                                       |
-                          GPU APC admission/victim hook
+                             native GPU APC LRU
                                       |
                               SAVER coordinator
                                /             \
@@ -17,7 +17,8 @@ canonical workload -> native runner -> vLLM
 ```
 
 - vLLM 继续拥有 GPU/CPU allocator、ref count 和物理槽生命周期。
-- SAVER 的 `chain` 策略选择 `keep / demote / drop`，vLLM 应用动作后回传真实 victim。
+- GPU replacement 默认由 vLLM 原生 LRU 完成；仓库中的 APC hook 是默认休眠的研究插桩。
+- SAVER 的 `chain` 策略当前只参与 CPU/SSD staging、promotion 与 replacement。
 - CPU primary 使用 vLLM 的 `SharedOffloadRegion`。
 - SSD 是当前服务内的 staging tier，只发布完整 KV block；读取通过长度、key/group 和 CRC32 后
   才提交 CPU，再由 vLLM 完成 GPU load。
@@ -25,10 +26,9 @@ canonical workload -> native runner -> vLLM
 - 物理命中只统计真实完成的 GPU-local APC、CPU load 和 SSD promotion；目录、catalog 与策略
   事件都不算命中。
 
-锁定的 vLLM 0.23.0 GPU APC victim/admission hook 已实现。首轮固定点证明 CPU second-touch frontier
-不能直接充当 GPU admission；当前修复把 GPU 完整块 admission 与 CPU staging 解耦，chain 只控制
-真实 victim。CPU→SSD staging 与 second-touch exchange 已有原生物理行为记录，但旧固定点因
-workload、phase barrier 和指标口径问题已冻结性能结论。当前 canonical suite 有十个互补点，覆盖
+锁定的 vLLM 0.23.0 GPU APC victim/admission hook 已实现，但多个原生固定点已经证伪 custom victim、
+admission bypass 和同步 demote，production connector 因此不注册该 hook。CPU→SSD staging 与
+promotion 仍走原生物理数据面。当前 canonical suite 有十个互补点，覆盖
 tier 增长压力、conversation 暂停恢复、agent 分支、稳定/冷热、渐进 drift、长文档 RAG、突发
 多租户 recall 和真实 base/LoRA 模型切换。最新验证状态与重新运行 A/B 的限制见
 [当前状态](docs/current-status.md)。

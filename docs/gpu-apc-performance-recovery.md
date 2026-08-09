@@ -745,7 +745,7 @@ CPU时间与RSS同步增加。此前单prompt top-5 profile因此被正式worklo
 capacity phase/throughput口径，以及identity codec decode返回值真实提交这一独立正确性修复。下一
 候选必须是不同的数据路径结构，并在书面Go前先证明不会把逐block CPU codec重新放入critical path。
 
-### 阶段L：统一原生FP8物理页
+### 阶段L：统一原生FP8物理页及原生Fast结论
 
 INT4失败说明正确结构不是在SSD边界额外编码，而是让较小物理页从GPU创建时就贯穿三级。锁定的
 vLLM 0.23.0已经公开`fp8_per_token_head` cache dtype，并在Triton attention中按token/head保存FP8
@@ -777,6 +777,79 @@ FP8方向，不试plain FP8、E5M2、INT8、scale、另一个backend、rate、se
 
 只有该Fast通过，才另立正式boundary Go并重复一次candidate；LRU仍只读继承。之后依次验证有效上下文
 倍数、最大working set吞吐与prefix、最小heldout和Release资格，不把单点正收益直接写成正式结论。
+
+唯一Fast已在commit `76d5dd4`完成，工件位于
+`/root/autodl-tmp/native-fp8-capacity-fast-76d5dd4`；identity继续只读继承
+`/root/autodl-tmp/ssd-int4-capacity-fast-3e6b7b5/comparison/capacity/lru/1200/attempt-1`。
+两边均为同一Qwen3-4B snapshot、60请求、3 RPS、GPU blocks 160、CPU 0.421875 GiB、SSD
+0.49220001697540283 GiB、`max_model_len=2048`，且均60/60成功、工作树clean。
+
+| 指标 | identity BF16 | native FP8 | 差值/比值 |
+|---|---:|---:|---:|
+| 逻辑页字节 | 2,359,296 | 1,216,512 | 51.5625% |
+| CPU logical slots | 192 | 372 | 1.9375倍 |
+| SSD logical slots | 224 | 434 | 1.9375倍 |
+| recall+rerecall连续prefix | 4,896 / 38,384 | 16,544 / 38,384 | +11,648 tokens |
+| score-phase连续复用率 | 12.7553% | 43.1013% | +30.3460 pp |
+| 全phase连续prefix | 15,792 | 38,240 | +22,448 tokens |
+| request throughput | 2.56005 RPS | 2.52786 RPS | 98.7427% |
+| total-token throughput | 4,341.84 tok/s | 4,287.25 tok/s | 98.7427% |
+| TTFT P95 | 720.45 ms | 1,311.31 ms | +82.01% |
+| E2E P95 | 1,018.15 ms | 1,605.79 ms | +57.72% |
+
+原生页和物理恢复全部生效。server实际使用`fp8_per_token_head + TRITON_ATTN`；SSD仍原样搬运
+完整FP8物理页。正式measurement完成85个SSD store jobs、2,101 blocks，以及2个SSD load jobs、
+134 blocks。134个唯一SSD-load key与GPU `ssd_promotion` key全量相交，没有load-only或GPU-only
+孤儿，事件失败、解析错误和fallback均为零。同server探针的测量文本与GPU reference完全一致，
+因此没有观察到FP8数据面或输出错误。
+
+Fast仍严格No-Go。该LRU/native-FP8固定点的score phases只有43.1013%，低于预写60%；0058探针虽然有完整1,600-token
+external prefix且输出一致，测量来源却是`cpu_primary`，不满足预写`ssd_promotion`来源，正式输出
+资格无效。request与token throughput守住95%线，但TTFT/E2E明显上升，只作次级代价报告。server日志
+同时记录首次inference期间的Triton attention JIT，因此不能把整段尾延迟都归因于FP8页或SSD；单次
+Fast仍按观测结果No-Go，不追加一次warmup重跑。按停止条件
+不重复candidate，不试其他dtype、scale、backend、rate、seed、960或capacity点，不进入正式boundary。
+
+探针失败同时暴露了独立测量缺陷：来源会随页密度和tier容量变化，不能把另一geometry下的请求编号
+硬编码成SSD target。measurement中SSD job 17先恢复了100个key并由请求0025真实完成GPU load；这些
+key之后仍保留在CPU，0058再次访问同一100个key时全部走`cpu_primary`。正式store路径的1,100个
+SSD key也全部出现在CPU完成集合中。也就是说，FP8解决了物理页密度，却没有消除promotion和backing
+形成的inclusive重复；新增槽没有等量转化为unique working set。
+
+因此后续修复拆成两个互不混淆的动作：runner在measurement冻结后从真实source事件解析score-phase
+探针，不再跨geometry猜target；数据面只审计“SSD promotion完成GPU load后，CPU是否应作为临时
+staging精确释放本批SSD-ready副本”。后者不是GPU victim/admission或已失败的CPU completion aging，
+只有在allocator/refcount时序能由现有vLLM接口安全闭合时才进入一个单变量Fast。
+
+### 阶段M：SSD-authoritative、CPU-transient staging
+
+只读生命周期审计确认该动作可以沿vLLM owner边界闭合，但不能只做promotion后的release。SSD load
+完成后，manager先把页发布到CPU primary并为shared-flight consumer加pin；scheduler只有在所有worker
+报告CPU→GPU load完成后才调用`complete_load`，此时上游先释放本次load pin。只有这个回调之后，
+完整group才可能同时满足SSD-ready、CPU-ready和ref0，适合调用CPU allocator拥有的原子释放接口。
+
+0058时序还证明单次release不够：job 17为0025恢复100块后，0030又把其中35块写回CPU，0049再把
+100块全部写回。因此同一结构必须同时保持两个动作：
+
+1. `complete_load`先完成并记录现有物理GPU-load事件，再从本次attribution中提取来源全为
+   `ssd_promotion`、属于同一flight且全组SSD-ready的完整group；调用vLLM owner的
+   `release_ready_blocks`，任一member仍有ref则整组不动。shared flight首个consumer不会释放，最后
+   一个consumer完成后才可能成功。
+2. CPU `prepare_store`仍用完整输入观察请求，但传给allocator前按本批聚合完整group；全组已经
+   SSD-ready时直接write-around，不分配CPU槽、不发GPU→CPU store job，也不重复提交SSD。非完整或
+   任一member没有SSD backing时保持原路径。
+
+当前安装态vLLM没有公开release接口，因此锁定patch只恢复commit `6832b2a`已经验证过的窄API：先对
+完整输入检查ready/ref0，再由owner policy remove、free-list回收并发布原生removal event。SAVER不得
+直接访问allocator私有字段。该API此前随失败的demote-intent候选一起退役，但失败原因是旧动作密度和
+收益，不是allocator生命周期错误；本轮只复用owner边界，不恢复旧intent、GPU hook或placement策略。
+
+唯一Fast以刚完成的native FP8工件为只读baseline，而不是BF16 identity；这样唯一变量才是CPU/SSD
+exclusive residency。模型、trace、60请求、3 RPS、`max_model_len=2048`、原生FP8页、Triton backend、
+GPU/CPU/SSD=`160/372/434`及字节预算全部不变。继续条件为60/60、动态解析到真实score-phase SSD
+target且同boundary输出一致、SSD→GPU key闭合、两项动作均非零、score连续prefix至少60%且严格高于
+16,544/38,384、request与token throughput均不低于FP8 baseline、fallback为0。任一失败立即退役，
+不扫release比例、水位、rate、seed、capacity或dtype。
 
 ## 工作流与所有权
 

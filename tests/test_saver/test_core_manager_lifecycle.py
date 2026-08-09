@@ -16,6 +16,7 @@ import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
     SAVERTieringOffloadingManager,
+    _ExternalGpuLoadAttribution,
     _PromotionScan,
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
@@ -43,6 +44,9 @@ class _Metrics:
 class _Coordinator:
     expected_kv_groups = 2
 
+    def __init__(self):
+        self.ssd_ready = set()
+
     def observe_lookup(self, *_args):
         return None
 
@@ -52,6 +56,13 @@ class _Coordinator:
     def emit_feature_summary(self):
         return None
 
+    @staticmethod
+    def content_id(key):
+        return key[:-4]
+
+    def ssd_is_ready(self, key):
+        return key in self.ssd_ready
+
 
 class _Primary:
     def __init__(self, capacity: int):
@@ -59,6 +70,7 @@ class _Primary:
         self.state = {}
         self.pins = defaultdict(int)
         self.prepare_write_calls = []
+        self.release_calls = []
 
     def lookup(self, key, _context):
         return self.state.get(key, False)
@@ -98,6 +110,15 @@ class _Primary:
         for key in keys:
             assert self.pins[key] > 0
             self.pins[key] -= 1
+
+    def release_ready_blocks(self, keys):
+        keys = list(keys)
+        self.release_calls.append((keys, tuple(self.pins[key] for key in keys)))
+        if any(self.state.get(key) is not True or self.pins[key] for key in keys):
+            return 0
+        for key in keys:
+            self.state.pop(key)
+        return len(keys)
 
     def shutdown(self):
         return None
@@ -175,6 +196,7 @@ def _manager(primary, secondary):
     manager.events = None
     manager._backing_mode = "eager"
     manager._backing_block_bytes = 10
+    manager._ssd_exclusive_staging = False
     return manager
 
 
@@ -197,8 +219,97 @@ def test_cache_geometry_and_cpu_store_completion_are_exact():
     assert geometry["gpu_logical_blocks"] == 4
     assert geometry["cpu_logical_blocks"] == 3
     assert geometry["ssd_logical_blocks"] == 4
+    assert geometry["physical_key_block_bytes"] == 10
+    assert geometry["logical_block_bytes"] == 20
     assert completion["completed_blocks"] == 2
     assert completion["expected_kv_groups"] == 2
+
+
+def _ssd_attribution(keys, *, mixed=False):
+    sources = {
+        key: {
+            "source": "ssd_promotion",
+            "job_id": 7,
+            "flight_generation": 3,
+        }
+        for key in keys
+    }
+    if mixed:
+        sources[keys[-1]] = {"source": "cpu_primary"}
+    return _ExternalGpuLoadAttribution(
+        source_by_key=sources,
+        logical_position_by_key={key: 0 for key in keys},
+        position_basis="promotion_plan_prefix",
+    )
+
+
+def test_exclusive_staging_releases_after_last_shared_consumer(monkeypatch):
+    keys = [_key(80, 0), _key(80, 1)]
+    primary, tier = _Primary(2), _Secondary(keys)
+    primary.state.update({key: True for key in keys})
+    primary.pins.update({key: 2 for key in keys})
+    manager = _manager(primary, tier)
+    manager._ssd_exclusive_staging = True
+    manager._coordinator.ssd_ready.update(keys)
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda _manager, loaded, context: primary.complete_read(loaded, context),
+    )
+
+    first = ReqContext("first")
+    manager._external_gpu_load_attributions[first.req_id] = _ssd_attribution(keys)
+    manager.complete_load(keys, first)
+    assert primary.release_calls == [(keys, (1, 1))]
+    assert set(primary.state) == set(keys)
+
+    last = ReqContext("last")
+    manager._external_gpu_load_attributions[last.req_id] = _ssd_attribution(keys)
+    manager.complete_load(keys, last)
+    assert primary.release_calls[-1] == (keys, (0, 0))
+    assert primary.state == {}
+    release = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "ssd_exclusive_staging_release"
+    )
+    assert release == {"success": True, "groups": 1, "blocks": 2}
+    names = [name for name, _fields in manager._saver_metrics.events]
+    assert names.index("external_gpu_load_completed") < names.index(
+        "ssd_exclusive_staging_release"
+    )
+
+
+@pytest.mark.parametrize("case", ("ssd_absent", "mixed", "incomplete"))
+def test_exclusive_staging_keeps_nonqualifying_groups(monkeypatch, case):
+    group = [_key(81, 0), _key(81, 1)]
+    keys = group[:1] if case == "incomplete" else group
+    primary, tier = _Primary(2), _Secondary(group)
+    primary.state.update({key: True for key in keys})
+    primary.pins.update({key: 1 for key in keys})
+    manager = _manager(primary, tier)
+    manager._ssd_exclusive_staging = True
+    manager._coordinator.ssd_ready.update(
+        group[:1] if case == "ssd_absent" else group
+    )
+    context = ReqContext(case)
+    manager._external_gpu_load_attributions[context.req_id] = _ssd_attribution(
+        keys, mixed=case == "mixed"
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda _manager, loaded, request: primary.complete_read(loaded, request),
+    )
+
+    manager.complete_load(keys, context)
+
+    assert primary.release_calls == []
+    assert set(primary.state) == set(keys)
+    assert not any(
+        name == "ssd_exclusive_staging_release"
+        for name, _fields in manager._saver_metrics.events
+    )
 
 
 def _scan(request_id, keys, base=0):

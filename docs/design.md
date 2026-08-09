@@ -3,11 +3,13 @@
 ## 所有权
 
 vLLM 拥有 GPU 与 CPU allocator、ref count、free queue、物理槽和真实 load/store。SAVER 不复制
-这些状态，只在三个边界参与：
+这些状态，只在两个活跃边界参与：
 
-1. GPU APC 准入或需要 victim 时，返回完整 KV group 的 `keep / demote / drop` 建议；
-2. vLLM 实际应用动作后，把 applied victims 回传给策略；
-3. CPU replacement 时，把可复用块写入 run-scoped SSD，或从 SSD 提升到 CPU/GPU。
+1. CPU replacement 时选择完整 KV group，并把可复用块写入 run-scoped SSD；
+2. CPU/SSD lookup 命中时预留完整 prefix，再由 vLLM 完成 GPU load。
+
+GPU APC 当前保持 vLLM 原生 LRU。仓库保留的 admission/victim patch 只提供研究插桩，production
+connector 默认不注册动作 hook。
 
 逻辑内容键使用 vLLM 已生成的 `OffloadKey`，SAVER 把它当作不透明值，不再派生新键。
 
@@ -31,22 +33,22 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 ## 策略
 
 - `lru`：按 vLLM 的可逐出顺序选择，作为公平基线。
-- `chain`：Evidence-Gated Chain Survival 与 second-touch exchange。候选只看最旧 64 个物理项，
+- `chain`：Evidence-Gated Chain Survival 与 CPU second-touch exchange。CPU候选只看最旧 64 个物理项，
   按完整 KV group 合并后对逻辑内容评分；真实 selected→applied 后才登记逐出，真实 recall 后才
   形成反馈；request clean finish 提交，abort 丢弃。
 
 策略不扫描 resident 全集，不修改 ref count，不读取未来、phase、tenant 或 request identity。
 
-## GPU hook
+## GPU hook（默认休眠）
 
-vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；hook 只收到
+vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；研究 hook 收到
 最旧 64 项内的不透明 key、临时窗口位置和容量需求，返回 admission mask 或 victim 窗口位置，随后
 接收实际 admitted/bypassed keys 与 applied victims。默认无注册 hook、单次申请超过 64 blocks 或
 无法在窗口内完整释放时保持 vLLM 原行为。首版只为单一 KV group 注册 hook；hybrid 模型仍走原生路径。
 
-SAVER adapter 让 GPU 与 CPU replacement 共享 chain coordinator，但两层 admission 分离：GPU 已计算
-的完整块全部进入 APC，CPU 继续使用 second-touch frontier 控制 staging；chain 只在 GPU 真正需要
-replacement 时选择 victim。首轮 Fast 已证明把 CPU frontier 原样用于 GPU 会过早绕过热前缀。
+当前 connector 始终传入 `None`，GPU 已计算的完整块按原生 APC 处理。历史 Fast 已证明把 CPU frontier
+用于 GPU admission、重排 native victim 或同步 demote 都会降低 prefix 或吞吐；只有新的结构证据和
+`current-status`书面 Go 才允许重新绑定该插桩。
 
 ## 指标
 

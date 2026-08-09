@@ -29,8 +29,8 @@ from src.saver.engine.tier_exchange import (
 CAPACITY = 4
 
 
-def _key(index: int) -> bytes:
-    return int(index).to_bytes(16, "big") + (0).to_bytes(4, "big")
+def _key(index: int, group: int = 0) -> bytes:
+    return int(index).to_bytes(16, "big") + group.to_bytes(4, "big")
 
 
 class _Metrics:
@@ -43,10 +43,15 @@ class _Metrics:
         self.events.append((event, fields))
 
 
-def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
+def _manager(
+    policy_mode: str = "chain",
+    *,
+    expected_groups: int = 1,
+    exclusive_staging: bool = False,
+) -> SAVERPrimaryTierOffloadingManager:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
-        expected_kv_groups=1,
+        expected_kv_groups=expected_groups,
         policy_mode=policy_mode,
         ssd_enabled=True,
         backing_mode="deferred",
@@ -57,6 +62,7 @@ def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
     manager._hash_block_size = 16
     manager._policy_mode = policy_mode
     manager._admission_enabled = False
+    manager._ssd_exclusive_staging = exclusive_staging
     manager._coordinator = coordinator
     manager._policy = policy
     manager._metrics = _Metrics()
@@ -70,6 +76,33 @@ def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
     manager._backing_burst_ewma = 0.0
     manager._backing_group_defer_signature = None
     return manager
+
+
+def test_exclusive_staging_write_around_after_release_keeps_observation() -> None:
+    manager = _manager(
+        policy_mode="lru",
+        expected_groups=2,
+        exclusive_staging=True,
+    )
+    manager._num_allocated_blocks = 0
+    backed = [_key(80, 0), _key(80, 1)]
+    partial = [_key(81, 0), _key(81, 1)]
+    for key in backed:
+        manager._coordinator.observe_ssd_resident(key)
+    manager._coordinator.observe_ssd_resident(partial[0])
+
+    bypassed = manager.prepare_store(backed, ReqContext("backed"))
+    stored = manager.prepare_store(partial, ReqContext("partial"))
+
+    assert bypassed is not None and bypassed.keys_to_store == []
+    assert stored is not None and stored.keys_to_store == partial
+    assert manager._coordinator._request_keys["backed"] == set(backed)
+    event = next(
+        fields
+        for name, fields in manager._metrics.events
+        if name == "ssd_exclusive_write_around"
+    )
+    assert event == {"success": True, "groups": 1, "blocks": 2}
 
 
 def _observe(

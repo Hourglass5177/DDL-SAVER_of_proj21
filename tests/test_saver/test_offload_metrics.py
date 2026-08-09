@@ -108,6 +108,8 @@ def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
         ssd_logical_blocks=224,
         cpu_physical_key_blocks=192,
         ssd_physical_key_blocks=224,
+        physical_key_block_bytes=10,
+        logical_block_bytes=10,
         cpu_bytes=1920,
         ssd_bytes=2240,
     )
@@ -127,6 +129,8 @@ def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     summary = aggregate_metrics(tmp_path, "tier-path")
 
     assert summary["cache_geometry"]["gpu_logical_blocks"] == 160
+    assert summary["cache_geometry"]["physical_key_block_bytes"] == 10
+    assert summary["cache_geometry"]["logical_block_bytes"] == 10
     assert summary["tier_store_path"] == {
         "cpu_completed_key_blocks": 2,
         "ssd_completed_key_blocks": 2,

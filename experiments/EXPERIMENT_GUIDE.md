@@ -37,9 +37,10 @@ python -m experiments.workload_generation \
 
 parent/depends-on edge 等待父请求终态；同 phase 无依赖请求保持并发。每个点都把测量阶段的显式
 target 输出与同一 server 内串行生成的 salted GPU reference 比较；target 的物理来源只取测量阶段
-已经完成的请求，不能由探针再次访问改写。普通点要求 GPU-local，tier 点要求 SSD promotion，
-capacity 接受任一真实 GPU/CPU/SSD reuse。探针不进入 measured 吞吐、物理 prefix、fallback、tier
-store 或资源统计。`result.json`中的真实 cache geometry 必须与 tier manifest 一致。
+已经完成的请求，不能由探针再次访问改写。普通点要求 GPU-local，tier 点的输出资格只要求任一真实
+external恢复，SSD压力由独立tier qualification证明；capacity按当前书面Go解析目标来源。探针不进入
+measured 吞吐、物理 prefix、fallback、tier store 或资源统计。`result.json`中的真实 cache geometry
+必须与 tier manifest 一致。
 
 非 tier 点的`design_capacity_blocks`只记录场景设计值，manifest 明确标为`descriptive_only`；它不
 冒充 runner 已执行的 GPU 或三级总容量。正式固定点必须在`current-status`写明实际 geometry，并由

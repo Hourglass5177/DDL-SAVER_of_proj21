@@ -369,6 +369,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     "ssd_logical_blocks",
                     "cpu_physical_key_blocks",
                     "ssd_physical_key_blocks",
+                    "physical_key_block_bytes",
+                    "logical_block_bytes",
                     "cpu_bytes",
                     "ssd_bytes",
                 )

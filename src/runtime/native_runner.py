@@ -90,6 +90,7 @@ def build_server_command(
         "ssd_backing_mode": "deferred",
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
+        "ssd_exclusive_staging": bool(args.ssd_exclusive_staging),
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -424,13 +425,20 @@ async def run_output_probe(
     requests: list[dict[str, Any]],
     measured_results: list[dict[str, Any]],
     manifest: dict[str, Any],
+    target_selection: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Compare one measured target with a serial same-server GPU reference."""
     probe = manifest.get("output_probe")
     if not isinstance(probe, dict) or probe.get("required") is not True:
         return None
+    if isinstance(target_selection, dict) and target_selection.get("error"):
+        return target_selection
     by_id = {str(row["request_id"]): row for row in measured_results}
-    target_id = str(probe.get("target_request_id") or "")
+    target_id = str(
+        (target_selection or {}).get("target_request_id")
+        or probe.get("target_request_id")
+        or ""
+    )
     target = next(
         (request for request in requests if str(request["request_id"]) == target_id),
         None,
@@ -590,9 +598,83 @@ def override_output_probe(manifest: dict[str, Any], args: argparse.Namespace) ->
     probe = dict(manifest["output_probe"])
     if args.output_probe_request_id is not None:
         probe["target_request_id"] = args.output_probe_request_id
+    elif args.output_probe_source is not None:
+        probe.pop("target_request_id", None)
     if args.output_probe_source is not None:
         probe["expected_source"] = args.output_probe_source
     manifest["output_probe"] = probe
+
+
+def select_output_probe_target(
+    manifest: dict[str, Any],
+    requests: list[dict[str, Any]],
+    measured_results: list[dict[str, Any]],
+    saver_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve a scored, successful measured target before issuing the probe."""
+    probe = manifest.get("output_probe")
+    if not isinstance(probe, dict) or probe.get("required") is not True:
+        return {}
+    score_phases = {str(phase) for phase in manifest.get("score_phases") or ()}
+    request_by_id = {
+        str(request["request_id"]): request for request in requests
+    }
+    configured_id = str(probe.get("target_request_id") or "")
+    if configured_id:
+        target = request_by_id.get(configured_id)
+        if target is None:
+            return {"target_request_id": configured_id, "error": "probe_target_missing"}
+        if str(target.get("phase") or "") not in score_phases:
+            return {
+                "target_request_id": configured_id,
+                "error": "probe_target_not_in_score_phase",
+            }
+        return {"target_request_id": configured_id}
+
+    successful = {
+        str(row.get("request_id") or ""): row
+        for row in measured_results
+        if row.get("success") is True
+    }
+    external = saver_metrics.get("external_gpu_loads", {})
+    sources_by_request: dict[str, set[str]] = {}
+    if isinstance(external, dict) and external.get("valid") is True:
+        for signature in external.get("completed_request_signatures", []):
+            request_id = resolve_canonical_request_id(
+                str(signature.get("request_id") or ""), set(successful)
+            )
+            if request_id is None:
+                continue
+            sources_by_request.setdefault(request_id, set()).update(
+                str(item["source"])
+                for item in signature.get("key_sources", [])
+                if isinstance(item, dict)
+                and item.get("source") in {"cpu_primary", "ssd_promotion"}
+            )
+
+    expected_source = str(probe.get("expected_source") or "")
+    for request in requests:
+        request_id = str(request["request_id"])
+        if str(request.get("phase") or "") not in score_phases:
+            continue
+        measured = successful.get(request_id)
+        if measured is None:
+            continue
+        sources = sources_by_request.get(request_id, set())
+        cached = isinstance(measured.get("cached_tokens"), int) and int(
+            measured["cached_tokens"]
+        ) > 0
+        if not cached:
+            continue
+        observed = (
+            (expected_source == "gpu_local" and not sources)
+            or expected_source == "any_reused"
+            or (expected_source == "any_external" and bool(sources))
+            or expected_source in sources
+        )
+        if observed:
+            return {"target_request_id": request_id}
+    return {"target_request_id": None, "error": "probe_source_target_not_observed"}
 
 
 def _read_reference(path: Path) -> dict[str, str]:
@@ -664,6 +746,7 @@ def build_run_contract(
         "gpu_blocks": args.gpu_blocks,
         "cpu_gb": float(args.cpu_gb),
         "ssd_gb": float(args.ssd_gb),
+        "ssd_exclusive_staging": bool(args.ssd_exclusive_staging),
         "block_size": int(args.block_size),
         "max_model_len": int(args.max_model_len),
         "max_concurrency": int(args.max_concurrency),
@@ -962,8 +1045,24 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             resource_sampler = None
             time.sleep(0.15)
             measured_saver_metrics = aggregate_metrics(metrics_dir, run_id)
+            probe_target = select_output_probe_target(
+                manifest,
+                requests,
+                results,
+                measured_saver_metrics,
+            )
+            if probe_target.get("target_request_id"):
+                manifest["output_probe"]["target_request_id"] = probe_target[
+                    "target_request_id"
+                ]
             output_probe_run = asyncio.run(
-                run_output_probe(args, requests, results, manifest)
+                run_output_probe(
+                    args,
+                    requests,
+                    results,
+                    manifest,
+                    probe_target,
+                )
             )
             output_isolation_run = asyncio.run(
                 run_output_isolation(args, requests, output_probe_run)
@@ -1112,6 +1211,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
+    parser.add_argument("--ssd-exclusive-staging", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-concurrency", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)

@@ -246,6 +246,38 @@ def _output_qualified(result: dict) -> bool:
     )
 
 
+def _score_phase_reuse(
+    result: dict,
+    score_phases: tuple[str, ...] | list[str],
+) -> dict:
+    physical = result["physical_prefix_reuse"]
+    selected_phases = tuple(score_phases)
+    if not selected_phases:
+        return {
+            "valid": physical.get("valid") is True,
+            "eligible_tokens": physical.get("eligible_tokens"),
+            "continuous_reused_tokens": physical.get("continuous_reused_tokens"),
+            "continuous_reuse_rate": physical.get("continuous_reuse_rate"),
+        }
+    selected = [
+        physical.get("by_phase", {}).get(phase, {}) for phase in selected_phases
+    ]
+    eligible_tokens = sum(
+        int(item.get("eligible_tokens", 0) or 0) for item in selected
+    )
+    reused_tokens = sum(
+        int(item.get("continuous_reused_tokens", 0) or 0) for item in selected
+    )
+    return {
+        "valid": all(item.get("valid") is True for item in selected),
+        "eligible_tokens": eligible_tokens,
+        "continuous_reused_tokens": reused_tokens,
+        "continuous_reuse_rate": (
+            reused_tokens / eligible_tokens if eligible_tokens else None
+        ),
+    }
+
+
 def evaluate_capacity_point(
     result: dict,
     request_rows: list[dict],
@@ -257,24 +289,10 @@ def evaluate_capacity_point(
     score_phases: tuple[str, ...] | list[str] = (),
 ) -> dict:
     """Evaluate capacity using scored reuse phases and raw service throughput."""
-    physical = result["physical_prefix_reuse"]
     selected_phases = tuple(score_phases)
-    if selected_phases:
-        selected = [
-            physical.get("by_phase", {}).get(phase, {})
-            for phase in selected_phases
-        ]
-        eligible_tokens = sum(
-            int(item.get("eligible_tokens", 0) or 0) for item in selected
-        )
-        reused_tokens = sum(
-            int(item.get("continuous_reused_tokens", 0) or 0) for item in selected
-        )
-        physical_valid = all(item.get("valid") is True for item in selected)
-        reuse_rate = reused_tokens / eligible_tokens if eligible_tokens else None
-    else:
-        physical_valid = physical.get("valid") is True
-        reuse_rate = physical.get("continuous_reuse_rate")
+    scored_reuse = _score_phase_reuse(result, selected_phases)
+    physical_valid = scored_reuse["valid"]
+    reuse_rate = scored_reuse["continuous_reuse_rate"]
     request_performance = summarize_request_performance(
         result,
         request_rows,
@@ -316,12 +334,229 @@ def evaluate_capacity_point(
         "checks": checks,
         "score_phases": list(selected_phases),
         "continuous_reuse_rate": reuse_rate,
+        "eligible_tokens": scored_reuse["eligible_tokens"],
+        "continuous_reused_tokens": scored_reuse["continuous_reused_tokens"],
         "request_goodput": request_goodput,
         "ttft_s": request_performance["ttft_s"],
         "e2e_s": request_performance["e2e_s"],
         "data_plane_fallback_count": fallback_count,
         "offered_rps": offered_rps,
         "total_token_throughput": result["requests"]["total_token_throughput"],
+    }
+
+
+def assess_capacity_candidate(
+    candidate: dict,
+    candidate_rows: list[dict],
+    reference: dict,
+    *,
+    score_phases: tuple[str, ...] | list[str],
+    minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
+    minimum_throughput_ratio: float = 0.95,
+    minimum_cpu_blocks: int | None = None,
+    minimum_ssd_blocks: int | None = None,
+    maximum_logical_block_bytes: int | None = None,
+) -> dict:
+    """Assess one existing capacity candidate against an existing reference."""
+    assessment = evaluate_capacity_point(
+        candidate,
+        candidate_rows,
+        policy="chain",
+        offered_rps=float(candidate["requests"]["request_rate"]),
+        lru_reference=reference,
+        minimum_reuse_rate=minimum_reuse_rate,
+        score_phases=score_phases,
+    )
+    candidate_reuse = _score_phase_reuse(candidate, score_phases)
+    reference_reuse = _score_phase_reuse(reference, score_phases)
+    candidate_requests = float(candidate["requests"]["request_throughput"])
+    reference_requests = float(reference["requests"]["request_throughput"])
+    candidate_tokens = float(candidate["requests"]["total_token_throughput"])
+    reference_tokens = float(reference["requests"]["total_token_throughput"])
+    checks = dict(assessment["checks"])
+    checks.pop("goodput")
+    checks.update(
+        {
+            "continuous_reuse_non_regression": (
+                candidate_reuse["valid"] is True
+                and reference_reuse["valid"] is True
+                and isinstance(
+                    candidate_reuse["continuous_reuse_rate"], (int, float)
+                )
+                and isinstance(
+                    reference_reuse["continuous_reuse_rate"], (int, float)
+                )
+                and float(candidate_reuse["continuous_reuse_rate"])
+                >= float(reference_reuse["continuous_reuse_rate"])
+            ),
+            "request_throughput": (
+                candidate_requests
+                >= reference_requests * minimum_throughput_ratio
+            ),
+            "token_throughput": (
+                candidate_tokens >= reference_tokens * minimum_throughput_ratio
+            ),
+            "reference_run_complete": int(reference["requests"]["failed"]) == 0,
+            "reference_physical_valid": reference_reuse["valid"] is True,
+        }
+    )
+    geometry = candidate.get("saver", {}).get("cache_geometry", {})
+    if minimum_cpu_blocks is not None:
+        checks["minimum_cpu_blocks"] = (
+            geometry.get("valid") is True
+            and int(geometry.get("cpu_logical_blocks", 0) or 0)
+            >= minimum_cpu_blocks
+        )
+    if minimum_ssd_blocks is not None:
+        checks["minimum_ssd_blocks"] = (
+            geometry.get("valid") is True
+            and int(geometry.get("ssd_logical_blocks", 0) or 0)
+            >= minimum_ssd_blocks
+        )
+    if maximum_logical_block_bytes is not None:
+        checks["maximum_logical_block_bytes"] = (
+            geometry.get("valid") is True
+            and int(geometry.get("logical_block_bytes", 0) or 0)
+            <= maximum_logical_block_bytes
+        )
+    return {
+        **assessment,
+        "passed": all(checks.values()),
+        "failures": [name for name, passed in checks.items() if not passed],
+        "checks": checks,
+        "minimum_throughput_ratio": minimum_throughput_ratio,
+        "comparison": {
+            "continuous_reuse": {
+                "candidate": candidate_reuse,
+                "reference": reference_reuse,
+            },
+            "request_throughput": {
+                "candidate": candidate_requests,
+                "reference": reference_requests,
+            },
+            "total_token_throughput": {
+                "candidate": candidate_tokens,
+                "reference": reference_tokens,
+            },
+            "output_qualified": {
+                "candidate": _output_qualified(candidate),
+                "reference": _output_qualified(reference),
+            },
+            "data_plane_fallback_count": {
+                "candidate": _fallback_count(candidate),
+                "reference": _fallback_count(reference),
+            },
+            "cache_geometry": geometry,
+        },
+    }
+
+
+def assess_exclusive_staging_candidate(
+    candidate: dict,
+    candidate_rows: list[dict],
+    reference: dict,
+    measurement_ssd_load_events: list[dict],
+    *,
+    score_phases: tuple[str, ...] | list[str],
+) -> dict:
+    """Apply the written phase-M contract to existing native artifacts."""
+    assessment = assess_capacity_candidate(
+        candidate,
+        candidate_rows,
+        reference,
+        score_phases=score_phases,
+        minimum_reuse_rate=0.60,
+        minimum_throughput_ratio=1.0,
+    )
+    checks = dict(assessment["checks"])
+    candidate_contract = dict(candidate.get("run_contract", {}))
+    reference_contract = dict(reference.get("run_contract", {}))
+    candidate_enabled = bool(
+        candidate_contract.pop("ssd_exclusive_staging", False)
+    )
+    reference_enabled = bool(
+        reference_contract.pop("ssd_exclusive_staging", False)
+    )
+    candidate_geometry = candidate.get("saver", {}).get("cache_geometry", {})
+    reference_geometry = reference.get("saver", {}).get("cache_geometry", {})
+    geometry_fields = (
+        "gpu_logical_blocks",
+        "cpu_logical_blocks",
+        "ssd_logical_blocks",
+        "cpu_bytes",
+        "ssd_bytes",
+    )
+    saver = candidate.get("saver", {})
+    event_counts = saver.get("event_counts", {})
+    event_successes = saver.get("event_successes", {})
+    event_blocks = saver.get("event_blocks", {})
+    output = candidate.get("output_qualification", {})
+    ssd_load_keys = {
+        str(key_id)
+        for event in measurement_ssd_load_events
+        for key_id in event.get("completed_key_ids", ())
+    }
+    promoted_keys = {
+        str(source["key_id"])
+        for signature in saver.get("external_gpu_loads", {}).get(
+            "completed_request_signatures", ()
+        )
+        for source in signature.get("key_sources", ())
+        if isinstance(source, dict)
+        and source.get("source") == "ssd_promotion"
+    }
+    expected_ssd_load_events = int(
+        event_successes.get("ssd_load_complete", 0) or 0
+    )
+    checks.update(
+        {
+            "fallback_zero": _fallback_count(candidate) == 0,
+            "output_ssd_promotion": (
+                output.get("valid") is True
+                and "ssd_promotion" in output.get("observed_target_sources", ())
+            ),
+            "run_contract": candidate_contract == reference_contract,
+            "policy_lru": (
+                candidate.get("policy") == reference.get("policy") == "lru"
+            ),
+            "exclusive_staging_flag": candidate_enabled and not reference_enabled,
+            "cache_geometry": all(
+                field in candidate_geometry
+                and field in reference_geometry
+                and candidate_geometry[field] == reference_geometry[field]
+                for field in geometry_fields
+            ),
+            "release_action": (
+                int(
+                    event_counts.get("ssd_exclusive_staging_release", 0) or 0
+                )
+                > 0
+                and int(
+                    event_blocks.get("ssd_exclusive_staging_release", 0) or 0
+                )
+                > 0
+            ),
+            "write_around_action": (
+                int(event_counts.get("ssd_exclusive_write_around", 0) or 0)
+                > 0
+                and int(event_blocks.get("ssd_exclusive_write_around", 0) or 0)
+                > 0
+            ),
+            "ssd_gpu_key_closure": (
+                expected_ssd_load_events == len(measurement_ssd_load_events)
+                and bool(ssd_load_keys)
+                and ssd_load_keys == promoted_keys
+            ),
+        }
+    )
+    return {
+        **assessment,
+        "passed": all(checks.values()),
+        "failures": [name for name, passed in checks.items() if not passed],
+        "checks": checks,
+        "measurement_ssd_load_event_count": len(measurement_ssd_load_events),
+        "ssd_load_completed_key_ids": sorted(ssd_load_keys),
+        "ssd_promotion_gpu_load_key_ids": sorted(promoted_keys),
     }
 
 
@@ -712,6 +947,8 @@ __all__ = [
     "FROZEN_TTFT_SLO_S",
     "GPU_APC_HOOK_EVENTS",
     "ProbeRecord",
+    "assess_capacity_candidate",
+    "assess_exclusive_staging_candidate",
     "build_competition_scorecard",
     "evaluate_capacity_point",
     "evaluate_slo",

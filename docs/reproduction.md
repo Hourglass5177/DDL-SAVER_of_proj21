@@ -16,8 +16,8 @@ git apply /path/to/proj21/patches/vllm/v0.23.0-gpu-apc-hook.patch
 python -m pip install -e .
 ```
 
-`native_runner`会加载 `SAVEROffloadingConnector`；`lru`与`chain`都保持GPU hook关闭，`chain`只绑定
-GPU APC content map的只读membership供三级副本生命周期使用。未应用补丁的vLLM不支持该实验路径。
+`native_runner`会加载 `SAVEROffloadingConnector`；`lru`与`chain`都保持GPU hook关闭，GPU APC使用
+vLLM原生LRU。锁定补丁仍提供connector调用的休眠hook接口，但不改变默认 victim/admission。
 
 每次记录 commit/dirty、GPU/driver/CUDA、CPU/cgroup、RAM、SSD、依赖、模型 revision 和完整 argv。
 

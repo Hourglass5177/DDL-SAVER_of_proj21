@@ -8,7 +8,8 @@
 - arrival按canonical offset调度。吞吐比较同时查看最大dispatch lag，避免把客户端排队误判为服务收益。
 - LRU与chain只改变`policy_mode`。模型、trace、request rate、GPU blocks、CPU/SSD容量、block size和
   concurrency必须一致。
-- chain使用LRU的`requests.jsonl`做逐请求文本比较；任何请求错误或文本不一致都会使该请求失败。
+- chain使用LRU的`requests.jsonl`做逐请求文本诊断；请求执行错误才是请求失败，跨server文本差异不改写
+  goodput。同server、同cached boundary的恢复探针才是输出正确性资格。
 - 进程清理只针对当前runner直接启动的独立进程组，不使用全局进程匹配。
 
 ## Workload与trace语义易漏项
