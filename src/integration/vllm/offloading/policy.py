@@ -605,6 +605,15 @@ class SAVERPolicyCoordinator:
         state = self._states.get(key)
         return state is not None and state.ssd_resident
 
+    def committed_parent(
+        self,
+        content_id: bytes,
+    ) -> tuple[bool, bytes | None]:
+        if self.eviction_engine is None:
+            return False, None
+        committed, parent = self.eviction_engine.committed_parent(content_id)
+        return committed, parent if isinstance(parent, bytes) else None
+
     def mark_ssd_pending(self, key: OffloadKey) -> None:
         state = self._state(key)
         state.ssd_backing_state = "pending"

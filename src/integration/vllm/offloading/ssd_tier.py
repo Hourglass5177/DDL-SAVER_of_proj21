@@ -58,15 +58,35 @@ class _CatalogEntry:
 
 
 @dataclass(frozen=True)
+class _ResidentGroup:
+    key_ids: tuple[str, ...]
+    parent_id: bytes | None
+
+
+@dataclass(frozen=True)
+class _StoreGroup:
+    content_id: bytes
+    parent_id: bytes | None
+    key_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class _Outcome:
     success: bool
     attempted_blocks: int
     completed_keys: tuple[str, ...] = ()
     existing_keys: tuple[str, ...] = ()
     resource_skipped_keys: tuple[str, ...] = ()
+    frontier_deferred_keys: tuple[str, ...] = ()
     failure_code: str = ""
     failed_key: str = ""
     worker_us: float = 0.0
+    closed_appended_blocks: int = 0
+    closed_appended_groups: int = 0
+    parent_missing_skipped_blocks: int = 0
+    parent_missing_skipped_groups: int = 0
+    leaf_victim_blocks: int = 0
+    leaf_victim_groups: int = 0
 
     @property
     def completed_blocks(self) -> int:
@@ -168,6 +188,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
         self._lock = threading.RLock()
         self._catalog: OrderedDict[str, _CatalogEntry] = OrderedDict()
+        self._resident_groups: dict[bytes, _ResidentGroup] = {}
+        self._resident_child_counts: dict[bytes, int] = {}
+        self._leaf_groups: OrderedDict[bytes, None] = OrderedDict()
         self._free_slots: deque[int] = deque(range(self._slot_count))
         self._retired_slots: dict[str, int] = {}
         self._active_key_refs: dict[str, int] = {}
@@ -244,23 +267,104 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self,
         count: int,
         protected: set[str],
-    ) -> tuple[list[int], tuple[str, ...]] | None:
+    ) -> tuple[list[int], tuple[str, ...], int] | None:
         needed = count - len(self._free_slots)
         victims: list[tuple[str, int]] = []
+        victim_groups = 0
         if needed > 0:
-            for key_id, entry in self._catalog.items():
-                if key_id in protected or key_id in self._active_key_refs:
-                    continue
-                victims.append((key_id, entry.slot))
-                if len(victims) == needed:
-                    break
-            if len(victims) != needed:
+            if self._frontier_enabled():
+                selected_groups = self._select_leaf_victims_locked(
+                    needed,
+                    protected,
+                )
+                if selected_groups is None:
+                    return None
+                victim_groups = len(selected_groups)
+                for content_id in selected_groups:
+                    victims.extend(self._remove_leaf_group_locked(content_id))
+            else:
+                for key_id, entry in self._catalog.items():
+                    if key_id in protected or key_id in self._active_key_refs:
+                        continue
+                    victims.append((key_id, entry.slot))
+                    if len(victims) == needed:
+                        break
+            if len(victims) < needed:
                 return None
-            for key_id, slot in victims:
-                del self._catalog[key_id]
-                self._free_slots.append(slot)
+            if not self._frontier_enabled():
+                for key_id, slot in victims:
+                    del self._catalog[key_id]
+                    self._free_slots.append(slot)
         slots = [self._free_slots.popleft() for _ in range(count)]
-        return slots, tuple(key_id for key_id, _slot in victims)
+        return slots, tuple(key_id for key_id, _slot in victims), victim_groups
+
+    def _frontier_enabled(self) -> bool:
+        return bool(
+            self._coordinator is not None
+            and self._coordinator.policy_mode == "chain"
+            and self._coordinator.backing_mode == "deferred"
+        )
+
+    def _select_leaf_victims_locked(
+        self,
+        needed: int,
+        protected: set[str],
+    ) -> tuple[bytes, ...] | None:
+        assert self._coordinator is not None
+        selected: list[bytes] = []
+        released = 0
+        leaf_iterator = iter(self._leaf_groups)
+        exposed: deque[bytes] = deque()
+        child_counts: dict[bytes, int] = {}
+        while True:
+            try:
+                content_id = next(leaf_iterator)
+            except StopIteration:
+                if not exposed:
+                    return None
+                content_id = exposed.popleft()
+            group = self._resident_groups[content_id]
+            if (
+                any(key_id not in self._catalog for key_id in group.key_ids)
+                or any(
+                    key_id in protected or key_id in self._active_key_refs
+                    for key_id in group.key_ids
+                )
+            ):
+                continue
+            selected.append(content_id)
+            released += len(group.key_ids)
+            if released >= needed:
+                return tuple(selected)
+            parent_id = group.parent_id
+            if parent_id is not None and parent_id in self._resident_groups:
+                remaining = child_counts.get(
+                    parent_id,
+                    self._resident_child_counts[parent_id],
+                ) - 1
+                child_counts[parent_id] = remaining
+                if remaining == 0:
+                    exposed.append(parent_id)
+
+    def _remove_leaf_group_locked(
+        self,
+        content_id: bytes,
+    ) -> list[tuple[str, int]]:
+        group = self._resident_groups.pop(content_id)
+        self._leaf_groups.pop(content_id, None)
+        self._resident_child_counts.pop(content_id, None)
+        victims = [
+            (key_id, self._catalog.pop(key_id).slot)
+            for key_id in group.key_ids
+        ]
+        self._free_slots.extend(slot for _key_id, slot in victims)
+        parent_id = group.parent_id
+        if parent_id is not None and parent_id in self._resident_groups:
+            remaining = self._resident_child_counts[parent_id] - 1
+            self._resident_child_counts[parent_id] = remaining
+            if remaining == 0:
+                self._leaf_groups[parent_id] = None
+        return victims
 
     @staticmethod
     def _advance_iov(views: list[memoryview], count: int) -> None:
@@ -430,11 +534,125 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             worker_us=(time.perf_counter_ns() - started) / 1_000.0,
         )
 
+    def _admit_closed_store_groups_locked(
+        self,
+        keys: list[OffloadKey],
+    ) -> tuple[
+        list[tuple[int, OffloadKey]],
+        tuple[str, ...],
+        tuple[_StoreGroup, ...],
+        int,
+        int,
+    ]:
+        assert self._coordinator is not None
+        expected = self._coordinator.expected_kv_groups
+        grouped: OrderedDict[bytes, list[tuple[int, OffloadKey]]] = OrderedDict()
+        for index, key in enumerate(keys):
+            grouped.setdefault(self._coordinator.content_id(key), []).append(
+                (index, key)
+            )
+
+        admitted: list[tuple[int, OffloadKey]] = []
+        skipped: list[str] = []
+        store_groups: list[_StoreGroup] = []
+        pending: OrderedDict[
+            bytes,
+            tuple[
+                list[tuple[int, OffloadKey]],
+                tuple[str, ...],
+                bytes | None,
+            ],
+        ] = OrderedDict()
+        children: dict[bytes, list[bytes]] = {}
+        ready: deque[bytes] = deque()
+        parent_missing_blocks = 0
+        parent_missing_groups = 0
+        for content_id, entries in grouped.items():
+            key_ids = tuple(_key_text(key) for _index, key in entries)
+            new_entries = [
+                (index, key)
+                for index, key in entries
+                if _key_text(key) not in self._catalog
+                and _key_text(key) not in self._active_key_refs
+            ]
+            complete = (
+                len(entries) == expected
+                and {int(get_offload_group_idx(key)) for _index, key in entries}
+                == set(range(expected))
+            )
+            committed, parent_id = self._coordinator.committed_parent(content_id)
+            blocked = any(
+                _key_text(key) in self._active_key_refs
+                and _key_text(key) not in self._catalog
+                for _index, key in entries
+            )
+            if not complete or not committed or blocked:
+                skipped.extend(_key_text(key) for _index, key in new_entries)
+                if complete and not committed:
+                    parent_missing_blocks += len(new_entries)
+                    parent_missing_groups += int(bool(new_entries))
+                continue
+            if not new_entries:
+                continue
+            pending[content_id] = (new_entries, key_ids, parent_id)
+            if parent_id is None or parent_id in self._resident_groups:
+                ready.append(content_id)
+            else:
+                children.setdefault(parent_id, []).append(content_id)
+
+        accepted_contents: set[bytes] = set()
+        while ready:
+            content_id = ready.popleft()
+            if content_id in accepted_contents:
+                continue
+            new_entries, key_ids, parent_id = pending[content_id]
+            admitted.extend(new_entries)
+            store_groups.append(_StoreGroup(content_id, parent_id, key_ids))
+            accepted_contents.add(content_id)
+            ready.extend(children.get(content_id, ()))
+
+        for content_id, (new_entries, _key_ids, _parent_id) in pending.items():
+            if content_id in accepted_contents:
+                continue
+            skipped.extend(_key_text(key) for _index, key in new_entries)
+            parent_missing_blocks += len(new_entries)
+            parent_missing_groups += 1
+        return (
+            admitted,
+            tuple(skipped),
+            tuple(store_groups),
+            parent_missing_blocks,
+            parent_missing_groups,
+        )
+
+    def _publish_store_group_locked(self, group: _StoreGroup) -> bool:
+        if group.content_id in self._resident_groups or any(
+            key_id not in self._catalog for key_id in group.key_ids
+        ):
+            return False
+        self._resident_groups[group.content_id] = _ResidentGroup(
+            group.key_ids,
+            group.parent_id,
+        )
+        self._resident_child_counts[group.content_id] = 0
+        parent_id = group.parent_id
+        if parent_id is not None and parent_id in self._resident_groups:
+            self._resident_child_counts[parent_id] += 1
+            self._leaf_groups.pop(parent_id, None)
+        self._leaf_groups[group.content_id] = None
+        return True
+
     def _finish_store_stripes(
         self,
         results: list[Any],
         assignments: tuple[tuple[OffloadKey, int, int], ...],
         existing: tuple[str, ...],
+        skipped: tuple[str, ...],
+        store_groups: tuple[_StoreGroup, ...],
+        parent_missing_blocks: int,
+        parent_missing_groups: int,
+        leaf_victim_blocks: int,
+        leaf_victim_groups: int,
     ) -> _Outcome:
         failure = next(
             (
@@ -462,18 +680,67 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 ),
                 failed_key=(failure.failed_key if isinstance(failure, _Outcome) else ""),
                 worker_us=worker_us,
+                resource_skipped_keys=skipped,
+                frontier_deferred_keys=skipped,
+                parent_missing_skipped_blocks=parent_missing_blocks,
+                parent_missing_skipped_groups=parent_missing_groups,
+                leaf_victim_blocks=leaf_victim_blocks,
+                leaf_victim_groups=leaf_victim_groups,
             )
         completed = tuple(_key_text(key) for key, _block, _slot in assignments)
+        closed_appended_blocks = 0
+        closed_appended_groups = 0
         with self._lock:
+            published: set[bytes] = set()
+            closure_valid = True
+            for group in store_groups:
+                if (
+                    group.parent_id is not None
+                    and group.parent_id not in self._resident_groups
+                    and group.parent_id not in published
+                ):
+                    closure_valid = False
+                    break
+                published.add(group.content_id)
+            if not closure_valid:
+                self._free_slots.extend(
+                    slot for _key, _block, slot in assignments
+                )
+                return _Outcome(
+                    False,
+                    len(assignments),
+                    existing_keys=existing,
+                    resource_skipped_keys=skipped + completed,
+                    frontier_deferred_keys=skipped + completed,
+                    failure_code="prefix_frontier",
+                    worker_us=worker_us,
+                    parent_missing_skipped_blocks=parent_missing_blocks,
+                    parent_missing_skipped_groups=parent_missing_groups,
+                    leaf_victim_blocks=leaf_victim_blocks,
+                    leaf_victim_groups=leaf_victim_groups,
+                )
             for key_id, (_key, _block, slot) in zip(completed, assignments):
                 self._catalog[key_id] = _CatalogEntry(slot)
                 self._catalog.move_to_end(key_id)
+            for group in store_groups:
+                published_group = self._publish_store_group_locked(group)
+                if published_group and group.parent_id is not None:
+                    closed_appended_blocks += len(group.key_ids)
+                    closed_appended_groups += 1
         return _Outcome(
             True,
             len(assignments),
             completed_keys=completed,
             existing_keys=existing,
+            resource_skipped_keys=skipped,
+            frontier_deferred_keys=skipped,
             worker_us=worker_us,
+            closed_appended_blocks=closed_appended_blocks,
+            closed_appended_groups=closed_appended_groups,
+            parent_missing_skipped_blocks=parent_missing_blocks,
+            parent_missing_skipped_groups=parent_missing_groups,
+            leaf_victim_blocks=leaf_victim_blocks,
+            leaf_victim_groups=leaf_victim_groups,
         )
 
     @staticmethod
@@ -496,12 +763,25 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         now_ns = time.monotonic_ns()
         with self._lock:
             existing = tuple(key_id for key_id in key_map if key_id in self._catalog)
-            new = [
-                (index, key)
-                for index, key in enumerate(keys)
-                if _key_text(key) not in self._catalog
-                and _key_text(key) not in self._active_key_refs
-            ]
+            admission_skipped: tuple[str, ...] = ()
+            store_groups: tuple[_StoreGroup, ...] = ()
+            parent_missing_blocks = 0
+            parent_missing_groups = 0
+            if self._frontier_enabled():
+                (
+                    new,
+                    admission_skipped,
+                    store_groups,
+                    parent_missing_blocks,
+                    parent_missing_groups,
+                ) = self._admit_closed_store_groups_locked(keys)
+            else:
+                new = [
+                    (index, key)
+                    for index, key in enumerate(keys)
+                    if _key_text(key) not in self._catalog
+                    and _key_text(key) not in self._active_key_refs
+                ]
             required_bytes = len(new) * self._slot_size
             over_budget = (
                 sum(job.direction == "store" for job in self._jobs.values())
@@ -512,35 +792,62 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     len(self._stripe_assignments(tuple(new)))
                 )
             )
-            reservation = None if over_budget else self._reserve_slots_locked(
-                len(new), set(key_map)
+            protected = set(key_map)
+            dependency_keys: set[str] = set()
+            for group in store_groups:
+                if group.parent_id in self._resident_groups:
+                    parent_keys = self._resident_groups[group.parent_id].key_ids
+                    protected.update(parent_keys)
+                    dependency_keys.update(parent_keys)
+            reservation = (
+                None
+                if over_budget
+                else self._reserve_slots_locked(len(new), protected)
             )
             if not new:
                 future = self._terminal_future(
-                    _Outcome(True, len(keys), existing_keys=existing)
+                    _Outcome(
+                        True,
+                        len(keys),
+                        existing_keys=existing,
+                        resource_skipped_keys=admission_skipped,
+                        frontier_deferred_keys=admission_skipped,
+                        failure_code=(
+                            "prefix_frontier" if admission_skipped else ""
+                        ),
+                        parent_missing_skipped_blocks=parent_missing_blocks,
+                        parent_missing_skipped_groups=parent_missing_groups,
+                    )
                 )
                 active = frozenset()
                 required_bytes = 0
             elif reservation is None:
-                skipped = tuple(_key_text(key) for _index, key in new)
+                skipped = admission_skipped + tuple(
+                    _key_text(key) for _index, key in new
+                )
                 future = self._terminal_future(
                     _Outcome(
                         True,
                         len(keys),
                         existing_keys=existing,
                         resource_skipped_keys=skipped,
+                        frontier_deferred_keys=admission_skipped,
                         failure_code="write_backpressure",
+                        parent_missing_skipped_blocks=parent_missing_blocks,
+                        parent_missing_skipped_groups=parent_missing_groups,
                     )
                 )
                 active = frozenset()
                 required_bytes = 0
             else:
-                slots, evicted = reservation
+                slots, evicted, leaf_victim_groups = reservation
                 assignments = tuple(
                     (key, int(job_metadata.block_ids[index]), slot)
                     for (index, key), slot in zip(new, slots)
                 )
-                active = frozenset(_key_text(key) for _index, key in new)
+                active = frozenset(
+                    {_key_text(key) for _index, key in new} | dependency_keys
+                )
                 self._hold_keys_locked(active)
                 self._pending_write_bytes += required_bytes
                 if self._coordinator is not None:
@@ -560,7 +867,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     future = self._combine_futures(
                         stripe_futures,
                         lambda results: self._finish_store_stripes(
-                            results, assignments, existing
+                            results,
+                            assignments,
+                            existing,
+                            admission_skipped,
+                            store_groups,
+                            parent_missing_blocks,
+                            parent_missing_groups,
+                            len(evicted),
+                            leaf_victim_groups,
                         ),
                     )
                 except Exception:
@@ -574,10 +889,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             True,
                             len(keys),
                             existing_keys=existing,
-                            resource_skipped_keys=tuple(
+                            resource_skipped_keys=admission_skipped + tuple(
                                 _key_text(key) for _index, key in new
                             ),
+                            frontier_deferred_keys=admission_skipped,
                             failure_code="write_backpressure",
+                            parent_missing_skipped_blocks=parent_missing_blocks,
+                            parent_missing_skipped_groups=parent_missing_groups,
+                            leaf_victim_blocks=len(evicted),
+                            leaf_victim_groups=leaf_victim_groups,
                         )
                     )
             self._jobs[job_metadata.job_id] = _PendingJob(
@@ -592,6 +912,54 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
     def _retire_corrupt_key(self, key_id: str) -> None:
         with self._lock:
+            if self._frontier_enabled():
+                content_id = next(
+                    (
+                        content
+                        for content, group in self._resident_groups.items()
+                        if key_id in group.key_ids
+                    ),
+                    None,
+                )
+                if content_id is not None:
+                    doomed = {content_id}
+                    while True:
+                        descendants = {
+                            content
+                            for content, group in self._resident_groups.items()
+                            if group.parent_id in doomed
+                        }
+                        if descendants.issubset(doomed):
+                            break
+                        doomed.update(descendants)
+                    exposed_parents: set[bytes] = set()
+                    for content in doomed:
+                        group = self._resident_groups[content]
+                        parent_id = group.parent_id
+                        if (
+                            parent_id is not None
+                            and parent_id not in doomed
+                            and parent_id in self._resident_groups
+                        ):
+                            self._resident_child_counts[parent_id] -= 1
+                            exposed_parents.add(parent_id)
+                        self._leaf_groups.pop(content, None)
+                        for sibling_id in group.key_ids:
+                            entry = self._catalog.pop(sibling_id, None)
+                            if entry is not None:
+                                if sibling_id in self._active_key_refs:
+                                    self._retired_slots[sibling_id] = entry.slot
+                                else:
+                                    self._free_slots.append(entry.slot)
+                            if self._coordinator is not None:
+                                self._coordinator.mark_ssd_absent_by_id(sibling_id)
+                    for content in doomed:
+                        self._resident_groups.pop(content)
+                        self._resident_child_counts.pop(content)
+                    for parent_id in exposed_parents:
+                        if self._resident_child_counts[parent_id] == 0:
+                            self._leaf_groups[parent_id] = None
+                    return
             entry = self._catalog.pop(key_id, None)
             if entry is None:
                 return
@@ -869,8 +1237,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if pending.direction == "store":
                     completed = set(outcome.completed_keys) | set(outcome.existing_keys)
                     skipped = set(outcome.resource_skipped_keys)
+                    deferred = set(outcome.frontier_deferred_keys)
                     for key_id, key in pending.keys.items():
-                        if key_id in skipped:
+                        if key_id in deferred:
+                            self._coordinator.mark_ssd_absent(key)
+                        elif key_id in skipped:
                             self._coordinator.mark_ssd_skipped(
                                 key, reason=outcome.failure_code
                             )
@@ -904,6 +1275,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 completed_key_ids=list(outcome.completed_keys),
                 skipped_existing_key_ids=list(outcome.existing_keys),
                 resource_skipped_key_ids=list(outcome.resource_skipped_keys),
+                closed_appended_blocks=outcome.closed_appended_blocks,
+                closed_appended_groups=outcome.closed_appended_groups,
+                parent_missing_skipped_blocks=(
+                    outcome.parent_missing_skipped_blocks
+                ),
+                parent_missing_skipped_groups=(
+                    outcome.parent_missing_skipped_groups
+                ),
+                leaf_victim_blocks=outcome.leaf_victim_blocks,
+                leaf_victim_groups=outcome.leaf_victim_groups,
                 failure_code=outcome.failure_code,
                 failed_key=outcome.failed_key,
                 latency_s=(time.monotonic_ns() - pending.start_ns) / 1e9,

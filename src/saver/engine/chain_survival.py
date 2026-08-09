@@ -80,6 +80,7 @@ class ChainSurvivalDecision:
 class _ContentMetadata:
     cohort_id: Hashable
     position: int
+    parent_id: Hashable | None
 
 
 @dataclass
@@ -381,13 +382,18 @@ class EvidenceGatedChainSurvivalEngine:
         if chain.cohort_id is None:
             self._committed_chain_count += 1
             return True
-        for content_id, position in chain.content_positions.items():
+        ordered_contents = tuple(chain.content_positions)
+        for index, content_id in enumerate(ordered_contents):
             if content_id not in chain.completed_contents:
                 continue
             if self._bounded_put(
                 self._content_metadata,
                 content_id,
-                _ContentMetadata(chain.cohort_id, position),
+                _ContentMetadata(
+                    chain.cohort_id,
+                    chain.content_positions[content_id],
+                    ordered_contents[index - 1] if index else None,
+                ),
                 self._content_metadata_capacity,
             ):
                 self._content_metadata_capacity_evictions += 1
@@ -422,6 +428,17 @@ class EvidenceGatedChainSurvivalEngine:
 
     def abort_chain(self, generation: int) -> bool:
         return self.finish_chain(generation, commit_allowed=False)
+
+    def committed_parent(
+        self,
+        logical_content_id: Hashable,
+    ) -> tuple[bool, Hashable | None]:
+        metadata = self._content_metadata.get(logical_content_id)
+        return (
+            (False, None)
+            if metadata is None
+            else (True, metadata.parent_id)
+        )
 
     def _takeover_evidence(self) -> float:
         recalled = (

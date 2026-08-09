@@ -36,7 +36,8 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
 退役。triple-only completion过滤也已被唯一Fast证伪：552个三重组真实移老、67个GPU-absent组跳过，
 但prefix与broad aging逐请求完全相同，仍有7次SSD promotion，吞吐低0.425%、TTFT P95高21.08%。
 completion时的GPU residency不是未来CPU承接价值信号，该动作已退役；当前唯一任务转为依据该结论
-设计不同于membership时机/阈值微调的下一结构候选。完整历史审计见
+实现`parent-edge prefix-closed SSD frontier`：SSD只发布clean parent已resident的完整child group，
+只按leaf exposure队列从连续suffix端回收，禁止深层孤儿块继续占槽、重写和promotion。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -49,9 +50,16 @@ completion时的GPU residency不是未来CPU承接价值信号，该动作已退
 - triple-only completion唯一Fast已完成并No-Go，不重复、不调整membership查询时机、LRU位置或阈值。
   48/48、output/physical/tier、triple staged和GPU-absent skipped均有效，prefix +272可以采信；但7次SSD
   load、goodput/token/TTFT guardrail失败，不能升级Candidate。
-- 下一结构候选必须先形成与已失败GPU selector、同步demotion、CPU tier-exchange、SSD victim和两种
-  completion aging不同的单变量动作，并在本节写明固定点、baseline、主指标、guardrail与停止条件后
-  才能运行模型；不得用新阈值、membership时机或同义LRU位置包装旧动作。
+- 新候选只改变SSD ownership invariant：clean request把已有有序content提交为parent edge；deferred
+  backing只写完整root或parent已SSD-ready的完整child。容量满时只pop resident leaf；leaf移除后新暴露
+  parent追加leaf队尾，branch parent在最后一个child移除后才暴露。lookup/touch不移动leaf队，不依赖
+  phase/session/request命名，不增加score、阈值、重试队列或GPU hook；promotion与allocator/refcount不改。
+- Fast固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
+  `max_model_len=2048`，LRU只读继承。必须至少发生一次parent-closed append和一次leaf victim；SSD
+  completed blocks严格少于625、repeat writes严格少于137、promotion不超过1 job/5 blocks；48/48且
+  output/physical/tier有效；physical prefix严格高于37,744；goodput/token throughput不低于
+  2.98213 RPS/3,196.85 tok/s、TTFT P95不高于95.621 ms。任一失败即退役，不改leaf触摸顺序、batch
+  宽度或frontier参数，不追加seed/rate/capacity扫描。
 
 ## 下一步
 
@@ -148,6 +156,12 @@ completion时的GPU residency不是未来CPU承接价值信号，该动作已退
     为2.96947 RPS/3,183.27 tok/s，比LRU同降0.4247%，TTFT P95为115.780 ms、升21.08%。drop incoming
     249、SSD store 56 jobs/619 blocks、重复写136均在上限内，但SSD load与端到端性能停止条件失败；
     production已恢复`c0ed79c`的hook-off与CPU/SSD基线语义。
+26. parent-edge frontier已完成提交前实现：clean parent edge不跨completion gap；SSD batch用局部拓扑把
+    deep→shallow输入重排为parent-first闭包；frontier暂缓不消耗backing retry但仍消费当前episode
+    credit以避免逐step空重试；leaf
+    wavefront不复制resident全集，并允许完整KV group少量over-release。LRU/non-deferred的credit与物理
+    LRU语义保持原样。受影响聚焦测试59项、compileall和diff-check通过；下一步只运行本轮书面Go的唯一
+    原生Fast。
 
 ## 停止条件
 
