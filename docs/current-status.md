@@ -146,16 +146,28 @@ CPU LRU继续扫描最老且真实SSD-resident、ref0、非protected的exact `n`
 I/O、ref count或payload。状态转换仅为`B: CPU+SSD -> SSD`、`I: SSD -> CPU+SSD`，unique tier union
 不减少。候选本地实现及27项policy/manager聚焦测试已通过。
 
+审查发现并修复了chain promotion也会越过最旧64窗口的问题；全局scan现只允许LRU promotion，新增
+回归后聚焦测试28项通过。`016cc0e`原生Fast工件为
+`/root/autodl-tmp/tier-growing-fp8-backed-victim-fast-016cc0e/lru`：48/48，output、physical和tier资格
+均有效；backing-aware action为2次，promotion fallback为0，真实SSD promotion为3次/90块。
+`cpu-recall/recall`为528/6,192，总score 6,720，较completion-recency 5,632增加1,088/+19.32%，
+较正式LRU 5,280增加1,440/+27.27%；总物理连续prefix为36,208。
+
+B07从0提升到1,088连续tokens，promotion 58块；B08/B09随后由GPU-local与CPU primary复用，没有再次
+SSD promotion。request/token throughput为2.939719 RPS/3,098.464 tok/s，较正式LRU均为-0.5515%，
+通过95% guardrail。TTFT/E2E P95为183.255/474.982 ms，较LRU增加19.19%/5.90%；按当前指标优先级
+保留并报告该代价。Fast通过，但仍需一次同commit Candidate重复，不能把单次结果冒充最终容量倍数。
+
 ## 下一步
 
-1. 提交并同步`promotion-scoped-backing-aware-lru.v1`，同Qwen、trace、3 RPS、FP8和160/192/224只运行
-   一次Fast；继承`e94e389`候选和`e0d161a` LRU，不重跑任何baseline。
-2. Fast必须48/48、output/physical/tier有效，`promotion_backing_aware_eviction`真实非零，fallback 1→0、
-   score严格高于5,632、`cpu-recall>=528`、`recall>5,104`，request/token throughput均不低于LRU的95%；
-   B07内容不得在B08/B09重复SSD读取。
-3. 若正确动作已应用但prefix不增或吞吐越界，退役该结构；若仍有明确实现漏洞，只修该漏洞一次，
-   不追加参数、rate、seed或capacity。只有真实SSD-backed victim不足时才重新考虑source-slot exchange。
-4. 长于8K的正式有效上下文边界需另行书面Go；当前结果不能冒充扩展倍数。
+1. 保持云端代码commit `016cc0e`和全部参数不变，只重复一次Candidate固定点；继承Fast和LRU，不重跑
+   baseline，也不改变rate、seed、capacity或geometry。
+2. Candidate必须48/48、output/physical/tier有效，backing-aware action非零、fallback为0、score严格高于
+   5,632、`cpu-recall>=528`、`recall>5,104`，request/token throughput均不低于LRU的95%；B07后续不得
+   重复SSD promotion。满足即保留该结构，波动只按实际值报告。
+3. 若重复点失败，先判断是否有明确同义实现漏洞；没有可修漏洞则退役，不追加参数矩阵。只有真实
+   SSD-backed victim不足时才重新考虑source-slot exchange。
+4. Candidate重复通过后，长于8K的正式有效上下文边界仍需另行书面Go；当前结果不能冒充扩展倍数。
 
 ## 停止条件
 
