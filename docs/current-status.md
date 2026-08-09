@@ -566,10 +566,24 @@ ref>0、protected、缺失、未ready或不完整group继续失败，不新增�
 证明order/window变化不再否决仍有效的exact victims，ref/protected仍回滚，并覆盖更老deferred-backing
 块在terminal解pin的真实时序。
 
-本地闭合后只重跑一次上述同一960 LRU失败命令。继续条件为60/60、output/physical/tier有效，5次
-source-slot exchange全部成功、fallback和event failure为0，score严格高于10,848且request/token
-throughput均至少保留当前结果的95%。若仍低于60%或goodput门槛，则把修复后960登记为正式失败上界并
-另写720 Go；若事务仍失败或score不升，只允许修正一次明确的同义实现错误，不调参数、不追加重复。
+修复后同一960 LRU命令已在`8e075eb`只重跑一次，工件为
+`/root/autodl-tmp/source-terminal-ownership-960-8e075eb/lru`。60/60、output、physical和geometry有效，
+fallback与全部event failure为0；本次实际形成3次source-slot exchange且全部成功。动作次数少于旧run的
+5次是异步完成顺序改变后的真实路径变化，不是漏计：promotion flight/SSD load均为15次，0046和0058
+由0恢复为1,280 cached tokens，0059由80恢复为480。`recall+rerecall`从10,848升至
+12,256/30,720=39.8958%，request/token throughput从2.693693 RPS/3,706.522 tok/s升至
+2.725997 RPS/3,750.972 tok/s，修复同时兑现+1,408 tokens和约+1.20%吞吐，因此保留。
+
+该点仍同时低于60%复用率和2.85 RPS goodput下限，现登记为当前数据面的首次有效失败上界。480点的
+source-slot exchange为0，故本次事务修复在该已通过点没有动作；480仍是单次观测通过下界，不能与960
+直接发布为精确倍数。
+
+下一唯一书面Go为`reusable-working-set-midpoint-720.v1`。只物化并运行一次720-block FP8 LRU，继续使用
+同一Qwen3-4B、3 RPS、160/192/224 geometry、CPU/SSD字节预算、suffix、五phase、arrival、dtype和
+runner参数，唯一变量为可复用root工作集960→720。通过条件仍为60/60、output与physical有效、fallback
+和event failure为0、`recall+rerecall`连续复用率至少60%且request throughput至少2.85 RPS。若720通过，
+它只成为待重复确认的新max-passing；若失败，max-passing仍为480且下一轮只确认480一次。无论哪种结果，
+本轮不立即重复通过点、不运行chain、不调rate、容量、dtype或geometry。
 
 容量与吞吐搜索器另有一个已修测量错误：搜索到maximum仍全通过但没有`first_failing`时，现在保留
 `max_passing`作为删失下界但令`confirmed=false`，scorecard不再发布伪精确倍率；当前reference tuple
