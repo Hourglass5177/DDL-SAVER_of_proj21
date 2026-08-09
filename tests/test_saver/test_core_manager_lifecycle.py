@@ -286,10 +286,17 @@ def _assert_empty(manager):
     assert manager._transfer_jobs == {}
 
 
-def test_connector_sets_gpu_prefix_base_before_native_lookup():
+@pytest.mark.parametrize("lookup_result", ((0, False), (64, True)))
+def test_connector_stages_complete_request_before_native_lookup(lookup_result):
     class Manager:
+        policy_mode = "chain"
+
         def __init__(self):
             self.positions = []
+            self.staged = []
+
+        def stage_request_policy(self, request_id, keys):
+            self.staged.append((request_id, tuple(keys)))
 
         def set_external_lookup_position_base(self, request_id, position):
             self.positions.append((request_id, position))
@@ -298,7 +305,18 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
 
     class Scheduler:
         config = SimpleNamespace(
-            kv_group_configs=(SimpleNamespace(offloaded_block_size=32),)
+            kv_group_configs=(
+                SimpleNamespace(
+                    group_idx=0,
+                    hash_block_size_factor=1,
+                    offloaded_block_size=32,
+                ),
+                SimpleNamespace(
+                    group_idx=1,
+                    hash_block_size_factor=2,
+                    offloaded_block_size=64,
+                ),
+            )
         )
 
         def __init__(self):
@@ -306,13 +324,49 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
 
         def get_num_new_matched_tokens(self, request, num_computed_tokens):
             assert manager.positions == [(request.request_id, 3)]
-            return 64, True
+            return lookup_result
 
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = Scheduler()
-    request = SimpleNamespace(request_id="base-owner")
+    block_keys = tuple(bytes([value]) * 16 for value in range(1, 5))
+    request = SimpleNamespace(
+        request_id="base-owner",
+        block_hashes=block_keys,
+    )
 
-    assert connector.get_num_new_matched_tokens(request, 96) == (64, True)
+    assert connector.get_num_new_matched_tokens(request, 96) == lookup_result
+    expected = tuple(
+        block_key + group.to_bytes(4, "big")
+        for group, selected in (
+            (0, block_keys),
+            (1, block_keys[1::2]),
+        )
+        for block_key in selected
+    )
+    assert manager.staged == [(request.request_id, expected)]
+
+
+def test_connector_lru_lookup_does_not_stage_frequency_metadata():
+    manager = SimpleNamespace(
+        policy_mode="lru",
+        set_external_lookup_position_base=lambda *_args: None,
+        stage_request_policy=lambda *_args: pytest.fail(
+            "LRU must not stage frequency metadata"
+        ),
+    )
+    scheduler = SimpleNamespace(
+        manager=manager,
+        config=SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(offloaded_block_size=32),)
+        ),
+        get_num_new_matched_tokens=lambda *_args: (0, False),
+    )
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = scheduler
+
+    assert connector.get_num_new_matched_tokens(
+        SimpleNamespace(request_id="lru"), 0
+    ) == (0, False)
 
 
 def test_connector_passes_terminal_disposition_to_cpu_policy():

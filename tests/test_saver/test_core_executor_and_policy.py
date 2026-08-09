@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 
 import pytest
 
@@ -14,12 +15,6 @@ from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
-from src.saver.engine.chain_survival import (
-    CHAIN_SURVIVAL_CANDIDATE_WINDOW,
-    ChainSurvivalCandidate,
-    ChainSurvivalEvictionGroup,
-    EvidenceGatedChainSurvivalEngine,
-)
 
 
 def _key(content: int, group: int = 0) -> bytes:
@@ -30,35 +25,6 @@ def _block(index: int, *, refs: int = 0) -> BlockStatus:
     block = BlockStatus(index)
     block.ref_cnt = refs
     return block
-
-
-def _activate_chain(engine: EvidenceGatedChainSurvivalEngine) -> None:
-    content = b"recalled"
-    key = b"evicted"
-    engine.begin_chain(1)
-    engine.stage_access(1, content, 0, 1)
-    assert engine.close_eviction_decision(
-        1,
-        (ChainSurvivalEvictionGroup(content, (key,), 1),),
-        (key,),
-    ) == 1
-    assert engine.complete_access(1, content, reused=False)
-    assert engine.finish_chain(1, commit_allowed=True)
-    assert engine.state_summary()["takeover"]["active"] is True
-
-
-def _make_chain_content_hot(
-    coordinator: SAVERPolicyCoordinator,
-    key: bytes,
-    generation: int = 2,
-) -> None:
-    engine = coordinator.eviction_engine
-    assert engine is not None
-    content = coordinator.content_id(key)
-    engine.begin_chain(generation)
-    engine.stage_access(generation, content, 0, 1)
-    assert engine.complete_access(generation, content, reused=True) is False
-    assert engine.finish_chain(generation, commit_allowed=True)
 
 
 def test_executor_serves_load_before_queued_store() -> None:
@@ -420,21 +386,15 @@ def test_nonpromotion_eviction_does_not_scan_global_ssd_backed_blocks() -> None:
     assert policy.pop_eviction_shortfall() is not None
 
 
-def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
+def test_chain_promotion_frequency_tie_uses_lru_order() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="chain",
         ssd_enabled=True,
         backing_mode="deferred",
     )
-    policy = SAVERAdvisoryCachePolicy(
-        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
-        coordinator,
-    )
-    window = [
-        _key(130 + index)
-        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW)
-    ]
+    policy = SAVERAdvisoryCachePolicy(65, coordinator)
+    window = [_key(130 + index) for index in range(64)]
     outside = _key(250)
     for index, key in enumerate((*window, outside)):
         policy.insert(key, _block(index))
@@ -461,15 +421,18 @@ def test_active_chain_promotion_offers_exact_non_lru_victim(
         ssd_enabled=True,
         backing_mode="deferred",
     )
-    engine = coordinator.eviction_engine
-    assert engine is not None
-    _activate_chain(engine)
-    oldest, chain_victim, newest = (_key(251), _key(252), _key(253))
-    _make_chain_content_hot(coordinator, oldest)
+    hot, chain_victim, newest = (_key(251), _key(252), _key(253))
+    for request_index in range(2):
+        coordinator.stage_complete_request((hot,), f"hot-{request_index}")
+        coordinator.finish_request(f"hot-{request_index}")
+        coordinator.stage_complete_request((newest,), f"newest-{request_index}")
+        coordinator.finish_request(f"newest-{request_index}")
+    coordinator.stage_complete_request((chain_victim,), "cold")
+    coordinator.finish_request("cold")
     policy = SAVERAdvisoryCachePolicy(3, coordinator)
-    for index, key in enumerate((oldest, chain_victim, newest)):
+    for index, key in enumerate((hot, chain_victim, newest)):
         policy.insert(key, _block(index))
-    coordinator.request_urgent_backing((oldest, chain_victim, newest))
+    coordinator.request_urgent_backing((hot, chain_victim, newest))
     monkeypatch.setattr(
         policy,
         "_capture_eviction_shortfall",
@@ -487,19 +450,10 @@ def test_active_chain_promotion_offers_exact_non_lru_victim(
         initial_safe_blocks=0,
     )
 
-    evicted_before = engine.state_summary()["ghost"][
-        "actual_evicted_physical_blocks"
-    ]
     policy.stage_eviction_once("promotion", offer, promotion=True)
     victims = policy.evict(1, set())
     assert victims is not None
     assert [key for key, _block_status in victims] == [chain_victim]
-    summary = engine.state_summary()
-    assert (
-        summary["ghost"]["actual_evicted_physical_blocks"]
-        == evicted_before + 1
-    )
-    assert summary["ghost"]["count"] == 1
 
 
 def test_active_chain_promotion_directly_evicts_exact_ssd_backed_victim() -> None:
@@ -509,13 +463,14 @@ def test_active_chain_promotion_directly_evicts_exact_ssd_backed_victim() -> Non
         ssd_enabled=True,
         backing_mode="deferred",
     )
-    engine = coordinator.eviction_engine
-    assert engine is not None
-    _activate_chain(engine)
-    oldest, chain_victim = (_key(247), _key(248))
-    _make_chain_content_hot(coordinator, oldest)
+    hot, chain_victim = (_key(247), _key(248))
+    for request_index in range(2):
+        coordinator.stage_complete_request((hot,), f"hot-{request_index}")
+        coordinator.finish_request(f"hot-{request_index}")
+    coordinator.stage_complete_request((chain_victim,), "cold")
+    coordinator.finish_request("cold")
     policy = SAVERAdvisoryCachePolicy(2, coordinator)
-    for index, key in enumerate((oldest, chain_victim)):
+    for index, key in enumerate((hot, chain_victim)):
         policy.insert(key, _block(index))
         coordinator.mark_ssd_result(key, success=True)
     policy.stage_eviction_once("promotion", promotion=True)
@@ -556,14 +511,8 @@ def test_chain_exact_promotion_rechecks_safety_but_not_window(change: str) -> No
         ssd_enabled=True,
         backing_mode="deferred",
     )
-    policy = SAVERAdvisoryCachePolicy(
-        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
-        coordinator,
-    )
-    residents = tuple(
-        _key(150 + index)
-        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1)
-    )
+    policy = SAVERAdvisoryCachePolicy(65, coordinator)
+    residents = tuple(_key(150 + index) for index in range(65))
     for index, key in enumerate(residents):
         policy.insert(key, _block(index))
     coordinator.request_urgent_backing(residents)
@@ -593,7 +542,7 @@ def test_chain_exact_promotion_rechecks_safety_but_not_window(change: str) -> No
 
 
 @pytest.mark.parametrize("change", (None, "ref", "protected", "touch"))
-def test_chain_promotion_larger_than_window_offers_exact_global_lru(
+def test_chain_large_promotion_offers_exact_frequency_ranked_plan(
     change: str | None,
 ) -> None:
     coordinator = SAVERPolicyCoordinator(
@@ -602,7 +551,7 @@ def test_chain_promotion_larger_than_window_offers_exact_global_lru(
         ssd_enabled=True,
         backing_mode="deferred",
     )
-    required = CHAIN_SURVIVAL_CANDIDATE_WINDOW + 16
+    required = 80
     policy = SAVERAdvisoryCachePolicy(required, coordinator)
     residents = tuple(_key(index) for index in range(required))
     for index, key in enumerate(residents):
@@ -635,122 +584,113 @@ def test_chain_promotion_larger_than_window_offers_exact_global_lru(
         assert set(policy.blocks) == set(residents)
 
 
-def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
-    engine = EvidenceGatedChainSurvivalEngine()
-    candidates = tuple(
-        ChainSurvivalCandidate(bytes([index]), (index,), 1)
-        for index in range(3)
-    )
-
-    decision = engine.select_victims(candidates, 1, pressure=1.0)
-
-    assert decision.lru_fallback is True
-    assert decision.reason == "chain_survival_insufficient_ghost_evidence_hard_lru"
-
-
-@pytest.mark.parametrize(
-    ("pressure", "reason"),
-    (
-        (0.2, "chain_survival_low_pressure_hard_lru"),
-        (1.0, "chain_survival_insufficient_ghost_evidence_hard_lru"),
-    ),
-)
-def test_chain_preflight_reports_select_victim_hard_lru_reason(
-    pressure: float, reason: str
-) -> None:
-    preflight_engine = EvidenceGatedChainSurvivalEngine()
-    selection_engine = EvidenceGatedChainSurvivalEngine()
-
-    assert (
-        preflight_engine.preflight_lru_fallback_reason(pressure=pressure)
-        == reason
-    )
-    assert (
-        selection_engine.select_victims((), 1, pressure=pressure).reason
-        == reason
-    )
-
-
-def test_chain_records_ghost_only_after_exact_terminal_application() -> None:
-    engine = EvidenceGatedChainSurvivalEngine()
-    group = ChainSurvivalEvictionGroup(b"content", (b"a", b"b"), 2, 2, (0, 1))
-
-    assert engine.close_eviction_decision(1, (group,), (b"a",)) == 0
-    assert engine.state_summary()["ghost"]["count"] == 0
-    assert engine.close_eviction_decision(1, (group,), (b"a", b"b")) == 1
-    assert engine.state_summary()["ghost"]["count"] == 1
-
-
 def test_chain_request_commit_and_abort_are_transactional() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16, policy_mode="chain", expected_kv_groups=2
     )
     keys = (_key(1, 0), _key(1, 1))
 
-    coordinator.observe_request(keys, "clean")
-    coordinator.touch(keys, "clean")
+    coordinator.stage_complete_request(keys, "clean")
+    coordinator.stage_complete_request(keys, "clean")
     coordinator.finish_request("clean")
-    summary = coordinator.eviction_engine.state_summary()
-    assert summary["committed_chain_count"] == 1
-    assert summary["content_metadata"]["count"] == 1
     assert coordinator.snapshot(keys[0]).request_seen_count == 1
+    assert coordinator.snapshot(keys[1]).request_seen_count == 1
 
-    coordinator.observe_request(keys, "terminal-abort")
-    coordinator.touch(keys, "terminal-abort")
+    coordinator.stage_complete_request(keys, "terminal-abort")
     coordinator.finish_request("terminal-abort", commit_allowed=False)
-    summary = coordinator.eviction_engine.state_summary()
-    assert summary["committed_chain_count"] == 1
-    assert summary["aborted_chain_count"] == 1
     assert coordinator.snapshot(keys[0]).request_seen_count == 1
+    assert coordinator.snapshot(keys[1]).request_seen_count == 1
 
     created = coordinator.begin_request("abort")
-    coordinator.observe_request(keys, "abort")
-    coordinator.touch((keys[0],), "abort")
+    coordinator.stage_complete_request(keys, "abort")
     coordinator.rollback_request_start("abort", created=created)
-    summary = coordinator.eviction_engine.state_summary()
-    assert summary["committed_chain_count"] == 1
-    assert summary["aborted_chain_count"] == 2
     assert coordinator.snapshot(keys[0]).request_seen_count == 1
+    assert coordinator.snapshot(keys[1]).request_seen_count == 1
 
 
-def test_chain_feedback_waits_for_complete_kv_group() -> None:
+def test_lru_does_not_stage_complete_request_frequency() -> None:
     coordinator = SAVERPolicyCoordinator(
-        block_tokens=16, policy_mode="chain", expected_kv_groups=2
+        block_tokens=16, policy_mode="lru", expected_kv_groups=2
     )
     keys = (_key(2, 0), _key(2, 1))
-    coordinator.observe_request(keys, "request")
-
-    coordinator.touch((keys[0],), "request")
+    coordinator.stage_complete_request(keys, "request")
     coordinator.finish_request("request")
 
-    summary = coordinator.eviction_engine.state_summary()
-    assert summary["committed_chain_count"] == 1
-    assert summary["content_metadata"]["count"] == 0
+    assert keys[0] not in coordinator._states
+    assert keys[1] not in coordinator._states
 
 
-def test_chain_ranking_uses_only_complete_groups_in_oldest_64_window() -> None:
+def test_chain_evicts_complete_low_frequency_group_with_lru_tiebreak() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16, policy_mode="chain", expected_kv_groups=2
     )
-    assert coordinator.eviction_engine is not None
-    _activate_chain(coordinator.eviction_engine)
-    policy = SAVERAdvisoryCachePolicy(80, coordinator)
-    incomplete = _key(10, 0)
-    policy.insert(incomplete, _block(0))
-    for index in range(1, CHAIN_SURVIVAL_CANDIDATE_WINDOW):
-        policy.insert(_key(10 + index, 0), _block(index))
-    outside = (_key(250, 0), _key(250, 1))
-    policy.insert(outside[0], _block(64))
-    policy.insert(outside[1], _block(65))
+    oldest_tie = (_key(10, 0), _key(10, 1))
+    hot = (_key(11, 0), _key(11, 1))
+    newest_tie = (_key(12, 0), _key(12, 1))
+    for request_index in range(2):
+        coordinator.stage_complete_request(hot, f"hot-{request_index}")
+        coordinator.finish_request(f"hot-{request_index}")
+    for req_id, keys in (("oldest", oldest_tie), ("newest", newest_tie)):
+        coordinator.stage_complete_request(keys, req_id)
+        coordinator.finish_request(req_id)
+    policy = SAVERAdvisoryCachePolicy(6, coordinator)
+    for index, key in enumerate((*oldest_tie, *hot, *newest_tie)):
+        policy.insert(key, _block(index))
 
     victims = policy.evict(2, set())
 
     assert victims is not None
-    selected = {key for key, _block_status in victims}
-    # No complete two-way group exists in the window, so chain hard-falls back
-    # to the physical LRU prefix instead of reaching beyond the 64-block bound.
-    assert selected == {_key(10, 0), _key(11, 0)}
-    assert not selected.intersection(outside)
+    assert tuple(key for key, _block_status in victims) == oldest_tie
+
+
+def test_lru_eviction_ignores_finished_request_frequency() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16, policy_mode="lru", expected_kv_groups=2
+    )
+    hot = (_key(13, 0), _key(13, 1))
+    cold = (_key(14, 0), _key(14, 1))
+    for request_index in range(3):
+        coordinator.observe_request(hot, f"hot-{request_index}")
+        coordinator.finish_request(f"hot-{request_index}")
+    coordinator.observe_request(cold, "cold")
+    coordinator.finish_request("cold")
+    policy = SAVERAdvisoryCachePolicy(4, coordinator)
+    for index, key in enumerate((*hot, *cold)):
+        policy.insert(key, _block(index))
+
+    class LRUItems(OrderedDict):
+        def items(self):
+            iterator = iter(super().items())
+            yield next(iterator)
+            yield next(iterator)
+            raise AssertionError("LRU scanned beyond the requested victims")
+
+    policy.blocks = LRUItems(policy.blocks)
+
+    victims = policy.evict(2, set())
+
+    assert victims is not None
+    assert tuple(key for key, _block_status in victims) == hot
+
+
+def test_chain_odd_victim_count_falls_back_to_exact_physical_lru() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16, policy_mode="chain", expected_kv_groups=2
+    )
+    oldest = (_key(15, 0), _key(15, 1))
+    newer = (_key(16, 0), _key(16, 1))
+    coordinator.stage_complete_request(oldest, "oldest")
+    coordinator.finish_request("oldest")
+    coordinator.stage_complete_request(newer, "newer")
+    coordinator.finish_request("newer")
+    policy = SAVERAdvisoryCachePolicy(4, coordinator)
+    for index, key in enumerate((*oldest, *newer)):
+        policy.insert(key, _block(index))
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert tuple(key for key, _block_status in victims) == (oldest[0],)
 
 
 def test_adaptive_store_frontier_expands_on_second_request() -> None:

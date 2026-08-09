@@ -119,7 +119,7 @@ def test_deferred_store_burst_uses_actual_output_and_target_is_read_only() -> No
 
 
 @pytest.mark.parametrize("operation", ("store", "promotion"))
-def test_interleaved_cpu_eviction_closes_earlier_request_generation(
+def test_interleaved_cpu_eviction_remains_request_independent(
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
 ) -> None:
@@ -127,16 +127,6 @@ def test_interleaved_cpu_eviction_closes_earlier_request_generation(
     manager._coordinator.backing_mode = "eager"
     resident, incoming = _key(60), _key(61)
     _insert(manager, [resident])
-    engine = manager._coordinator.eviction_engine
-    assert engine is not None
-    closed_generations: list[int | None] = []
-    close_eviction = engine.close_eviction_decision
-
-    def capture_close(generation, *args, **kwargs):
-        closed_generations.append(generation)
-        return close_eviction(generation, *args, **kwargs)
-
-    monkeypatch.setattr(engine, "close_eviction_decision", capture_close)
 
     def interleaved_prepare(self, keys, req_context):
         self._coordinator.begin_request("later")
@@ -158,12 +148,9 @@ def test_interleaved_cpu_eviction_closes_earlier_request_generation(
         manager._coordinator.begin_request("earlier")
         result = manager.reserve_promotion([incoming], ReqContext("earlier"))
 
-    earlier_generation = manager._coordinator._chain_generations["earlier"]
-    later_generation = manager._coordinator._chain_generations["later"]
     assert result is not None
-    assert closed_generations == [earlier_generation]
-    assert closed_generations != [later_generation]
-    assert manager._policy._pending_eviction_generation is None
+    assert result.evicted_keys == [resident]
+    assert resident not in manager._policy.blocks
 
 
 def test_failed_promotion_reserve_exposes_exact_source_slot_offer() -> None:
