@@ -18,6 +18,10 @@ from src.integration.vllm.offloading.manager import (
     SAVERTieringOffloadingManager,
     _PromotionScan,
 )
+from src.integration.vllm.offloading.direct_staging import (
+    DirectStagingLoadStoreSpec,
+)
+from src.integration.vllm.offloading.io_executor import CancelDisposition
 from src.integration.vllm.offloading.metrics import _completed_external_loads
 from src.integration.vllm.offloading.policy import SAVERDecision, Tier
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
@@ -102,6 +106,9 @@ class _Primary:
     def shutdown(self):
         return None
 
+    def on_request_finished(self, _context):
+        return None
+
 
 class _Secondary:
     tier_type = "fake-ssd"
@@ -120,6 +127,9 @@ class _Secondary:
     def submit_load(self, metadata):
         self.jobs.append(metadata)
 
+    def submit_direct_load(self, metadata, _destination):
+        self.jobs.append(metadata)
+
     def get_finished_jobs(self):
         result, self.finished = self.finished, []
         return result
@@ -130,6 +140,7 @@ class _Secondary:
 
     def cancel_load(self, job_id):
         self.canceled.append(job_id)
+        return CancelDisposition.RUNNING_MARKED
 
     def stats(self):
         return {
@@ -140,6 +151,9 @@ class _Secondary:
         }
 
     def shutdown(self):
+        return None
+
+    def on_request_finished(self, _context):
         return None
 
 
@@ -160,6 +174,11 @@ def _manager(primary, secondary):
     manager._promotion_job_tokens = {}
     manager._promotion_key_jobs = {}
     manager._next_promotion_flight_generation = 0
+    manager._direct_staging_enabled = False
+    manager._direct_staging_pool = None
+    manager._direct_promotion_plans = {}
+    manager._direct_promotion_jobs = {}
+    manager._direct_key_jobs = {}
     manager._external_gpu_load_attributions = {}
     manager._external_lookup_summary = {
         "lookups": 0,
@@ -214,12 +233,41 @@ def _scan(request_id, keys, base=0):
 
 def _assert_empty(manager):
     assert manager._promotion_plans == {}
+    assert manager._direct_promotion_plans == {}
+    assert manager._direct_promotion_jobs == {}
+    assert manager._direct_key_jobs == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
     assert manager._promotion_reserved_refs == {}
     assert manager._promotion_job_tokens == {}
     assert manager._promotion_key_jobs == {}
     assert manager._transfer_jobs == {}
+
+
+class _DirectPool:
+    block_bytes = 10
+
+    def __init__(self, capacity_blocks=4):
+        self.capacity_blocks = capacity_blocks
+        self.capacity_bytes = capacity_blocks * self.block_bytes
+        self.rows = memoryview(
+            np.zeros((capacity_blocks, self.block_bytes), dtype=np.uint8)
+        )
+        self.leases = {}
+
+    @property
+    def used_blocks(self):
+        return sum(len(slots) for slots in self.leases.values())
+
+    def reserve(self, owner, count):
+        if self.used_blocks + count > self.capacity_blocks:
+            return None
+        slots = tuple(range(self.used_blocks, self.used_blocks + count))
+        self.leases[owner] = slots
+        return slots
+
+    def release(self, owner):
+        return self.leases.pop(owner, ())
 
 
 def test_connector_sets_gpu_prefix_base_before_native_lookup():
@@ -391,6 +439,85 @@ def test_complete_prefix_reserves_loads_pins_and_releases():
     assert all(primary.pins[key] == 0 for key in keys)
 
 
+def test_pure_ssd_prefix_uses_direct_staging_until_gpu_completion():
+    keys = [_key(2, group) for group in (0, 1)]
+    primary, tier = _Primary(1), _Secondary(keys)
+    manager = _manager(primary, tier)
+    pool = _DirectPool()
+    manager._direct_staging_enabled = True
+    manager._direct_staging_pool = pool
+    context = ReqContext("direct-owner")
+
+    assert manager._reserve_scan(_scan(context.req_id, keys))
+    assert primary.prepare_write_calls == []
+    assert pool.leases[context.req_id] == (0, 1)
+    tier.finish(True)
+    manager._process_finished_jobs()
+    assert all(manager.lookup(key, context) is True for key in keys)
+
+    spec = manager.prepare_load(keys, context)
+    assert isinstance(spec, DirectStagingLoadStoreSpec)
+    assert list(spec.block_ids) == [0, 1]
+    assert context.req_id in pool.leases
+    manager.on_request_finished(context)
+    assert context.req_id in pool.leases
+    assert manager._direct_promotion_plans[
+        context.req_id
+    ].deferred_release_reason == "request_finished"
+    assert tier.canceled == []
+    manager.complete_load(keys, context)
+
+    assert context.req_id not in pool.leases
+    assert primary.state == {}
+    completed = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "external_gpu_load_completed"
+    )
+    assert completed["success"] is True
+    assert completed["transport"] == "direct_staging"
+    assert {row["source"] for row in completed["key_source_classes"]} == {
+        "ssd_promotion"
+    }
+    lifecycle = [
+        event
+        for event, _fields in manager._saver_metrics.events
+        if event.startswith("direct_staging_")
+    ]
+    assert lifecycle == [
+        "direct_staging_reserve",
+        "direct_staging_ready",
+        "direct_staging_release",
+    ]
+    _assert_empty(manager)
+
+
+def test_running_direct_cancel_releases_staging_only_after_read_terminal():
+    keys = [_key(73, group) for group in (0, 1)]
+    primary, tier = _Primary(1), _Secondary(keys)
+    manager = _manager(primary, tier)
+    pool = _DirectPool(capacity_blocks=2)
+    manager._direct_staging_enabled = True
+    manager._direct_staging_pool = pool
+    context = ReqContext("cancel-direct")
+
+    assert manager._reserve_scan(_scan(context.req_id, keys))
+    job_id = tier.jobs[0].job_id
+    manager.on_request_finished(context)
+
+    assert tier.canceled == [job_id]
+    assert pool.leases[context.req_id] == (0, 1)
+    assert pool.reserve("other", 2) is None
+
+    tier.finished.append(JobResult(job_id, False))
+    manager._process_finished_jobs()
+
+    assert context.req_id not in pool.leases
+    assert pool.reserve("other", 2) == (0, 1)
+    pool.release("other")
+    _assert_empty(manager)
+
+
 def test_prefix_larger_than_cpu_capacity_immediately_recomputes():
     keys = [_key(3), _key(4)]
     primary, tier = _Primary(1), _Secondary(keys)
@@ -441,6 +568,8 @@ def test_same_key_shared_flight_submits_once(success):
     manager = _manager(primary, tier)
 
     assert manager._reserve_scan(_scan("producer", [key]))
+    manager._direct_staging_enabled = True
+    manager._direct_staging_pool = _DirectPool()
     assert manager._reserve_scan(_scan("consumer", [key]))
     assert len(tier.jobs) == 1
     assert next(iter(manager._promotion_job_tokens.values())).consumers == {
@@ -486,9 +615,12 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
     primary, tier = _Primary(4), _Secondary(ssd_keys)
     primary.state.update({key: True for key in cpu_keys})
     manager = _manager(primary, tier)
+    manager._direct_staging_enabled = True
+    manager._direct_staging_pool = _DirectPool()
     context = ReqContext("owner")
 
     manager._reserve_scan(_scan(context.req_id, scan_keys))
+    assert manager._direct_promotion_plans == {}
     tier.finish(True)
     manager._process_finished_jobs()
     monkeypatch.setattr(

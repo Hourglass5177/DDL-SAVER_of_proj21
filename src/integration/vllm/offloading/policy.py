@@ -25,9 +25,6 @@ from src.saver.engine.chain_survival import (
 from src.saver.engine.tier_exchange import TierExchangePlan
 
 
-SSD_BACKED_VICTIM_SCAN_AHEAD_IDENTITY = "ssd-backed-victim-scan-ahead.v1"
-
-
 class Tier(IntEnum):
     GPU = 0
     CPU = 1
@@ -105,7 +102,6 @@ class SAVERPolicyCoordinator:
         expected_kv_groups: int = 1,
         max_entries: int = 64_000,
         policy_mode: str = "chain",
-        ssd_backed_victim_scan_ahead: bool = False,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -132,9 +128,6 @@ class SAVERPolicyCoordinator:
         self.expected_kv_groups = max(1, int(expected_kv_groups))
         self.max_entries = max(1, int(max_entries))
         self.policy_mode = str(policy_mode).lower()
-        self.ssd_backed_victim_scan_ahead = bool(
-            ssd_backed_victim_scan_ahead
-        )
         if self.policy_mode not in {"lru", "chain"}:
             raise ValueError("policy_mode must be lru or chain")
         if self.backing_mode not in {"eager", "deferred"}:
@@ -843,48 +836,11 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             if key in self.blocks:
                 self.blocks.move_to_end(key)
 
-    def _scan_ssd_backed_victims(
-        self,
-        n: int,
-        protected: set[OffloadKey],
-    ) -> tuple[list[OffloadKey], int] | None:
-        expected_groups = self.coordinator.expected_kv_groups
-        grouped: OrderedDict[bytes, list[tuple[int, OffloadKey, BlockStatus]]] = (
-            OrderedDict()
-        )
-        selected: list[OffloadKey] = []
-        expected_indices = set(range(expected_groups))
-        for position, (key, block) in enumerate(self.blocks.items()):
-            entries = grouped.setdefault(self.coordinator.content_id(key), [])
-            entries.append((position, key, block))
-            if (
-                len(entries) != expected_groups
-                or {
-                    int(get_offload_group_idx(key))
-                    for _position, key, _block in entries
-                }
-                != expected_indices
-                or any(
-                    block.ref_cnt != 0
-                    or key in protected
-                    or not self.coordinator.ssd_is_ready(key)
-                    for _position, key, block in entries
-                )
-            ):
-                continue
-            if len(selected) + expected_groups > n:
-                continue
-            selected.extend(key for _position, key, _block in entries)
-            if len(selected) == n:
-                return selected, position + 1
-        return None
-
     def evict(
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:
         exact_plan = self._pending_tier_exchange_plan
         generation = self._pending_eviction_generation
-        scan_event: dict[str, int] | None = None
         self._pending_tier_exchange_plan = None
         self._pending_eviction_generation = None
         if n == 0:
@@ -935,37 +891,23 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     if self.coordinator.can_evict_without_backing(candidate[0])
                 ]
                 if len(safe) < n:
-                    scan_result = (
-                        self._scan_ssd_backed_victims(n, protected)
-                        if self.coordinator.ssd_backed_victim_scan_ahead
-                        else None
+                    safe_keys = {key for key, _block in safe}
+                    self.coordinator.request_urgent_backing(
+                        key
+                        for key, _block in candidates
+                        if key not in safe_keys
                     )
-                    if scan_result is None:
-                        safe_keys = {key for key, _block in safe}
-                        self.coordinator.request_urgent_backing(
-                            key
-                            for key, _block in candidates
-                            if key not in safe_keys
-                        )
-                        return None
-                    selected, scanned_blocks = scan_result
-                    scan_event = {
-                        "scanned_blocks": scanned_blocks,
-                        "selected_blocks": len(selected),
-                        "avoided_backing_blocks": n - len(safe),
-                    }
-                else:
-                    candidates = safe
-            if scan_event is None:
-                selected = (
-                    self.coordinator.rank_eviction_candidates(
-                        candidates,
-                        n,
-                        generation,
-                    )
-                    if chain_window
-                    else [key for key, _block in candidates[:n]]
+                    return None
+                candidates = safe
+            selected = (
+                self.coordinator.rank_eviction_candidates(
+                    candidates,
+                    n,
+                    generation,
                 )
+                if chain_window
+                else [key for key, _block in candidates[:n]]
+            )
 
         victims = [(key, self.blocks[key]) for key in selected]
         applied: list[OffloadKey] = []
@@ -974,13 +916,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             self.coordinator.record_eviction(key)
             applied.append(key)
         self.coordinator.close_eviction(selected, applied, generation)
-        if scan_event is not None and self.coordinator.metrics is not None:
-            self.coordinator.metrics.record(
-                "ssd_backed_victim_scan_ahead_applied",
-                candidate_identity=SSD_BACKED_VICTIM_SCAN_AHEAD_IDENTITY,
-                success=True,
-                **scan_event,
-            )
         return victims
 
     def clear(self) -> None:
@@ -995,5 +930,4 @@ __all__ = [
     "SAVERAdvisoryCachePolicy",
     "SAVERDecision",
     "SAVERPolicyCoordinator",
-    "SSD_BACKED_VICTIM_SCAN_AHEAD_IDENTITY",
 ]

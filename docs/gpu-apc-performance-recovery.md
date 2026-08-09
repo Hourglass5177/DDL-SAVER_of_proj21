@@ -984,6 +984,45 @@ total-token throughput严格高于4,403.554 tok/s；scan动作必须非零，mea
 2,203至少减少20%至不高于1,762。60/60、输出/source、fallback=0、score prefix至少18,672及request
 throughput至少2.596435 RPS作为guardrail。任一失败立即退役，不扫scan长度、水位、rate、seed或容量。
 
+唯一Fast在commit `d730eb5`完成，工件为
+`/root/autodl-tmp/ssd-backed-victim-scan-ahead-fast-d730eb5/lru`。候选触发28次、选择2,032块，
+measurement backing为54 jobs/1,786 blocks，比baseline少417块（-18.93%），没有达到20%门槛。
+更重要的是，SSD load从3 jobs/167 blocks放大至11/754，4个请求出现
+`cpu_allocation_unavailable` fallback。score prefix从18,672降至16,368（-12.34%），total-token
+throughput从4,403.554降至4,187.445 tok/s（-4.91%），TTFT/E2E P95分别回退42.31%/28.92%。
+60/60虽成功，target 0025却不再有external cache boundary，source/output资格失败。
+
+动作计数、geometry和SSD payload telemetry都有效，失败原因不是实现未触发或数据损坏，而是向后扫描
+优先删除已有SSD副本时没有未来热度约束：少写417块，却在后续recall多读587块并耗尽CPU promotion
+slot。逐eviction的`avoided_backing_blocks`合计1,515只是局部计数，不能冒充端到端净节省。该候选
+严格No-Go并从活跃代码退役，不重跑或增加scan参数。
+
+### 阶段P：SSD→GPU nonresident bounded staging
+
+固定FP8 baseline已有3个完整纯SSD promotion plan，共167块：0025为100块、0027为34块、0051为33块。
+现有时序必须先`primary.reserve_promotion()`占CPU allocator slot，将SSD bytearray复制到CPU mmap，
+发布CPU ready后再由worker做CPU→GPU。下一唯一候选只移除这项强制CPU常驻：为纯SSD prefix使用独立
+有界shared/pinned staging source，SSD完整校验后由worker直接复制到GPU；mixed source和已有shared
+flight继续走原路径。
+
+staging不是新缓存tier，不计入有效上下文容量；它只持有一次GPU load job，容量固定受现有SSD
+pending-read byte budget约束。SSD slot lease保持到read完成，staging lease保持到所有worker GPU
+completion；direct key不调用CPU primary reserve/complete/prepare-read，不形成CPU resident副本。
+source仍记为`ssd_promotion`并附加direct transport，只有完整payload真实GPU load完成才计物理命中。
+
+唯一Fast仍继承`98b8ece` baseline，不重跑；同模型、trace、60请求、3 RPS、FP8/Triton、页、字节预算和
+160/372/434 geometry。主指标为recall+rerecall连续prefix严格高于18,672；token/request throughput不低于
+4,403.554/2.596435，fallback=0，60/60，target 0025同1,600-token boundary输出和真实SSD source有效。
+direct动作至少一次，CPU allocation/publication为0，staging reserve/ready/release与byte bound闭合。
+任一失败退役；不扫池大小、chunk、owner、rate、seed、capacity或dtype，不在首版实现mixed source，
+也不同时修改GPU victim。
+
+实现已收敛为自定义source spec、第二个`SharedOffloadRegion`有界slot pool、vLLM原生
+`SingleDirectionOffloadingHandler`、纯SSD gate及direct SSD destination。取消中的SSD read等terminal
+后才释放slot；已prepare的GPU DMA等`complete_load`后才释放。Stage O活跃代码已移除。本地71项聚焦
+测试、compileall、diff检查及独立高风险审阅通过；真实shared mmap、pin、FP8完整页与收益留给上述
+唯一云端Fast闭合。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

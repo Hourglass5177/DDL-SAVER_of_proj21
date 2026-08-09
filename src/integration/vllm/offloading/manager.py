@@ -38,6 +38,7 @@ from .policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
+from .direct_staging import DirectStagingLoadStoreSpec, DirectStagingPool
 from .metrics import OffloadMetrics
 
 
@@ -87,6 +88,22 @@ class _PromotionJobToken:
     tier: Any
     consumers: set[str] = field(default_factory=set)
     flight_generation: int = 0
+
+
+@dataclass
+class _DirectPromotionPlan:
+    req_context: ReqContext
+    keys: tuple[OffloadKey, ...]
+    key_set: set[OffloadKey]
+    tier: Any
+    block_by_key: dict[OffloadKey, int]
+    logical_position_by_key: dict[OffloadKey, int]
+    job_id: int
+    flight_generation: int
+    last_progress_ns: int
+    ready: bool = False
+    gpu_load_prepared: bool = False
+    deferred_release_reason: str | None = None
 
 
 def _key_id(key: OffloadKey) -> str:
@@ -567,6 +584,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
+        direct_staging_enabled: bool = False,
+        direct_staging_pool: DirectStagingPool | None = None,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -592,6 +611,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_job_tokens: dict[int, _PromotionJobToken] = {}
         self._promotion_key_jobs: dict[OffloadKey, int] = {}
         self._next_promotion_flight_generation = 0
+        self._direct_staging_enabled = bool(direct_staging_enabled)
+        self._direct_staging_pool = direct_staging_pool
+        self._direct_promotion_plans: dict[str, _DirectPromotionPlan] = {}
+        self._direct_promotion_jobs: dict[int, str] = {}
+        self._direct_key_jobs: dict[OffloadKey, int] = {}
         self._external_gpu_load_attributions: dict[
             str, _ExternalGpuLoadAttribution
         ] = {}
@@ -694,6 +718,32 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._release_promotion_plan(req_id, reason)
         self._mark_promotion_bypass(req_id, reason)
 
+    def _release_direct_promotion(self, req_id: str, reason: str) -> None:
+        plan = self._direct_promotion_plans.pop(req_id, None)
+        if plan is None:
+            return
+        self._direct_promotion_jobs.pop(plan.job_id, None)
+        self._transfer_jobs.pop(plan.job_id, None)
+        for key in plan.keys:
+            if self._direct_key_jobs.get(key) == plan.job_id:
+                self._direct_key_jobs.pop(key, None)
+        if not plan.ready:
+            plan.tier.cancel_load(plan.job_id)
+        pool = self._direct_staging_pool
+        released = pool.release(req_id) if pool is not None else ()
+        self._saver_metrics.record(
+            "direct_staging_release",
+            success=True,
+            request_id=req_id,
+            reason=reason,
+            blocks=len(released),
+            bytes=len(released) * self._backing_block_bytes,
+        )
+
+    def _fail_direct_promotion(self, req_id: str, reason: str) -> None:
+        self._release_direct_promotion(req_id, reason)
+        self._mark_promotion_bypass(req_id, reason)
+
     def _hold_reserved_keys(self, keys: Collection[OffloadKey]) -> None:
         for key in keys:
             self._promotion_reserved_refs[key] = (
@@ -749,6 +799,34 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         for tier in self.secondary_tiers:
             for completed_job in tier.get_finished_jobs():
                 job_id = completed_job.job_id
+                direct_req_id = self._direct_promotion_jobs.pop(job_id, None)
+                if direct_req_id is not None:
+                    self._transfer_jobs.pop(job_id, None)
+                    direct = self._direct_promotion_plans.get(direct_req_id)
+                    if direct is None:
+                        continue
+                    direct.last_progress_ns = time.monotonic_ns()
+                    if direct.deferred_release_reason is not None:
+                        self._release_direct_promotion(
+                            direct_req_id,
+                            direct.deferred_release_reason,
+                        )
+                        continue
+                    if not completed_job.success:
+                        self._fail_direct_promotion(
+                            direct_req_id, "direct_ssd_load_failed"
+                        )
+                        continue
+                    direct.ready = True
+                    self._saver_metrics.record(
+                        "direct_staging_ready",
+                        success=True,
+                        request_id=direct_req_id,
+                        job_id=job_id,
+                        blocks=len(direct.keys),
+                        bytes=len(direct.keys) * self._backing_block_bytes,
+                    )
+                    continue
                 metadata = self._transfer_jobs.pop(job_id, None)
                 if metadata is None:
                     continue
@@ -802,6 +880,17 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._maybe_process_finished_jobs()
         if req_id in self._promotion_bypass:
             result: bool | None = False
+        elif (direct := self._direct_promotion_plans.get(req_id)) is not None:
+            if (
+                time.monotonic_ns() - direct.last_progress_ns
+                >= getattr(self, "_promotion_stall_timeout_ns", 30_000_000_000)
+            ):
+                self._fail_direct_promotion(req_id, "direct_stall_fallback")
+                result = False
+            elif key not in direct.key_set:
+                result = False
+            else:
+                result = True if direct.ready else None
         elif (plan := self._promotion_plans.get(req_id)) is not None:
             if (
                 time.monotonic_ns() - plan.last_progress_ns
@@ -1067,6 +1156,13 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             ssd_promotion_tokens=len(ssd_promotion_positions)
             * self._saver_hash_block_size,
         )
+        transports = {
+            str(source["transport"])
+            for source in source_by_key.values()
+            if source.get("transport") is not None
+        }
+        if len(transports) == 1:
+            fields["transport"] = transports.pop()
         return fields
 
     def _record_external_gpu_load(
@@ -1216,17 +1312,94 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 absent.add(key)
         return ready, missing, dependencies, pending, absent
 
+    def _direct_prefix_complete(self, keys: Collection[OffloadKey]) -> bool:
+        expected = int(self._coordinator.expected_kv_groups)
+        groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in keys:
+            groups.setdefault(bytes(key[:-4]), []).append(key)
+        expected_indices = set(range(expected))
+        return bool(groups) and all(
+            len(group_keys) == expected
+            and {int(get_offload_group_idx(key)) for key in group_keys}
+            == expected_indices
+            for group_keys in groups.values()
+        )
+
+    def _try_direct_staging(
+        self,
+        scan: _PromotionScan,
+        tier: Any,
+        keys: list[OffloadKey],
+        now_ns: int,
+    ) -> bool:
+        pool = self._direct_staging_pool
+        if (
+            not self._direct_staging_enabled
+            or pool is None
+            or not self._direct_prefix_complete(keys)
+            or any(key in self._direct_key_jobs for key in keys)
+        ):
+            return False
+        req_id = scan.req_context.req_id
+        slots = pool.reserve(req_id, len(keys))
+        if slots is None:
+            return False
+        job_id = self._next_job_id()
+        generation = self._next_flight_generation()
+        metadata = JobMetadata(
+            job_id=job_id,
+            keys=keys,
+            block_ids=np.asarray(slots, dtype=np.int64),
+            is_promotion=True,
+            req_context=scan.req_context,
+        )
+        plan = _DirectPromotionPlan(
+            req_context=scan.req_context,
+            keys=tuple(keys),
+            key_set=set(keys),
+            tier=tier,
+            block_by_key=dict(zip(keys, slots)),
+            logical_position_by_key=self._logical_position_by_key(
+                scan.keys, scan.logical_position_base
+            ),
+            job_id=job_id,
+            flight_generation=generation,
+            last_progress_ns=now_ns,
+        )
+        self._direct_promotion_plans[req_id] = plan
+        self._direct_promotion_jobs[job_id] = req_id
+        self._direct_key_jobs.update({key: job_id for key in keys})
+        self._transfer_jobs[job_id] = metadata
+        self._saver_metrics.record(
+            "direct_staging_reserve",
+            success=True,
+            request_id=req_id,
+            job_id=job_id,
+            blocks=len(keys),
+            bytes=len(keys) * self._backing_block_bytes,
+            peak_blocks=pool.used_blocks,
+            peak_bytes=pool.used_blocks * self._backing_block_bytes,
+            capacity_blocks=pool.capacity_blocks,
+            capacity_bytes=pool.capacity_bytes,
+        )
+        try:
+            tier.submit_direct_load(metadata, pool.rows)
+        except Exception:
+            self._release_direct_promotion(req_id, "direct_ssd_load_submit_failed")
+            raise
+        return True
+
     def _reserve_scan(self, scan: _PromotionScan, now_ns: int | None = None) -> bool:
         now_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         req_id = scan.req_context.req_id
-        if req_id in self._promotion_plans or req_id in self._promotion_bypass:
+        if (
+            req_id in self._promotion_plans
+            or req_id in self._direct_promotion_plans
+            or req_id in self._promotion_bypass
+        ):
             return True
         prefix_keys = set(scan.keys)
         if not prefix_keys:
-            return True
-        capacity = int(getattr(self.primary_tier, "capacity_blocks", 0))
-        if len(prefix_keys) > capacity:
-            self._mark_promotion_bypass(req_id, "prefix_exceeds_cpu_capacity")
             return True
         ready, missing_by_tier, dependencies, pending, absent = (
             self._reclassify_promotion_prefix(scan)
@@ -1266,11 +1439,29 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         if not decision.admit:
             self._mark_promotion_bypass(req_id, f"policy_{decision.reason}")
             return True
-        if len(self._promotion_plans) >= self._promotion_max_owners:
-            self._mark_promotion_bypass(req_id, "owner_unavailable")
-            return True
         if any(not self._tier_read_slot_available(tier) for tier in missing_by_tier):
             self._mark_promotion_bypass(req_id, "ssd_read_unavailable")
+            return True
+        if (
+            not ready
+            and not dependencies
+            and not any(key in self._direct_key_jobs for key in prefix_keys)
+            and len(missing_by_tier) == 1
+            and len(missing_keys) == len(prefix_keys)
+            and self._try_direct_staging(
+                scan,
+                next(iter(missing_by_tier)),
+                missing_keys,
+                now_ns,
+            )
+        ):
+            return True
+        capacity = int(getattr(self.primary_tier, "capacity_blocks", 0))
+        if len(prefix_keys) > capacity:
+            self._mark_promotion_bypass(req_id, "prefix_exceeds_cpu_capacity")
+            return True
+        if len(self._promotion_plans) >= self._promotion_max_owners:
+            self._mark_promotion_bypass(req_id, "owner_unavailable")
             return True
         ready_keys = [key for key in scan.keys if key in ready]
         if ready_keys:
@@ -1411,6 +1602,32 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 scan.keys, scan.logical_position_base
             )
         self._external_lookup_position_bases.pop(req_context.req_id, None)
+        direct = self._direct_promotion_plans.get(req_context.req_id)
+        if direct is not None:
+            if not direct.ready:
+                raise RuntimeError("direct staging load is not ready")
+            source_by_key = {
+                key: {
+                    "source": "ssd_promotion",
+                    "transport": "direct_staging",
+                    "job_id": direct.job_id,
+                    "flight_generation": direct.flight_generation,
+                }
+                for key in key_list
+            }
+            self._external_gpu_load_attributions[req_context.req_id] = (
+                _ExternalGpuLoadAttribution(
+                    source_by_key=source_by_key,
+                    logical_position_by_key={
+                        key: direct.logical_position_by_key[key] for key in key_list
+                    },
+                    position_basis="promotion_plan_prefix",
+                )
+            )
+            direct.gpu_load_prepared = True
+            return DirectStagingLoadStoreSpec(
+                [direct.block_by_key[key] for key in key_list]
+            )
         try:
             spec = super().prepare_load(key_list, req_context)
         except Exception:
@@ -1460,7 +1677,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
         key_list = list(keys)
-        super().complete_load(key_list, req_context)
+        direct = self._direct_promotion_plans.get(req_context.req_id)
+        if direct is None:
+            super().complete_load(key_list, req_context)
         attribution = self._external_gpu_load_attributions.pop(
             req_context.req_id, None
         )
@@ -1472,6 +1691,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 {} if attribution is None else attribution.source_by_key,
                 None if attribution is None else attribution.logical_position_by_key,
                 "prepare_key_order" if attribution is None else attribution.position_basis,
+            )
+        if direct is not None:
+            self._release_direct_promotion(
+                req_context.req_id, "gpu_load_completed"
             )
 
     def complete_store(
@@ -1506,11 +1729,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         if not isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager):
             return
         promotion_plans = getattr(self, "_promotion_plans", {})
-        if promotion_plans:
+        direct_plans = getattr(self, "_direct_promotion_plans", {})
+        if promotion_plans or direct_plans:
             self._record_backing_deferred(
                 "foreground_read_priority",
                 pending_reads=0,
-                active_promotions=len(promotion_plans),
+                active_promotions=len(promotion_plans) + len(direct_plans),
             )
             return
         pressure = self.primary_tier.cpu_pressure()
@@ -1697,18 +1921,32 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     def on_request_finished(self, req_context: ReqContext) -> None:
         req_id = req_context.req_id
         self._release_promotion_plan(req_id, "request_finished")
+        direct = self._direct_promotion_plans.get(req_id)
+        if direct is not None:
+            if direct.ready and not direct.gpu_load_prepared:
+                self._release_direct_promotion(req_id, "request_finished")
+            else:
+                direct.deferred_release_reason = "request_finished"
+                if not direct.ready:
+                    direct.tier.cancel_load(direct.job_id)
         super().on_request_finished(req_context)
         self._promotion_bypass.discard(req_id)
         self._promotion_scans.pop(req_id, None)
         self._external_lookup_position_bases.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
-        self._external_gpu_load_attributions.pop(req_id, None)
+        if direct is None or not direct.gpu_load_prepared:
+            self._external_gpu_load_attributions.pop(req_id, None)
 
     def shutdown(self) -> None:
         for req_id in tuple(self._promotion_plans):
             self._release_promotion_plan(req_id, "shutdown")
+        for direct in self._direct_promotion_plans.values():
+            direct.deferred_release_reason = "shutdown"
+            direct.tier.cancel_load(direct.job_id)
         for tier in self.secondary_tiers:
             tier.shutdown()
+        for req_id in tuple(self._direct_promotion_plans):
+            self._release_direct_promotion(req_id, "shutdown")
         for job_id, metadata in tuple(self._transfer_jobs.items()):
             if metadata.is_promotion:
                 token = self._promotion_job_tokens.pop(job_id, None)
@@ -1731,8 +1969,13 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_reserved_refs.clear()
         self._promotion_job_tokens.clear()
         self._promotion_key_jobs.clear()
+        self._direct_promotion_plans.clear()
+        self._direct_promotion_jobs.clear()
+        self._direct_key_jobs.clear()
         self._external_gpu_load_attributions.clear()
         self._flush_external_lookup_summary()
         self._coordinator.emit_feature_summary()
         self.primary_tier.shutdown()
+        if self._direct_staging_pool is not None:
+            self._direct_staging_pool.shutdown()
         self._saver_metrics.flush()

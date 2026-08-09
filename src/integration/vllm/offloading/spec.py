@@ -17,6 +17,11 @@ from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 
 from .ssd_tier import SAVERSSDSecondaryTier
+from .direct_staging import (
+    DirectStagingLoadStoreSpec,
+    DirectStagingPool,
+    create_direct_staging_handler,
+)
 from .manager import SAVERPrimaryTierOffloadingManager
 from .manager import SAVERTieringOffloadingManager
 from .metrics import OffloadMetrics
@@ -34,10 +39,14 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self._manager: OffloadingManager | None = None
         self._scheduler_mmap: SharedOffloadRegion | None = None
         self._worker_handlers: Any | None = None
+        self._direct_worker_handler: OffloadingHandler | None = None
         if self.num_blocks < 1:
             raise ValueError("cpu_bytes_to_use cannot hold one complete KV block")
 
         self.ssd_bytes = int(self.extra_config.get("ssd_bytes_to_use", 0))
+        self.ssd_direct_gpu_staging = bool(
+            self.extra_config.get("ssd_direct_gpu_staging", False)
+        )
         self.ssd_root = str(self.extra_config.get("ssd_root", "tmp/saver_offload_ssd"))
         if self.ssd_bytes < 0:
             raise ValueError("ssd_bytes_to_use cannot be negative")
@@ -61,9 +70,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.ssd_backing_mode = str(
             self.extra_config.get("ssd_backing_mode", "deferred")
         ).lower()
-        self.ssd_backed_victim_scan_ahead = bool(
-            self.extra_config.get("ssd_backed_victim_scan_ahead", False)
-        )
         if self.ssd_backing_mode not in {"eager", "deferred"}:
             raise ValueError("ssd_backing_mode must be eager or deferred")
         self.ssd_backing_high_watermark = float(
@@ -200,6 +206,30 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError("ssd_backing_max_active_requests cannot be negative")
         if self.ssd_backing_max_inflight_jobs <= 0:
             raise ValueError("ssd_backing_max_inflight_jobs must be positive")
+        direct_budget = max(
+            self.kv_bytes_per_offloaded_block,
+            int(
+                self.extra_config.get(
+                    "ssd_max_pending_read_bytes",
+                    max(
+                        self.kv_bytes_per_offloaded_block,
+                        cpu_capacity_bytes,
+                    ),
+                )
+            ),
+        )
+        self.direct_staging_blocks = (
+            direct_budget // self.kv_bytes_per_offloaded_block
+        )
+
+    def _direct_region(self, rank: int | None) -> SharedOffloadRegion:
+        return SharedOffloadRegion(
+            instance_id=f"{self.vllm_config.instance_id}_saver_ssd_direct",
+            num_blocks=self.direct_staging_blocks,
+            rank=rank,
+            kv_bytes_per_block=self.kv_bytes_per_offloaded_block,
+            cpu_page_size=self.cpu_page_size_per_worker,
+        )
 
     def get_manager(self) -> OffloadingManager:
         if self._manager is not None:
@@ -235,7 +265,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_probation_tokens=self.store_probation_tokens,
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
-            ssd_backed_victim_scan_ahead=self.ssd_backed_victim_scan_ahead,
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,
@@ -282,6 +311,12 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                 )
             )
             coordinator.update_ssd_stats(secondary[-1].stats())
+        direct_pool = None
+        if self.ssd_direct_gpu_staging and secondary:
+            direct_pool = DirectStagingPool(
+                self._direct_region(rank=None),
+                self.kv_bytes_per_offloaded_block,
+            )
         self._manager = SAVERTieringOffloadingManager(
             primary_tier=primary,
             secondary_tiers=secondary,
@@ -300,6 +335,8 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             coordinator=coordinator,
+            direct_staging_enabled=self.ssd_direct_gpu_staging,
+            direct_staging_pool=direct_pool,
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "
@@ -352,3 +389,17 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
 
         yield GPULoadStoreSpec, CPULoadStoreSpec, handlers.gpu_to_cpu_handler
         yield CPULoadStoreSpec, GPULoadStoreSpec, handlers.cpu_to_gpu_handler
+        if self.ssd_direct_gpu_staging and self.ssd_bytes:
+            if self._direct_worker_handler is None:
+                self._direct_worker_handler = create_direct_staging_handler(
+                    kv_caches,
+                    block_size_factor=self.block_size_factor,
+                    mmap_region=self._direct_region(
+                        rank=torch.accelerator.current_device_index()
+                    ),
+                )
+            yield (
+                DirectStagingLoadStoreSpec,
+                GPULoadStoreSpec,
+                self._direct_worker_handler,
+            )

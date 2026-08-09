@@ -17,7 +17,6 @@ from src.integration.vllm.offloading.manager import (
 from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
-    SSD_BACKED_VICTIM_SCAN_AHEAD_IDENTITY,
 )
 from src.saver.engine.tier_exchange import (
     TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
@@ -34,11 +33,6 @@ def _key(index: int) -> bytes:
     return int(index).to_bytes(16, "big") + (0).to_bytes(4, "big")
 
 
-def _group(index: int, groups: int = 2) -> tuple[bytes, ...]:
-    content = int(index).to_bytes(16, "big")
-    return tuple(content + group.to_bytes(4, "big") for group in range(groups))
-
-
 class _Metrics:
     mode = "summary"
 
@@ -49,22 +43,14 @@ class _Metrics:
         self.events.append((event, fields))
 
 
-def _manager(
-    policy_mode: str = "chain",
-    *,
-    expected_kv_groups: int = 1,
-    scan_ahead: bool = False,
-) -> SAVERPrimaryTierOffloadingManager:
-    metrics = _Metrics()
+def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
-        expected_kv_groups=expected_kv_groups,
+        expected_kv_groups=1,
         policy_mode=policy_mode,
-        metrics=metrics,
         ssd_enabled=True,
         backing_mode="deferred",
         store_admission_mode="adaptive",
-        ssd_backed_victim_scan_ahead=scan_ahead,
     )
     policy = SAVERAdvisoryCachePolicy(CAPACITY, coordinator)
     manager = object.__new__(SAVERPrimaryTierOffloadingManager)
@@ -73,7 +59,7 @@ def _manager(
     manager._admission_enabled = False
     manager._coordinator = coordinator
     manager._policy = policy
-    manager._metrics = metrics
+    manager._metrics = _Metrics()
     manager._num_blocks = CAPACITY
     manager._num_allocated_blocks = CAPACITY
     manager._free_list = []
@@ -97,20 +83,6 @@ def _observe(
         manager._coordinator.observe_request([key], request_id, 16)
         manager._coordinator.decide_store_prefix([key], req_id=request_id)
         manager._coordinator.touch([key], request_id)
-        manager._coordinator.finish_request(request_id)
-
-
-def _observe_group(
-    manager: SAVERPrimaryTierOffloadingManager,
-    keys: tuple[bytes, ...],
-    count: int,
-    label: str,
-) -> None:
-    for index in range(count):
-        request_id = f"{label}-{index}"
-        manager._coordinator.observe_request(list(keys), request_id, 16)
-        manager._coordinator.decide_store_prefix(list(keys), req_id=request_id)
-        manager._coordinator.touch(list(keys), request_id)
         manager._coordinator.finish_request(request_id)
 
 
@@ -323,96 +295,3 @@ def test_first_touch_drops_when_full_and_nonchain_path_is_unchanged() -> None:
     assert stored.keys_to_store == [lru_cold]
     assert stored.evicted_keys == [lru_residents[0]]
     assert not _exchange_events(lru)
-
-
-def test_scan_ahead_skips_cpu_only_lru_and_keeps_ssd_state() -> None:
-    manager = _manager(policy_mode="lru", scan_ahead=True)
-    cpu_only, backed = _key(70), _key(71)
-    _observe(manager, cpu_only, 2, "cpu-only")
-    _insert(manager, [cpu_only, backed])
-    manager._coordinator.mark_ssd_result(backed, success=True)
-
-    victims = manager._policy.evict(1, set())
-
-    assert victims is not None
-    assert [key for key, _block in victims] == [backed]
-    assert manager._policy.get(cpu_only) is not None
-    assert manager._policy.get(backed) is None
-    assert manager._coordinator.ssd_is_ready(backed)
-    assert manager._metrics.events[-1] == (
-        "ssd_backed_victim_scan_ahead_applied",
-        {
-            "candidate_identity": SSD_BACKED_VICTIM_SCAN_AHEAD_IDENTITY,
-            "success": True,
-            "scanned_blocks": 2,
-            "selected_blocks": 1,
-            "avoided_backing_blocks": 1,
-        },
-    )
-
-
-def test_scan_ahead_requires_complete_unreferenced_unprotected_group() -> None:
-    manager = _manager(
-        policy_mode="lru",
-        expected_kv_groups=2,
-        scan_ahead=True,
-    )
-    cpu_only = _group(80)
-    referenced = _group(81)
-    protected = _group(82)
-    incomplete = (_group(83)[0],)
-    backed = _group(84)
-    _observe_group(manager, cpu_only, 2, "cpu-only-group")
-    all_keys = [*cpu_only, *referenced, *protected, *incomplete, *backed]
-    _insert(manager, all_keys)
-    for key in [*referenced, *protected, *incomplete, *backed]:
-        manager._coordinator.mark_ssd_result(key, success=True)
-    referenced_status = manager._policy.get(referenced[0])
-    assert referenced_status is not None
-    referenced_status.ref_cnt = 1
-
-    victims = manager._policy.evict(2, {protected[0]})
-
-    assert victims is not None
-    assert [key for key, _block in victims] == list(backed)
-    assert all(manager._policy.get(key) is not None for key in referenced)
-    assert all(manager._policy.get(key) is not None for key in protected)
-    assert manager._policy.get(incomplete[0]) is not None
-
-
-def test_scan_ahead_shortfall_uses_original_urgent_backing_path() -> None:
-    manager = _manager(
-        policy_mode="lru",
-        expected_kv_groups=2,
-        scan_ahead=True,
-    )
-    cpu_only = _group(90)
-    incomplete = (_group(91)[0],)
-    _observe_group(manager, cpu_only, 2, "urgent-group")
-    _insert(manager, [*cpu_only, *incomplete])
-    manager._coordinator.mark_ssd_result(incomplete[0], success=True)
-
-    victims = manager._policy.evict(2, set())
-
-    assert victims is None
-    assert manager._coordinator.urgent_backing_keys() == cpu_only
-    assert all(manager._policy.get(key) is not None for key in cpu_only)
-    assert not any(
-        event == "ssd_backed_victim_scan_ahead_applied"
-        for event, _fields in manager._metrics.events
-    )
-
-
-def test_scan_ahead_disabled_preserves_deferred_eviction_path() -> None:
-    manager = _manager(policy_mode="lru", scan_ahead=False)
-    cpu_only, backed = _key(100), _key(101)
-    _observe(manager, cpu_only, 2, "disabled-cpu-only")
-    _insert(manager, [cpu_only, backed])
-    manager._coordinator.mark_ssd_result(backed, success=True)
-
-    victims = manager._policy.evict(1, set())
-
-    assert victims is None
-    assert manager._coordinator.urgent_backing_keys() == (cpu_only,)
-    assert manager._policy.get(backed) is not None
-    assert not manager._metrics.events

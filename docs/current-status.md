@@ -46,41 +46,55 @@ CPU resident slot。旧截断FP8工件只作P0诊断，不再作为baseline。
 ## 当前唯一任务
 
 回到三级迁移策略主线。共同baseline固定为上述修复后FP8 LRU；候选必须使用相同FP8、1,216,512-byte
-页、模型/trace/arrival、GPU/CPU/SSD字节预算和160/372/434 geometry。当前优先解决SSD promotion
-必须先占CPU resident slot、shared flight期间重复驻留和CPU staging不足，不再调chain公式或恢复
-exclusive release。
+页、模型/trace/arrival、GPU/CPU/SSD字节预算和160/372/434 geometry。当前只解决SSD promotion必须
+先占CPU resident allocator slot、再复制到GPU的结构瓶颈；不调chain公式，不恢复exclusive release，
+不同时修改GPU victim。
 
-新基线没有`promotion_fallback`，3次SSD promotion共167块全部成功，因此不实施零动作的demand
-promotion exchange。当前非零瓶颈转为deferred backing写放大：measurement内82个urgent store jobs、
-2,203 blocks、约2.680 GB；SSD load仅3 jobs/167 blocks。CPU与SSD完成key的run-level历史集合交集为
-1,100块，但这不证明它们同时驻留，也不证明任一job提交时存在可替换副本。代码缺口是eviction只
-检查最老的恰好n个候选，遇到CPU-only块便先写SSD，不向后寻找可能存在的零I/O victim；候选自身的
-非零动作门槛负责证实该机会是否真的落在measurement内，不能用累计集合替代实测动作。
+阶段O的`ssd-backed-victim-scan-ahead.v1`已由唯一原生Fast严格No-Go并从活跃代码退役。它确实触发
+28次、选择2,032个SSD-backed CPU块，把measurement SSD backing从2,203降至1,786块（-18.93%），
+但把SSD load从167放大到754块、promotion fallback从0增至4，说明它提前驱逐了后续仍热的CPU副本。
+
+| 指标 | FP8 LRU baseline | scan-ahead | 差值 |
+|---|---:|---:|---:|
+| score连续prefix | 18,672 | 16,368 | -2,304 / -12.34% |
+| token throughput | 4,403.554 tok/s | 4,187.445 tok/s | -4.91% |
+| request throughput | 2.596435 RPS | 2.469013 RPS | -4.91% |
+| SSD backing | 82 jobs / 2,203 blocks | 54 / 1,786 | -28 / -417 |
+| SSD load | 3 jobs / 167 blocks | 11 / 754 | +8 / +587 |
+| promotion fallback | 0 | 4 | +4 |
+
+两边均60/60，但candidate的target 0025不再有cache boundary，正式source/output资格失败；TTFT/E2E P95
+还分别回退42.31%/28.92%。这不是SSD payload或执行失败，而是placement动作与未来热度相反。不得重跑、
+增加scan参数或用局部`avoided_backing_blocks`冒充端到端净收益。
 
 ## 本轮书面 Go
 
-实现唯一候选`ssd-backed-victim-scan-ahead.v1`：CPU需要腾槽且最老候选缺少可安全驱逐块时，沿同一
-LRU继续寻找完整、ref0、非protected且SSD-ready的KV group，直接删除其CPU重复副本；只有全resident
-仍不足时才走原urgent backing。普通lookup、promotion、shared flight、SSD格式和GPU原生LRU不变。
+实现唯一候选`ssd-direct-gpu-staging.v1`：只对完整待加载prefix全部来自同一SSD tier、没有CPU-ready
+member且没有shared-flight依赖的请求，跳过CPU primary allocator，用独立有界shared/pinned staging
+完成SSD→host→GPU；mixed source和已有flight继续走现有resident promotion。SSD格式、完整header/
+payload/CRC32验证、GPU allocator/ref count、GPU原生LRU和FP8页长度不变。
 
 - baseline：`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`，不重跑。
-- 唯一变量：candidate开启scan-ahead；两边同FP8、页、模型、trace、3 RPS和160/372/434 geometry。
-- 主指标：total-token throughput严格高于4,403.554 tok/s。
-- 动作证据：scan-ahead实际选择大于0；measurement backing blocks至少减少20%，即不高于1,762。
-- guardrail：60/60、真实source与输出有效、promotion fallback保持0、score prefix不低于18,672、
-  request throughput不低于2.596435 RPS。
-- 任一失败立即退役，不扫scan长度、水位、rate、seed或capacity；若写入下降而吞吐不升，说明I/O已被
-  隐藏，下一结构才研究本点确定存在的167-block SSD→GPU非resident staging。
+- 唯一变量：candidate开启direct staging；两边同FP8、页、模型、trace、3 RPS、字节预算和
+  160/372/434 tier geometry。staging上限固定继承现有SSD pending-read byte budget，不计入缓存容量。
+- 已知动作面：baseline的0025/0027/0051是3个纯SSD plan，共167块；至少一个必须真实走direct路径。
+- 主指标：recall+rerecall连续物理prefix严格高于18,672。
+- guardrail：60/60；target 0025真实来源仍为`ssd_promotion`且同1,600-token boundary输出一致；完整
+  payload GPU load后才计命中；token/request throughput分别不低于4,403.554/2.596435；fallback为0。
+- 生命周期证据：direct key不占CPU allocator slot、不发布CPU resident；staging reserve/ready/release
+  闭合，SSD slot lease保持到read完成，staging lease保持到GPU completion，峰值不超过固定byte bound。
+- 任一失败立即退役；不扫staging blocks、chunk、owner、rate、seed、capacity或dtype，不扩成mixed
+  source handler，不同时改GPU victim。
 
 ## 下一步
 
-scan-ahead开关、完整KV group选择和实际动作事件已实现；本地聚焦测试45项通过。下一步提交同步，
-只运行一次同FP8、同geometry候选并按上述条件决策；通过后再独立启动GPU APC candidate，失败则转
-direct staging结构审计。
+已移除scan-ahead并实现独立staging source spec/pool、SSD direct destination和manager完整生命周期；
+本地71项聚焦测试、compileall、diff检查及独立高风险审阅通过。下一步提交同步后只运行一次同FP8、
+同geometry候选；通过后再单独研究可返回替代victim的GPU APC hook。
 
 ## 停止条件
 
-- 不得重跑阶段M、恢复exclusive release/write-around或改成比例/水位微调。
+- 不得重跑阶段M/O、恢复exclusive release/write-around/scan-ahead或改成比例/水位微调。
 - 不再运行BF16↔FP8或其它dtype/codec压缩实验。
 - 新候选若不能真实完成完整payload GPU load或同boundary输出不一致，立即停止。
 - 原生Fast若prefix或吞吐低于共同FP8 baseline，按实No-Go；只允许同义实现错误修一次，不追加矩阵。
