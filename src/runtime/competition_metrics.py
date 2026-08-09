@@ -72,7 +72,11 @@ def search_integer_boundary(
     resolution: int = 1,
     confirmations: int = 2,
 ) -> BoundaryResult[int]:
-    """Find the greatest passing integer with exponential then binary search."""
+    """Find the greatest passing integer with exponential then binary search.
+
+    A passing search ceiling is retained as a lower bound, but is not a
+    confirmed boundary until a failing value brackets it.
+    """
     if start <= 0 or maximum < start or resolution <= 0 or confirmations <= 0:
         raise ValueError("invalid integer boundary search parameters")
     records: list[ProbeRecord[int]] = []
@@ -104,8 +108,13 @@ def search_integer_boundary(
             low = midpoint
         else:
             high = midpoint
-    confirmed = _confirm(probe, records, low, confirmations)
-    return BoundaryResult(low if confirmed else None, high, confirmed, tuple(records))
+    stable = _confirm(probe, records, low, confirmations)
+    return BoundaryResult(
+        low if stable else None,
+        high,
+        stable and high is not None,
+        tuple(records),
+    )
 
 
 def search_sustainable_rate(
@@ -116,7 +125,11 @@ def search_sustainable_rate(
     relative_precision: float = 0.10,
     confirmations: int = 2,
 ) -> BoundaryResult[float]:
-    """Find the greatest offered RPS that meets the supplied SLO probe."""
+    """Find the greatest offered RPS that meets the supplied SLO probe.
+
+    A passing search ceiling is retained as a lower bound, but is not a
+    confirmed boundary until a failing rate brackets it.
+    """
     if (
         start_rps <= 0
         or max_rps < start_rps
@@ -153,11 +166,11 @@ def search_sustainable_rate(
         else:
             high = midpoint
     low = round(low, 6)
-    confirmed = _confirm(probe, records, low, confirmations)
+    stable = _confirm(probe, records, low, confirmations)
     return BoundaryResult(
-        low if confirmed else None,
+        low if stable else None,
         round(high, 6) if high is not None else None,
-        confirmed,
+        stable and high is not None,
         tuple(records),
     )
 

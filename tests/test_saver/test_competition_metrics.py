@@ -53,6 +53,42 @@ def test_integer_and_rate_boundaries_confirm_last_pass() -> None:
     assert rate.first_failing > rate.max_passing
 
 
+def test_search_ceiling_is_an_unconfirmed_lower_bound() -> None:
+    integer = search_integer_boundary(
+        lambda _value, _attempt: (True, ""),
+        start=480,
+        maximum=960,
+        resolution=240,
+        confirmations=2,
+    )
+    rate = search_sustainable_rate(
+        lambda _value, _attempt: (True, ""),
+        start_rps=1.0,
+        max_rps=4.0,
+        confirmations=2,
+    )
+
+    assert integer.max_passing == 960
+    assert integer.first_failing is None
+    assert integer.confirmed is False
+    assert rate.max_passing == 4.0
+    assert rate.first_failing is None
+    assert rate.confirmed is False
+
+    scorecard = build_competition_scorecard(
+        capacity={
+            "lru": BoundaryResult(480, 720, True, ()),
+            "chain": integer,
+        },
+        throughput={
+            "lru": BoundaryResult(1.0, 2.0, True, ()),
+            "chain": rate,
+        },
+    )
+    assert scorecard["effective_context_extension_factor"] is None
+    assert scorecard["sustainable_rps_factor"] is None
+
+
 def test_slo_goodput_uses_successful_requests_within_both_latency_limits() -> None:
     result = {
         "requests": {"duration_s": 2.0, "failed": 0, "total_token_throughput": 99.0},
@@ -430,8 +466,16 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
         )
     )
 
-    assert report["capacity"]["lru"]["confirmed"] is True
-    assert report["capacity"]["chain"]["confirmed"] is True
+    assert report["capacity"]["lru"] == {
+        "max_passing": 960,
+        "first_failing": None,
+        "confirmed": False,
+        "records": [
+            {"value": 960, "attempt": 1, "passed": True, "reason": ""}
+        ],
+    }
+    assert report["capacity"]["chain"] == report["capacity"]["lru"]
+    assert report["effective_context_extension_factor"] is None
     assert captured_phases == [("recall", "rerecall")] * 2
 
 

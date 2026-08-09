@@ -544,6 +544,37 @@ request goodput资格通过。该点由此成为当前数据面的观测通过�
 单次通过点；若失败，则形成当前数据面的480-pass/960-fail初始括号，下一轮另写720中点和通过点确认Go。
 不拿候选作为reference、不用同一结果自比较，也不在本run调rate、容量、dtype或geometry。
 
+`9836cc7`的960-block LRU工件为
+`/root/autodl-tmp/reusable-working-set-upper-bound-960-9836cc7/lru`。60/60、output、physical和tier来源
+有效，target 0059由`ssd_promotion`真实恢复80 tokens并与同边界reference一致，geometry仍为
+160/192/224。`recall/rerecall`为6,688/4,160，总score 10,848/30,720=35.3125%；request/token
+throughput为2.693693 RPS/3,706.522 tok/s。它同时未达到60%和2.85 RPS goodput下限，但还不能登记为
+正式首次失败上界：13次promotion中有2次source-slot exchange在完整SSD read和victim rewrite之后因
+`cpu_reserve_failed`回滚，fallback为2，违反本点预写的零fallback条件。
+
+raw已闭合这两次失败的同一根因。0046和0058的48-block exchange窗口内都恰有一批19-block deferred
+backing完成并解除CPU ref；offer生成时这些块因ref>0正确排除，terminal时却重新进入更老LRU前缀。
+现代码随后要求`current_lru == selected`，把这个无关的eligibility变化误判为exact victim失效。offer
+victim本身贯穿I/O保持pin，内容已写入对应SSD source slots；terminal真正需要复核的只有distinct数量、
+resident、ready、ref0、nonprotected和完整KV group。当前失败rollback各约44.5 ms，而同shape成功
+terminal约8--9 ms，具备明确正确性和性能修复空间。
+
+下一唯一书面Go为`source-slot-terminal-ownership-validation.v1`。只把source-slot exact terminal的二次
+校验从“重新成为当前LRU/chain窗口”改为上述ownership与完整组条件；初始LRU/chain victim选择、SSD读、
+victim rewrite、catalog、staging、allocator、ref count、direct-to-reserved和失败rollback全部不改。
+ref>0、protected、缺失、未ready或不完整group继续失败，不新增等待、lease、retry或状态机。聚焦测试须
+证明order/window变化不再否决仍有效的exact victims，ref/protected仍回滚，并覆盖更老deferred-backing
+块在terminal解pin的真实时序。
+
+本地闭合后只重跑一次上述同一960 LRU失败命令。继续条件为60/60、output/physical/tier有效，5次
+source-slot exchange全部成功、fallback和event failure为0，score严格高于10,848且request/token
+throughput均至少保留当前结果的95%。若仍低于60%或goodput门槛，则把修复后960登记为正式失败上界并
+另写720 Go；若事务仍失败或score不升，只允许修正一次明确的同义实现错误，不调参数、不追加重复。
+
+容量与吞吐搜索器另有一个已修测量错误：搜索到maximum仍全通过但没有`first_failing`时，现在保留
+`max_passing`作为删失下界但令`confirmed=false`，scorecard不再发布伪精确倍率；当前reference tuple
+形状经独立审计一致，无需修改。
+
 该family测量的是可复用工作集扩展倍数，不是单请求最大上下文长度；当前LRU仍没有确认后的最大通过点和
 第一失败点，所以该倍数仍为N/A。真正8K+单请求能力仍需独立长parent-chain场景。
 
