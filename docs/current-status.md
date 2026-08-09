@@ -119,19 +119,33 @@ allocator、ref count、容量、payload或I/O。manager/SSD两个聚焦测试�
 Candidate重复工件为
 `/root/autodl-tmp/tier-growing-fp8-completion-recency-repeat-e94e389/lru`。prefix、promotion、commit、
 fallback和store计数与Fast逐项相同；request/token throughput为2.956524 RPS/3,116.176 tok/s，较LRU
-反而高0.0169%，TTFT/E2E P95为148.562/443.180 ms。重复点通过，completion-recency结构保留。
+高0.0169%，与Fast的-0.0372%共同视为测量噪声，只证明吞吐不退化；TTFT/E2E P95为
+148.562/443.180 ms。重复点通过，completion-recency结构保留。
 
 两次候选的5/28-block promotion从reserve到SSD load分别占16.46/24.26 ms和16.49/24.93 ms；窗口内
 只有lookup与foreground-read defer，没有CPU store、admission或其它请求竞争。因而“SSD读完后才绑定
 CPU slot”在当前点没有可兑现动作，静态停止。剩余直接损失稳定集中在A07/B07首块缺口，其中B07唯一
 fallback为`cpu_allocation_unavailable`；下一审查只针对“SSD load强制占持久CPU resident slot”。
 
+接口审查确认现有SSD `bytearray`不是worker可见DMA source；绕过CPU必须恢复Stage P的第二共享pinned
+pool，已被重复SSD读和约1 GiB额外RSS证伪。下一结构候选改为
+`promotion-source-slot-exchange.v1`：仅在真实promotion reserve失败时，把I读入现有load buffer，以I的
+原SSD slots原子承接当前CPU-only完整victim B，再由vLLM exact eviction/allocation把I安装进B释放的
+CPU slots。结果为`I: CPU(+GPU), B: SSD`，不新增容量/pool，不删除I的CPU热副本，也不改GPU hook。
+
+当前summary只把CPU候选不足与候选有但缺SSD backing合并为同一fallback，尚不能证明B07有足量完整B。
+先增加一次零动作shadow，只在reserve失败时汇总`required_evictions / exchangeable_complete_blocks /
+failure_class`，不记录key、不改变victim或I/O。只有B07稳定满足
+`exchangeable_complete_blocks >= required_evictions > 0`才实现复合事务。
+
 ## 下一步
 
-1. 只读审查B07 `cpu_allocation_unavailable`的exact prefix、CPU protected/ref状态与vLLM load接口，选择
-   一个不恢复Stage P静态第二pool和重复SSD读的结构候选；没有非零可兑现动作则不写代码。
-2. 写明新候选的固定点、baseline、主指标、最小收益和停止条件后，才进入下一次实现。
-3. 长于8K的正式有效上下文边界需另行书面Go；当前结果不能冒充扩展倍数。
+1. 实现上述最小shadow并跑policy/manager聚焦测试；不修改数据路径。
+2. 同Qwen、trace、3 RPS、FP8和160/192/224只运行一次shadow固定点，继承`e94e389`候选结果；必须
+   48/48且prefix/吞吐/output/physical/tier与候选同义，B07完整可交换块足够才进入数据面实现。
+3. 若动作密度通过，候选Fast要求fallback 1→0、score严格高于5,632、`cpu-recall>=528`、
+   `recall>5,104`，且B07内容不得在B08/B09重复SSD读取；否则退役，不追加参数或矩阵。
+4. 长于8K的正式有效上下文边界需另行书面Go；当前结果不能冒充扩展倍数。
 
 ## 停止条件
 
