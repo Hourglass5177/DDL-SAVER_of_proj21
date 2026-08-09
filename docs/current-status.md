@@ -578,12 +578,20 @@ fallback与全部event failure为0；本次实际形成3次source-slot exchange�
 source-slot exchange为0，故本次事务修复在该已通过点没有动作；480仍是单次观测通过下界，不能与960
 直接发布为精确倍数。
 
-下一唯一书面Go为`reusable-working-set-midpoint-720.v1`。只物化并运行一次720-block FP8 LRU，继续使用
-同一Qwen3-4B、3 RPS、160/192/224 geometry、CPU/SSD字节预算、suffix、五phase、arrival、dtype和
-runner参数，唯一变量为可复用root工作集960→720。通过条件仍为60/60、output与physical有效、fallback
-和event failure为0、`recall+rerecall`连续复用率至少60%且request throughput至少2.85 RPS。若720通过，
-它只成为待重复确认的新max-passing；若失败，max-passing仍为480且下一轮只确认480一次。无论哪种结果，
-本轮不立即重复通过点、不运行chain、不调rate、容量、dtype或geometry。
+`reusable-working-set-midpoint-720.v1`已在`93ace84`完成，工件为
+`/root/autodl-tmp/reusable-working-set-midpoint-720-93ace84/lru`。正式输入为60请求、五phase各12、12个
+60-block root，真实prompt为960 prefix + 64 suffix tokens，3 RPS arrival和固定family invariant有效。
+原生结果60/60，output、physical和160/192/224 geometry有效；target 0059由`ssd_promotion`恢复160
+tokens并通过同边界输出比较，fallback和全部event failure为0，2次source-slot exchange全部成功。
+request/token throughput为2.943253 RPS/3,108.075 tok/s，goodput通过；但`recall+rerecall`只有
+9,728/23,040=42.2222%，因此该点是仅因物理连续复用率失败的有效中点。
+
+当前容量括号收紧为480单次通过、720首次失败，旧960只保留更远的失败证据。下一唯一书面Go为
+`reusable-working-set-confirm-480.v1`：只用当前代码重复一次完全相同的480 FP8 LRU点，继承已物化的
+480 trace/manifest；Qwen3-4B、3 RPS、160/192/224 geometry、CPU/SSD字节预算、arrival、dtype和runner
+参数全部不变。通过条件为60/60、output与physical有效、fallback和event failure为0、
+`recall+rerecall`至少60%且request throughput至少2.85 RPS。通过后480才是确认的LRU max-passing、
+720是first-failing；失败则容量边界仍未闭合并只审计run间时序差异，不调任何参数或追加容量点。
 
 容量与吞吐搜索器另有一个已修测量错误：搜索到maximum仍全通过但没有`first_failing`时，现在保留
 `max_passing`作为删失下界但令`confirmed=false`，scorecard不再发布伪精确倍率；当前reference tuple
