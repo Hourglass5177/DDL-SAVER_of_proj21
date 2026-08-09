@@ -32,14 +32,6 @@ def _block(index: int, *, refs: int = 0) -> BlockStatus:
     return block
 
 
-class _PolicyMetrics:
-    def __init__(self) -> None:
-        self.events: list[tuple[str, dict[str, object]]] = []
-
-    def record(self, event: str, **fields: object) -> None:
-        self.events.append((event, fields))
-
-
 def _activate_chain(engine: EvidenceGatedChainSurvivalEngine) -> None:
     content = b"recalled"
     key = b"evicted"
@@ -534,14 +526,17 @@ def test_chain_exact_promotion_rechecks_window_and_eligibility(change: str) -> N
     assert selected in policy.blocks
 
 
-def test_chain_promotion_larger_than_window_keeps_existing_shortfall_path() -> None:
+@pytest.mark.parametrize("change", (None, "ref", "protected", "touch"))
+def test_chain_promotion_larger_than_window_offers_exact_global_lru(
+    change: str | None,
+) -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="chain",
         ssd_enabled=True,
         backing_mode="deferred",
     )
-    required = CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1
+    required = CHAIN_SURVIVAL_CANDIDATE_WINDOW + 16
     policy = SAVERAdvisoryCachePolicy(required, coordinator)
     residents = tuple(_key(index) for index in range(required))
     for index, key in enumerate(residents):
@@ -550,8 +545,28 @@ def test_chain_promotion_larger_than_window_keeps_existing_shortfall_path() -> N
     policy.stage_eviction_once("promotion", promotion=True)
 
     assert policy.evict(required, set()) is None
-    assert policy.pop_promotion_source_slot_offer() is None
-    assert tuple(policy.blocks) == residents
+    offer = policy.pop_promotion_source_slot_offer()
+    assert offer == PromotionSourceSlotOffer(
+        victim_keys=residents,
+        exchange_keys=residents,
+        initial_safe_blocks=0,
+    )
+    protected: set[bytes] = set()
+    if change == "ref":
+        policy.blocks[residents[0]].ref_cnt = 1
+    elif change == "protected":
+        protected.add(residents[0])
+    elif change == "touch":
+        policy.touch((residents[0],))
+    policy.stage_eviction_once("promotion", offer, promotion=True)
+
+    victims = policy.evict(required, protected)
+    if change is None:
+        assert victims is not None
+        assert tuple(key for key, _block_status in victims) == residents
+    else:
+        assert victims is None
+        assert set(policy.blocks) == set(residents)
 
 
 def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
@@ -565,54 +580,6 @@ def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
 
     assert decision.lru_fallback is True
     assert decision.reason == "chain_survival_insufficient_ghost_evidence_hard_lru"
-
-
-def test_chain_shutdown_emits_one_minimal_summary_and_lru_is_silent() -> None:
-    metrics = _PolicyMetrics()
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        metrics=metrics,
-    )
-    engine = coordinator.eviction_engine
-    assert engine is not None
-    candidate = ChainSurvivalCandidate(b"candidate", (b"physical",), 1)
-    assert engine.select_victims((candidate,), 1, pressure=1.0).lru_fallback
-    _activate_chain(engine)
-    assert not engine.select_victims((candidate,), 1, pressure=1.0).lru_fallback
-    summary = engine.state_summary()
-
-    coordinator.emit_feature_summary()
-
-    assert metrics.events == [
-        (
-            "chain_survival_summary",
-            {
-                "takeover_decision_count": summary["takeover"][
-                    "decision_count"
-                ],
-                "evidence_bypass_decision_count": summary["takeover"][
-                    "evidence_bypass_decision_count"
-                ],
-                "takeover_evidence": summary["takeover"]["evidence"],
-                "ghost_actual_evicted_physical_blocks": summary["ghost"][
-                    "actual_evicted_physical_blocks"
-                ],
-                "ghost_successful_recall_count": summary["ghost"][
-                    "successful_recall_count"
-                ],
-                "ghost_count": summary["ghost"]["count"],
-            },
-        )
-    ]
-
-    lru = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="lru",
-        metrics=metrics,
-    )
-    lru.emit_feature_summary()
-    assert len(metrics.events) == 1
 
 
 @pytest.mark.parametrize(

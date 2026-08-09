@@ -802,24 +802,7 @@ class SAVERPolicyCoordinator:
             self.eviction_engine.reset()
 
     def emit_feature_summary(self) -> None:
-        if self.eviction_engine is None or self.metrics is None:
-            return
-        summary = self.eviction_engine.state_summary()
-        takeover = summary["takeover"]
-        ghost = summary["ghost"]
-        self.metrics.record(
-            "chain_survival_summary",
-            takeover_decision_count=takeover["decision_count"],
-            evidence_bypass_decision_count=(
-                takeover["evidence_bypass_decision_count"]
-            ),
-            takeover_evidence=takeover["evidence"],
-            ghost_actual_evicted_physical_blocks=(
-                ghost["actual_evicted_physical_blocks"]
-            ),
-            ghost_successful_recall_count=ghost["successful_recall_count"],
-            ghost_count=ghost["count"],
-        )
+        return
 
 
 class SAVERAdvisoryCachePolicy(CachePolicy):
@@ -1032,7 +1015,10 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         ]
         if isinstance(exact_plan, PromotionSourceSlotOffer):
             selected = list(exact_plan.victim_keys)
-            if self.coordinator.policy_mode == "chain":
+            if (
+                self.coordinator.policy_mode == "chain"
+                and n <= CHAIN_SURVIVAL_CANDIDATE_WINDOW
+            ):
                 current = {key for key, _block in window_candidates}
                 selected_set = set(selected)
                 valid = (
@@ -1157,19 +1143,27 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                             )
                         )
                     if selected is None or len(selected) < n:
+                        offer_allowed = promotion and (
+                            self.coordinator.policy_mode == "lru"
+                            or (
+                                self.coordinator.policy_mode == "chain"
+                                and n > CHAIN_SURVIVAL_CANDIDATE_WINDOW
+                            )
+                        )
+                        if offer_allowed:
+                            offer = self._build_promotion_source_slot_offer(
+                                candidates,
+                                safe,
+                            )
+                            if offer is not None:
+                                self._promotion_source_slot_offer = offer
+                                return None
                         self._capture_eviction_shortfall(
                             n,
                             protected,
                             candidates,
                             safe,
                         )
-                        if promotion and self.coordinator.policy_mode == "lru":
-                            self._promotion_source_slot_offer = (
-                                self._build_promotion_source_slot_offer(
-                                    candidates,
-                                    safe,
-                                )
-                            )
                         return None
                     self._promotion_eviction_action = {
                         "required_evictions": n,
