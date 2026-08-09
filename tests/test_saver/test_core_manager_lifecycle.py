@@ -9,20 +9,28 @@ import numpy as np
 import pytest
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
+    SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
     _ExternalGpuLoadAttribution,
     _PromotionScan,
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
-from src.integration.vllm.offloading.policy import SAVERDecision, Tier
-from src.integration.vllm.offloading.policy import PromotionSourceSlotOffer
+from src.integration.vllm.offloading.policy import (
+    PromotionSourceSlotOffer,
+    SAVERAdvisoryCachePolicy,
+    SAVERDecision,
+    SAVERPolicyCoordinator,
+    Tier,
+)
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
+from src.saver.engine.chain_survival import ChainSurvivalEvictionGroup
 
 
 def _key(seed: int, group: int = 0) -> bytes:
@@ -989,3 +997,205 @@ def test_cancel_all_consumers_drops_late_flight():
 
     assert key not in primary.state
     _assert_empty(manager)
+
+
+def _evidence_manager(
+    capacity: int = 2,
+    allocated: int | None = None,
+) -> SAVERPrimaryTierOffloadingManager:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+        store_admission_mode="adaptive",
+    )
+    manager = object.__new__(SAVERPrimaryTierOffloadingManager)
+    manager._hash_block_size = 16
+    manager._policy_mode = "chain"
+    manager._admission_enabled = False
+    manager._coordinator = coordinator
+    manager._policy = SAVERAdvisoryCachePolicy(capacity, coordinator)
+    manager._metrics = _Metrics()
+    manager._num_blocks = capacity
+    manager._num_allocated_blocks = capacity if allocated is None else allocated
+    manager._free_list = []
+    manager.counts = None
+    manager.events = None
+    manager.medium = CPULoadStoreSpec.medium()
+    manager._recent_store_blocks = 0
+    manager._backing_burst_ewma = 0.0
+    manager._backing_group_defer_signature = None
+    manager._promotion_source_slot_offer = None
+    return manager
+
+
+def _observe_evidence_group(
+    manager: SAVERPrimaryTierOffloadingManager,
+    keys: tuple[bytes, bytes],
+    label: str,
+) -> None:
+    for index in range(2):
+        req_id = f"{label}-{index}"
+        manager._coordinator.observe_request(keys, req_id, 16)
+        manager._coordinator.decide_store_prefix(keys, req_id=req_id)
+        manager._coordinator.touch(keys, req_id)
+        manager._coordinator.finish_request(req_id)
+
+
+def _activate_evidence_manager(
+    manager: SAVERPrimaryTierOffloadingManager,
+) -> None:
+    engine = manager._coordinator.eviction_engine
+    assert engine is not None
+    generation = int(engine.state_summary()["latest_generation"]) + 1
+    content = b"recalled"
+    physical = (b"evicted-0", b"evicted-1")
+    engine.begin_chain(generation)
+    engine.stage_access(generation, content, 0, 2)
+    assert engine.close_eviction_decision(
+        generation,
+        (
+            ChainSurvivalEvictionGroup(
+                content,
+                physical,
+                2,
+                2,
+                (0, 1),
+            ),
+        ),
+        physical,
+    ) == 1
+    assert engine.complete_access(generation, content, reused=False)
+    assert engine.finish_chain(generation, commit_allowed=True)
+
+
+def _evidence_store_setup(monkeypatch, incoming_priority):
+    manager = _evidence_manager()
+    resident = (_key(70, 0), _key(70, 1))
+    incoming = (_key(71, 0), _key(71, 1))
+    _observe_evidence_group(manager, resident, "resident")
+    _observe_evidence_group(manager, incoming, "incoming")
+    for index, key in enumerate(resident):
+        block = BlockStatus(index)
+        block.ref_cnt = 0
+        manager._policy.insert(key, block)
+        manager._coordinator.mark_ssd_result(key, success=True)
+    _activate_evidence_manager(manager)
+    priorities = {
+        manager._coordinator.content_id(resident[0]): (1.0, 0),
+        manager._coordinator.content_id(incoming[0]): incoming_priority,
+    }
+    monkeypatch.setattr(
+        manager._coordinator,
+        "placement_priority",
+        lambda key, *, req_id: priorities[manager._coordinator.content_id(key)],
+    )
+    return manager, resident, incoming
+
+
+@pytest.mark.parametrize(
+    ("incoming_priority", "accepted"),
+    (((0.5, 0), False), ((1.0, 0), True), ((1.5, 0), True)),
+)
+def test_evidence_ranked_store_rejects_only_strictly_colder_complete_group(
+    monkeypatch,
+    incoming_priority,
+    accepted,
+):
+    manager, resident, incoming = _evidence_store_setup(
+        monkeypatch, incoming_priority
+    )
+
+    result = manager.prepare_store(incoming, ReqContext("ranked-store"))
+
+    assert result is not None
+    assert tuple(result.keys_to_store) == (incoming if accepted else ())
+    assert tuple(result.evicted_keys) == (resident if accepted else ())
+    event = next(
+        fields
+        for name, fields in manager._metrics.events
+        if name == "evidence_ranked_store"
+    )
+    assert event == {
+        "comparisons": 1,
+        "incoming_rejections": int(not accepted),
+        "ranked_victim_groups": int(accepted),
+        "accepted_groups": int(accepted),
+        "dropped_incoming_groups": int(not accepted),
+        "pending_backing_groups": 0,
+    }
+
+
+def test_evidence_ranked_store_does_not_report_unapplied_exact_victim(
+    monkeypatch,
+):
+    manager, _resident, incoming = _evidence_store_setup(
+        monkeypatch, (1.0, 0)
+    )
+    monkeypatch.setattr(
+        manager,
+        "_prepare_cpu_store",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            keys_to_store=[], evicted_keys=[]
+        ),
+    )
+
+    manager.prepare_store(incoming, ReqContext("invalidated-ranked-store"))
+
+    event = next(
+        fields
+        for name, fields in manager._metrics.events
+        if name == "evidence_ranked_store"
+    )
+    assert event["comparisons"] == 1
+    assert event["ranked_victim_groups"] == 0
+
+
+def test_evidence_ranked_store_preserves_interleaved_post_admission_order():
+    manager = _evidence_manager(capacity=4, allocated=0)
+    first = (_key(72, 0), _key(72, 1))
+    second = (_key(73, 0), _key(73, 1))
+    _observe_evidence_group(manager, first, "first")
+    _observe_evidence_group(manager, second, "second")
+    _activate_evidence_manager(manager)
+    interleaved = (first[0], second[0], first[1], second[1])
+
+    result = manager.prepare_store(interleaved, ReqContext("interleaved-store"))
+
+    assert result is not None
+    assert tuple(result.keys_to_store) == interleaved
+
+
+def test_evidence_ranked_mixed_safety_stages_only_unsafe_sibling():
+    manager = _evidence_manager()
+    resident = (_key(74, 0), _key(74, 1))
+    incoming = (_key(75, 0), _key(75, 1))
+    _observe_evidence_group(manager, resident, "mixed-resident")
+    _observe_evidence_group(manager, incoming, "mixed-incoming")
+    for index, key in enumerate(resident):
+        block = BlockStatus(index)
+        block.ref_cnt = 0
+        manager._policy.insert(key, block)
+    manager._coordinator.mark_ssd_result(resident[0], success=True)
+    assert manager._coordinator.eviction_safety_class(resident[0]) == "ssd_backed"
+    assert manager._coordinator.eviction_safety_class(resident[1]) == "unsafe"
+    assert manager._coordinator.should_schedule_backing(resident[1]) is True
+    _activate_evidence_manager(manager)
+
+    result = manager.prepare_store(incoming, ReqContext("mixed-safety-store"))
+
+    assert result is not None
+    assert result.keys_to_store == []
+    assert result.evicted_keys == []
+    assert set(manager._coordinator.urgent_backing_keys()) == {resident[1]}
+    event = next(
+        fields
+        for name, fields in manager._metrics.events
+        if name == "evidence_ranked_store"
+    )
+    assert event["accepted_groups"] == 0
+    assert event["dropped_incoming_groups"] == 1
+    assert event["pending_backing_groups"] == 1
+    assert event["ranked_victim_groups"] == 0

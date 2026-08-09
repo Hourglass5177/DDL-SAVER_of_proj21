@@ -7,7 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import islice
-from typing import Any, Iterable
+from typing import Any, Iterable, cast
 
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -66,6 +66,24 @@ class PromotionSourceSlotOffer:
     victim_keys: tuple[OffloadKey, ...]
     exchange_keys: tuple[OffloadKey, ...]
     initial_safe_blocks: int
+
+    @property
+    def required_victims(self) -> int:
+        return len(self.victim_keys)
+
+
+@dataclass(frozen=True)
+class EvidenceRankedStorePlan:
+    """Leading store frontier funded by exact oldest-window victims."""
+
+    accepted_keys: tuple[OffloadKey, ...]
+    victim_keys: tuple[OffloadKey, ...]
+    pending_backing_keys: tuple[OffloadKey, ...]
+    accepted_groups: int
+    dropped_incoming_groups: int
+    comparisons: int
+    incoming_rejections: int
+    ranked_victim_groups: int
 
     @property
     def required_victims(self) -> int:
@@ -672,6 +690,27 @@ class SAVERPolicyCoordinator:
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
 
+    def placement_takeover_active(self) -> bool:
+        return bool(
+            self.eviction_engine is not None
+            and self.eviction_engine.placement_takeover_active(
+                pressure=self._cpu_pressure
+            )
+        )
+
+    def placement_priority(
+        self, key: OffloadKey, *, req_id: str
+    ) -> tuple[float, int]:
+        engine = self.eviction_engine
+        return cast(
+            tuple[float, int],
+            engine.placement_priority(
+                self.content_id(key),
+                pressure=self._cpu_pressure,
+                generation=self._chain_generations.get(req_id),
+            ),
+        )
+
     def update_ssd_stats(self, stats: dict[str, Any]) -> None:
         del stats
 
@@ -809,7 +848,9 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             block_tokens=16, policy_mode="chain"
         )
         self.cache_capacity = int(cache_capacity)
-        self._pending_source_slot_offer: PromotionSourceSlotOffer | None = None
+        self._pending_source_slot_offer: (
+            EvidenceRankedStorePlan | PromotionSourceSlotOffer | None
+        ) = None
         self._pending_eviction_generation: int | None = None
         self._pending_promotion_eviction = False
         self._eviction_shortfall: dict[str, int | str] | None = None
@@ -819,7 +860,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     def stage_eviction_once(
         self,
         req_id: str,
-        plan: PromotionSourceSlotOffer | None = None,
+        plan: EvidenceRankedStorePlan | PromotionSourceSlotOffer | None = None,
         *,
         promotion: bool = False,
     ) -> None:
@@ -1002,7 +1043,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             for key, block in physical_window
             if block.ref_cnt == 0 and key not in protected
         ]
-        if exact_plan is not None:
+        if isinstance(exact_plan, PromotionSourceSlotOffer):
             selected = list(exact_plan.victim_keys)
             if (
                 self.coordinator.policy_mode == "chain"
@@ -1027,6 +1068,23 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     if block.ref_cnt == 0 and key not in protected
                 ][:n]
                 valid = current_lru == selected
+            if exact_plan.required_victims != n or not valid:
+                self._capture_eviction_shortfall(n, protected)
+                return None
+        elif exact_plan is not None:
+            selected = list(exact_plan.victim_keys)
+            current = {key for key, _block in window_candidates}
+            selected_set = set(selected)
+            valid = (
+                len(selected_set) == n
+                and selected_set.issubset(current)
+                and all(
+                    (complete := self.coordinator.complete_content_keys(key))
+                    is not None
+                    and set(complete).issubset(selected_set)
+                    for key in selected
+                )
+            )
             if exact_plan.required_victims != n or not valid:
                 self._capture_eviction_shortfall(n, protected)
                 return None
@@ -1178,6 +1236,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
 
 
 __all__ = [
+    "EvidenceRankedStorePlan",
     "PolicySignals",
     "PolicySnapshot",
     "PromotionSourceSlotOffer",

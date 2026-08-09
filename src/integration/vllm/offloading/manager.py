@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import chain, islice
 from typing import Any
 
 import numpy as np
@@ -26,7 +26,10 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 
+from src.saver.engine.chain_survival import CHAIN_SURVIVAL_CANDIDATE_WINDOW
+
 from .policy import (
+    EvidenceRankedStorePlan,
     PromotionSourceSlotOffer,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
@@ -121,12 +124,221 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
         self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
 
+    def _evidence_ranked_store_enabled(self) -> bool:
+        return bool(
+            self._policy_mode == "chain"
+            and self._coordinator.ssd_enabled
+            and self._coordinator.backing_mode == "deferred"
+            and self._coordinator.store_admission_mode == "adaptive"
+            and self._coordinator.placement_takeover_active()
+        )
+
+    @staticmethod
+    def _evidence_protected(signals: Iterable[Any]) -> bool:
+        return any(
+            signal.request_seen_count >= 2
+            or signal.reuse_count > 0
+            or signal.ssd_resident
+            for signal in signals
+        )
+
+    def _plan_evidence_ranked_store(
+        self,
+        key_list: list[OffloadKey],
+        *,
+        req_id: str,
+    ) -> EvidenceRankedStorePlan:
+        expected_groups = self._coordinator.expected_kv_groups
+        incoming_by_content: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in key_list:
+            incoming_by_content.setdefault(
+                self._coordinator.content_id(key), []
+            ).append(key)
+
+        incoming: list[
+            tuple[
+                tuple[OffloadKey, ...],
+                bool,
+                bool,
+                tuple[float, int],
+            ]
+        ] = []
+        for group_keys in incoming_by_content.values():
+            keys = tuple(sorted(group_keys, key=get_offload_group_idx))
+            if (
+                len(keys) != expected_groups
+                or {int(get_offload_group_idx(key)) for key in keys}
+                != set(range(expected_groups))
+            ):
+                break
+            resident_count = sum(self._policy.get(key) is not None for key in keys)
+            if resident_count not in {0, expected_groups}:
+                break
+            snapshots = [self._coordinator.snapshot(key) for key in keys]
+            incoming.append(
+                (
+                    keys,
+                    resident_count == 0,
+                    self._evidence_protected(snapshots),
+                    self._coordinator.placement_priority(
+                        keys[0], req_id=req_id
+                    ),
+                )
+            )
+
+        offered = set(key_list)
+        resident_by_content: OrderedDict[
+            bytes, list[tuple[OffloadKey, Any]]
+        ] = OrderedDict()
+        for key, block in islice(
+            self._policy.blocks.items(),
+            CHAIN_SURVIVAL_CANDIDATE_WINDOW,
+        ):
+            resident_by_content.setdefault(
+                self._coordinator.content_id(key), []
+            ).append((key, block))
+
+        probation: list[tuple[tuple[OffloadKey, ...], tuple[float, int]]] = []
+        safe_protected: list[
+            tuple[tuple[OffloadKey, ...], tuple[float, int]]
+        ] = []
+        schedulable_unsafe: list[tuple[OffloadKey, ...]] = []
+        for entries in resident_by_content.values():
+            ordered = sorted(entries, key=lambda item: get_offload_group_idx(item[0]))
+            keys = tuple(key for key, _block in ordered)
+            if (
+                len(keys) != expected_groups
+                or {int(get_offload_group_idx(key)) for key in keys}
+                != set(range(expected_groups))
+                or any(block.ref_cnt != 0 for _key, block in ordered)
+                or any(key in offered for key in keys)
+            ):
+                continue
+            snapshots = [
+                self._coordinator.snapshot(key, ref_count=block.ref_cnt)
+                for key, block in ordered
+            ]
+            priority = self._coordinator.placement_priority(
+                keys[0], req_id=req_id
+            )
+            protected = self._evidence_protected(snapshots)
+            safety_classes = tuple(
+                self._coordinator.eviction_safety_class(key) for key in keys
+            )
+            unsafe = "unsafe" in safety_classes
+            if not protected:
+                probation.append((keys, priority))
+            elif not unsafe:
+                safe_protected.append((keys, priority))
+            elif all(
+                safety != "unsafe"
+                or self._coordinator.should_schedule_backing(key)
+                for key, safety in zip(keys, safety_classes)
+            ):
+                schedulable_unsafe.append(
+                    tuple(
+                        key
+                        for key, safety in zip(keys, safety_classes)
+                        if safety == "unsafe"
+                    )
+                )
+
+        safe_protected.sort(key=lambda item: item[1])
+        free_groups = self._get_num_free_blocks() // expected_groups
+        probation_index = 0
+        safe_index = 0
+        accepted_groups = 0
+        victims: list[OffloadKey] = []
+        pending_backing: tuple[OffloadKey, ...] = ()
+        comparisons = 0
+        incoming_rejections = 0
+        ranked_victim_groups = 0
+        for keys, is_new, protected, incoming_priority in incoming:
+            if not is_new:
+                accepted_groups += 1
+                continue
+            if free_groups:
+                free_groups -= 1
+                accepted_groups += 1
+                continue
+            if not protected:
+                break
+            if probation_index < len(probation):
+                victim, _priority = probation[probation_index]
+                probation_index += 1
+            elif safe_index < len(safe_protected):
+                victim, resident_priority = safe_protected[safe_index]
+                comparisons += 1
+                if incoming_priority < resident_priority:
+                    incoming_rejections += 1
+                    break
+                safe_index += 1
+                ranked_victim_groups += 1
+            elif schedulable_unsafe:
+                pending_backing = schedulable_unsafe[0]
+                break
+            else:
+                break
+            victims.extend(victim)
+            accepted_groups += 1
+
+        accepted_keys = tuple(
+            key
+            for keys, _is_new, _protected, _priority in incoming[:accepted_groups]
+            for key in keys
+        )
+        return EvidenceRankedStorePlan(
+            accepted_keys=accepted_keys,
+            victim_keys=tuple(victims),
+            pending_backing_keys=pending_backing,
+            accepted_groups=accepted_groups,
+            dropped_incoming_groups=sum(
+                is_new
+                for _keys, is_new, _protected, _priority in incoming[accepted_groups:]
+            ),
+            comparisons=comparisons,
+            incoming_rejections=incoming_rejections,
+            ranked_victim_groups=ranked_victim_groups,
+        )
+
+    def _prepare_evidence_ranked_store(
+        self,
+        plan: EvidenceRankedStorePlan,
+        key_list: list[OffloadKey],
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        if plan.pending_backing_keys:
+            self._coordinator.request_urgent_backing(plan.pending_backing_keys)
+        result = self._prepare_cpu_store(
+            key_list,
+            req_context,
+            plan=plan if plan.victim_keys else None,
+        )
+        applied = bool(
+            result is not None
+            and tuple(result.evicted_keys) == plan.victim_keys
+        )
+        self._metrics.record(
+            "evidence_ranked_store",
+            comparisons=plan.comparisons,
+            incoming_rejections=plan.incoming_rejections,
+            ranked_victim_groups=(
+                plan.ranked_victim_groups if applied else 0
+            ),
+            accepted_groups=plan.accepted_groups,
+            dropped_incoming_groups=plan.dropped_incoming_groups,
+            pending_backing_groups=(
+                int(bool(plan.pending_backing_keys))
+            ),
+        )
+        return result
+
     def _prepare_cpu_store(
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
         *,
-        plan: PromotionSourceSlotOffer | None = None,
+        plan: EvidenceRankedStorePlan | PromotionSourceSlotOffer | None = None,
         promotion: bool = False,
     ) -> PrepareStoreOutput | None:
         self._policy.stage_eviction_once(
@@ -187,6 +399,14 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
+        evidence_plan = None
+        if self._evidence_ranked_store_enabled():
+            evidence_plan = self._plan_evidence_ranked_store(
+                key_list,
+                req_id=req_context.req_id,
+            )
+            accepted_keys = set(evidence_plan.accepted_keys)
+            key_list = [key for key in key_list if key in accepted_keys]
         for (accepted, reason, target_tier, backing_tier), count in (
             admission_batches.items()
         ):
@@ -217,7 +437,15 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             requested_backing_blocks=requested_backing_blocks,
             cpu_pressure=cpu_pressure,
         )
-        result = self._prepare_cpu_store(key_list, req_context)
+        result = (
+            self._prepare_evidence_ranked_store(
+                evidence_plan,
+                key_list,
+                req_context,
+            )
+            if evidence_plan is not None
+            else self._prepare_cpu_store(key_list, req_context)
+        )
         if result is not None and result.keys_to_store:
             self._recent_store_blocks = len(result.keys_to_store)
             self._backing_burst_ewma = max(

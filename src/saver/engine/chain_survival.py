@@ -466,13 +466,36 @@ class EvidenceGatedChainSurvivalEngine:
             -metadata.position,
         )
 
+    def placement_takeover_active(self, *, pressure: float | None) -> bool:
+        """Return whether committed chain evidence may guide placement."""
+
+        return bool(
+            self._bounded_pressure(pressure)
+            > CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE
+            and self._takeover_evidence()
+            >= CHAIN_SURVIVAL_TAKEOVER_THRESHOLD
+        )
+
+    def placement_priority(
+        self,
+        logical_content_id: Hashable,
+        *,
+        pressure: float | None,
+        generation: int | None = None,
+    ) -> tuple[float, int] | None:
+        """Expose the same rank key used by evidence-gated victim selection."""
+
+        if not self.placement_takeover_active(pressure=pressure):
+            return None
+        return self._rank_key(logical_content_id, generation=generation)
+
     def preflight_lru_fallback_reason(
         self, *, pressure: float | None
     ) -> str | None:
         bounded_pressure = self._bounded_pressure(pressure)
         if bounded_pressure <= CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE:
             return "chain_survival_low_pressure_hard_lru"
-        if self._takeover_evidence() < CHAIN_SURVIVAL_TAKEOVER_THRESHOLD:
+        if not self.placement_takeover_active(pressure=bounded_pressure):
             self._evidence_bypass_decision_count += 1
             return "chain_survival_insufficient_ghost_evidence_hard_lru"
         return None
