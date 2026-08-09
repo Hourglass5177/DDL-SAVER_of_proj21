@@ -250,14 +250,33 @@ plan；现有事件只增加comparison/rejection/真实applied ranked victim三�
 exact plan失配时planned victim被误报为applied action的问题；最终聚焦测试49项、受影响compileall和
 `git diff --check`通过，无P0/P1阻断。
 
+`337df74`原生Fast工件为
+`/root/autodl-tmp/evidence-ranked-protected-capacity-960-337df74/chain`。60/60、output、physical、
+geometry和tier来源均有效，fallback及event failure为0；score为`recall/rerecall=9,984/9,984`，合计
+19,968/30,720=65%，较`c4b6ef0`增加4,768 tokens/+31.37%，超过18,432门槛1,536 tokens。request/
+token throughput为2.728815 RPS/3,754.850 tok/s，均比c4高2.048%；固定旧SLO下goodput为2.046611，
+也比c4的1.738128高17.75%，但两者都不满足该冻结SLO，继续如实报告而不用于否决容量Fast。
+
+正式60请求有29次evidence-ranked comparison且29次都拒绝严格更冷的incoming；另1次raw rejection来自
+output reference probe，不计入正式漏斗。`ranked_victim_groups=0`，因此本轮收益准确归因于共享rank
+改变ordinary admission frontier，不能宣传为ranked resident victim原生覆盖。门控前0000--0008没有
+tier事件，随后reshift 12个请求全部拒绝incoming；最终CPU保留两个完整80-block root及第三个浅32块，
+精确产生两个评分phase各9,984 tokens。两次80/32-block promotion的reserve、SSD load、source-slot
+exchange、actual eviction、flight completion和release全部闭合。
+
+代价同样明确：全phase物理prefix为29,648，低于c4的32,896共3,248 tokens/-9.87%；shift/reshift从
+5,008/7,680降至2,336/2,336。该候选是为跨barrier working-set survival主动牺牲扫描期即时复用，当前
+只能判容量Fast通过，不能外推为一般命中率或adaptability。SSD store从124次/2,058块降至17次/272块，
+load从15次/820块降至2次/112块，说明吞吐提升来自更少无效迁移而非隐藏额外I/O。
+
 ## 下一步
 
-1. 检查完整diff后提交`gzy`并同步云端；GitLab失败时不连续重试，必要时只用临时bundle同步同一commit。
-2. 只继承`c4b6ef0` LRU并重跑一次相同FP8、Qwen3-4B、trace、3 RPS、160/192/224 geometry的chain。
-   必须60/60、输出和物理来源有效、fallback为0；主指标score至少18,432，recall与rerecall各不低于7,600，
-   request/token throughput各不低于`c4b6ef0`的95%。
-3. 若evidence-active comparison或changed decision为0，直接结构No-Go；若有真实动作但仍未达到主门槛，
-   在没有新的可观察实现漏洞时整体退役second-touch，不加Ghost bonus、阈值、rate、seed或capacity矩阵。
+1. Fast结论与Candidate repeat Go提交`gzy`并同步云端；GitLab 504时不连续重试，临时bundle只同步同一代码。
+2. LRU不重跑，只重复一次完全相同FP8、Qwen3-4B、trace、3 RPS、160/192/224 geometry的chain。要求
+   60/60、输出/物理/tier有效、fallback为0、score至少18,432、两个评分phase各至少7,600、request/token
+   throughput各不低于c4的95%，且正式comparison/rejection非零。
+3. repeat通过后保留该结构；heldout、正式容量边界和吞吐边界仍需分别书面Go，不根据repeat调阈值。若
+   repeat不能复现跨barrier收益且无新实现错误，完整chain组合No-Go并退役second-touch，不追加矩阵。
 
 ## 停止条件
 
