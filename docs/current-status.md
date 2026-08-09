@@ -269,14 +269,35 @@ exchange、actual eviction、flight completion和release全部闭合。
 只能判容量Fast通过，不能外推为一般命中率或adaptability。SSD store从124次/2,058块降至17次/272块，
 load从15次/820块降至2次/112块，说明吞吐提升来自更少无效迁移而非隐藏额外I/O。
 
+同配置Candidate重复工件为
+`/root/autodl-tmp/evidence-ranked-protected-capacity-960-repeat-27124d0/chain`。代码与Fast相同，repeat
+commit只增加状态文档且dirty为false；60/60、output、physical、geometry与tier来源有效，fallback为0。
+`recall/rerecall`仍各9,984，总score仍为19,968/30,720=65%，全phase物理prefix仍为29,648；正式
+comparison/rejection仍各29次，ranked resident victim仍为0。request/token throughput为
+2.728974 RPS/3,755.069 tok/s，较c4均高2.0543%，与Fast的物理结果及I/O计数逐项相同。重复点通过，
+`evidence-ranked-protected-tier-exchange.v1`保留；这只闭合容量固定点可复现性，不构成正式容量边界。
+
 ## 下一步
 
-1. Fast结论与Candidate repeat Go提交`gzy`并同步云端；GitLab 504时不连续重试，临时bundle只同步同一代码。
-2. LRU不重跑，只重复一次完全相同FP8、Qwen3-4B、trace、3 RPS、160/192/224 geometry的chain。要求
-   60/60、输出/物理/tier有效、fallback为0、score至少18,432、两个评分phase各至少7,600、request/token
-   throughput各不低于c4的95%，且正式comparison/rejection非零。
-3. repeat通过后保留该结构；heldout、正式容量边界和吞吐边界仍需分别书面Go，不根据repeat调阈值。若
-   repeat不能复现跨barrier收益且无新实现错误，完整chain组合No-Go并退役second-touch，不追加矩阵。
+1. 下一轮只运行一次`tier-growing-recall` chain作为独立语义heldout，不先做容量或吞吐边界。该点有
+   48请求、42条parent edge和两次tier barrier，专门反证平坦容量点的“拒绝新incoming、保留旧root”
+   是否能泛化到真实增长链。
+2. LRU不重跑，只读继承
+   `/root/autodl-tmp/tier-growing-fp8-backed-victim-repeat-016cc0e/lru`：48/48，`cpu-recall/recall`
+   为528/6,192，总score 6,720，request/token throughput为2.952265 RPS/3,111.687 tok/s，fallback为0。
+   completion-recency和backing-aware数据面均已闭合；后续改动只改变chain，且source-slot路径在该LRU点
+   没有shortfall动作：三次promotion均直接`plan_reserved`，其中两次safe不足分别由5/58块SSD-backed
+   victim完整补齐；因此新增source-slot分支在该输入上休眠，固定输入下LRU可见语义未变。runner若发现
+   run contract不一致则立即停止，不在本轮补跑LRU。
+3. 本轮书面Go固定相同FP8、Qwen3-4B、既有trace、3 RPS、160/192/224 geometry与`max-model-len=2048`。
+   唯一主指标为manifest既有`cpu-recall+recall`物理连续prefix，必须严格高于6,720，两个评分phase遵守
+   runner既有non-regression；同时48/48、正式请求与LRU输出全部一致、同boundary probe有效、physical/
+   tier有效、fallback=0、request/token throughput各不低于LRU的95%。comparison/rejection必须在正式
+   barrier store上非零，并核对两次barrier后的首个A/B return及其真实CPU/SSD来源，不能让phase内即时
+   重复或单独tier qualification冒充跨barrier收益。全phase prefix和各phase代价只完整报告，不临时
+   发明新门槛。
+4. heldout通过后才另写正式容量边界Go；未通过且没有新的可观察实现错误时，停止该placement结构，
+   不调threshold、rate、geometry或Ghost参数。
 
 ## 停止条件
 
@@ -287,7 +308,7 @@ load从15次/820块降至2次/112块，说明吞吐提升来自更少无效迁�
   catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
-- guided second-touch Fast若未达到60%、任一评分phase低于7,600、吞吐低于`c4b6ef0`的95%、输出或
-  物理来源不闭合，且没有新的可观察实现错误，则完整chain组合No-Go；不追加rate、seed、capacity、
-  Ghost bonus、阈值或参数矩阵。若本轮仍出现普通store绕过共享rank、safe分类错误或selected/apply不闭合，
-  只完整修正该实现错误一次，不能把明显bug当作策略结论。
+- `tier-growing-recall`若comparison/rejection为0则没有验证本机制，静态停止不重跑；若主score不严格
+  高于6,720、任一barrier首返退化且收益只来自phase内后续重复、fallback非0、吞吐低于LRU的95%、
+  输出或物理/tier来源不闭合，且没有新的可观察实现错误，则该placement结构heldout No-Go；不追加
+  rate、seed、capacity、Ghost bonus、阈值或参数矩阵。
