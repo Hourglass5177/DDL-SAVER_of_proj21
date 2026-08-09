@@ -73,6 +73,14 @@ SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务�
   合计连续复用仅`16,848/38,384=43.8933%`；末target没有形成复用边界，同server输出资格无效。
   跨run文本仅54/60一致，只作有损表示风险诊断，不替代同server资格。候选吞吐`4,116.74 tok/s`，
   identity为`4,341.84 tok/s`；candidate不重复，正式boundary与heldout均不运行。
+- vLLM原生per-token/head FP8 KV结构Fast获Go。它不是INT4 bit-width扫描：量化在GPU写入APC时由
+  `TRITON_ATTN`原生完成，CPU/SSD只搬同一完整物理页，SSD恢复identity，不再有自定义CPU codec。
+  唯一固定点仍为现有1200-block trace与BF16 identity LRU baseline；candidate为LRU/hook-off、
+  `fp8_per_token_head + TRITON_ATTN`，GPU blocks仍160、CPU/SSD字节预算不变。输出probe只覆盖原trace
+  中已知可触发SSD的0058请求并要求`ssd_promotion`，不改请求、arrival或模型。继续条件为60/60、
+  同server同boundary输出一致、FP8页真实贯穿SSD→CPU→GPU、recall/rerecall连续复用至少60%且严格
+  高于identity、request与token throughput均至少为identity的95%。任一失败立即终止，不试plain FP8、
+  E5M2、INT8、scale、backend、rate、seed、960或其他capacity点。
 
 - SSD position-first的唯一Fast已完成并No-Go，不重复、不改排序、不扫描任何参数。它的正确性、物理
   来源、tier压力和真实SSD promotion均有效，因此该方向的负结果可以直接采信。

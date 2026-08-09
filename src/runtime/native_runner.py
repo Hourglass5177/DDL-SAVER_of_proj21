@@ -584,6 +584,17 @@ def arrival_offsets(
     return [float(row["arrival_offset_ms"]) * scale / 1000.0 for row in requests]
 
 
+def override_output_probe(manifest: dict[str, Any], args: argparse.Namespace) -> None:
+    if args.output_probe_request_id is None and args.output_probe_source is None:
+        return
+    probe = dict(manifest["output_probe"])
+    if args.output_probe_request_id is not None:
+        probe["target_request_id"] = args.output_probe_request_id
+    if args.output_probe_source is not None:
+        probe["expected_source"] = args.output_probe_source
+    manifest["output_probe"] = probe
+
+
 def _read_reference(path: Path) -> dict[str, str]:
     if path.is_dir():
         path = path / "requests.jsonl"
@@ -918,6 +929,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     manifest_path = args.manifest or args.trace.with_name("manifest.json")
     requests, manifest = load_trace(args.trace, args.manifest)
+    override_output_probe(manifest, args)
     validate_native_geometry(args, requests)
     command = build_server_command(args, metrics_dir=metrics_dir, run_id=run_id)
     run_contract = build_run_contract(args, args.trace, manifest_path, manifest)
@@ -1107,6 +1119,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--startup-timeout", type=float, default=300.0)
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--resource-sample-interval-s", type=float, default=1.0)
+    parser.add_argument("--output-probe-request-id")
+    parser.add_argument(
+        "--output-probe-source",
+        choices=(
+            "gpu_local",
+            "cpu_primary",
+            "ssd_promotion",
+            "any_external",
+            "any_reused",
+        ),
+    )
     parser.add_argument("--server-arg", action="append", default=[])
     return parser.parse_args(argv)
 

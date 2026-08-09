@@ -745,16 +745,38 @@ CPU时间与RSS同步增加。此前单prompt top-5 profile因此被正式worklo
 capacity phase/throughput口径，以及identity codec decode返回值真实提交这一独立正确性修复。下一
 候选必须是不同的数据路径结构，并在书面Go前先证明不会把逐block CPU codec重新放入critical path。
 
-### 阶段L：Candidate与比赛目标
+### 阶段L：统一原生FP8物理页
 
-Fast通过后才：
+INT4失败说明正确结构不是在SSD边界额外编码，而是让较小物理页从GPU创建时就贯穿三级。锁定的
+vLLM 0.23.0已经公开`fp8_per_token_head` cache dtype，并在Triton attention中按token/head保存FP8
+K/V与内联动态scale；CPU offload按实际GPU页字节计算容量并原样DMA，不需要SAVER再写量化器：
 
-1. 重复一次chain固定点，LRU继续继承；
-2. 运行正式capacity boundary，第一主指标为有效上下文扩展倍数且必须严格大于1；
-3. 验证最大working set下total-token throughput严格高于LRU且物理prefix不回退；
-4. 运行最小heldout：conversation growing、agent branching、stable与drift各一个；不得根据heldout
-   调参；
-5. 最终候选才执行Release测试和实际触及的数据面原生资格。
+- [CacheConfig公开dtype](https://github.com/vllm-project/vllm/blob/v0.23.0/vllm/config/cache.py#L19-L35)
+- [Triton attention支持列表](https://github.com/vllm-project/vllm/blob/v0.23.0/vllm/v1/attention/backends/triton_attn.py#L267-L292)
+- [per-token/head动态量化kernel](https://github.com/vllm-project/vllm/blob/v0.23.0/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py#L135-L268)
+- [CPU offload按真实页字节定容](https://github.com/vllm-project/vllm/blob/v0.23.0/vllm/v1/kv_offload/cpu/spec.py#L41-L63)
+
+Qwen3-4B、16-token block下，K/V每个token/head从`2 * 128 * 2=512` BF16 bytes变为
+`2 * (128 + 4)=264` bytes，完整逻辑页从2,359,296降到1,216,512 bytes，密度约1.939倍。保持GPU
+blocks=160以及CPU/SSD字节预算不变，预期geometry从160/192/224变为约160/372/434，总union从576
+升到966 blocks，即约1.677倍。它的容量上界低于INT4，但动作覆盖全部KV页，SSD仍是identity fixed
+slot，读写关键路径不再执行逐block CPU encode/decode。
+
+唯一Fast继续继承1200-block BF16 identity工件，不重跑baseline。candidate只增加vLLM原生
+`--kv-cache-dtype=fp8_per_token_head`与`--attention-backend=TRITON_ATTN`，policy保持LRU、GPU hook关闭，
+模型、60请求、3 RPS、`max_model_len=2048`、GPU blocks和CPU/SSD bytes不变。原capacity target0059在
+identity与INT4失败点都没有复用，无法验证SSD恢复；runner因此只覆盖同一trace内的0058，要求其测量
+来源包含`ssd_promotion`后，再以相同cached boundary建立同server GPU reference。这只修输出探针的
+实际覆盖，不改prompt、顺序、arrival或评分phase。
+
+Fast必须同时满足：60/60；0058完整SSD payload→CPU→GPU后与同boundary GPU reference输出一致；
+观测页约1,216,512 bytes且CPU/SSD至少372/434 blocks；recall+rerecall连续物理复用至少60%且严格高于
+identity的12.7553%；request与total-token throughput都不低于identity的95%。任一失败终止整个原生
+FP8方向，不试plain FP8、E5M2、INT8、scale、另一个backend、rate、seed、960或其他capacity点。只有
+明确的dtype/backend参数未生效或页scale未被完整搬运这类同义实现错误，才允许修一次并重跑原命令。
+
+只有该Fast通过，才另立正式boundary Go并重复一次candidate；LRU仍只读继承。之后依次验证有效上下文
+倍数、最大working set吞吐与prefix、最小heldout和Release资格，不把单点正收益直接写成正式结论。
 
 ## 工作流与所有权
 

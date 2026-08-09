@@ -33,6 +33,7 @@ from src.runtime.native_runner import (
     evaluate_tier_pressure_qualification,
     native_result_succeeded,
     parse_args,
+    override_output_probe,
     replay,
     run_output_isolation,
     run_output_probe,
@@ -168,6 +169,37 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
     assert "metrics_mode" not in config["kv_connector_extra_config"]
+
+
+def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
+    args = parse_args(
+        [
+            "--model-path",
+            "model",
+            "--trace",
+            "requests.jsonl",
+            "--output-dir",
+            str(tmp_path),
+            "--policy",
+            "lru",
+            "--output-probe-request-id",
+            "recall-verified",
+            "--output-probe-source",
+            "ssd_promotion",
+        ]
+    )
+    manifest = {
+        "output_probe": {
+            "required": True,
+            "target_request_id": "old-target",
+            "expected_source": "any_reused",
+        }
+    }
+
+    override_output_probe(manifest, args)
+
+    assert manifest["output_probe"]["target_request_id"] == "recall-verified"
+    assert manifest["output_probe"]["expected_source"] == "ssd_promotion"
 
 
 def test_gpu_blocks_reaches_vllm_override(tmp_path):
