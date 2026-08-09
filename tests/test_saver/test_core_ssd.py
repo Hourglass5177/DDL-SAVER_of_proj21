@@ -240,6 +240,36 @@ def test_nonpromotion_crc_failure_keeps_multiblock_destination_unmodified(tmp_pa
         tier.shutdown()
 
 
+def test_promotion_direct_load_reports_crc_failure(tmp_path, monkeypatch):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    key = _key(58)
+    tier = _tier(tmp_path, rows)
+    real_load = tier._load_stripe
+    staging_targets: list[bytearray | None] = []
+
+    def observed_load(items, staging, cancel_event):
+        staging_targets.append(staging)
+        return real_load(items, staging, cancel_event)
+
+    monkeypatch.setattr(tier, "_load_stripe", observed_load)
+    try:
+        tier.submit_store(_job(1, [key], [0]))
+        assert _finished(tier, 1).success
+        entry = tier._catalog[ssd_module._key_text(key)]
+        payload_offset = entry.slot * tier._slot_size + ssd_module._SLOT_HEADER.size
+        byte = ssd_module.os.pread(tier._slab_fd, 1, payload_offset)
+        assert ssd_module.os.pwrite(
+            tier._slab_fd, bytes([byte[0] ^ 1]), payload_offset
+        ) == 1
+
+        tier.submit_load(_job(2, [key], [2], load=True))
+        assert not _finished(tier, 2).success
+        assert staging_targets == [None]
+        assert not tier.lookup(key, ReqContext("corrupt-promotion"))
+    finally:
+        tier.shutdown()
+
+
 @pytest.mark.parametrize("failure", ("read", "crc", "submission"))
 def test_source_slot_exchange_prepublication_failure_does_not_publish(
     tmp_path,

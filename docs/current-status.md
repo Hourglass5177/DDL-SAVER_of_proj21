@@ -363,6 +363,17 @@ Go只重复一次相同tier-growing候选，LRU继续只读继承。继续条件
 failure为0、6,720/36,208物理指标不变，SSD load P95严格低于LRU且request/token throughput均不低于
 LRU。任一失败即退役，不追加重复、rate、geometry或placement修改。
 
+Candidate repeat工件为`/root/autodl-tmp/direct-reserved-tier-growing-repeat-ea379fc/lru`，读取块数与Fast
+相同为91。48/48、output、fallback、event failure和6,720/36,208物理指标再次逐项闭合；SSD load P95
+为35.919 ms，仍比LRU低43.34%，request/token throughput为2.962537 RPS/3,122.514 tok/s，较LRU均高
+0.3479%。`ordinary-promotion-direct-to-reserved-cpu.v1`作为纯数据面优化通过Candidate并保留；其收益
+只计入加载延迟、吞吐和内存，不计入策略、命中或有效上下文扩展。补充的promotion direct CRC测试确认
+真实走`staging=None`、terminal failure且腐坏SSD key退役；`test_core_ssd.py`共26项通过。
+
+当前不再运行该候选的模型重复、rate或geometry。下一唯一任务是从保留工件和当前代码预证明另一个未被
+Stage M/O/P/Q/R/S/T、evidence-ranked、demotion-recency或本次direct load覆盖的三级驱逐/加载动作；
+没有真实动作密度和明确关键路径就停止，不以参数扫描代替新结构。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
