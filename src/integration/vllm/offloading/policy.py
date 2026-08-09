@@ -1004,30 +1004,26 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         ]
         if exact_plan is not None:
             selected = list(exact_plan.victim_keys)
-            if (
-                self.coordinator.policy_mode == "chain"
-                and n <= CHAIN_SURVIVAL_CANDIDATE_WINDOW
-            ):
-                current = {key for key, _block in window_candidates}
-                selected_set = set(selected)
-                valid = (
-                    len(selected_set) == n
-                    and selected_set.issubset(current)
-                    and all(
-                        (complete := self.coordinator.complete_content_keys(key))
-                        is not None
-                        and set(complete).issubset(selected_set)
-                        for key in selected
-                    )
-                )
-            else:
-                current_lru = [
-                    key
-                    for key, block in self.blocks.items()
-                    if block.ref_cnt == 0 and key not in protected
-                ][:n]
-                valid = current_lru == selected
-            if exact_plan.required_victims != n or not valid:
+            selected_set = set(selected)
+            valid = exact_plan.required_victims == n and len(selected_set) == n
+            if valid:
+                for key in selected:
+                    block = self.blocks.get(key)
+                    if (
+                        block is None
+                        or not block.is_ready
+                        or block.ref_cnt != 0
+                        or key in protected
+                    ):
+                        valid = False
+                        break
+                    complete = self.coordinator.complete_content_keys(key)
+                    if complete is None or any(
+                        item not in selected_set for item in complete
+                    ):
+                        valid = False
+                        break
+            if not valid:
                 self._capture_eviction_shortfall(n, protected)
                 return None
         else:

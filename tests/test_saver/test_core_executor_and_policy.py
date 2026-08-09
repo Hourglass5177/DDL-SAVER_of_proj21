@@ -294,8 +294,8 @@ def test_promotion_eviction_scans_global_ssd_backed_lru_and_filters() -> None:
     assert policy.pop_eviction_shortfall() is None
 
 
-@pytest.mark.parametrize("change", ("ref", "order"))
-def test_promotion_shortfall_offer_is_exact_one_shot_and_invalidates(
+@pytest.mark.parametrize("change", ("ref", "protected", "order"))
+def test_promotion_shortfall_offer_rechecks_safety_but_not_lru_order(
     change: str,
 ) -> None:
     coordinator = SAVERPolicyCoordinator(
@@ -322,19 +322,79 @@ def test_promotion_shortfall_offer_is_exact_one_shot_and_invalidates(
         initial_safe_blocks=2,
     )
     assert policy.pop_promotion_source_slot_offer() is None
+    protected: set[bytes] = set()
     if change == "ref":
         policy.blocks[droppable].ref_cnt = 1
+    elif change == "protected":
+        protected.add(droppable)
     else:
         policy.touch((droppable,))
     policy.stage_eviction_once("exact", offer, promotion=True)
-    assert policy.evict(3, set()) is None
-    assert tuple(policy.blocks) == (droppable, unsafe, backed_a, backed_b) if change == "ref" else (
-        unsafe,
-        backed_a,
-        backed_b,
-        droppable,
-    )
+    victims = policy.evict(3, protected)
+    if change == "order":
+        assert victims is not None
+        assert tuple(key for key, _block_status in victims) == offer.victim_keys
+        assert tuple(policy.blocks) == (backed_b,)
+    else:
+        assert victims is None
+        assert set(policy.blocks) == {droppable, unsafe, backed_a, backed_b}
     assert policy.pop_promotion_source_slot_offer() is None
+
+
+def test_promotion_offer_keeps_exact_victims_when_older_ref_is_released() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    older, victim_a, victim_b = (_key(124), _key(125), _key(126))
+    policy.insert(older, _block(0, refs=1))
+    policy.insert(victim_a, _block(1))
+    policy.insert(victim_b, _block(2))
+    coordinator.request_urgent_backing((victim_a, victim_b))
+    policy.stage_eviction_once("offer", promotion=True)
+
+    assert policy.evict(2, set()) is None
+    offer = policy.pop_promotion_source_slot_offer()
+    assert offer == PromotionSourceSlotOffer(
+        victim_keys=(victim_a, victim_b),
+        exchange_keys=(victim_a, victim_b),
+        initial_safe_blocks=0,
+    )
+
+    policy.blocks[older].ref_cnt = 0
+    policy.stage_eviction_once("terminal", offer, promotion=True)
+    victims = policy.evict(2, set())
+
+    assert victims is not None
+    assert tuple(key for key, _block_status in victims) == (victim_a, victim_b)
+    assert tuple(policy.blocks) == (older,)
+
+
+@pytest.mark.parametrize(
+    "change", ("duplicate", "missing", "not_ready", "incomplete")
+)
+def test_promotion_offer_rejects_invalid_terminal_victim_set(change: str) -> None:
+    expected_groups = 2 if change == "incomplete" else 1
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        expected_kv_groups=expected_groups,
+    )
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    victim = _key(127)
+    policy.insert(victim, _block(0))
+    victim_keys = (victim, victim) if change == "duplicate" else (victim,)
+    offer = PromotionSourceSlotOffer(victim_keys, victim_keys, 0)
+    if change == "missing":
+        policy.remove(victim)
+    elif change == "not_ready":
+        policy.blocks[victim].ref_cnt = -1
+    policy.stage_eviction_once("terminal", offer, promotion=True)
+
+    assert policy.evict(len(victim_keys), set()) is None
 
 
 def test_nonpromotion_eviction_does_not_scan_global_ssd_backed_blocks() -> None:
@@ -489,7 +549,7 @@ def test_chain_promotion_evidence_fallback_offers_lru_victim() -> None:
 
 
 @pytest.mark.parametrize("change", ("ref", "protected", "window"))
-def test_chain_exact_promotion_rechecks_window_and_eligibility(change: str) -> None:
+def test_chain_exact_promotion_rechecks_safety_but_not_window(change: str) -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="chain",
@@ -522,8 +582,14 @@ def test_chain_exact_promotion_rechecks_window_and_eligibility(change: str) -> N
         policy.touch((selected,))
     policy.stage_eviction_once("promotion", offer, promotion=True)
 
-    assert policy.evict(1, protected) is None
-    assert selected in policy.blocks
+    victims = policy.evict(1, protected)
+    if change == "window":
+        assert victims is not None
+        assert [key for key, _block_status in victims] == [selected]
+        assert selected not in policy.blocks
+    else:
+        assert victims is None
+        assert selected in policy.blocks
 
 
 @pytest.mark.parametrize("change", (None, "ref", "protected", "touch"))
@@ -561,7 +627,7 @@ def test_chain_promotion_larger_than_window_offers_exact_global_lru(
     policy.stage_eviction_once("promotion", offer, promotion=True)
 
     victims = policy.evict(required, protected)
-    if change is None:
+    if change in (None, "touch"):
         assert victims is not None
         assert tuple(key for key, _block_status in victims) == residents
     else:
