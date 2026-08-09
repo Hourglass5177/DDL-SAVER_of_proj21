@@ -138,40 +138,6 @@ def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     }
 
 
-def test_promotion_reciprocal_cpu_victim_summary_separates_selection(tmp_path):
-    metrics = OffloadMetrics(str(tmp_path), "lease", "scheduler")
-    metrics.record("promotion_reciprocal_lease_marked", success=True, marked_blocks=3)
-    metrics.record("promotion_reciprocal_lease_selected", success=True, leased_blocks=4)
-    metrics.record("promotion_reciprocal_pair_ready", success=True, blocks=3)
-    metrics.record("promotion_reciprocal_selected", success=True, blocks=3)
-    metrics.record(
-        "promotion_reciprocal_applied",
-        success=True,
-        blocks=2,
-        persistent_union_gain_blocks=0,
-    )
-    metrics.record(
-        "promotion_reciprocal_pressure_release_applied",
-        success=True,
-        blocks=1,
-        persistent_union_gain_blocks=1,
-    )
-    metrics.record("promotion_reciprocal_pair_fallback", success=True, blocks=1)
-
-    summary = aggregate_metrics(tmp_path, "lease")
-
-    assert summary["promotion_reciprocal_cpu_victim"] == {
-        "lease_marked_blocks": 3,
-        "lease_selected_blocks": 4,
-        "pair_ready_blocks": 3,
-        "reciprocal_selected_blocks": 3,
-        "reciprocal_applied_blocks": 2,
-        "pressure_release_applied_blocks": 1,
-        "pair_fallback_blocks": 1,
-        "persistent_union_gain_blocks": 1,
-    }
-
-
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os

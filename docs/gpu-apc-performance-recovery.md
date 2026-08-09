@@ -1193,6 +1193,26 @@ policy remove、归还free list并发布原生removal event，SAVER不触碰allo
 通过。独立终审期间修复了union-gain虚报、chain unsafe排名、pending B touch竞态、取消后提前回写I和
 retry异常丢失captured backing，当前无未解决P0/P1/P2。下一步只同步并运行已写明的唯一Fast。
 
+唯一原生Fast在commit `4e38355`完成，工件为
+`/root/autodl-tmp/promotion-reciprocal-cpu-victim-fast-4e38355/lru`。60/60，target 0025真实完成SSD→GPU
+load并与同1,600-token boundary输出一致；因此失败不是输出或物理来源无效。
+
+端到端结果严格No-Go。score连续prefix为16,000，较FP8 LRU的18,672下降2,672（-14.31%）；全phase
+连续prefix从40,368降至37,696。token/request throughput分别为4,394.774 tok/s和2.591258 RPS，均下降
+约0.1994%；promotion fallback从0增至4。SSD load虽从3 jobs/167 blocks降至1/100，SSD store从
+82 jobs/2,203 blocks变为76/2,236，但没有转化为更高的有效复用。
+
+关键漏斗推翻了候选前提：lease marked/selected各100块，pair ready只有34块，pair fallback 100块，
+reciprocal selected/applied、pressure release applied和persistent union gain全为0。请求0027、0032、
+0051的连续prefix分别回退544、1,600、528 tokens。Stage S raw里的“B已发布到SSD”不等于运行时B的
+CPU副本已经冷且可原子释放；异步touch、ref、protected和完整事务边界使66块在真正行动时不可用。
+因此这是动作空间预证明错误，不是简单的实现漏接。
+
+按预写停止条件不重跑、不等待72 ms、不做partial、不放宽touch/ref/protected，也不扫参数、rate、seed
+或capacity。Stage T实现、CLI、summary、vLLM owner补丁和专用测试已从活跃树精确退役，提交与原始
+失败工件保留。下一步先重新锚定比赛有效上下文目标并审查真实三级时间线；没有raw非零完整组动作和
+净收益预证明前，不再创建相似placement候选。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

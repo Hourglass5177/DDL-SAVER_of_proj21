@@ -394,34 +394,3 @@ index 478effc..82999fb 100644
                  req_blocks.extend(new_blocks)
                  self._allocated_block_reqs.add(request_id)
                  return req_blocks[prev_block_len:]
---- a/vllm/v1/kv_offload/cpu/manager.py
-+++ b/vllm/v1/kv_offload/cpu/manager.py
-@@ -88,4 +88,27 @@
-     def _free_block(self, block: BlockStatus) -> None:
-         self._free_list.append(block.block_id)
--
-+
-+    def release_ready_blocks(self, keys: Collection[OffloadKey]) -> int:
-+        """Release one ready, unreferenced group through the owning allocator."""
-+        released_keys = list(keys)
-+        blocks: list[BlockStatus] = []
-+        for key in released_keys:
-+            block = self._policy.get(key)
-+            if block is None or not block.is_ready or block.ref_cnt != 0:
-+                return 0
-+            blocks.append(block)
-+
-+        for key, block in zip(released_keys, blocks):
-+            self._policy.remove(key)
-+            self._free_block(block)
-+        if released_keys and self.events is not None:
-+            self.events.append(
-+                OffloadingEvent(
-+                    keys=released_keys,
-+                    medium=self.medium,
-+                    removed=True,
-+                )
-+            )
-+        return len(released_keys)
-+
-     def _get_load_store_spec(
