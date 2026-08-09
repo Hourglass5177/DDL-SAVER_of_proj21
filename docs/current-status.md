@@ -36,8 +36,10 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
 退役。triple-only completion过滤也已被唯一Fast证伪：552个三重组真实移老、67个GPU-absent组跳过，
 但prefix与broad aging逐请求完全相同，仍有7次SSD promotion，吞吐低0.425%、TTFT P95高21.08%。
 completion时的GPU residency不是未来CPU承接价值信号，该动作已退役；当前唯一任务转为依据该结论
-实现`parent-edge prefix-closed SSD frontier`：SSD只发布clean parent已resident的完整child group，
-只按leaf exposure队列从连续suffix端回收，禁止深层孤儿块继续占槽、重写和promotion。完整历史审计见
+实现的parent-edge prefix-closed SSD frontier也已被唯一Fast证伪：它只写入120个无重复块，118个
+nonroot parent-closed append真实生效，却因1,684次缺parent暂缓而未填满224-block SSD，leaf victim和
+SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务转为依据exclusive tier ownership
+重新设计CPU→SSD迁移，而不是调整frontier、batch或leaf顺序。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -50,16 +52,11 @@ completion时的GPU residency不是未来CPU承接价值信号，该动作已退
 - triple-only completion唯一Fast已完成并No-Go，不重复、不调整membership查询时机、LRU位置或阈值。
   48/48、output/physical/tier、triple staged和GPU-absent skipped均有效，prefix +272可以采信；但7次SSD
   load、goodput/token/TTFT guardrail失败，不能升级Candidate。
-- 新候选只改变SSD ownership invariant：clean request把已有有序content提交为parent edge；deferred
-  backing只写完整root或parent已SSD-ready的完整child。容量满时只pop resident leaf；leaf移除后新暴露
-  parent追加leaf队尾，branch parent在最后一个child移除后才暴露。lookup/touch不移动leaf队，不依赖
-  phase/session/request命名，不增加score、阈值、重试队列或GPU hook；promotion与allocator/refcount不改。
-- Fast固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
-  `max_model_len=2048`，LRU只读继承。必须至少发生一次parent-closed append和一次leaf victim；SSD
-  completed blocks严格少于625、repeat writes严格少于137、promotion不超过1 job/5 blocks；48/48且
-  output/physical/tier有效；physical prefix严格高于37,744；goodput/token throughput不低于
-  2.98213 RPS/3,196.85 tok/s、TTFT P95不高于95.621 ms。任一失败即退役，不改leaf触摸顺序、batch
-  宽度或frontier参数，不追加seed/rate/capacity扫描。
+- parent-edge frontier唯一Fast已完成并No-Go，不重复、不调整frontier、batch、leaf exposure、rate、
+  seed或capacity。虽然goodput/token与TTFT守住基线，但leaf victim为0、SSD promotion未出现、tier资格
+  无效，prefix为37,712且低于LRU；动作密度与主指标停止条件同时失败。
+- 下一候选必须改变exclusive ownership或CPU→SSD迁移动作，不能把已失败frontier、completion aging、
+  position victim或CPU tier-exchange换名组合。形成单变量、固定点和停止条件前不运行模型。
 
 ## 下一步
 
@@ -156,12 +153,11 @@ completion时的GPU residency不是未来CPU承接价值信号，该动作已退
     为2.96947 RPS/3,183.27 tok/s，比LRU同降0.4247%，TTFT P95为115.780 ms、升21.08%。drop incoming
     249、SSD store 56 jobs/619 blocks、重复写136均在上限内，但SSD load与端到端性能停止条件失败；
     production已恢复`c0ed79c`的hook-off与CPU/SSD基线语义。
-26. parent-edge frontier已完成提交前实现：clean parent edge不跨completion gap；SSD batch用局部拓扑把
-    deep→shallow输入重排为parent-first闭包；frontier暂缓不消耗backing retry但仍消费当前episode
-    credit以避免逐step空重试；leaf
-    wavefront不复制resident全集，并允许完整KV group少量over-release。LRU/non-deferred的credit与物理
-    LRU语义保持原样。受影响聚焦测试59项、compileall和diff-check通过；下一步只运行本轮书面Go的唯一
-    原生Fast。
+26. `b9929e2` parent-edge frontier唯一Fast已完成并No-Go：48/48、output和physical有效；118个nonroot
+    append写入120个唯一块、无重复写，但1,684个group因缺parent暂缓，SSD未填满且leaf victim为0。
+    recall比LRU多928 tokens，cpu-spill少960，合计prefix 37,712、净少32；SSD promotion为0使tier资格
+    无效。goodput/token为2.98543 RPS/3,200.38 tok/s、TTFT P95 78.249 ms，虽守住性能guardrail也不能
+    抵消主指标与动作密度失败。候选不重复、不调参，production代码恢复`82570ec`基线。
 
 ## 停止条件
 
@@ -242,6 +238,12 @@ completion时的GPU residency不是未来CPU承接价值信号，该动作已退
   dirty=false；48/48且output、physical和tier资格有效。552个三重组实际stage、67个GPU-absent组跳过，
   但prefix仍为38,016且逐请求与broad aging相同；7次SSD load、goodput 2.96947 RPS、token throughput
   3,183.27 tok/s、TTFT P95 115.780 ms均未守住LRU。候选No-Go并退役，不调整membership时机或阈值。
+- parent-edge frontier Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-parent-frontier-b9929e2`，commit `b9929e2`、
+  dirty=false；48/48且output、physical有效，连续prefix 37,712比LRU少32。SSD正式114次completion只
+  写入120个唯一块，118个nonroot append、1,684个parent-missing defer、0个leaf victim、0次SSD load；
+  tier因未观察到recall SSD promotion而无效。吞吐虽高0.111%、TTFT P95低18.17%，仍按预写主指标和
+  动作密度停止条件No-Go。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

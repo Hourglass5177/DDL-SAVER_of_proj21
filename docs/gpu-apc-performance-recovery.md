@@ -593,41 +593,33 @@ drop incoming 249、SSD store 56 jobs/619 blocks、重复写136均满足本轮�
 三项端到端性能guardrail失败，足以判定结构无效。候选已退役；不得调整membership查询时机、LRU位置
 或阈值，也不得把同一completion动作换名重跑。
 
-独立时序审计进一步确认GPU content map没有stale或key错误：map同时包含active与free cached block，
-只对查询瞬间的可命中副本权威；free cached block可在下一次allocation被原生LRU复用。至少26个本轮
-实际stage的块在0.574–1.342秒后已从SSD读取，证明“当前GPU存在”不能回答未来GPU存活或CPU承接价值。
-事件先验还显示43个promotion blocks中36个位于当前无逐请求prefix增益的D08/C09/D09/A09/B09段，
-收益只集中在A06/B06，但B06同时依赖17个CPU blocks，不能用request标签硬编码或把7个SSD blocks
-单独宣称为因果收益。
+### 阶段I：parent-edge frontier及其原生结论
 
-### 阶段I：parent-edge prefix-closed SSD frontier
+下一结构候选把clean请求内相邻content提交为parent edge；chain+deferred SSD只发布完整root，或直接
+parent已resident/同batch闭合的完整child group。resident group形成prefix-closed forest，容量满时只
+按leaf exposure FIFO回收suffix，lookup/touch不改leaf顺序。提交前独立审计修复了deep→shallow输入
+导致的单遍闭包失效、frontier defer误耗retry、多KV group不能over-release，以及victim/completion复制
+resident全集四项实现问题；本地和云端受影响聚焦测试均59项通过。完整实现由`b9929e2`保留。
 
-下一候选不再重排completion块，也不对SSD group做独立position打分，而是改变SSD publication与回收
-不变量。clean request结束时，从已有有序content序列提交相邻parent edge；content继续使用vLLM原生
-不透明键，不引入session/phase标签或新hash。deferred backing只发布完整KV group：clean root可进入，
-非root只有直接parent完整SSD-ready时才追加；未clean或parent缺失的tail本轮不写，仍由以后既有scan
-重新观察，不增加pending/retry合同。
+唯一Fast仍使用同一Qwen3-4B、48请求、3 RPS、160/192/224 geometry与只读LRU。`b9929e2`为48/48，
+output target与同边界GPU reference一致，physical有效。正式114个SSD completion尝试1,802 blocks，
+实际完成120个且全部唯一；其中118个是nonroot parent-closed append，另1,684个因parent未ready暂缓。
+SSD未达到224-block容量，leaf victim为0，external load只有CPU primary的3 jobs/123 blocks，SSD load和
+promotion均为0，因此tier qualification以`recall:ssd_promotion_not_observed`无效。
 
-SSD resident group形成prefix-closed forest。每个新child发布时parent退出leaf队、child追加队尾；容量
-满时只从leaf exposure队首回收完整group，移除最后一个resident child后parent作为新暴露leaf追加队尾。
-lookup/touch不改变leaf exposure顺序。严格catalog-LRU leaf会在移除暂停A/B最深块后立即沿更老parent
-连续剥空整条链，因此明确不用；exposure队列让suffix wavefront跨链轮转，没有heat、score、阈值或
-LRU timing参数。branch parent只有最后一个child移除后才能成为leaf，内部节点不会留下深层孤儿。
+物理连续prefix为37,712，比LRU 37,744少32。gpu-fit与ssd-spill不变；cpu-spill从15,776降到14,816，
+recall从7,584升到8,512，说明两条旧A/B chain的CPU恢复收益被C/D尾部和后续recall的GPU损失抵消。
+仅10个请求变化：cpu C08/D08/C09/D09分别`-64/-176/-288/-432`，recall A06/B06/A08/B08/A09/B09
+分别`+960/+880/-64/-160/-304/-384` tokens。
+goodput为2.98543 RPS、token throughput 3,200.38 tok/s，均高LRU约0.111%；TTFT P95为78.249 ms、低
+18.17%，E2E P95为374.112 ms、低6.65%。这些收益来自只写120个块、完全没有SSD读取的较低I/O成本，
+不能替代tier有效性或prefix主指标。
 
-实现只触及clean parent元数据、SSD catalog的parent/child计数与leaf队列，以及现有summary计数；
-不改vLLM patch、GPU hook、worker、SSD payload/CRC32、
-promotion、allocator/refcount或I/O队列上限。CPU LRU常见输入是deep→shallow，因此batch admission先用
-局部parent拓扑形成闭包再按parent-first发布，不能依赖输入顺序；frontier暂缓不消耗backing retry，
-但仍消耗当前pressure episode credit，避免每个scheduler step重提无进展job。request commit与store
-admission均为`O(k)`，victim不复制resident全集，只扫描所需
-leaf并维护所选parent的局部计数，lookup仍为`O(1)`；状态只随现有content metadata与SSD resident
-groups增长，不新增容量参数。所有模式沿用原submitted credit语义。
-
-唯一Fast继续继承LRU并使用同一Qwen3-4B、48请求、3 RPS和160/192/224 geometry。继续条件固定为：
-parent-closed append和leaf victim均真实大于0；SSD completed blocks `<625`、repeat writes `<137`、
-promotion不超过`1 job/5 blocks`；48/48、output/physical/tier有效；prefix严格大于37,744，goodput/token
-不低于2.98213 RPS/3,196.85 tok/s，TTFT P95不高于95.621 ms。任一失败即退役，不调整leaf exposure、
-batch宽度、frontier、rate、seed或capacity。该候选通过后才进入原有Candidate/有效上下文阶段。
+该候选同时触发三项预写停止条件：leaf victim没有发生、tier无效、prefix未严格超过LRU。它证明严格
+parent-closed admission在现有second-touch/deferred credit下把SSD剪枝成旧CPU prefix副本，既没有形成
+可区分victim，也没有扩展三层unique working set。候选已退役，不调整frontier、batch、leaf exposure、
+rate、seed或capacity。下一结构若继续，必须直接改变CPU→SSD exclusive migration/ownership，且不能
+复活无差别completion aging造成的7–8次SSD promotion税。
 
 ### 阶段J：Candidate与比赛目标
 
