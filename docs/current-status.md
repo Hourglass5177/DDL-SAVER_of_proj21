@@ -193,23 +193,40 @@ reserve均满足`required=safe+unsafe`且`exchangeable_complete=unsafe`，总req
 完整块都必须交换，只有真实SSD-resident victim可直接驱逐。真实交换量由运行时residency决定，静态
 范围为297–423 blocks。
 
+`c4b6ef0`的唯一source-slot exchange Fast工件为
+`/root/autodl-tmp/source-slot-capacity-960-c4b6ef0/lru`。60/60、physical、tier和output qualification均
+有效；target 0059从SSD真实promotion 1,280 tokens并与同边界reference一致。5次exchange共393块，
+全部完成source read、victim rewrite、exact CPU reserve和terminal commit，无fallback、rollback或残留
+flight；另有6次backing-aware eviction全部成功。`recall+rerecall`为15,200/30,720=49.4792%，较
+`4df65f7`增加2,400 tokens/+18.75%，较LRU增加9,056/+147.40%；request/token throughput为
+2.674042 RPS/3,679.482 tok/s，较LRU均仅-0.0108%。事务实现成立，但LRU placement未达到60%，因此
+source-slot exchange作为独立候选No-Go，不把49.48%夸大为容量边界；它保留为下一策略候选已闭合的数据面。
+
+容量审计确认每个评分phase的同phase重复理论上限为7,680 tokens，当前各7,600，只各差5块；所有12个
+评分phase首访请求连续复用均为0。60%目标18,432恰好要求在两次barrier后额外保留合计192 blocks，当前
+距离目标为202 blocks。一次性suffix位于adaptive first-owner frontier之外，不占CPU store；workload、
+token LCP与reducer无错误。剩余问题是跨barrier语义选择，不是再调exchange、容量或trace。
+
+静态审查发现chain尚未接上该数据面：deferred safe不足时只有LRU会全局scan或构造source-slot offer；
+chain在oldest-64排序前直接返回`None`。因此`c4b6ef0`只证明LRU动作，不能证伪chain。另一个真实但未由
+当前raw直接归因的问题是CPU+SSD→SSD demotion未提交SSD-only recency；本轮不与首要接线修复混合。
+
 ## 下一步
 
-1. 当前唯一性能冲刺为`promotion-source-slot-exchange.v1`。固定点继续使用上述同一960-root bundle、
-   Qwen、FP8/Triton、GPU 160、CPU 233,570,304 bytes、SSD 272,512,128 bytes、3 RPS和
-   `max-model-len=2048`；不修改trace、阈值、dtype、容量或arrival。
-2. 实现最小事务：pin exact victims；完整读取并校验incoming到现有有界load buffer；把所有CPU-only
-   victim写入对应旧source slots并一次发布catalog；释放pin后让vLLM用exact victims完成原子分配；再把
-   staging复制到新CPU slots并沿现有promotion/GPU load路径完成。SSD-backed victim走普通驱逐。不得
-   新建第二pool、直接改ref count、复制allocator/scheduler、引入partial exchange或新hash。
-3. 本地只跑policy、manager lifecycle、SSD和exchange的聚焦测试、受影响模块compileall及
-   `git diff --check`；独立审计通过后提交推送并同步云端。
-4. 云端只运行一次新候选，继承LRU和`4df65f7`结果。主指标必须达到
-   `recall+rerecall >= 18,432/30,720 tokens`且严格高于LRU和`4df65f7`；两个评分phase都不得退化，
-   至少一个严格提升。60/60、physical/tier/output qualification必须有效；target 0059必须在同边界真实
-   复用且输出一致。request/token throughput均不得低于LRU的95%。
-5. 原六处失败允许因更早交换产生级联而不再触发；每个仍触发的shortfall必须闭合真实exchange，且不得
-   残留`cpu_allocation_unavailable`、rollback、orphan或假命中。通过后才另写正式boundary Go。
+1. 当前唯一性能冲刺为`chain-compatible-exact-source-slot-exchange.v1`。固定点和资源完整继承上述
+   `c4b6ef0`命令，只把公开policy从`lru`改为`chain`；模型、FP8/Triton、trace、3 RPS、GPU 160、
+   CPU 233,570,304 bytes、SSD 272,512,128 bytes和`max-model-len=2048`不变。LRU继承`c4b6ef0`，不重跑。
+2. promotion且`n<=64`时，先在oldest-64完整group上运行现有chain rank，再按exact selected集合分类：
+   SSD-backed victim直接逐出，任一非SSD-resident victim都进入现有source-slot exchange。evidence gate
+   回退时保持同窗口hard LRU；异步完成后只在selected仍完整、ref0、非protected且仍属合法窗口时exact
+   apply并关闭Ghost。`n>64`和LRU路径保持不变。
+3. 本地只跑chain核心、policy、manager lifecycle和exchange聚焦测试、受影响模块compileall及
+   `git diff --check`；独立审计通过后提交，并用临时bundle同步云端。GitLab当前502/504时不连续重试。
+4. 云端只运行一次chain。主指标必须达到`recall+rerecall >= 18,432/30,720 tokens`且严格高于
+   `c4b6ef0`；两个评分phase不得退化、至少一个严格提升。60/60、physical/tier/output qualification有效，
+   target 0059保持真实复用和同边界输出一致；request/token throughput均不得低于`c4b6ef0`的95%。
+5. 必须报告chain fallback/takeover、selected→applied Ghost closure、backing-aware与source exchange动作。
+   只有本轮通过后，才单独审查SSD-only demotion recency；不预先混入duplicate-first或Stage R/S动作。
 
 ## 停止条件
 
@@ -218,6 +235,8 @@ reserve均满足`required=safe+unsafe`且`exchangeable_complete=unsafe`，总req
 - 不复制scheduler/allocator，不直接修改GPU/CPU ref count；vLLM继续拥有allocator和物理槽生命周期。
 - source-slot exchange必须先完整读取incoming并保留现有有界staging；catalog发布前失败不得覆盖source，
   catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。
-- 原生Fast若未达到60%、吞吐低于LRU 95%、输出或物理来源不闭合，且没有可观测同义实现错误，则
-  source-slot exchange No-Go；不追加rate、seed、capacity或参数矩阵。若存在可修复实现缺陷，只允许
-  完整修正一次并重跑原命令，不能把明显bug当作策略结论。
+- 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
+  Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
+- chain Fast若未达到60%、吞吐低于`c4b6ef0`的95%、输出或物理来源不闭合，且没有可观测同义实现错误，
+  则本组合No-Go；不追加rate、seed、capacity、阈值或参数矩阵。若存在可修复实现缺陷，只允许完整修正
+  一次并重跑原命令，不能把明显bug当作策略结论。
