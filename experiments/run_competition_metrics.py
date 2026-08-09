@@ -131,6 +131,7 @@ def run_native(
     output_dir: Path,
     request_rate: float | None = None,
     reference_result: Path | None = None,
+    accept_failed_point: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     command = build_native_command(
         args,
@@ -142,7 +143,7 @@ def run_native(
     )
     started_ns = time.time_ns()
     completed = subprocess.run(command, cwd=REPO, check=False)
-    if completed.returncode != 0:
+    if completed.returncode != 0 and not accept_failed_point:
         raise RuntimeError(f"native runner exited {completed.returncode}")
     result_path = output_dir / "result.json"
     requests_path = output_dir / "requests.jsonl"
@@ -302,6 +303,7 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                     trace=trace,
                     output_dir=reference_point,
                     request_rate=args.request_rate,
+                    accept_failed_point=True,
                 )
                 reference_by_value[value] = (
                     reference_point,
@@ -318,6 +320,7 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                 reference_result=(
                     reference[0] if policy == "chain" and reference is not None else None
                 ),
+                accept_failed_point=True,
             )
             if policy == "lru" and value not in reference_by_value:
                 reference_by_value[value] = (point, result, rows)

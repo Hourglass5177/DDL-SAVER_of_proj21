@@ -538,6 +538,49 @@ def test_failed_native_subprocess_cannot_reuse_stale_result(tmp_path, monkeypatc
         )
 
 
+def test_capacity_can_assess_fresh_failed_boundary_point(tmp_path, monkeypatch) -> None:
+    output = tmp_path / "failed-point"
+
+    def completed(*_args, **_kwargs):
+        output.mkdir()
+        (output / "result.json").write_text(
+            json.dumps({"requests": {"failed": 0}}) + "\n",
+            encoding="utf-8",
+        )
+        (output / "requests.jsonl").write_text(
+            json.dumps({"request_id": "one", "success": True}) + "\n",
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.subprocess.run", completed
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.time.time_ns", lambda: 1
+    )
+    args = Namespace(
+        model_path=Path("model"),
+        manifest=None,
+        gpu_blocks=727,
+        cpu_gb=1.0,
+        ssd_gb=2.0,
+        port=8000,
+        native_arg=[],
+    )
+
+    result, rows = run_native(
+        args,
+        policy="lru",
+        trace=Path("trace.jsonl"),
+        output_dir=output,
+        accept_failed_point=True,
+    )
+
+    assert result["requests"]["failed"] == 0
+    assert rows[0]["request_id"] == "one"
+
+
 def test_scorecard_rejects_pre_audit_capacity_artifact(tmp_path) -> None:
     old = tmp_path / "old-capacity.json"
     old.write_text(
