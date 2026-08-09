@@ -31,29 +31,30 @@ GPU APC victim、CPU tier-exchange与SSD position-first victim方向均已被原
 退役；`chain`恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。SSD候选在measurement内真实
 执行了40次带替换的store completion、淘汰371个key，但把连续物理prefix降到37,424；它证明瓶颈
 不是“SSD victim hook未触发”，而是块位置不能单独代表整条连续prefix的未来价值。当前唯一任务转为
-SSD staging生命周期：measurement内59次deferred backing全部由CPU urgent eviction触发，完成后
-CPU副本仍滞留；提交时CPU∩SSD重叠中位128、最高179，而CPU容量只有192。下一候选只在成功backing
-释放pin后，把该job仍ready/ref0且SSD-ready的完整CPU组移到现有LRU最老端，由后续原生replacement
-自然回收。完整历史审计见
+SSD completion-aging已把物理prefix提高272 tokens，但无差别移动全部625个完成块，额外制造7次SSD
+load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候选按书面guardrail No-Go并
+退役。当前唯一任务是审计completion exact keys的GPU residency，只把GPU+CPU+SSD真三重副本移老，
+避免把仍需CPU承接的双副本降级到SSD；该方向不得恢复冲突热路径的resident扫描。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
 - SSD position-first的唯一Fast已完成并No-Go，不重复、不改排序、不扫描任何参数。它的正确性、物理
   来源、tier压力和真实SSD promotion均有效，因此该方向的负结果可以直接采信。
-- 瓶颈证据：59次正式SSD提交全部是urgent；595个写入occurrence只有451个unique key，重复144次；
-  CPU∩SSD重叠均值130.6、中位128、最高179、末次129。recall nominal working set 563小于三级总容量
-  576，却仍有382个incoming group被drop，A06也因`cpu_allocation_unavailable`错过已有SSD内容。
-- 候选只改变成功SSD backing后的CPU LRU位置：manager先用现有`complete_read`释放本job pin，再对exact
-  完整组做`move_to_end(last=False)`；不立即逐出，不扫描或排名resident，不碰allocator/refcount，不增
-  I/O、重试、状态表、预算或阈值。后续真实touch仍回到MRU。
-- Fast固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
-  `max_model_len=2048`；LRU只读继承，不扫描rate、capacity或参数。
-- 继续条件：实际staged与后续自然回收均大于0；drop incoming严格低于382、重复SSD写严格低于144、
-  SSD完成写不高于59 jobs/595 blocks，CPU∩SSD overlap的中位和末值都严格低于128/129；48/48且
-  output/physical/tier有效，有真实SSD promotion；physical prefix严格高于37,744；goodput不低于
-  2.98213 RPS、token throughput不低于3,196.85 tok/s、TTFT P95不高于95.621 ms。任一失败即退役，
-  不追加immediate eviction、不调整LRU位置/预算/水位或阈值。
+- completion-aging唯一Fast已完成并No-Go，不重复、不调整LRU位置/预算/水位或阈值。它的48/48、
+  output/physical/tier和真实SSD promotion均有效，prefix收益可以采信，但吞吐、TTFT和overlap guardrail
+  失败，不能升级Candidate。
+- 新候选只把completion exact keys中的GPU+CPU+SSD真三重完整组移老：vLLM恢复窄只读O(1)
+  `contains_cached_block`，connector只绑定callable且GPU hook仍为`None`；manager在non-promotion完成、
+  `complete_read`后查询，整组GPU-resident才移动，GPU-absent的CPU+SSD双副本保持原位。不扫描resident、
+  不自定义victim、不立即evict，不新增I/O、表、重试、预算或阈值。
+- Fast仍固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
+  `max_model_len=2048`；LRU只读继承，不扫描rate、capacity或membership时机。
+- 继续条件：triple staged和GPU-absent skipped groups都大于0；SSD load completion恰好1次且有真实recall
+  promotion；drop incoming严格低于382；SSD完成写不高于58 jobs/625 blocks、重复写不高于137；48/48
+  且output/physical/tier有效；physical prefix严格高于37,744；goodput不低于2.98213 RPS、token
+  throughput不低于3,196.85 tok/s、TTFT P95不高于95.621 ms。任一失败即退役，不调整membership时机、
+  LRU位置或阈值，不恢复triple selector scan或追加immediate eviction。
 
 ## 下一步
 
@@ -130,6 +131,13 @@ CPU副本仍滞留；提交时CPU∩SSD重叠中位128、最高179，而CPU容�
     tier planner/eviction自然回收。无resident扫描、直接evict/allocate/refcount修改、I/O、重试、阈值
     或状态表；completion只记录attempted/staged blocks/groups摘要。受影响聚焦测试53项、compileall和
     diff-check通过，独立代码审计未发现时序、模式隔离、完整组、失败/skipped、promotion或热路径P0/P1。
+23. `20e26e1` completion-aging唯一Fast已完成并No-Go：625/625个完成块实际stage，后续demote applied
+    549 groups，drop incoming从382降至240、重复SSD写从144降至137。物理prefix为38,016，比LRU多
+    272，recall多288；但SSD load从1次增到8次，goodput/token throughput同降约0.53%，TTFT P95从
+    95.621升到119.714 ms，CPU∩SSD overlap中位/末值反而为142/150。逐请求只有A06 +48、B06 +256、
+    cpu-c08 -16、A08 -16改变prefix；A09、B08、B09发生SSD promotion却没有prefix增量，是无差别aging
+    把CPU命中变成SSD恢复的直接证据。候选按停止条件退役，不重复；非文档代码恢复`87f1f68`语义，
+    聚焦测试26项、compileall和diff-check通过。
 
 ## 停止条件
 
@@ -199,6 +207,12 @@ CPU副本仍滞留；提交时CPU∩SSD重叠中位128、最高179，而CPU容�
   事件实际淘汰371个key，并完成1次10-block SSD promotion，证明失败来自策略语义而非hook未触发。
   原始事件的41/372包含后置output probe，不进入正式汇总。逐请求净差为
   cpu-c08 -16、recall b06 +80、a08 -64、a09 -304、b09 -16；按停止条件退役且不重复。
+- completion-aging Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-staging-20e26e1`，commit `20e26e1`、dirty=false；
+  48/48且output、physical和tier qualification有效，58个summary事件把625/625 blocks实际移老。连续
+  prefix 38,016，比LRU多272；goodput 2.96634 RPS、token throughput 3,179.92 tok/s，均低约0.53%，
+  TTFT P95 119.714 ms。SSD完成写58 jobs/625 blocks、load 8 jobs，5个recall请求实际发生SSD promotion；
+  drop incoming 240、repeat writes 137，但overlap中位/末值142/150未降。按全部继续条件判定No-Go。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

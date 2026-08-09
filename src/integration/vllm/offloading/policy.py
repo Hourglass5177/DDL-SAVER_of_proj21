@@ -836,42 +836,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             if key in self.blocks:
                 self.blocks.move_to_end(key)
 
-    def stage_backed_groups_oldest(
-        self,
-        keys: Iterable[OffloadKey],
-    ) -> tuple[int, int, int, int]:
-        grouped: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
-        key_list = list(keys)
-        for key in key_list:
-            grouped.setdefault(self.coordinator.content_id(key), []).append(key)
-
-        expected = self.coordinator.expected_kv_groups
-        staged: list[OffloadKey] = []
-        staged_groups = 0
-        for group_keys in grouped.values():
-            blocks = [self.blocks.get(key) for key in group_keys]
-            if (
-                len(group_keys) != expected
-                or {int(get_offload_group_idx(key)) for key in group_keys}
-                != set(range(expected))
-                or any(block is None for block in blocks)
-                or any(
-                    not block.is_ready or block.ref_cnt != 0
-                    for block in blocks
-                    if block is not None
-                )
-                or not all(
-                    self.coordinator.ssd_is_ready(key) for key in group_keys
-                )
-            ):
-                continue
-            staged.extend(group_keys)
-            staged_groups += 1
-
-        for key in reversed(staged):
-            self.blocks.move_to_end(key, last=False)
-        return len(key_list), len(grouped), len(staged), staged_groups
-
     def evict(
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:

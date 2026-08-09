@@ -535,6 +535,39 @@ I/O、重试、状态表、预算或阈值；真实访问仍通过现有`touch()
 53项、compileall和diff-check通过；独立只读审计确认新顺序会直接进入现有oldest-64 tier planner和
 eviction window，且未发现时序、模式隔离、失败/skipped、promotion或热路径上的P0/P1阻断。
 
+唯一原生Fast证明completion aging命中了union瓶颈，却没有守住综合性能。`20e26e1`在同一固定点
+48/48成功，output、physical、tier均有效；58个summary事件将625/625个完成块实际移老，后续现有
+planner demote applied 549 groups，drop incoming从382降到240、重复SSD写从144降到137。连续物理
+prefix达到38,016，比LRU多272，recall阶段多288，说明结构动作真实扩展了可复用集合。
+
+代价同样明确：SSD load从LRU的1次增到8次，goodput从2.98213降到2.96634 RPS、token throughput从
+3,196.85降到3,179.92 tok/s，均回退约0.53%；TTFT P95从95.621升到119.714 ms。CPU∩SSD overlap
+中位和末值反而从128/129升到142/150。逐请求prefix只有A06 +48、B06 +256、cpu-c08 -16和A08 -16；
+A09、B08、B09虽然触发SSD promotion却没有任何prefix增量，证明无差别aging把本可CPU命中的双副本
+推到了SSD，额外I/O吞没了prefix收益。该候选按预设guardrail退役，不追加位置、预算或水位微调。
+
+下一轮只审计一个更窄的生命周期动作：在completion exact keys上复用vLLM GPU APC已有的O(1)只读
+membership，只把GPU+CPU+SSD真三重副本移到CPU最老端。它若成立，既保留union回收，又不会主动降级
+仅CPU+SSD的快速副本；实现不得恢复`011b095`在冲突热路径扫描oldest-64与自定义victim的成本。未形成
+该单变量的动作密度和书面Go前不再运行模型。
+
+独立架构审计认为该假设值得唯一一次Fast，但现有aggregate事件不能宣称已经证明completion当刻的GPU
+membership。历史`011b095`在同一固定点实际发现53个三重group-occurrences并增加80 prefix tokens，
+说明动作不是稀有零样本；它失败的成本来自冲突热路径扫描oldest-64、查询candidate并改变victim类别。
+新候选只复用其中vLLM content map的O(1)只读membership，不恢复selector、rank或显式eviction。
+
+接线固定为：vLLM block pool补回`contains_cached_block(key)`窄接口；connector绑定query且保持GPU hook
+为`None`；non-promotion SSD backing完成后先`complete_read`，再对exact job keys按完整KV group查询。
+只有全组同时GPU-resident、SSD-ready、CPU-ready/ref0才稳定移到CPU LRU最老端，任何GPU-absent sibling
+都使整组保持原位。最多查询本轮已有625个completion block-occurrences，无resident iteration、新key、
+状态表、allocator/refcount修改、I/O或重试。summary区分attempted、triple-staged与GPU-absent-skipped。
+
+唯一Fast仍用同一Qwen3-4B固定点，LRU不重跑。除48/48、output/physical/tier、prefix严格大于37,744、
+goodput/token不低于2.98213/3,196.85、TTFT P95不高于95.621 ms外，必须同时出现triple staged与
+GPU-absent skipped，SSD load completion恰好1次并有真实recall promotion，drop incoming少于382，
+SSD store不高于58 jobs/625 blocks、重复写不高于137。总CPU∩SSD overlap不再作为硬条件，因为该粒度
+无法区分应回收的三重副本与应保留的双副本。任一失败立即退役，不调整membership时机、LRU位置或阈值。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：
