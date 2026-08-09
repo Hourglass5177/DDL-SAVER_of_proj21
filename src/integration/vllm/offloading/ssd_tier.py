@@ -701,7 +701,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         items: tuple[tuple[int, OffloadKey, int, int], ...],
         staging: bytearray,
         cancel_event: threading.Event,
-        destination_bytes: memoryview,
     ) -> _Outcome:
         failure = next(
             (
@@ -736,7 +735,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             for index, _key, block_id, _slot in items:
                 begin = index * self._block_size
                 destination = block_id * self._block_size
-                destination_bytes[
+                self._primary_bytes[
                     destination : destination + self._block_size
                 ] = staging_view[begin : begin + self._block_size]
         finally:
@@ -750,13 +749,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             worker_us=worker_us,
         )
 
-    def _submit_load(
-        self,
-        job_metadata: JobMetadata,
-        destination_bytes: memoryview,
-        *,
-        origin: str,
-    ) -> None:
+    def submit_load(self, job_metadata: JobMetadata) -> None:
         keys = list(job_metadata.keys)
         key_map = {_key_text(key): key for key in keys}
         key_ids = frozenset(key_map)
@@ -815,11 +808,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     future = self._combine_futures(
                         stripe_futures,
                         lambda results: self._finish_load_stripes(
-                            results,
-                            items,
-                            staging,
-                            cancel_event,
-                            destination_bytes,
+                            results, items, staging, cancel_event
                         ),
                     )
                 except Exception:
@@ -839,27 +828,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 now_ns,
                 read_bytes=read_bytes,
                 cancel_event=cancel_event,
-                origin=origin,
+                origin=self._job_origin(job_metadata, "load"),
             )
-
-    def submit_load(self, job_metadata: JobMetadata) -> None:
-        self._submit_load(
-            job_metadata,
-            self._primary_bytes,
-            origin=self._job_origin(job_metadata, "load"),
-        )
-
-    def submit_direct_load(
-        self,
-        job_metadata: JobMetadata,
-        destination: memoryview,
-    ) -> None:
-        """Read validated full SSD pages into dedicated GPU staging slots."""
-        self._submit_load(
-            job_metadata,
-            destination.cast("B"),
-            origin="direct_staging_load",
-        )
 
     def cancel_load(self, job_id: int) -> CancelDisposition:
         with self._lock:

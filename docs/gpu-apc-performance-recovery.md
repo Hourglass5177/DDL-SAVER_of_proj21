@@ -1023,6 +1023,24 @@ direct动作至少一次，CPU allocation/publication为0，staging reserve/read
 测试、compileall、diff检查及独立高风险审阅通过；真实shared mmap、pin、FP8完整页与收益留给上述
 唯一云端Fast闭合。
 
+唯一原生Fast在commit `524fddf`完成，工件为
+`/root/autodl-tmp/ssd-direct-gpu-staging-fast-524fddf/lru`。候选真实执行6个direct job，共472块、
+574,193,664 bytes，reserve/ready/release逐job闭合；0025/0027/0030/0034/0047/0059分别加载
+100/34/100/100/69/69块。60/60成功，输出资格有效，0025仍为完整`ssd_promotion`并与同1,600-token
+boundary reference一致。score连续prefix为19,248，比baseline增加576（+3.085%），全phase从40,368
+增至42,048。
+
+但它没有通过综合性能条件：total-token/request throughput分别为4,369.156 tok/s和2.576153 RPS，
+均比baseline低0.7812%；SSD load从3 jobs/167 blocks放大到6/472，fallback从0增至1；TTFT P95从
+640.590升到702.862 ms，E2E P95从936.255升到996.226 ms。进程树RSS峰值由4,529,840,128升到
+5,533,331,456 bytes，第二个shared/pinned pool是主要静态资源增量。
+
+因此失败不是动作未触发、payload错误或CPU slot没有释放，而是nonresident staging提高union capacity
+的同时删除了热CPU副本，导致后续重复SSD读；额外pool与I/O吞掉prefix收益。候选严格No-Go，活跃实现、
+CLI和专用测试已退役，源码恢复共同FP8 LRU数据面。不得扫描pool、chunk、owner、rate、seed或capacity，
+也不得扩展mixed source。下一结构候选回到GPU APC alternate-victim/admission：需通过最小锁定vLLM
+hook返回实际替代victim，同时继续由vLLM执行allocator/ref count/free queue生命周期。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

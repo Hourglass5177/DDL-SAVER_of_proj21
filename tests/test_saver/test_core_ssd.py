@@ -87,27 +87,6 @@ def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
         fresh.shutdown()
 
 
-def test_direct_load_reuses_validated_read_into_external_staging(tmp_path):
-    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
-    expected = rows[:2].copy()
-    keys = [_key(71), _key(72)]
-    direct = np.zeros((2, 96), dtype=np.uint8)
-    tier = _tier(tmp_path, rows)
-    try:
-        tier.submit_store(_job(1, keys, [0, 1]))
-        assert _finished(tier, 1).success
-        primary_before = rows.copy()
-        tier.submit_direct_load(
-            _job(2, keys, [0, 1], load=True),
-            memoryview(direct),
-        )
-        assert _finished(tier, 2).success
-        np.testing.assert_array_equal(direct, expected)
-        np.testing.assert_array_equal(rows, primary_before)
-    finally:
-        tier.shutdown()
-
-
 def test_same_size_decode_result_is_committed(tmp_path):
     rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
     key = _key(70)

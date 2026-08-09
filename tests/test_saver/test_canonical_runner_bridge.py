@@ -28,7 +28,6 @@ from src.runtime.native_runner import (
     _model_for_request,
     arrival_offsets,
     build_output_qualification,
-    build_run_contract,
     build_server_command,
     compare_outputs,
     evaluate_tier_pressure_qualification,
@@ -171,38 +170,7 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
-    assert config["kv_connector_extra_config"]["ssd_direct_gpu_staging"] is False
     assert "metrics_mode" not in config["kv_connector_extra_config"]
-
-
-def test_direct_ssd_gpu_staging_cli_is_explicit(tmp_path):
-    trace_path = tmp_path / "requests.jsonl"
-    manifest_path = tmp_path / "manifest.json"
-    trace_path.write_text("{}\n")
-    manifest_path.write_text("{}\n")
-    parsed = parse_args(
-        [
-            "--model-path", "model", "--trace", str(trace_path),
-            "--manifest", str(manifest_path),
-            "--output-dir", str(tmp_path), "--policy", "lru",
-            "--ssd-direct-gpu-staging",
-        ]
-    )
-    parsed.ssd_root = tmp_path / "ssd"
-    command = build_server_command(
-        parsed, metrics_dir=tmp_path / "events", run_id="run"
-    )
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-    contract = build_run_contract(
-        parsed,
-        trace_path,
-        manifest_path,
-        {"arrival_process": {"request_rate": 3.0}},
-    )
-
-    assert parsed.ssd_direct_gpu_staging is True
-    assert config["kv_connector_extra_config"]["ssd_direct_gpu_staging"] is True
-    assert contract["ssd_direct_gpu_staging"] is True
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
