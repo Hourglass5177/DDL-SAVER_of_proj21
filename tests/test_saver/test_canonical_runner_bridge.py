@@ -992,6 +992,63 @@ def test_tier_pressure_requires_geometry_and_cpu_to_ssd_store_path():
     ]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected_valid"),
+    ((None, False), ("cpu_primary", True), ("ssd_promotion", True)),
+)
+def test_tier_pressure_recall_requires_completed_external_load(
+    source: str | None,
+    expected_valid: bool,
+) -> None:
+    manifest = {
+        "resource_pool": {
+            "tier_pressure_contract": {
+                "capacity_blocks": {"gpu": 160, "cpu": 192, "ssd": 224},
+                "expected_zone_by_phase": {"recall": "ssd"},
+                "physical_qualification": {
+                    "recall_requires_completed_external_load": True,
+                },
+            }
+        }
+    }
+    signatures = (
+        []
+        if source is None
+        else [_signature("cmpl-recall-one-0-server", [(0, source)])]
+    )
+    qualification = evaluate_tier_pressure_qualification(
+        manifest,
+        [{"request_id": "recall-one", "phase": "recall"}],
+        {
+            "event_successes": {
+                "cpu_store_complete": 1,
+                "ssd_store_complete": 1,
+            },
+            "cache_geometry": {
+                "valid": True,
+                "gpu_logical_blocks": 160,
+                "cpu_logical_blocks": 192,
+                "ssd_logical_blocks": 224,
+            },
+            "tier_store_path": {"cpu_ssd_overlap_key_blocks": 1},
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": signatures,
+            },
+        },
+    )
+
+    assert qualification is not None
+    assert qualification["valid"] is expected_valid
+    assert qualification["completed_external_recall_request_ids"] == (
+        [] if source is None else ["recall-one"]
+    )
+    if source is None:
+        assert qualification["invalid_reasons"] == [
+            "recall_completed_external_load_not_observed"
+        ]
+
+
 def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     requests = [
         {

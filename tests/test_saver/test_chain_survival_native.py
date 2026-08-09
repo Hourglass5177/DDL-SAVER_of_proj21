@@ -1,4 +1,4 @@
-"""Focused tests for the production chain placement priority."""
+"""Focused tests for the production chain victim ranking."""
 
 from __future__ import annotations
 
@@ -36,41 +36,13 @@ def _commit_content(
     assert engine.finish_chain(generation, commit_allowed=True)
 
 
-def test_placement_priority_uses_the_same_evidence_and_pressure_gate() -> None:
-    engine = EvidenceGatedChainSurvivalEngine()
-
-    assert engine.placement_priority(b"content", pressure=1.0) is None
-    assert engine.select_victims(
-        (ChainSurvivalCandidate(b"content", (b"key",), 1),),
-        1,
-        pressure=1.0,
-    ).lru_fallback
-
-    _activate(engine)
-
-    assert engine.placement_priority(b"content", pressure=0.2) is None
-    decision = engine.select_victims(
-        (ChainSurvivalCandidate(b"content", (b"key",), 1),),
-        1,
-        pressure=0.2,
-    )
-    assert decision.lru_fallback
-    assert decision.reason == "chain_survival_low_pressure_hard_lru"
-
-
-def test_victim_selection_reuses_public_placement_priority() -> None:
+def test_victim_selection_uses_chain_heat_and_position() -> None:
     engine = EvidenceGatedChainSurvivalEngine()
     _activate(engine)
     cold = b"cold"
     hot = b"hot"
     _commit_content(engine, 1, cold, reused=False)
     _commit_content(engine, 2, hot, reused=True)
-
-    cold_priority = engine.placement_priority(cold, pressure=1.0)
-    hot_priority = engine.placement_priority(hot, pressure=1.0)
-    assert cold_priority is not None
-    assert hot_priority is not None
-    assert cold_priority < hot_priority
 
     decision = engine.select_victims(
         (

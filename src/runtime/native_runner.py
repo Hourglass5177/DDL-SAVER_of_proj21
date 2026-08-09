@@ -858,21 +858,35 @@ def evaluate_tier_pressure_qualification(
     store_overlap = int(store_path.get("cpu_ssd_overlap_key_blocks", 0) or 0)
     geometry = saver_metrics.get("cache_geometry", {})
     requested_geometry = contract.get("capacity_blocks", {})
+    physical_qualification = contract.get("physical_qualification", {})
+    require_recall_external = bool(
+        isinstance(physical_qualification, dict)
+        and physical_qualification.get(
+            "recall_requires_completed_external_load"
+        )
+        is True
+    )
     external = saver_metrics.get("external_gpu_loads")
     external_valid = isinstance(external, dict) and external.get("valid") is True
     signatures = external.get("completed_request_signatures", []) if external_valid else []
     observed_by_phase: dict[str, set[str]] = {phase: set() for phase in expected_sources}
+    completed_external_recall_ids: set[str] = set()
     for signature in signatures:
         request_id = resolve_canonical_request_id(
             str(signature.get("request_id") or ""), canonical_ids
         )
         if request_id is None:
             continue
+        key_sources = signature.get("key_sources", [])
         phase = phase_by_id[request_id]
+        # completed_request_signatures already contains only successful,
+        # complete physical KV-group loads from the metrics reducer.
+        if phase == "recall":
+            completed_external_recall_ids.add(request_id)
         expected = expected_sources.get(phase)
         if expected and any(
             isinstance(source, dict) and source.get("source") == expected
-            for source in signature.get("key_sources", [])
+            for source in key_sources
         ):
             observed_by_phase[phase].add(request_id)
     ssd_recall_ids = sorted(
@@ -895,6 +909,8 @@ def evaluate_tier_pressure_qualification(
         invalid_reasons.append("ssd_store_not_observed")
     if store_overlap <= 0:
         invalid_reasons.append("cpu_ssd_store_path_not_observed")
+    if require_recall_external and not completed_external_recall_ids:
+        invalid_reasons.append("recall_completed_external_load_not_observed")
     return {
         "schema_version": "saver.tier-pressure-qualification.v1",
         "valid": not invalid_reasons,
@@ -905,6 +921,9 @@ def evaluate_tier_pressure_qualification(
         "ssd_store_complete_count": store_count,
         "cpu_ssd_store_overlap_key_blocks": store_overlap,
         "ssd_recall_request_ids": ssd_recall_ids,
+        "completed_external_recall_request_ids": sorted(
+            completed_external_recall_ids
+        ),
         "observed_request_ids_by_phase": {
             phase: sorted(request_ids)
             for phase, request_ids in observed_by_phase.items()

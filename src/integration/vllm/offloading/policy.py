@@ -7,7 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import islice
-from typing import Any, Iterable, cast
+from typing import Any, Iterable
 
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -22,9 +22,6 @@ from src.saver.engine.chain_survival import (
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
 )
-from src.saver.engine.tier_exchange import TierExchangePlan
-
-
 class Tier(IntEnum):
     GPU = 0
     CPU = 1
@@ -578,16 +575,10 @@ class SAVERPolicyCoordinator:
             return "retry_exhausted"
         return "unsafe"
 
-    def request_tier_exchange_backing(
-        self, keys: Iterable[OffloadKey], *, req_id: str | None = None
-    ) -> None:
-        del req_id
+    def request_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
         for key in keys:
             if self._state(key).cpu_resident:
                 self._urgent_backing[key] = None
-
-    def request_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
-        self.request_tier_exchange_backing(keys)
 
     def urgent_backing_keys(self) -> tuple[OffloadKey, ...]:
         return tuple(self._urgent_backing)
@@ -680,28 +671,6 @@ class SAVERPolicyCoordinator:
 
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
-
-    def placement_takeover_active(self) -> bool:
-        return bool(
-            self.eviction_engine is not None
-            and self.eviction_engine.placement_takeover_active(
-                pressure=self._cpu_pressure
-            )
-        )
-
-    def placement_priority(
-        self, key: OffloadKey, *, req_id: str
-    ) -> tuple[float, int]:
-        engine = self.eviction_engine
-        generation = self._chain_generations.get(req_id)
-        return cast(
-            tuple[float, int],
-            engine.placement_priority(
-                self.content_id(key),
-                pressure=self._cpu_pressure,
-                generation=generation,
-            ),
-        )
 
     def update_ssd_stats(self, stats: dict[str, Any]) -> None:
         del stats
@@ -840,9 +809,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             block_tokens=16, policy_mode="chain"
         )
         self.cache_capacity = int(cache_capacity)
-        self._pending_tier_exchange_plan: (
-            TierExchangePlan | PromotionSourceSlotOffer | None
-        ) = None
+        self._pending_source_slot_offer: PromotionSourceSlotOffer | None = None
         self._pending_eviction_generation: int | None = None
         self._pending_promotion_eviction = False
         self._eviction_shortfall: dict[str, int | str] | None = None
@@ -852,19 +819,19 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     def stage_eviction_once(
         self,
         req_id: str,
-        plan: TierExchangePlan | PromotionSourceSlotOffer | None = None,
+        plan: PromotionSourceSlotOffer | None = None,
         *,
         promotion: bool = False,
     ) -> None:
         self._pending_eviction_generation = self.coordinator._chain_generations.get(
             req_id
         )
-        self._pending_tier_exchange_plan = plan
+        self._pending_source_slot_offer = plan
         self._pending_promotion_eviction = promotion
 
     def discard_staged_eviction(self) -> None:
         self._pending_eviction_generation = None
-        self._pending_tier_exchange_plan = None
+        self._pending_source_slot_offer = None
         self._pending_promotion_eviction = False
 
     def pop_eviction_shortfall(self) -> dict[str, int | str] | None:
@@ -1013,10 +980,10 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self._eviction_shortfall = None
         self._promotion_eviction_action = None
         self._promotion_source_slot_offer = None
-        exact_plan = self._pending_tier_exchange_plan
+        exact_plan = self._pending_source_slot_offer
         generation = self._pending_eviction_generation
         promotion = self._pending_promotion_eviction
-        self._pending_tier_exchange_plan = None
+        self._pending_source_slot_offer = None
         self._pending_eviction_generation = None
         self._pending_promotion_eviction = False
         if n == 0:
@@ -1035,7 +1002,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             for key, block in physical_window
             if block.ref_cnt == 0 and key not in protected
         ]
-        if isinstance(exact_plan, PromotionSourceSlotOffer):
+        if exact_plan is not None:
             selected = list(exact_plan.victim_keys)
             if (
                 self.coordinator.policy_mode == "chain"
@@ -1061,16 +1028,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 ][:n]
                 valid = current_lru == selected
             if exact_plan.required_victims != n or not valid:
-                self._capture_eviction_shortfall(n, protected)
-                return None
-        elif exact_plan is not None:
-            selected = list(exact_plan.victim_keys)
-            candidate_keys = {key for key, _block in window_candidates}
-            if (
-                exact_plan.required_victims != n
-                or len(set(selected)) != n
-                or any(key not in candidate_keys for key in selected)
-            ):
                 self._capture_eviction_shortfall(n, protected)
                 return None
         else:

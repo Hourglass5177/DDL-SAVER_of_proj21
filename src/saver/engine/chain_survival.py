@@ -439,27 +439,12 @@ class EvidenceGatedChainSurvivalEngine:
         except (TypeError, ValueError, OverflowError):
             return 0.0
 
-    def placement_takeover_active(self, *, pressure: float | None) -> bool:
-        """Return whether chain evidence may guide placement at this pressure."""
-
-        return bool(
-            self._bounded_pressure(pressure)
-            > CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE
-            and self._takeover_evidence()
-            >= CHAIN_SURVIVAL_TAKEOVER_THRESHOLD
-        )
-
-    def placement_priority(
+    def _rank_key(
         self,
         logical_content_id: Hashable,
         *,
-        pressure: float | None,
         generation: int | None = None,
-    ) -> tuple[float, int] | None:
-        """Return the eviction ordering key shared by victim and tier placement."""
-
-        if not self.placement_takeover_active(pressure=pressure):
-            return None
+    ) -> tuple[float, int]:
         current_generation = (
             self._latest_generation if generation is None else int(generation)
         )
@@ -487,7 +472,7 @@ class EvidenceGatedChainSurvivalEngine:
         bounded_pressure = self._bounded_pressure(pressure)
         if bounded_pressure <= CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE:
             return "chain_survival_low_pressure_hard_lru"
-        if not self.placement_takeover_active(pressure=bounded_pressure):
+        if self._takeover_evidence() < CHAIN_SURVIVAL_TAKEOVER_THRESHOLD:
             self._evidence_bypass_decision_count += 1
             return "chain_survival_insufficient_ghost_evidence_hard_lru"
         return None
@@ -513,9 +498,8 @@ class EvidenceGatedChainSurvivalEngine:
             )
         ranked = sorted(
             complete,
-            key=lambda candidate: self.placement_priority(
+            key=lambda candidate: self._rank_key(
                 candidate.logical_content_id,
-                pressure=pressure,
                 generation=generation,
             ),
         )

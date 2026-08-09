@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 from dataclasses import dataclass, field
-from itertools import chain, islice
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -26,23 +26,12 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 
-from src.saver.engine.tier_exchange import (
-    EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY,
-    TierExchangeIncomingGroup,
-    TierExchangePlan,
-    TierExchangeResidentGroup,
-    plan_tier_exchange_store,
-)
-
 from .policy import (
     PromotionSourceSlotOffer,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
 from .metrics import OffloadMetrics
-
-
-_TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS = 64
 
 
 @dataclass
@@ -132,207 +121,12 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
         self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
 
-    def _tier_exchange_enabled(self) -> bool:
-        return bool(
-            self._policy_mode == "chain"
-            and self._coordinator.ssd_enabled
-            and self._coordinator.backing_mode == "deferred"
-            and self._coordinator.store_admission_mode == "adaptive"
-            and isinstance(self._policy, SAVERAdvisoryCachePolicy)
-            and self._coordinator.placement_takeover_active()
-        )
-
-    @staticmethod
-    def _tier_exchange_protected(signals: Iterable[Any]) -> bool:
-        return any(
-            int(item.request_seen_count) >= 2
-            or int(item.reuse_count) > 0
-            or bool(item.ssd_resident)
-            for item in signals
-        )
-
-    def _plan_tier_exchange_store(
-        self, key_list: list[OffloadKey], *, req_id: str
-    ) -> TierExchangePlan:
-        expected_groups = int(self._coordinator.expected_kv_groups)
-        incoming_by_content: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
-        for key in key_list:
-            incoming_by_content.setdefault(
-                self._coordinator.content_id(key), []
-            ).append(key)
-
-        incoming_rows: list[
-            tuple[bool, bool, tuple[OffloadKey, ...], list[Any]]
-        ] = []
-        for group_keys in incoming_by_content.values():
-            ordered = tuple(
-                sorted(group_keys, key=lambda key: int(get_offload_group_idx(key)))
-            )
-            snapshots = [self._coordinator.snapshot(key) for key in ordered]
-            complete = (
-                len(ordered) == expected_groups
-                and {int(get_offload_group_idx(key)) for key in ordered}
-                == set(range(expected_groups))
-            )
-            resident_count = sum(self._policy.get(key) is not None for key in ordered)
-            mixed_residency = resident_count not in {0, expected_groups}
-            incoming_rows.append(
-                (
-                    complete,
-                    mixed_residency,
-                    ordered,
-                    snapshots,
-                )
-            )
-
-        incoming: list[TierExchangeIncomingGroup] = []
-        for complete, mixed, keys, snapshots in incoming_rows:
-            if not complete or mixed:
-                break
-            resident = all(self._policy.get(key) is not None for key in keys)
-            incoming.append(
-                TierExchangeIncomingGroup(
-                    keys=keys,
-                    new_keys=() if resident else keys,
-                    protected=self._tier_exchange_protected(snapshots),
-                    placement_priority=self._coordinator.placement_priority(
-                        keys[0], req_id=req_id
-                    ),
-                )
-            )
-
-        offered = set(key_list)
-        resident_window = tuple(
-            islice(
-                self._policy.blocks.items(),
-                _TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS,
-            )
-        )
-        residents_by_content: OrderedDict[
-            bytes, list[tuple[OffloadKey, Any]]
-        ] = OrderedDict()
-        for key, block in resident_window:
-            residents_by_content.setdefault(
-                self._coordinator.content_id(key), []
-            ).append((key, block))
-
-        residents: list[TierExchangeResidentGroup] = []
-        for entries in residents_by_content.values():
-            ordered_entries = sorted(
-                entries,
-                key=lambda item: int(get_offload_group_idx(item[0])),
-            )
-            keys = tuple(key for key, _block in ordered_entries)
-            if (
-                len(keys) != expected_groups
-                or {int(get_offload_group_idx(key)) for key in keys}
-                != set(range(expected_groups))
-                or any(block.ref_cnt != 0 for _key, block in ordered_entries)
-                or any(key in offered for key in keys)
-            ):
-                continue
-            snapshots = [
-                self._coordinator.snapshot(key, ref_count=block.ref_cnt)
-                for key, block in ordered_entries
-            ]
-            safety_classes = tuple(
-                self._coordinator.eviction_safety_class(key) for key in keys
-            )
-            safety_class = (
-                "unsafe"
-                if "unsafe" in safety_classes
-                else next(
-                    (
-                        item
-                        for item in safety_classes
-                        if item != "ssd_backed"
-                    ),
-                    "ssd_backed",
-                )
-            )
-            residents.append(
-                TierExchangeResidentGroup(
-                    keys=keys,
-                    protected=self._tier_exchange_protected(snapshots),
-                    ssd_backed=all(item.ssd_resident for item in snapshots),
-                    safety_class=safety_class,
-                    backing_schedulable=bool(
-                        safety_class == "unsafe"
-                        and all(
-                            safety != "unsafe"
-                            or self._coordinator.should_schedule_backing(key)
-                            for key, safety in zip(keys, safety_classes)
-                        )
-                    ),
-                    placement_priority=self._coordinator.placement_priority(
-                        keys[0], req_id=req_id
-                    ),
-                )
-            )
-
-        return plan_tier_exchange_store(
-            incoming=tuple(incoming),
-            residents_lru=tuple(residents),
-            free_blocks=self._get_num_free_blocks(),
-            expected_group_size=expected_groups,
-        )
-
-    def _prepare_tier_exchange_store(
-        self,
-        *,
-        plan: TierExchangePlan,
-        key_list: list[OffloadKey],
-        req_context: ReqContext,
-    ) -> PrepareStoreOutput | None:
-        if plan.demote_pending_keys:
-            self._coordinator.request_tier_exchange_backing(
-                plan.demote_pending_keys,
-                req_id=req_context.req_id,
-            )
-        result = self._prepare_cpu_store(
-            key_list,
-            req_context,
-            plan=plan if plan.victim_keys else None,
-        )
-
-        actual_evicted = tuple(result.evicted_keys) if result is not None else ()
-        applied = result is not None and actual_evicted == plan.victim_keys
-        expected_groups = int(self._coordinator.expected_kv_groups)
-        self._metrics.record(
-            "tier_exchange_store",
-            candidate_identity=(
-                EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY
-            ),
-            request_id=req_context.req_id,
-            success=bool(applied),
-            keep_cpu_groups=plan.accepted_group_count,
-            drop_incoming_groups=plan.drop_incoming_group_count,
-            drop_resident_groups=(
-                plan.drop_resident_group_count if applied else 0
-            ),
-            demote_pending_groups=plan.demote_pending_group_count,
-            demote_applied_groups=(
-                plan.demote_applied_group_count if applied else 0
-            ),
-            stored_groups=(
-                len(result.keys_to_store) // expected_groups
-                if result is not None
-                else 0
-            ),
-            evidence_ranked_comparisons=plan.evidence_ranked_comparisons,
-            incoming_rank_rejections=plan.incoming_rank_rejections,
-            ranked_victim_groups=(
-                plan.ranked_victim_groups if applied else 0
-            ),
-        )
-        return result
-
     def _prepare_cpu_store(
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
         *,
-        plan: TierExchangePlan | PromotionSourceSlotOffer | None = None,
+        plan: PromotionSourceSlotOffer | None = None,
         promotion: bool = False,
     ) -> PrepareStoreOutput | None:
         self._policy.stage_eviction_once(
@@ -393,14 +187,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
-        tier_exchange_plan: TierExchangePlan | None = None
-        if self._tier_exchange_enabled():
-            tier_exchange_plan = self._plan_tier_exchange_store(
-                key_list,
-                req_id=req_context.req_id,
-            )
-            accepted_keys = set(tier_exchange_plan.accepted_keys)
-            key_list = [key for key in key_list if key in accepted_keys]
         for (accepted, reason, target_tier, backing_tier), count in (
             admission_batches.items()
         ):
@@ -431,14 +217,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             requested_backing_blocks=requested_backing_blocks,
             cpu_pressure=cpu_pressure,
         )
-        if tier_exchange_plan is not None:
-            result = self._prepare_tier_exchange_store(
-                plan=tier_exchange_plan,
-                key_list=key_list,
-                req_context=req_context,
-            )
-        else:
-            result = self._prepare_cpu_store(key_list, req_context)
+        result = self._prepare_cpu_store(key_list, req_context)
         if result is not None and result.keys_to_store:
             self._recent_store_blocks = len(result.keys_to_store)
             self._backing_burst_ewma = max(

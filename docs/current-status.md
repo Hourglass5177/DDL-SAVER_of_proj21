@@ -275,29 +275,38 @@ commit只增加状态文档且dirty为false；60/60、output、physical、geomet
 `recall/rerecall`仍各9,984，总score仍为19,968/30,720=65%，全phase物理prefix仍为29,648；正式
 comparison/rejection仍各29次，ranked resident victim仍为0。request/token throughput为
 2.728974 RPS/3,755.069 tok/s，较c4均高2.0543%，与Fast的物理结果及I/O计数逐项相同。重复点通过，
-`evidence-ranked-protected-tier-exchange.v1`保留；这只闭合容量固定点可复现性，不构成正式容量边界。
+`evidence-ranked-protected-tier-exchange.v1`当时进入heldout；这只闭合容量固定点可复现性，不构成正式
+容量边界。
+
+独立语义heldout工件为
+`/root/autodl-tmp/evidence-ranked-tier-growing-heldout-1372485/chain`，继承已闭合且新增source-slot分支
+休眠的`016cc0e` LRU。48/48，正式输出48/48一致，同boundary probe、physical和tier资格有效，fallback
+为0；request/token throughput为2.961204 RPS/3,121.109 tok/s，较LRU均高0.3028%。但`cpu-recall`
+从528降至384 tokens，复用率下降6.6667 pp，超过既有0.25 pp容差；虽然`recall`从6,192增至6,992、
+总score和全phase都净增656，runner仍正确给出`phase_non_regression=false`和No-Go，不能事后用总分覆盖
+逐phase规则。
+
+物理根因已闭合：A06不变，B06由LRU的27块SSD+1块CPU连续恢复变成chain的15块SSD+4块CPU，首缺口
+提前9块，精确损失144 tokens；第二个barrier的A07由0增至1,072 CPU-primary tokens，B07不变，A09/
+B09又因未保留增长tail分别损失128/144。正式rank漏斗为30次comparison、14次rejection、16个ranked
+victim全部实际应用，source-slot、load和输出均无失败。三路独立审查未发现可翻转结果的实现、trace、
+reducer或数据面错误；该结构真实地以浅prefix survival换取后期barrier收益，同时伤害早期recall和增长
+tail，因此按预写停止条件退役，不再调整阈值、Ghost、rate、capacity或geometry。
+
+审查另发现一个不改变本次人工结论的测量漏检：tier manifest已经声明
+`recall_requires_completed_external_load`，runner却没有把它落实到invalid reason。当前heldout的A07/B07
+确有完整CPU-primary load，修复后仍有效；修复只要求recall phase至少一次完整真实CPU或SSD external
+GPU load，不把catalog、store或tier标签当作命中。
 
 ## 下一步
 
-1. 下一轮只运行一次`tier-growing-recall` chain作为独立语义heldout，不先做容量或吞吐边界。该点有
-   48请求、42条parent edge和两次tier barrier，专门反证平坦容量点的“拒绝新incoming、保留旧root”
-   是否能泛化到真实增长链。
-2. LRU不重跑，只读继承
-   `/root/autodl-tmp/tier-growing-fp8-backed-victim-repeat-016cc0e/lru`：48/48，`cpu-recall/recall`
-   为528/6,192，总score 6,720，request/token throughput为2.952265 RPS/3,111.687 tok/s，fallback为0。
-   completion-recency和backing-aware数据面均已闭合；后续改动只改变chain，且source-slot路径在该LRU点
-   没有shortfall动作：三次promotion均直接`plan_reserved`，其中两次safe不足分别由5/58块SSD-backed
-   victim完整补齐；因此新增source-slot分支在该输入上休眠，固定输入下LRU可见语义未变。runner若发现
-   run contract不一致则立即停止，不在本轮补跑LRU。
-3. 本轮书面Go固定相同FP8、Qwen3-4B、既有trace、3 RPS、160/192/224 geometry与`max-model-len=2048`。
-   唯一主指标为manifest既有`cpu-recall+recall`物理连续prefix，必须严格高于6,720，两个评分phase遵守
-   runner既有non-regression；同时48/48、正式请求与LRU输出全部一致、同boundary probe有效、physical/
-   tier有效、fallback=0、request/token throughput各不低于LRU的95%。comparison/rejection必须在正式
-   barrier store上非零，并核对两次barrier后的首个A/B return及其真实CPU/SSD来源，不能让phase内即时
-   重复或单独tier qualification冒充跨barrier收益。全phase prefix和各phase代价只完整报告，不临时
-   发明新门槛。
-4. heldout通过后才另写正式容量边界Go；未通过且没有新的可观察实现错误时，停止该placement结构，
-   不调threshold、rate、geometry或Ghost参数。
+1. 精确删除`evidence-ranked-protected-tier-exchange.v1`及旧second-touch的公开激活路径和专用测试，
+   不恢复旧实现；保留Ghost/chain victim核心，以及completion-recency、backing-aware LRU、source-slot
+   staging/catalog/rollback/exact reserve与`n>64`通用数据面。
+2. 同一提交落实`recall_requires_completed_external_load`的既有manifest语义，聚焦测试无external失败、
+   CPU完整load通过和SSD promotion通过；不新增schema、hash、阈值或额外资格体系。
+3. 完成聚焦测试、受影响compileall和`git diff --check`后提交并同步云端；本次No-Go不重跑模型。下一轮
+   只从仍有原生动作证据的三级迁移缺口中选择一个新结构和一个固定点，另写书面Go。
 
 ## 停止条件
 
@@ -308,7 +317,6 @@ comparison/rejection仍各29次，ranked resident victim仍为0。request/token 
   catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
-- `tier-growing-recall`若comparison/rejection为0则没有验证本机制，静态停止不重跑；若主score不严格
-  高于6,720、任一barrier首返退化且收益只来自phase内后续重复、fallback非0、吞吐低于LRU的95%、
-  输出或物理/tier来源不闭合，且没有新的可观察实现错误，则该placement结构heldout No-Go；不追加
-  rate、seed、capacity、Ghost bonus、阈值或参数矩阵。
+- evidence-ranked/second-touch placement已由heldout No-Go，禁止恢复、微调或据其容量Fast推进边界搜索。
+- 新方向必须保留同dtype、模型、trace、arrival和GPU/CPU/SSD字节预算，只能把真实三级放置、驱逐或
+  加载动作作为收益来源；无预证明动作密度或单点无正收益即停止。
