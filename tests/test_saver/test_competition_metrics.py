@@ -9,7 +9,9 @@ import pytest
 from experiments.run_competition_metrics import (
     _build_scorecard,
     _run_ab,
+    _run_capacity,
     build_native_command,
+    parse_args as parse_competition_args,
     run_native,
     validate_capacity_contract,
 )
@@ -200,16 +202,51 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         "requests": {
             "duration_s": 2.0,
             "request_rate": 1.0,
+            "request_throughput": 1.0,
             "failed": 0,
             "total_token_throughput": 100.0,
         },
-        "physical_prefix_reuse": {"valid": True, "continuous_reuse_rate": 0.60},
+        "physical_prefix_reuse": {
+            "valid": True,
+            "continuous_reuse_rate": 0.20,
+            "by_phase": {
+                "learn": {
+                    "valid": True,
+                    "eligible_tokens": 100,
+                    "continuous_reused_tokens": 0,
+                },
+                "recall": {
+                    "valid": True,
+                    "eligible_tokens": 100,
+                    "continuous_reused_tokens": 70,
+                },
+                "rerecall": {
+                    "valid": True,
+                    "eligible_tokens": 300,
+                    "continuous_reused_tokens": 170,
+                },
+            },
+        },
         "output_comparison": {"all_match": None},
         "output_qualification": {"required": True, "valid": True},
     }
     rows = [
-        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "slo_ttft_s": 0.1, "slo_e2e_s": 0.2, "dispatch_lag_ms": 1.0},
-        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "slo_ttft_s": 0.1, "slo_e2e_s": 0.2, "dispatch_lag_ms": 1.0},
+        {
+            "success": True,
+            "ttft_s": 1.0,
+            "e2e_s": 2.0,
+            "slo_ttft_s": 1.0,
+            "slo_e2e_s": 2.0,
+            "dispatch_lag_ms": 1.0,
+        },
+        {
+            "success": True,
+            "ttft_s": 1.0,
+            "e2e_s": 2.0,
+            "slo_ttft_s": 1.0,
+            "slo_e2e_s": 2.0,
+            "dispatch_lag_ms": 1.0,
+        },
     ]
     chain = {
         **lru,
@@ -223,8 +260,13 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         policy="chain",
         offered_rps=1.0,
         lru_reference=lru,
+        score_phases=("recall", "rerecall"),
     )
     assert assessment["passed"]
+    assert assessment["continuous_reuse_rate"] == pytest.approx(0.60)
+    assert assessment["request_goodput"] == 1.0
+    assert assessment["ttft_s"]["p95"] == 1.0
+    assert assessment["e2e_s"]["p95"] == 2.0
 
     chain["requests"]["total_token_throughput"] = 94.9
     assessment = evaluate_capacity_point(
@@ -233,6 +275,7 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         policy="chain",
         offered_rps=1.0,
         lru_reference=lru,
+        score_phases=("recall", "rerecall"),
     )
     assert assessment["checks"]["chain_token_throughput"] is False
 
@@ -244,8 +287,61 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         policy="chain",
         offered_rps=1.0,
         lru_reference=lru,
+        score_phases=("recall", "rerecall"),
     )
     assert assessment["checks"]["data_plane_fallback_non_regression"] is False
+
+
+def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> None:
+    trace = tmp_path / "960" / "requests.jsonl"
+    trace.parent.mkdir()
+    trace.write_text("", encoding="utf-8")
+    (trace.parent / "manifest.json").write_text(
+        json.dumps(
+            {
+                "score_phases": ["recall", "rerecall"],
+                "capacity_experiment": {
+                    "schema_version": "saver.capacity-single-variable.v1",
+                    "variable": "working_set_blocks",
+                    "value": 960,
+                    "invariant_id": "fixed-shape",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured_phases = []
+
+    def fake_evaluate(*_args, score_phases, **_kwargs):
+        captured_phases.append(score_phases)
+        return {"passed": True, "failures": []}
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.run_native",
+        lambda *_args, **_kwargs: ({"requests": {"request_rate": 1.0}}, []),
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.evaluate_capacity_point",
+        fake_evaluate,
+    )
+    report = _run_capacity(
+        Namespace(
+            output_dir=tmp_path / "out",
+            trace=tmp_path / "{value}" / "requests.jsonl",
+            request_rate=1.0,
+            start_capacity=960,
+            max_capacity=960,
+            capacity_resolution=240,
+            confirmations=1,
+            minimum_reuse_rate=0.60,
+            candidate_policy="chain",
+            chain_ssd_codec="identity",
+        )
+    )
+
+    assert report["capacity"]["lru"]["confirmed"] is True
+    assert report["capacity"]["chain"]["confirmed"] is True
+    assert captured_phases == [("recall", "rerecall")] * 2
 
 
 def test_fixed_point_fails_when_prefix_improves_but_throughput_regresses() -> None:
@@ -283,6 +379,8 @@ def test_native_command_preserves_single_runner_and_same_resources() -> None:
         ssd_gb=2.0,
         port=8000,
         native_arg=[],
+        chain_ssd_codec="kv-int4-v1",
+        candidate_policy="lru",
     )
     command = build_native_command(
         args,
@@ -293,9 +391,41 @@ def test_native_command_preserves_single_runner_and_same_resources() -> None:
         reference_result=Path("out/lru"),
     )
     assert command[1:3] == ["-m", "src.runtime.native_runner"]
-    assert command[command.index("--policy") + 1] == "chain"
+    assert command[command.index("--policy") + 1] == "lru"
+    assert command[command.index("--ssd-codec") + 1] == "kv-int4-v1"
     assert command[command.index("--gpu-blocks") + 1] == "727"
     assert command[command.index("--reference-result") + 1] == "out/lru"
+
+    lru_command = build_native_command(
+        args,
+        policy="lru",
+        trace=Path("trace/requests.jsonl"),
+        output_dir=Path("out/lru"),
+        request_rate=3.0,
+        reference_result=None,
+    )
+    assert lru_command[lru_command.index("--ssd-codec") + 1] == "identity"
+
+
+def test_capacity_cli_defaults_chain_ssd_codec_to_identity(tmp_path) -> None:
+    args = parse_competition_args(
+        [
+            "capacity",
+            "--model-path",
+            "model",
+            "--trace",
+            "requests-{value}.jsonl",
+            "--output-dir",
+            str(tmp_path),
+            "--start-capacity",
+            "960",
+            "--max-capacity",
+            "960",
+        ]
+    )
+
+    assert args.chain_ssd_codec == "identity"
+    assert args.candidate_policy == "chain"
 
 
 def test_ab_can_inherit_closed_lru_directory(tmp_path, monkeypatch) -> None:

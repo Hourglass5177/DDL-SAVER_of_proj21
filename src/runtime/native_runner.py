@@ -90,6 +90,7 @@ def build_server_command(
         "ssd_backing_mode": "deferred",
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
+        "ssd_codec": args.ssd_codec,
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -609,7 +610,11 @@ def compare_outputs(
             contract_match = False
         else:
             reference_summary = json.loads(result_path.read_text(encoding="utf-8"))
-            contract_match = reference_summary.get("run_contract") == current_contract
+            reference_contract = dict(reference_summary.get("run_contract") or {})
+            comparison_contract = dict(current_contract)
+            reference_contract.pop("ssd_codec", None)
+            comparison_contract.pop("ssd_codec", None)
+            contract_match = reference_contract == comparison_contract
         if not contract_match:
             return {
                 "reference": str(reference_path),
@@ -653,6 +658,7 @@ def build_run_contract(
         "gpu_blocks": args.gpu_blocks,
         "cpu_gb": float(args.cpu_gb),
         "ssd_gb": float(args.ssd_gb),
+        "ssd_codec": str(args.ssd_codec),
         "block_size": int(args.block_size),
         "max_model_len": int(args.max_model_len),
         "max_concurrency": int(args.max_concurrency),
@@ -1100,6 +1106,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
+    parser.add_argument(
+        "--ssd-codec",
+        choices=("identity", "kv-int4-v1"),
+        default="identity",
+    )
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-concurrency", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)

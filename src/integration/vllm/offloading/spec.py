@@ -39,6 +39,14 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
 
         self.ssd_bytes = int(self.extra_config.get("ssd_bytes_to_use", 0))
         self.ssd_root = str(self.extra_config.get("ssd_root", "tmp/saver_offload_ssd"))
+        self.ssd_codec = str(self.extra_config.get("ssd_codec", "identity")).lower()
+        if self.ssd_codec not in {"identity", "kv-int4-v1"}:
+            raise ValueError("ssd_codec must be identity or kv-int4-v1")
+        if (
+            self.ssd_codec == "kv-int4-v1"
+            and vllm_config.model_config.dtype != torch.bfloat16
+        ):
+            raise ValueError("kv-int4-v1 requires a BF16 model KV cache")
         if self.ssd_bytes < 0:
             raise ValueError("ssd_bytes_to_use cannot be negative")
         if self.eviction_policy != "lru":
@@ -252,6 +260,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     primary.get_kv_memoryview(),
                     root_dir=self.ssd_root,
                     capacity_bytes=self.ssd_bytes,
+                    codec_name=self.ssd_codec,
                     n_read_threads=int(self.extra_config.get("ssd_read_threads", 0)),
                     n_write_threads=int(self.extra_config.get("ssd_write_threads", 0)),
                     max_pending_jobs=(
@@ -299,6 +308,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "
+            "ssd_codec=%s, "
             "store_admission=%s, store_frontier=%s, "
             "store_growth_factor=%d, store_probation_requested_tokens=%s, "
             "store_probation_requested_blocks=%s, "
@@ -308,6 +318,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             "store_probation_default_blocks=%d, store_probation_default_mode=%s",
             self.num_blocks,
             self.ssd_bytes,
+            self.ssd_codec,
             self.store_admission_mode,
             self.store_frontier_mode,
             self.store_frontier_growth_factor,

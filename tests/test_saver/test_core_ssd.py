@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 
@@ -43,11 +44,14 @@ def _tier(tmp_path, rows: np.ndarray, **kwargs) -> SAVERSSDSecondaryTier:
     }
     if "io_stripe_bytes" in kwargs:
         extra["ssd_io_stripe_bytes"] = kwargs.pop("io_stripe_bytes")
+    if "max_pending_read_bytes" in kwargs:
+        extra["ssd_max_pending_read_bytes"] = kwargs.pop("max_pending_read_bytes")
     return SAVERSSDSecondaryTier(
         SimpleNamespace(extra_config=extra),
         memoryview(rows),
         root_dir=str(tmp_path / "ssd"),
         capacity_bytes=kwargs.pop("capacity_bytes", 16 * 1024),
+        codec_name=kwargs.pop("codec_name", "identity"),
         **kwargs,
     )
 
@@ -85,6 +89,143 @@ def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
         assert not fresh.lookup(keys[0], ReqContext("fresh-run"))
     finally:
         fresh.shutdown()
+
+
+def test_same_size_decode_result_is_committed(tmp_path):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    key = _key(70)
+    tier = _tier(tmp_path, rows)
+
+    class ReturningCodec:
+        name = "returning"
+        slot_version = 7
+
+        @staticmethod
+        def encoded_size(logical_size):
+            return logical_size
+
+        @staticmethod
+        def encode(payload):
+            return payload
+
+        @staticmethod
+        def decode(payload, *, logical_size):
+            assert len(payload) == logical_size
+            return bytes(byte ^ 0xFF for byte in payload)
+
+    tier._codec = ReturningCodec()
+    expected = rows[0] ^ 0xFF
+    try:
+        tier.submit_store(_job(1, [key], [0]))
+        assert _finished(tier, 1).success
+        rows[2].fill(0)
+        tier.submit_load(_job(2, [key], [2], load=True))
+        assert _finished(tier, 2).success
+        np.testing.assert_array_equal(rows[2], expected)
+    finally:
+        tier.shutdown()
+
+
+def test_int4_fixed_slot_decodes_complete_bf16_block_and_reports_bytes(tmp_path):
+    values = torch.linspace(-2.0, 2.0, 64, dtype=torch.float32).to(torch.bfloat16)
+    rows = np.zeros((3, 128), dtype=np.uint8)
+    rows[0] = values.view(torch.uint8).numpy()
+    key = _key(71)
+    tier = _tier(tmp_path, rows, codec_name="kv-int4-v1")
+    metrics_path = tier._metrics.path
+    try:
+        assert tier._encoded_block_size == 40
+        assert tier._codec.encoded_size(2_359_296) == 737_280
+        tier.submit_store(_job(1, [key], [0]))
+        assert _finished(tier, 1).success
+
+        entry = tier._catalog[ssd_module._key_text(key)]
+        offset = entry.slot * tier._slot_size
+        header = ssd_module.os.pread(
+            tier._slab_fd, ssd_module._SLOT_HEADER.size, offset
+        )
+        unpacked = ssd_module._SLOT_HEADER.unpack(header)
+        payload = ssd_module.os.pread(
+            tier._slab_fd,
+            tier._encoded_block_size,
+            offset + ssd_module._SLOT_HEADER.size,
+        )
+        assert unpacked[1] == 2
+        assert unpacked[-1] == 40
+        assert unpacked[-2] == ssd_module.zlib.crc32(payload) & 0xFFFFFFFF
+
+        tier.submit_load(_job(2, [key], [2], load=True))
+        assert _finished(tier, 2).success
+        decoded = torch.frombuffer(memoryview(rows[2]), dtype=torch.bfloat16)
+        assert torch.max(torch.abs(decoded.float() - values.float())).item() < 0.1
+
+        stats = tier.stats()
+        assert stats["codec"] == "kv-int4-v1"
+        assert stats["encoded_block_bytes"] == 40
+        assert stats["logical_block_bytes"] == 128
+        assert stats["encoded_bytes"] == 40
+        assert stats["logical_bytes"] == 128
+    finally:
+        tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+    ]
+    completion = next(
+        event
+        for event in events
+        if event.get("event") == "ssd_load_complete" and event.get("job_id") == 2
+    )
+    assert completion["completed_bytes"] == 40
+    assert completion["completed_encoded_bytes"] == 40
+    assert completion["completed_logical_bytes"] == 128
+    assert completion["codec"] == "kv-int4-v1"
+
+
+def test_int4_read_budget_includes_encoded_and_logical_staging(
+    tmp_path, monkeypatch
+):
+    values = torch.linspace(-1.0, 1.0, 64, dtype=torch.float32).to(torch.bfloat16)
+    rows = np.zeros((4, 128), dtype=np.uint8)
+    rows[0:2] = values.view(torch.uint8).numpy()
+    keys = [_key(72), _key(73)]
+    tier = _tier(
+        tmp_path,
+        rows,
+        codec_name="kv-int4-v1",
+        max_pending_read_jobs=2,
+        max_pending_read_bytes=168,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    real_decode_into = ssd_module.KVInt4Codec.decode_into
+
+    def paused_decode_into(codec, payload, destination, *, logical_size):
+        real_decode_into(
+            codec,
+            payload,
+            destination,
+            logical_size=logical_size,
+        )
+        entered.set()
+        release.wait(2)
+
+    monkeypatch.setattr(ssd_module.KVInt4Codec, "decode_into", paused_decode_into)
+    try:
+        tier.submit_store(_job(1, keys, [0, 1]))
+        assert _finished(tier, 1).success
+        tier.submit_load(_job(2, [keys[0]], [2], load=True))
+        assert entered.wait(1)
+        assert tier.stats()["pending_read_bytes"] == 128 + 40
+
+        tier.submit_load(_job(3, [keys[1]], [3], load=True))
+        assert not _finished(tier, 3).success
+        release.set()
+        assert _finished(tier, 2).success
+    finally:
+        release.set()
+        tier.shutdown()
 
 
 def test_failed_batch_store_publishes_nothing(tmp_path, monkeypatch):

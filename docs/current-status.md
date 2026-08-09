@@ -27,6 +27,13 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
+比赛目标已按原始评分顺序重新校准：有效上下文扩展优先于吞吐、命中、延迟和资源。此前结论只终止
+同一160/192/224固定点上的placement控制面，不再外推为数据表示层No-Go。当前唯一结构任务是SSD
+完整逻辑块固定率压缩：保持GPU/CPU原生KV与allocator不变，以显式opt-in codec缩小SSD fixed slot，
+先修正capacity的评分phase与延迟口径，再用真实Qwen3-4B验证完整decode→GPU load和1200-block
+working-set；这里1200是12个root各100 blocks的可复用工作集，实际物理geometry仍为160/192/224。
+历史completion-aging、triple和handoff均不恢复、不与首轮codec混测。
+
 GPU APC victim、CPU tier-exchange与SSD position-first victim方向均已被原生Fast证伪并从production
 退役；`chain`恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。SSD候选在measurement内真实
 执行了40次带替换的store completion、淘汰371个key，但把连续物理prefix降到37,424；它证明瓶颈
@@ -48,6 +55,19 @@ SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务�
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
+
+- capacity evaluator语义修复获Go：只改现有runner/metrics，使容量资格使用manifest声明的
+  `recall/rerecall`物理连续复用和原始request throughput；冻结TTFT/E2E只报告，不隐式否决容量。
+- SSD fixed-rate codec结构冲刺获Go。瓶颈是假设identity slot使SSD逻辑容量被原始BF16 KV字节锁死；
+  baseline为现有identity数据面及其已闭合固定点，首个新原生baseline仅允许
+  `canonical-capacity-1200-blocks`的identity LRU一次，随后只读继承。
+- 固定点为Qwen3-4B、60请求、3 RPS、`max_model_len=2048`、GPU/CPU/SSD=160/192/224；candidate
+  只改变SSD codec，GPU/CPU字节、模型、arrival和trace不变。主指标是score phases上的最大可复用
+  working set机会，Fast要求60/60、输出正确、完整压缩payload真实decode并完成GPU load、物理prefix
+  不低于同点identity；共同工作集token throughput至少为identity的90%，TTFT仅报告。
+- 静态实现若固定槽有效密度低于3倍，或真实decode不能恢复完整KV块，立即停止，不运行原生；原生
+  1200点失败则不补跑960、不扫bit width、group、rate、seed或capacity。单点通过只允许另立正式
+  boundary Go，不能直接发布有效上下文倍数。
 
 - SSD position-first的唯一Fast已完成并No-Go，不重复、不改排序、不扫描任何参数。它的正确性、物理
   来源、tier压力和真实SSD promotion均有效，因此该方向的负结果可以直接采信。

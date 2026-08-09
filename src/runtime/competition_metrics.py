@@ -254,15 +254,33 @@ def evaluate_capacity_point(
     offered_rps: float,
     lru_reference: dict | None = None,
     minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
+    score_phases: tuple[str, ...] | list[str] = (),
 ) -> dict:
-    """Evaluate the fixed correctness, physical reuse, and service guardrails."""
+    """Evaluate capacity using scored reuse phases and raw service throughput."""
     physical = result["physical_prefix_reuse"]
-    reuse_rate = physical.get("continuous_reuse_rate")
+    selected_phases = tuple(score_phases)
+    if selected_phases:
+        selected = [
+            physical.get("by_phase", {}).get(phase, {})
+            for phase in selected_phases
+        ]
+        eligible_tokens = sum(
+            int(item.get("eligible_tokens", 0) or 0) for item in selected
+        )
+        reused_tokens = sum(
+            int(item.get("continuous_reused_tokens", 0) or 0) for item in selected
+        )
+        physical_valid = all(item.get("valid") is True for item in selected)
+        reuse_rate = reused_tokens / eligible_tokens if eligible_tokens else None
+    else:
+        physical_valid = physical.get("valid") is True
+        reuse_rate = physical.get("continuous_reuse_rate")
     request_performance = summarize_request_performance(
         result,
         request_rows,
         offered_rps=offered_rps,
     )
+    request_goodput = float(result["requests"]["request_throughput"])
     fallback_count = _fallback_count(result)
     reference_fallback_count = (
         _fallback_count(lru_reference) if lru_reference is not None else 0
@@ -273,13 +291,12 @@ def evaluate_capacity_point(
             and _output_qualified(result)
         ),
         "physical_reuse": (
-            physical["valid"] is True
+            physical_valid
             and isinstance(reuse_rate, (int, float))
             and float(reuse_rate) >= minimum_reuse_rate
         ),
         "goodput": (
-            request_performance["request_goodput"]
-            >= offered_rps * CAPACITY_MINIMUM_GOODPUT_RATIO
+            request_goodput >= offered_rps * CAPACITY_MINIMUM_GOODPUT_RATIO
         ),
         "data_plane_fallback_non_regression": policy == "lru"
         or fallback_count <= reference_fallback_count,
@@ -297,8 +314,11 @@ def evaluate_capacity_point(
         "passed": all(checks.values()),
         "failures": [name for name, passed in checks.items() if not passed],
         "checks": checks,
+        "score_phases": list(selected_phases),
         "continuous_reuse_rate": reuse_rate,
-        "request_goodput": request_performance["request_goodput"],
+        "request_goodput": request_goodput,
+        "ttft_s": request_performance["ttft_s"],
+        "e2e_s": request_performance["e2e_s"],
         "data_plane_fallback_count": fallback_count,
         "offered_rps": offered_rps,
         "total_token_throughput": result["requests"]["total_token_throughput"],

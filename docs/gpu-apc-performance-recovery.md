@@ -660,6 +660,50 @@ promotion对应约0.071–0.076个百分点吞吐损失。精确handoff只有3/2
 先证明“相同placement下，物理提交方式本身造成可测stall”时，才可另立纯data-movement吞吐冲刺；该冲刺
 主指标必须是prefix保持37,744且吞吐严格提高，不能与任何退休placement动作组合或宣传有效上下文收益。
 
+### 阶段K.1：比赛目标重审与数据面结构出口
+
+前述“三级placement控制面穷尽”只对同一160/192/224固定点上的keep/demote/drop、victim和
+completion顺序成立，不能外推成“有效上下文已经无法继续提高”。赛题把长上下文容量置于核心指标，
+当前实现却仍以未压缩完整KV字节为单位：CPU primary中的每个逻辑块原样写入一个固定SSD slot，
+`IdentityCodec`不改变payload尺寸，SSD可容纳块数严格等于`capacity_bytes // (header + raw block)`。
+这使数据面表示本身成为尚未验证的结构动作，而不是又一个placement参数。
+
+正式capacity测量也存在两项会改变结论的缺陷。第一，`evaluate_capacity_point`借用冻结TTFT/E2E SLO
+过滤后的request goodput，因此TTFT上升会让容量点失败；这与“有效上下文扩展优先，延迟作为次级代价
+报告”的比赛目标不一致。第二，capacity workload已经声明只评分`recall/rerecall`，evaluator却用五个
+phase的全局reuse rate，把learn/shift冷启动混入容量资格。修复后容量通过只依赖：请求全部成功、同
+server输出资格、声明评分phase中的真实连续物理复用、原始服务吞吐、token吞吐和fallback；TTFT/E2E、
+CPU/RSS/GPU/SSD消耗完整报告但不再隐式决定容量边界。
+
+成熟系统也把tiered KV data movement与表示压缩作为同一个设计面：[LMCache](https://docs.lmcache.ai/)
+在CPU hot cache之后提供disk/remote层、异步offload/prefetch和可插拔KV transformation/serialization，
+现有[KV serde](https://docs.lmcache.ai/mp/serde.html)提供FP8等压缩；
+[SGLang HiCache](https://sgl-project.github.io/advanced_features/hicache.html)区分write-back、
+write-through和selective策略，并为下层存储提供prefetch。[CacheGen](https://arxiv.org/abs/2310.07240)
+等研究证明KV表示可以显著降低传输字节，但后续系统研究也表明压缩若不能直接适配paged/
+flash attention，编码开销和较长输出会吞掉真实吞吐收益。因此下一轮不引入通用codec框架或参数矩阵，
+而按最短证据路径推进：先修正capacity语义；再对真实Qwen3-4B完整KV块测压缩率、encode/decode成本
+和恢复输出；只有单一固定格式同时给出非零容量倍数与可接受吞吐上界，才接入SSD固定槽并运行一个
+1200-block原生容量点。
+
+历史completion-aging与triple-replica候选只在旧固定点分别得到272和80 tokens的prefix增量，且增加
+SSD promotion或降低吞吐；它们不能作为首个容量候选复活。若新表示在相同placement下先取得容量正
+收益，后续才允许把placement作为正交消融。若真实KV静态profile没有足够压缩率，或codec microbench
+已经超过可节省的SSD传输时间，则立即停止该格式，不运行模型、不调压缩参数。
+
+真实Qwen3-4B profile进一步确定了首版格式。模型为BF16、36层、8个KV head、head size 128；一个
+16-token完整逻辑块含1,179,648个值、2,359,296 bytes。由于scheduler拿不到worker attention backend
+的实际NHD/HND layout，首版不硬编码K/V分轴，而把raw BF16 row每32个连续值做一次affine INT4：16
+bytes nibbles加FP16 min/scale 4 bytes，固定payload为737,280 bytes，密度精确3.2倍。同一物理SSD从
+224个identity槽提高到约716个压缩槽，三级理论逻辑容量从576提高到约1,068 blocks，即1.85倍；这只是
+静态上界，不能代替物理命中或正式capacity boundary。
+
+真实KV抽样中，PyTorch向量化量化/反量化后，无论只替换最后16-token块还是替换全部192-token cache，
+下一token argmax一致且top-5完全重合。production codec把SSD worker外层并发与2个Torch intra-op线程
+配合后，单块顺序encode/decode均值约6.31/1.74 ms，4块并发完整cycle约4.11 ms/block；纯NumPy实现
+实测约21.6/13.4 ms每块，已在接线前淘汰。该profile只支持进入Fast，不是输出正确性结论；
+正式资格仍要求SSD encoded payload完整decode、真实GPU load后与同边界GPU reference输出一致。
+
 ### 阶段L：Candidate与比赛目标
 
 Fast通过后才：

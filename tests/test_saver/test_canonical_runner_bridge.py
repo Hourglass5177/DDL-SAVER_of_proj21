@@ -167,7 +167,28 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
+    assert parsed.ssd_codec == "identity"
+    assert config["kv_connector_extra_config"]["ssd_codec"] == "identity"
     assert "metrics_mode" not in config["kv_connector_extra_config"]
+
+    parsed = parse_args(
+        [
+            "--model-path",
+            "model",
+            "--trace",
+            "requests.jsonl",
+            "--output-dir",
+            str(tmp_path),
+            "--policy",
+            "chain",
+            "--ssd-codec",
+            "kv-int4-v1",
+        ]
+    )
+    parsed.ssd_root = tmp_path / "ssd"
+    command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
+    config = json.loads(command[command.index("--kv-transfer-config") + 1])
+    assert config["kv_connector_extra_config"]["ssd_codec"] == "kv-int4-v1"
 
 
 def test_gpu_blocks_reaches_vllm_override(tmp_path):
@@ -652,6 +673,32 @@ def test_reference_contract_must_match_trace_rate_model_and_resources(tmp_path):
     assert comparison["contract_match"] is False
     assert results[0]["success"] is True
     assert results[0]["error"] == ""
+
+
+def test_reference_contract_compares_text_when_only_codec_differs(tmp_path):
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    (reference / "requests.jsonl").write_text(
+        json.dumps({"request_id": "one", "text": "expected"}) + "\n",
+        encoding="utf-8",
+    )
+    (reference / "result.json").write_text(
+        json.dumps(
+            {"run_contract": {"request_rate": 3.0, "ssd_codec": "identity"}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    results = [{"request_id": "one", "text": "expected"}]
+
+    comparison = compare_outputs(
+        results,
+        reference,
+        {"request_rate": 3.0, "ssd_codec": "kv-int4-v1"},
+    )
+
+    assert comparison["contract_match"] is True
+    assert comparison["all_match"] is True
 
 
 def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
