@@ -451,115 +451,6 @@ def assess_capacity_candidate(
     }
 
 
-def assess_exclusive_staging_candidate(
-    candidate: dict,
-    candidate_rows: list[dict],
-    reference: dict,
-    measurement_ssd_load_events: list[dict],
-    *,
-    score_phases: tuple[str, ...] | list[str],
-) -> dict:
-    """Apply the written phase-M contract to existing native artifacts."""
-    assessment = assess_capacity_candidate(
-        candidate,
-        candidate_rows,
-        reference,
-        score_phases=score_phases,
-        minimum_reuse_rate=0.60,
-        minimum_throughput_ratio=1.0,
-    )
-    checks = dict(assessment["checks"])
-    candidate_contract = dict(candidate.get("run_contract", {}))
-    reference_contract = dict(reference.get("run_contract", {}))
-    candidate_enabled = bool(
-        candidate_contract.pop("ssd_exclusive_staging", False)
-    )
-    reference_enabled = bool(
-        reference_contract.pop("ssd_exclusive_staging", False)
-    )
-    candidate_geometry = candidate.get("saver", {}).get("cache_geometry", {})
-    reference_geometry = reference.get("saver", {}).get("cache_geometry", {})
-    geometry_fields = (
-        "gpu_logical_blocks",
-        "cpu_logical_blocks",
-        "ssd_logical_blocks",
-        "cpu_bytes",
-        "ssd_bytes",
-    )
-    saver = candidate.get("saver", {})
-    event_counts = saver.get("event_counts", {})
-    event_successes = saver.get("event_successes", {})
-    event_blocks = saver.get("event_blocks", {})
-    output = candidate.get("output_qualification", {})
-    ssd_load_keys = {
-        str(key_id)
-        for event in measurement_ssd_load_events
-        for key_id in event.get("completed_key_ids", ())
-    }
-    promoted_keys = {
-        str(source["key_id"])
-        for signature in saver.get("external_gpu_loads", {}).get(
-            "completed_request_signatures", ()
-        )
-        for source in signature.get("key_sources", ())
-        if isinstance(source, dict)
-        and source.get("source") == "ssd_promotion"
-    }
-    expected_ssd_load_events = int(
-        event_successes.get("ssd_load_complete", 0) or 0
-    )
-    checks.update(
-        {
-            "fallback_zero": _fallback_count(candidate) == 0,
-            "output_ssd_promotion": (
-                output.get("valid") is True
-                and "ssd_promotion" in output.get("observed_target_sources", ())
-            ),
-            "run_contract": candidate_contract == reference_contract,
-            "policy_lru": (
-                candidate.get("policy") == reference.get("policy") == "lru"
-            ),
-            "exclusive_staging_flag": candidate_enabled and not reference_enabled,
-            "cache_geometry": all(
-                field in candidate_geometry
-                and field in reference_geometry
-                and candidate_geometry[field] == reference_geometry[field]
-                for field in geometry_fields
-            ),
-            "release_action": (
-                int(
-                    event_counts.get("ssd_exclusive_staging_release", 0) or 0
-                )
-                > 0
-                and int(
-                    event_blocks.get("ssd_exclusive_staging_release", 0) or 0
-                )
-                > 0
-            ),
-            "write_around_action": (
-                int(event_counts.get("ssd_exclusive_write_around", 0) or 0)
-                > 0
-                and int(event_blocks.get("ssd_exclusive_write_around", 0) or 0)
-                > 0
-            ),
-            "ssd_gpu_key_closure": (
-                expected_ssd_load_events == len(measurement_ssd_load_events)
-                and bool(ssd_load_keys)
-                and ssd_load_keys == promoted_keys
-            ),
-        }
-    )
-    return {
-        **assessment,
-        "passed": all(checks.values()),
-        "failures": [name for name, passed in checks.items() if not passed],
-        "checks": checks,
-        "measurement_ssd_load_event_count": len(measurement_ssd_load_events),
-        "ssd_load_completed_key_ids": sorted(ssd_load_keys),
-        "ssd_promotion_gpu_load_key_ids": sorted(promoted_keys),
-    }
-
-
 def evaluate_slo(
     result: dict,
     request_rows: list[dict],
@@ -948,7 +839,6 @@ __all__ = [
     "GPU_APC_HOOK_EVENTS",
     "ProbeRecord",
     "assess_capacity_candidate",
-    "assess_exclusive_staging_candidate",
     "build_competition_scorecard",
     "evaluate_capacity_point",
     "evaluate_slo",

@@ -33,6 +33,7 @@ from src.runtime.native_runner import (
     evaluate_tier_pressure_qualification,
     native_result_succeeded,
     parse_args,
+    qualify_output_isolation,
     override_output_probe,
     replay,
     run_output_isolation,
@@ -169,15 +170,7 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
-    assert config["kv_connector_extra_config"]["ssd_exclusive_staging"] is False
     assert "metrics_mode" not in config["kv_connector_extra_config"]
-
-    parsed.ssd_exclusive_staging = True
-    command = build_server_command(
-        parsed, metrics_dir=tmp_path / "events", run_id="candidate"
-    )
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-    assert config["kv_connector_extra_config"]["ssd_exclusive_staging"] is True
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
@@ -546,6 +539,7 @@ def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) ->
             [request],
             {
                 "target_request_id": "recall-one",
+                "expected_source": "ssd_promotion",
                 "measured_target": {"cached_tokens": 48, "text": "external"},
                 "reference_rows": [
                     {"text": "prime"},
@@ -558,6 +552,92 @@ def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) ->
     assert calls[0]["prompt"] == list(range(64))
     assert "cache_salt" not in calls[0]
     assert isolation["target_matches_gpu_reference"] is True
+
+    qualified = qualify_output_isolation(
+        isolation,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        "cmpl-probe-external-recall-one-0-server",
+                        [(0, "cpu_primary")],
+                    )
+                ],
+            }
+        },
+    )
+    assert qualified["observed_external_sources"] == ["cpu_primary"]
+    assert qualified["source_qualified"] is False
+    assert qualified["valid"] is False
+
+
+def test_output_isolation_rejects_a_different_cached_boundary() -> None:
+    isolation = {
+        "expected_source": "ssd_promotion",
+        "expected_cached_tokens": 48,
+        "external_row": {
+            "request_id": "probe-external-recall-one",
+            "success": True,
+            "text": "same",
+            "prompt_tokens": 64,
+            "output_tokens": 2,
+            "cached_tokens": 32,
+        },
+        "gpu_reference": {
+            "request_id": "probe-reference-recall-one",
+            "success": True,
+            "text": "same",
+            "prompt_tokens": 64,
+            "output_tokens": 2,
+            "cached_tokens": 48,
+        },
+        "target_matches_gpu_reference": True,
+    }
+    qualified = qualify_output_isolation(
+        isolation,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        "cmpl-probe-external-recall-one-0-server",
+                        [(0, "ssd_promotion")],
+                    )
+                ],
+            }
+        },
+    )
+
+    assert qualified["source_qualified"] is True
+    assert qualified["boundary_qualified"] is False
+    assert qualified["valid"] is False
+
+
+def test_gpu_local_output_isolation_requires_valid_source_telemetry() -> None:
+    row = {
+        "success": True,
+        "text": "same",
+        "prompt_tokens": 64,
+        "output_tokens": 2,
+        "cached_tokens": 48,
+    }
+    isolation = {
+        "expected_source": "gpu_local",
+        "expected_cached_tokens": 48,
+        "external_row": {**row, "request_id": "external"},
+        "gpu_reference": {**row, "request_id": "reference"},
+        "target_matches_gpu_reference": True,
+    }
+
+    qualified = qualify_output_isolation(
+        isolation,
+        {"external_gpu_loads": {"valid": False}},
+    )
+
+    assert qualified["source_qualified"] is True
+    assert qualified["telemetry_valid"] is False
+    assert qualified["valid"] is False
 
 
 def test_gpu_local_output_probe_requires_cached_target():

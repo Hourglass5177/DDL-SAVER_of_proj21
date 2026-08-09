@@ -39,9 +39,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
 
         self.ssd_bytes = int(self.extra_config.get("ssd_bytes_to_use", 0))
         self.ssd_root = str(self.extra_config.get("ssd_root", "tmp/saver_offload_ssd"))
-        self.ssd_exclusive_staging = bool(
-            self.extra_config.get("ssd_exclusive_staging", False)
-        )
         if self.ssd_bytes < 0:
             raise ValueError("ssd_bytes_to_use cannot be negative")
         if self.eviction_policy != "lru":
@@ -246,7 +243,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_dir=metrics_dir,
             metrics_run_id=metrics_run_id,
             coordinator=coordinator,
-            ssd_exclusive_staging=self.ssd_exclusive_staging,
         )
         secondary = []
         if self.ssd_bytes:
@@ -300,7 +296,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             coordinator=coordinator,
-            ssd_exclusive_staging=self.ssd_exclusive_staging,
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "

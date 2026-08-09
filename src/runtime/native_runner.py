@@ -90,7 +90,6 @@ def build_server_command(
         "ssd_backing_mode": "deferred",
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
-        "ssd_exclusive_staging": bool(args.ssd_exclusive_staging),
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -572,10 +571,84 @@ async def run_output_isolation(
         )
     return {
         "comparison_mode": "singleton_external_vs_same_boundary_gpu_reference",
+        "expected_source": probe_run.get("expected_source"),
         "expected_cached_tokens": measured.get("cached_tokens"),
         "external_row": row,
         "gpu_reference": reference,
         "target_matches_gpu_reference": row.get("text") == reference.get("text"),
+    }
+
+
+def qualify_output_isolation(
+    isolation: dict[str, Any] | None,
+    saver_metrics: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Record whether the isolated replay actually exercised the requested tier."""
+    if isolation is None:
+        return None
+    external_row = isolation.get("external_row", {})
+    reference = isolation.get("gpu_reference", {})
+    request_ids = {
+        str(row.get("request_id") or "")
+        for row in (external_row, reference)
+        if row.get("request_id")
+    }
+    sources_by_request: dict[str, set[str]] = {}
+    external = saver_metrics.get("external_gpu_loads", {})
+    telemetry_valid = isinstance(external, dict) and external.get("valid") is True
+    if telemetry_valid:
+        for signature in external.get("completed_request_signatures", []):
+            request_id = resolve_canonical_request_id(
+                str(signature.get("request_id") or ""), request_ids
+            )
+            if request_id is None:
+                continue
+            sources_by_request.setdefault(request_id, set()).update(
+                str(item["source"])
+                for item in signature.get("key_sources", [])
+                if isinstance(item, dict)
+                and item.get("source") in {"cpu_primary", "ssd_promotion"}
+            )
+    external_sources = sources_by_request.get(
+        str(external_row.get("request_id") or ""), set()
+    )
+    reference_sources = sources_by_request.get(
+        str(reference.get("request_id") or ""), set()
+    )
+    expected_cached_tokens = isolation.get("expected_cached_tokens")
+    boundary_qualified = (
+        external_row.get("success") is True
+        and reference.get("success") is True
+        and external_row.get("cached_tokens") == expected_cached_tokens
+        and reference.get("cached_tokens") == expected_cached_tokens
+        and external_row.get("prompt_tokens") == reference.get("prompt_tokens")
+        and external_row.get("output_tokens") == reference.get("output_tokens")
+    )
+    expected_source = isolation.get("expected_source")
+    if expected_source == "gpu_local":
+        source_qualified = not external_sources and int(
+            external_row.get("cached_tokens", 0) or 0
+        ) > 0
+    elif expected_source == "any_reused":
+        source_qualified = int(external_row.get("cached_tokens", 0) or 0) > 0
+    elif expected_source == "any_external":
+        source_qualified = bool(external_sources)
+    else:
+        source_qualified = expected_source in external_sources
+    return {
+        **isolation,
+        "observed_external_sources": sorted(external_sources),
+        "observed_reference_sources": sorted(reference_sources),
+        "telemetry_valid": telemetry_valid,
+        "boundary_qualified": boundary_qualified,
+        "source_qualified": source_qualified,
+        "valid": (
+            isolation.get("target_matches_gpu_reference") is True
+            and telemetry_valid
+            and boundary_qualified
+            and source_qualified
+            and not reference_sources
+        ),
     }
 
 
@@ -746,7 +819,6 @@ def build_run_contract(
         "gpu_blocks": args.gpu_blocks,
         "cpu_gb": float(args.cpu_gb),
         "ssd_gb": float(args.ssd_gb),
-        "ssd_exclusive_staging": bool(args.ssd_exclusive_staging),
         "block_size": int(args.block_size),
         "max_model_len": int(args.max_model_len),
         "max_concurrency": int(args.max_concurrency),
@@ -1075,12 +1147,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     output_comparison = compare_outputs(
         results, args.reference_result, run_contract if args.reference_result else None
     )
+    probe_saver_metrics = aggregate_metrics(metrics_dir, run_id)
+    output_isolation_run = qualify_output_isolation(
+        output_isolation_run, probe_saver_metrics
+    )
     _write_jsonl(output_dir / "requests.jsonl", results)
     if output_probe_run is not None:
         _write_json(output_dir / "output-probe.json", output_probe_run)
     if output_isolation_run is not None:
         _write_json(output_dir / "output-isolation.json", output_isolation_run)
-    probe_saver_metrics = aggregate_metrics(metrics_dir, run_id)
     output_qualification = build_output_qualification(
         manifest, output_probe_run, probe_saver_metrics
     )
@@ -1211,7 +1286,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
-    parser.add_argument("--ssd-exclusive-staging", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-concurrency", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)

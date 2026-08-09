@@ -2,20 +2,27 @@
 
 ## 结论
 
-当前 `tier-growing-recall` Fast No-Go 是真实的。固定点没有再次犯旧 workload/trace 的核心错误；
-首要结构缺陷位于 production GPU victim adapter：
+截至阶段M，旧 workload/trace 缺陷、GPU custom victim/admission、CPU/SSD placement、固定率INT4、
+原生FP8和promotion后CPU独占释放均已由原生固定点区分。production GPU APC继续使用vLLM原生LRU；
+已失败的custom hook和placement候选不再留在公开热路径。
 
-1. adapter 先按 `cpu_ready -> ssd_ready -> unbacked` 分桶；
-2. chain engine 只在单个桶内排序；
-3. engine 即使返回 hard-LRU fallback，adapter 仍在当前桶内选择 victim并返回 custom plan，而不是
-   交还 vLLM 全局 free-queue LRU。
+唯一产生显著容量收益的结构动作是vLLM原生`fp8_per_token_head`：物理页从2,359,296降到1,216,512
+bytes，同字节预算下CPU/SSD槽位从192/224升到372/434，score-phase连续复用从12.7553%升到
+43.1013%，请求吞吐只下降1.2573%。但审计随后定位出一个早于阶段M的P0：锁定vLLM把完整raw页映射
+到worker后，DMA descriptor仍使用不含内联per-token/head scale的`real_page_size_bytes`。每层每块
+实际只复制32,768/33,792 bytes；Qwen3-4B的36层每个逻辑块共少搬36,864 bytes。此前FP8性能数值
+仍可作为错误版本的诊断对照，不能再作为正确数据面的baseline。
 
-因此 backing tier 被错误提升为无限权重的主排序。CPU frontier 倾向保存前缀前部，GPU tier-first
-又优先驱逐已有 backing 的块，导致本应留在 GPU 的早期连续 prefix 被换成 CPU/SSD 恢复，甚至在
-后续增长请求中形成更早的首缺口。
+阶段M已经证明“SSD有副本就立刻释放CPU”与当前数据面不兼容。168块promotion staging释放和541块
+write-around都真实执行，但SSD→GPU仍必须先占CPU staging；结果recall连续prefix再少2,352 tokens、
+fallback从2增到4、吞吐下降0.667%。动态SSD target的live输出也未与GPU reference一致。该方向是
+结构性No-Go，不是动作没有生效或trace不同步；实现、公开CLI和vLLM release API均退役，原生失败
+工件保留。
 
-本轮修复只追求可测性能，不改 allocator/ref count 所有权，不重写 scheduler/cache manager，不增加
-新 hash、SHA、fingerprint、schema 或防御性门禁。
+阶段M没有制造该输出错误：baseline与candidate的request 0025都经SSD promotion得到相同错误文本，
+每个run内部的store→load key/size/CRC与GPU-load事件均闭合。SSD完整保存并恢复的是已经被GPU→CPU
+截断的snapshot；CRC只能证明SSD I/O没有再次损坏它。当前首要任务因此不是直接复制scheduler实现
+SSD→GPU，而是先修复这条共享的GPU↔CPU字节路径，恢复完整payload底线，再重测FP8实际收益。
 
 ## 已闭合证据
 
@@ -749,7 +756,9 @@ capacity phase/throughput口径，以及identity codec decode返回值真实提�
 
 INT4失败说明正确结构不是在SSD边界额外编码，而是让较小物理页从GPU创建时就贯穿三级。锁定的
 vLLM 0.23.0已经公开`fp8_per_token_head` cache dtype，并在Triton attention中按token/head保存FP8
-K/V与内联动态scale；CPU offload按实际GPU页字节计算容量并原样DMA，不需要SAVER再写量化器：
+K/V与内联动态scale；CPU offload按实际GPU页字节计算容量，不需要SAVER再写量化器。这里原报告的
+“原样DMA”判断已被后续源码与输出审计推翻：allocator按完整页定容，worker却用较短的unpadded长度
+生成DMA操作：
 
 - [CacheConfig公开dtype](https://github.com/vllm-project/vllm/blob/v0.23.0/vllm/config/cache.py#L19-L35)
 - [Triton attention支持列表](https://github.com/vllm-project/vllm/blob/v0.23.0/vllm/v1/attention/backends/triton_attn.py#L267-L292)
@@ -800,8 +809,10 @@ FP8方向，不试plain FP8、E5M2、INT8、scale、另一个backend、rate、se
 原生页和物理恢复全部生效。server实际使用`fp8_per_token_head + TRITON_ATTN`；SSD仍原样搬运
 完整FP8物理页。正式measurement完成85个SSD store jobs、2,101 blocks，以及2个SSD load jobs、
 134 blocks。134个唯一SSD-load key与GPU `ssd_promotion` key全量相交，没有load-only或GPU-only
-孤儿，事件失败、解析错误和fallback均为零。同server探针的测量文本与GPU reference完全一致，
-因此没有观察到FP8数据面或输出错误。
+孤儿；这只能证明事件和物理load闭合，不能单独证明payload输出。measurement实际还有2条
+`promotion_fallback(reason=cpu_allocation_unavailable)`（请求0030、0047，event blocks为0），此前写成
+fallback为零是报告错误，现已更正。0058同server探针文本与GPU reference一致，但实际来源为
+`cpu_primary`，因此只证明该CPU恢复边界输出一致，不能据此宣称SSD路径正确。
 
 Fast仍严格No-Go。该LRU/native-FP8固定点的score phases只有43.1013%，低于预写60%；0058探针虽然有完整1,600-token
 external prefix且输出一致，测量来源却是`cpu_primary`，不满足预写`ssd_promotion`来源，正式输出
@@ -850,6 +861,81 @@ GPU/CPU/SSD=`160/372/434`及字节预算全部不变。继续条件为60/60、�
 target且同boundary输出一致、SSD→GPU key闭合、两项动作均非零、score连续prefix至少60%且严格高于
 16,544/38,384、request与token throughput均不低于FP8 baseline、fallback为0。任一失败立即退役，
 不扫release比例、水位、rate、seed、capacity或dtype。
+
+唯一Fast已在commit `0fbb25c`完成，工件位于
+`/root/autodl-tmp/ssd-exclusive-staging-fast-0fbb25c`。candidate与FP8 baseline均为60/60、同一模型、
+trace、arrival、FP8/Triton和160/372/434 geometry；锁定评估结果为No-Go：
+
+| 指标 | native FP8 baseline | exclusive staging | 差值 |
+|---|---:|---:|---:|
+| recall连续prefix | 8,544 | 6,192 | -2,352 tokens |
+| rerecall连续prefix | 8,000 | 8,000 | 0 |
+| score连续prefix | 16,544 / 38,384 | 14,192 / 38,384 | -6.1276 pp |
+| 全phase连续prefix | 38,240 | 35,888 | -2,352 tokens |
+| request throughput | 2.527859 RPS | 2.510998 RPS | -0.6670% |
+| total-token throughput | 4,287.250 tok/s | 4,258.653 tok/s | -0.6670% |
+| promotion fallback | 2 | 4 | +2 |
+| measurement SSD load | 2 jobs / 134 blocks | 4 jobs / 202 blocks | +2 / +68 |
+
+候选的3次release共168块、7次write-around共541块，全部报告成功，SSD-load key与GPU
+`ssd_promotion` key也完全闭合。损失只来自recall的0028（-752）和0034（-1,600）：0025/26/27
+promotion后CPU副本被释放；0028的34块SSD load虽完成，却没有GPU-load completion，plan最终以
+`request_finished`释放；0034则直接出现`cpu_allocation_unavailable`。这说明独占释放把后续CPU hit
+变成了仍需CPU槽的SSD promotion，在压力下制造pending miss和额外fallback。
+
+动态target 0025的正式测量来源确为`ssd_promotion`，但greedy输出在字符114起与同boundary GPU
+reference不同，硬正确性失败。随后串行isolation虽文本一致，事件却显示它实际走`cpu_primary`；它
+只能说明另一路径的串行重放一致，不能推翻SSD资格失败。runner现会为isolation记录实际来源和
+`source_qualified`，并核对成功状态、cached/prompt/output token边界，避免再把“external”标签或
+不同边界文本当成物理证据。
+
+该候选已从manager/spec/native CLI/专用assessor和锁定vLLM patch退役；通用的动态source探针、实际
+页字节geometry与既有工件capacity assessor保留。不得重跑、调release比例或恢复同义变体。
+
+### 阶段N：FP8 per-token/head offload页截断根因与修复
+
+阶段L和M的共同SSD target 0025在两个run中生成相同文本，并都与串行GPU-resident reference从字符
+114起分歧。阶段M的CPU释放发生在该请求GPU load完成之后，所以不能解释首次分歧。逐层追踪锁定
+vLLM 0.23.0后，字节路径闭合为：
+
+1. Triton量化kernel把K/V的per-token/head FP32 scale写在KV head padding中，attention读取时也从
+   同一raw页恢复scale；它不是独立、可省略的元数据。
+2. `AttentionSpec.page_size_bytes`包含这些scale，`real_page_size_bytes`不包含。worker以完整前者建立
+   GPU raw storage view，却把`CanonicalKVCacheRef.page_size_bytes`设成后者。
+3. GPU→CPU与CPU→GPU handler都直接把ref长度写入DMA descriptor。因此两个方向都只搬每层raw页的
+   连续前缀，CPU物理row尾部从未获得有效scale/值字节。
+4. SSD store/load对整个CPU row做一一映射、key/group/size/CRC32校验和完整发布。active CPU ref从
+   store提交保持到worker完成，SSD slot在load期间也不可复用；事件与代码均不支持stale slot、错key
+   或未完成GPU→CPU竞争。SSD只是可靠保存并恢复了已截断的CPU snapshot。
+
+Qwen3-4B、36层、16 token、8 KV heads、head size 128的单逻辑块字节如下：
+
+| 组成 | 字节 |
+|---|---:|
+| FP8 K/V值 | 36 × 2 × 16 × 8 × 128 = 1,179,648 |
+| 内联FP32 scale | 36 × 2 × 16 × 8 × 4 = 36,864 |
+| 完整raw页 | 1,216,512 |
+
+修复只改锁定vLLM worker的一处元数据：per-token/head量化使用完整`page_size_bytes`作为ref传输长度；
+其它AttentionSpec继续使用`real_page_size_bytes`。现有双向handler因此自动搬完整页，不修改SAVER
+manager、SSD、allocator、ref count、copy kernel或scheduler。聚焦测试直接捕获注册后的
+`CanonicalKVCacheRef`：FP8 per-token/head必须为33,792而非32,768 bytes；非量化路径保持原值。
+
+本轮允许一次根因修复后的原生LRU固定点，不是重跑阶段M，也不恢复exclusive staging。复用阶段L的
+Qwen3-4B、1200-block canonical trace、60请求、3 RPS、`max_model_len=2048`、GPU/CPU/SSD
+`160/372/434`、原生LRU、FP8 per-token/head与Triton配置。只读比较对象为正确的BF16 identity工件
+以及错误DMA的阶段L FP8工件；唯一变量是完整FP8页DMA。
+
+继续条件固定为：60/60成功；request 0025实际来自`ssd_promotion`，完整GPU load后与同boundary
+GPU-resident reference输出一致；物理连续prefix严格高于BF16 identity的4,896/38,384；request与
+total-token throughput均不低于BF16的95%；完整页geometry仍为1,216,512 bytes。任一正确性失败立即
+停止，性能结果按实报告，不扫dtype、backend、rate、seed或capacity。只有命令/补丁未生效这类同义
+错误允许修一次原命令。
+
+若LRU固定点全部通过，同一冲刺只再运行一次chain并继承该LRU工件，不重跑baseline。chain的唯一主
+指标是recall+rerecall连续prefix严格高于修复后LRU；60/60、SSD target输出、physical reducer、
+geometry和SLO必须同样有效，request与token throughput不得低于LRU，fallback不得增加。任一失败
+直接No-Go，不追加第二个target、seed、rate或capacity。
 
 ## 工作流与所有权
 

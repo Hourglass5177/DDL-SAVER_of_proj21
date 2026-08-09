@@ -21,7 +21,6 @@ from src.runtime.competition_metrics import (
     CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
     ProbeRecord,
     assess_capacity_candidate,
-    assess_exclusive_staging_candidate,
     build_competition_scorecard,
     evaluate_capacity_point,
     evaluate_slo,
@@ -388,51 +387,6 @@ def _assess_capacity(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
-def _measurement_ssd_load_events(candidate: dict[str, Any]) -> list[dict[str, Any]]:
-    saver = candidate["saver"]
-    run_id = str(saver["metrics_run_id"])
-    expected = int(
-        saver.get("event_successes", {}).get("ssd_load_complete", 0) or 0
-    )
-    events = [
-        event
-        for path in sorted(Path(candidate["artifacts"]["events"]).glob(
-            f"{run_id}.*.jsonl"
-        ))
-        for event in _read_jsonl(path)
-        if event.get("run_id") == run_id
-        and event.get("event") == "ssd_load_complete"
-        and event.get("success") is True
-    ]
-    return sorted(events, key=lambda event: int(event["timestamp_ns"]))[:expected]
-
-
-def _assess_exclusive_staging(args: argparse.Namespace) -> dict[str, Any]:
-    candidate_path = (
-        args.candidate_result / "result.json"
-        if args.candidate_result.is_dir()
-        else args.candidate_result
-    )
-    reference_path = (
-        args.reference_result / "result.json"
-        if args.reference_result.is_dir()
-        else args.reference_result
-    )
-    candidate = _read_json(candidate_path)
-    reference = _read_json(reference_path)
-    requests_path = args.candidate_requests or candidate_path.with_name(
-        "requests.jsonl"
-    )
-    manifest = _read_json(args.manifest)
-    return assess_exclusive_staging_candidate(
-        candidate,
-        _read_jsonl(requests_path),
-        reference,
-        _measurement_ssd_load_events(candidate),
-        score_phases=tuple(manifest.get("score_phases") or ()),
-    )
-
-
 def _boundary(payload: dict[str, Any]) -> BoundaryResult:
     return BoundaryResult(
         payload.get("max_passing"),
@@ -551,15 +505,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     assessment.add_argument("--minimum-ssd-blocks", type=int)
     assessment.add_argument("--maximum-logical-block-bytes", type=int)
 
-    exclusive = commands.add_parser(
-        "assess-exclusive-staging",
-        help="assess the completed phase-M exclusive-staging candidate",
-    )
-    exclusive.add_argument("--candidate-result", type=Path, required=True)
-    exclusive.add_argument("--candidate-requests", type=Path)
-    exclusive.add_argument("--reference-result", type=Path, required=True)
-    exclusive.add_argument("--manifest", type=Path, required=True)
-
     scorecard = commands.add_parser("scorecard", help="combine completed measurements")
     scorecard.add_argument("--fixed-result", type=Path)
     scorecard.add_argument("--capacity-result", type=Path)
@@ -578,12 +523,10 @@ def main(argv: list[str] | None = None) -> int:
         report = _run_capacity(args)
     elif args.command == "assess-capacity":
         report = _assess_capacity(args)
-    elif args.command == "assess-exclusive-staging":
-        report = _assess_exclusive_staging(args)
     else:
         report = _build_scorecard(args)
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
-    if args.command in {"assess-capacity", "assess-exclusive-staging"}:
+    if args.command == "assess-capacity":
         return 0 if report["passed"] else 1
     if args.command == "ab":
         return 0 if report["fixed_point"]["passed"] else 1
