@@ -452,7 +452,7 @@ def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
     assert policy.pop_eviction_shortfall() is None
 
 
-def test_active_chain_promotion_offers_exact_non_lru_victim(
+def test_active_chain_promotion_offers_lru_victim_without_ranking_unsafe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     coordinator = SAVERPolicyCoordinator(
@@ -460,69 +460,101 @@ def test_active_chain_promotion_offers_exact_non_lru_victim(
         policy_mode="chain",
         ssd_enabled=True,
         backing_mode="deferred",
+        expected_kv_groups=2,
     )
     engine = coordinator.eviction_engine
     assert engine is not None
     _activate_chain(engine)
-    oldest, chain_victim, newest = (_key(251), _key(252), _key(253))
-    _make_chain_content_hot(coordinator, oldest)
-    policy = SAVERAdvisoryCachePolicy(3, coordinator)
-    for index, key in enumerate((oldest, chain_victim, newest)):
+    oldest = (_key(251, 0), _key(251, 1))
+    chain_victim = (_key(252, 0), _key(252, 1))
+    _make_chain_content_hot(coordinator, oldest[0])
+    residents = (*oldest, *chain_victim)
+    policy = SAVERAdvisoryCachePolicy(len(residents), coordinator)
+    for index, key in enumerate(residents):
         policy.insert(key, _block(index))
-    coordinator.request_urgent_backing((oldest, chain_victim, newest))
+    coordinator.request_urgent_backing((oldest[1], chain_victim[1]))
+    coordinator.mark_ssd_result(oldest[0], success=True)
+    coordinator.mark_ssd_result(chain_victim[0], success=True)
     monkeypatch.setattr(
-        policy,
-        "_capture_eviction_shortfall",
+        coordinator,
+        "rank_eviction_candidates",
         lambda *_args, **_kwargs: pytest.fail(
-            "successful exact offer must not scan resident blocks"
+            "chain must not rank unsafe promotion victims"
         ),
     )
     policy.stage_eviction_once("promotion", promotion=True)
 
-    assert policy.evict(1, set()) is None
+    assert policy.evict(2, set()) is None
     offer = policy.pop_promotion_source_slot_offer()
     assert offer == PromotionSourceSlotOffer(
-        victim_keys=(chain_victim,),
-        exchange_keys=(chain_victim,),
-        initial_safe_blocks=0,
+        victim_keys=oldest,
+        exchange_keys=(oldest[1],),
+        initial_safe_blocks=1,
     )
 
     evicted_before = engine.state_summary()["ghost"][
         "actual_evicted_physical_blocks"
     ]
     policy.stage_eviction_once("promotion", offer, promotion=True)
-    victims = policy.evict(1, set())
+    victims = policy.evict(2, set())
     assert victims is not None
-    assert [key for key, _block_status in victims] == [chain_victim]
+    assert [key for key, _block_status in victims] == list(oldest)
     summary = engine.state_summary()
     assert (
         summary["ghost"]["actual_evicted_physical_blocks"]
-        == evicted_before + 1
+        == evicted_before + 2
     )
     assert summary["ghost"]["count"] == 1
 
 
-def test_active_chain_promotion_directly_evicts_exact_ssd_backed_victim() -> None:
+def test_active_chain_promotion_ranks_only_safe_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="chain",
         ssd_enabled=True,
         backing_mode="deferred",
+        expected_kv_groups=2,
     )
     engine = coordinator.eviction_engine
     assert engine is not None
     _activate_chain(engine)
-    oldest, chain_victim = (_key(247), _key(248))
-    _make_chain_content_hot(coordinator, oldest)
-    policy = SAVERAdvisoryCachePolicy(2, coordinator)
-    for index, key in enumerate((oldest, chain_victim)):
+    unsafe = (_key(246, 0), _key(246, 1))
+    partial = (_key(247, 0), _key(247, 1))
+    oldest_safe = (_key(248, 0), _key(248, 1))
+    chain_victim = (_key(249, 0), _key(249, 1))
+    _make_chain_content_hot(coordinator, oldest_safe[0])
+    residents = (*unsafe, *partial, *oldest_safe, *chain_victim)
+    policy = SAVERAdvisoryCachePolicy(len(residents), coordinator)
+    for index, key in enumerate(residents):
         policy.insert(key, _block(index))
+    coordinator.request_urgent_backing((*unsafe, partial[1]))
+    for key in (partial[0], *oldest_safe, *chain_victim):
         coordinator.mark_ssd_result(key, success=True)
+    ranked: list[bytes] = []
+    original_rank = coordinator.rank_eviction_candidates
+
+    def record_ranked_candidates(
+        candidates: list[tuple[bytes, BlockStatus]],
+        n: int,
+        generation: int | None,
+    ) -> list[bytes]:
+        ranked.extend(key for key, _block_status in candidates)
+        return original_rank(candidates, n, generation)
+
+    monkeypatch.setattr(
+        coordinator,
+        "rank_eviction_candidates",
+        record_ranked_candidates,
+    )
     policy.stage_eviction_once("promotion", promotion=True)
 
-    victims = policy.evict(1, set())
+    victims = policy.evict(2, set())
     assert victims is not None
-    assert [key for key, _block_status in victims] == [chain_victim]
+    assert ranked == [*oldest_safe, *chain_victim]
+    assert [key for key, _block_status in victims] == list(chain_victim)
+    assert all(key in policy.blocks for key in (*unsafe, *partial))
     assert policy.pop_promotion_source_slot_offer() is None
 
 

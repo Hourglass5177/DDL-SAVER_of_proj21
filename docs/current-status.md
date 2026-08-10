@@ -1014,11 +1014,27 @@ chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能�
 实际selected->applied及clean finish；在线学习带来的跨workload适应性仍是组合策略的核心特色，pairwise容量
 不得重复计作学习收益。zero-I/O terminal job压缩的收益上限仅约1.8%，继续延后到组合策略容量闭合之后。
 
-当前唯一任务转为组合策略静态审查：确认现有production chain在开启last-copy时只接管CPU backed-safe等
-deterministic base没有唯一答案的victim，不得改变last-copy skip或把其576容量收益计作学习收益。C576暴露的
-当前最大可控瓶颈是四个SSD root恢复带来的TTFT和goodput代价；组合候选应优先把高survival内容留在CPU、减少
-SSD promotion，同时保持两个barrier不低于66.67%。在预证明实际residual action密度、production/replay同义
-及一次新的书面Go前，不运行组合模型点、不调chain阈值或新增学习器。
+静态审查发现旧production顺序不满足该组合语义：promotion在判断CPU victim是否已有可靠下层副本前先调用
+chain排序，学习器因此能选择unsafe victim并决定source-slot offer。当前修复把allocator eligibility、deferred
+backing安全分类和完整KV group闭合放在chain之前；只有oldest-64窗口内足以释放所需blocks的完整safe residual
+才进入现有Evidence-Gated排序。safe residual不足时由原物理LRU前缀确定backing/source-slot动作，chain不排名
+unsafe或partial group；`n>64`继续走全局LRU。SSD last-copy intentional skip、exact plan、allocator/ref、payload、
+selected->applied及clean/abort反馈边界均不改，且没有新增状态、参数、I/O或阈值。
+
+C576不能作为组合Fast：每个root为96 blocks，超过固定64-block candidate window，正式评分promotion会hard-LRU，
+直接运行只能重复测pairwise并把噪声误报为在线学习收益。当前唯一书面Go改为
+`last-copy-chain-residual-c378.v1`。C378每root为63 blocks，落在既有窗口内；继承已闭合的同点
+`policy=lru + ssd-last-copy-admission` pairwise结果作为唯一baseline，不重跑vanilla LRU。候选只运行一次同模型、
+FP8、trace、3 RPS、160/192/224 geometry的`policy=chain + ssd-last-copy-admission`，主要指标为raw request
+throughput。
+
+继续条件固定为：60/60及same-producer output、physical、geometry和tier有效；recall/rerecall first-root各保持
+6,048/6,048；request throughput严格高于同点pairwise且至少2.85 RPS，token throughput至少保留pairwise的95%；
+fallback、event failure、parse error和resource skip为0，实际source-slot exchange全部terminal success；TTFT P95
+不超过346.789 ms、E2E P95不超过742.257 ms。还必须观测到至少一个完整safe residual group真实
+selected->applied，并使后续正式评分请求的SSD promotion blocks相对pairwise减少；否则即使吞吐数值上涨也只算
+噪声，不算学习收益。任一条件失败即停止，不追加seed、rate、capacity、window或阈值。通过只证明组合顺序和
+在线residual action成立，last-copy既有容量收益仍不得归给chain；是否推进更大动作空间另立结构Go。
 
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
