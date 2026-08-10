@@ -805,6 +805,19 @@ request及logical position表达，不序列化key、不新增hash、I/O、等�
 在3 RPS间隙异步完成，再另写实际restore候选Go。实际候选不得先free再抢slot、不得由SAVER改ref count或
 复制allocator；只能由vLLM拥有窄的request-owned restore begin/commit和正常free生命周期。
 
+`5e7d21e`的唯一原生工件为
+`/root/autodl-tmp/gpu-restore-closure-shadow-192-5e7d21e/lru`。60/60、output、physical和geometry有效，
+fallback与event failure为0；主物理结果仍为16,896/24,576 tokens，native selected/applied及LRU placement
+未被shadow改变。metrics freeze前共有1,881个actual victim closure事件，全部clean、无preemption；其中
+1,736个同时满足finish时CPU ready、request-owned、sole-owner和完整incoming APC映射。
+
+严格按当前request phase、first owner为learn family、content identity去重并只计从position 0连续的浅
+prefix，shift与reshift结果完全相同：六个learn root分别为`0/23/32/32/32/32` blocks，合计151 blocks。
+没有同phase重复、owner歧义或deep scatter可修；两个phase均比预写160-block条件少9块。因此
+`request-finish-cpu-backed-gpu-restore-shadow-192.v1`严格No-Go，不把151 occurrence改写成候选收益，
+不实现restore、不运行CPU→GPU microbench或模型Fast。专用hook、只读inspection、CLI和测试精确退役；
+下一结构不得把同一151-block post-forward restore改名后恢复。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
