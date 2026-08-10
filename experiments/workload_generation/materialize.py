@@ -162,7 +162,10 @@ def materialize_canonical_rows(
         else:
             prefix, prefix_tokens = materialize_node(node)
         prompt_target = prefix_tokens + request.suffix_blocks * point.block_tokens
-        if request.request_id == point.output_probe_request_id:
+        if request.suffix_blocks == 0:
+            suffix = ""
+            prompt_tokens = prefix_tokens
+        elif request.request_id == point.output_probe_request_id:
             anchor = (
                 " A"
                 if len(tokenizer.encode(" A", add_special_tokens=False)) == 1

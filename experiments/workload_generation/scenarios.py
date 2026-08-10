@@ -35,6 +35,8 @@ def _flat_requests(
     point_id: str,
     scenario: str,
     phases: tuple[tuple[str, tuple[str, ...]], ...],
+    *,
+    suffix_blocks: int = 4,
 ) -> tuple[RequestSpec, ...]:
     rows: list[RequestSpec] = []
     for phase, leaves in phases:
@@ -44,7 +46,7 @@ def _flat_requests(
                     request_id=f"{point_id}-{len(rows):04d}",
                     timestamp=float(len(rows)),
                     leaf_id=leaf,
-                    suffix_blocks=4,
+                    suffix_blocks=suffix_blocks,
                     output_tokens=OUTPUT_TOKENS,
                     phase=phase,
                     scenario=scenario,
@@ -118,6 +120,7 @@ def _point(
     output_probe: bool = True,
     output_probe_request_id: str | None = None,
     output_probe_expected_source: str | None = "gpu_local",
+    dynamic_output_probe: bool = False,
     capacity_experiment: CapacityExperimentSpec | None = None,
     namespaces: tuple[str, ...] = ("model-a",),
 ) -> WorkloadPointSpec:
@@ -133,7 +136,9 @@ def _point(
         score_phases=score_phases,
         output_probe=output_probe,
         output_probe_request_id=(
-            output_probe_request_id
+            None
+            if dynamic_output_probe
+            else output_probe_request_id
             or (requests[-1].request_id if output_probe else None)
         ),
         output_probe_expected_source=output_probe_expected_source,
@@ -617,7 +622,7 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
     point_id = f"canonical-capacity-{total_blocks}-blocks"
     learn = tuple(f"capacity-learn-{index}" for index in range(6))
     shift = tuple(f"capacity-shift-{index}" for index in range(6))
-    order = (0, 1, 0, 2, 0, 3, 1, 4, 0, 5, 1, 2)
+    order = (0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5)
     ordered_learn = tuple(learn[index] for index in order)
     ordered_shift = tuple(shift[index] for index in order)
     return _point(
@@ -635,6 +640,7 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
                 ("reshift", ordered_shift),
                 ("rerecall", ordered_learn),
             ),
+            suffix_blocks=0,
         ),
         (
             f"Fixed 12-root, five-phase capacity point with {blocks_per_root} "
@@ -643,11 +649,11 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
         ),
         score_phases=("recall", "rerecall"),
         output_probe=True,
-        output_probe_request_id="canonical-capacity-0059",
         output_probe_expected_source="any_reused",
+        dynamic_output_probe=True,
         capacity_experiment=CapacityExperimentSpec(
             total_blocks,
-            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v2",
+            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v3",
         ),
     )
 

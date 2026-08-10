@@ -692,11 +692,25 @@ def select_output_probe_target(
     request_by_id = {
         str(request["request_id"]): request for request in requests
     }
+    capacity_contract = manifest.get("capacity_experiment")
+    scored_request_ids = (
+        {
+            str(request_id)
+            for request_id in capacity_contract.get("score_request_ids", ())
+        }
+        if isinstance(capacity_contract, dict)
+        else set()
+    )
     configured_id = str(probe.get("target_request_id") or "")
     if configured_id:
         target = request_by_id.get(configured_id)
         if target is None:
             return {"target_request_id": configured_id, "error": "probe_target_missing"}
+        if scored_request_ids and configured_id not in scored_request_ids:
+            return {
+                "target_request_id": configured_id,
+                "error": "probe_target_not_scored",
+            }
         if str(target.get("phase") or "") not in score_phases:
             return {
                 "target_request_id": configured_id,
@@ -729,6 +743,8 @@ def select_output_probe_target(
     for request in requests:
         request_id = str(request["request_id"])
         if str(request.get("phase") or "") not in score_phases:
+            continue
+        if scored_request_ids and request_id not in scored_request_ids:
             continue
         measured = successful.get(request_id)
         if measured is None:

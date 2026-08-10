@@ -52,16 +52,28 @@ def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
         ("reshift", "shift"),
         ("rerecall", "learn"),
     ):
-        for label in ROOT_LABELS:
-            rows.append(
-                {
-                    "request_id": f"{phase}-{label}",
-                    "phase": phase,
-                    "content_path": [f"{root_kind}-{label}"],
-                    "prefix_tokens": blocks_per_root,
-                    "block_tokens": 1,
-                }
-            )
+        for repetition in range(2):
+            for label in ROOT_LABELS:
+                rows.append(
+                    {
+                        "request_id": (
+                            f"{phase}-{label}"
+                            if repetition == 0
+                            else f"{phase}-{label}-repeat"
+                        ),
+                        "phase": phase,
+                        "content_path": [f"{root_kind}-{label}"],
+                        "prefix_tokens": blocks_per_root,
+                        "prompt_tokens": blocks_per_root,
+                        "suffix_tokens": 0,
+                        "eligible_reuse_tokens": (
+                            blocks_per_root
+                            if phase in {"recall", "rerecall"}
+                            else 0
+                        ),
+                        "block_tokens": 1,
+                    }
+                )
     trace = directory / "requests.jsonl"
     trace.write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
@@ -775,7 +787,7 @@ def test_capacity_runner_rejects_cross_value_family_drift_before_native(
         "experiments.run_competition_metrics.evaluate_capacity_point",
         lambda *_args, **_kwargs: {"passed": True, "failures": []},
     )
-    with pytest.raises(RuntimeError, match="scoring family"):
+    with pytest.raises(RuntimeError, match="single-variable|scoring family"):
         _run_capacity(
             Namespace(
                 output_dir=tmp_path / "out",
@@ -975,7 +987,6 @@ def test_capacity_trace_contract_rejects_score_and_root_drift(tmp_path) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(RuntimeError, match="single-variable"):
         validate_capacity_contract(trace, 12)
-
     for replacement in (
         list(SCORE_IDS_BY_PHASE["recall"][:5]),
         [*SCORE_IDS_BY_PHASE["recall"], "recall-extra"],
@@ -1040,6 +1051,33 @@ def test_capacity_trace_contract_rejects_score_and_root_drift(tmp_path) -> None:
     trace.write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
     )
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 12)
+
+
+@pytest.mark.parametrize(
+    "drift", ["unbalanced", "suffix", "prompt", "eligibility"]
+)
+def test_capacity_trace_contract_rejects_nonsteady_rows(tmp_path, drift) -> None:
+    trace = _write_capacity_contract(tmp_path, 12)
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    if drift == "unbalanced":
+        row = next(
+            row for row in rows if row["request_id"] == "rerecall-b-repeat"
+        )
+        row["content_path"] = ["learn-a"]
+    elif drift == "suffix":
+        rows[0]["suffix_tokens"] = 1
+        rows[0]["prompt_tokens"] += 1
+    elif drift == "eligibility":
+        row = next(row for row in rows if row["request_id"] == "recall-a")
+        row["eligible_reuse_tokens"] = 0
+    else:
+        rows[0]["prompt_tokens"] += 1
+    trace.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+
     with pytest.raises(RuntimeError, match="single-variable"):
         validate_capacity_contract(trace, 12)
 

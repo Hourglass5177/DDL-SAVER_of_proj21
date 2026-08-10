@@ -255,9 +255,10 @@ def test_capacity_family_value_is_scored_blocks_with_equal_pressure_geometry():
     assert [request.leaf_id for request in point.requests[:4]] == [
         "capacity-learn-0",
         "capacity-learn-1",
-        "capacity-learn-0",
         "capacity-learn-2",
+        "capacity-learn-3",
     ]
+    assert {request.suffix_blocks for request in point.requests} == {0}
     assert len(point.requests) == 60
 
     minimum = build_capacity_point(6)
@@ -919,15 +920,20 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
     requests = [
         {"request_id": "learn", "phase": "learn"},
         {"request_id": "failed", "phase": "recall"},
+        {"request_id": "repeat", "phase": "recall"},
         {"request_id": "selected", "phase": "rerecall"},
     ]
     results = [
         {"request_id": "learn", "success": True, "cached_tokens": 16},
         {"request_id": "failed", "success": False, "cached_tokens": 16},
+        {"request_id": "repeat", "success": True, "cached_tokens": 16},
         {"request_id": "selected", "success": True, "cached_tokens": 16},
     ]
     manifest = {
         "score_phases": ["recall", "rerecall"],
+        "capacity_experiment": {
+            "score_request_ids": ["failed", "selected"],
+        },
         "output_probe": {
             "required": True,
             "expected_source": "ssd_promotion",
@@ -952,7 +958,7 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
         manifest, requests, results, metrics
     ) == {
         "target_request_id": "learn",
-        "error": "probe_target_not_in_score_phase",
+        "error": "probe_target_not_scored",
     }
     manifest["output_probe"]["target_request_id"] = "missing"
     assert select_output_probe_target(

@@ -681,6 +681,29 @@ bound，仍不发布容量倍率；失败则停止搜索并重审更小固定点
 该family测量的是可复用工作集扩展倍数，不是单请求最大上下文长度；当前LRU仍没有确认后的最大通过点和
 第一失败点，所以该倍数仍为N/A。真正8K+单请求能力仍需独立长parent-chain场景。
 
+`scored-working-set-lower-bound-120.v2`已在`fe2e4c5`完成，工件为
+`/root/autodl-tmp/scored-working-set-lower-bound-120-fe2e4c5/lru`。60/60、output、physical和
+160/192/224 geometry有效，request throughput为3.007030 RPS，fallback与event failure均为0；但正式
+first-root grain的`recall/rerecall`分别为960/1,920=50%与1,920/1,920=100%，因此严格失败并停止搜索。
+全phase的87.5%及recall phase的75%混入同phase即时重复，不能替代该判定。
+
+逐root和生命周期审查确认这不是容量下界：旧order把六个root预热为4/3/2/1/1/1次，deferred backing
+只让前三个多owner root在首个barrier前持久化；首次recall又完成后三个root的预热，所以第二个barrier
+自然变为100%。每phase另有12个独立4-block suffix，共48个未评分完整块；它们在120点进入adaptive
+frontier，但在更大root点会越过frontier，使所谓单变量family同时改变真实admission/placement语义。
+缩小value、增加等待、只计rerecall或改eager backing都只会掩盖该缺陷。
+
+下一唯一书面Go改为`steady-state-capacity-lower-bound-120.v3`。继续修同一capacity family，不新建场景：
+learn与shift都按六个root各两次的平衡顺序预热，capacity请求不再生成可驻留的一次性suffix；recall、
+reshift和rerecall使用同一平衡顺序，评分仍只取recall/rerecall各root跨barrier首访。invariant更新以禁止
+旧bundle混入；output probe从实际命中的12个评分首访中选择，不再验证同phase即时重复。先用真实Qwen
+物化验证60请求、每phase12条、每root两次、prompt恰为20个完整block、
+scored/pressure各120 blocks，再只运行一次相同FP8/Qwen3-4B/3 RPS/160-192-224的LRU 120点。
+
+继续条件不变：60/60、output/physical/geometry有效，fallback和event failure为0，recall与rerecall
+各自至少60%，request throughput至少2.85 RPS。通过只登记steady-state观测下界，不发布容量倍率；失败
+则登记真实placement下界失败并停止，不改value、rate、dtype、geometry、arrival或策略。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

@@ -224,11 +224,30 @@ def test_capacity_family_changes_only_blocks_per_root():
         (request.request_id, request.phase, request.leaf_id)
         for request in larger.requests
     ]
-    expected = [0, 1, 0, 2, 0, 3, 1, 4, 0, 5, 1, 2]
+    expected = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]
     assert [
         int(request.leaf_id.rsplit("-", 1)[1])
         for request in smaller.requests[:12]
     ] == expected
+    sequences = {
+        phase: [
+            request.leaf_id
+            for request in smaller.requests
+            if request.phase == phase
+        ]
+        for phase in ("learn", "shift", "recall", "reshift", "rerecall")
+    }
+    assert all(
+        len(sequence) == 12 and set(Counter(sequence).values()) == {2}
+        for sequence in sequences.values()
+    )
+    assert sequences["learn"] == sequences["recall"] == sequences["rerecall"]
+    assert sequences["shift"] == sequences["reshift"]
+    assert {
+        request.suffix_blocks
+        for point in build_native_workloads()
+        for request in point.requests
+    } == {4}
 
     rows = materialize_canonical_rows(smaller, _CharacterTokenizer(), request_rate=3.0)
     manifest = build_canonical_manifest(
@@ -246,50 +265,48 @@ def test_capacity_family_changes_only_blocks_per_root():
         "pressure_blocks": 480,
         "pressure_root_count": 6,
         "pressure_relationship": "equal_independent_shift_roots",
-        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v2",
+        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v3",
         "score_grain": "first_request_per_root_per_phase",
         "score_root_count_per_barrier": 6,
         "score_request_ids": [
             "canonical-capacity-0024",
             "canonical-capacity-0025",
+            "canonical-capacity-0026",
             "canonical-capacity-0027",
+            "canonical-capacity-0028",
             "canonical-capacity-0029",
-            "canonical-capacity-0031",
-            "canonical-capacity-0033",
             "canonical-capacity-0048",
             "canonical-capacity-0049",
+            "canonical-capacity-0050",
             "canonical-capacity-0051",
+            "canonical-capacity-0052",
             "canonical-capacity-0053",
-            "canonical-capacity-0055",
-            "canonical-capacity-0057",
         ],
         "score_request_ids_by_phase": {
             "recall": [
                 "canonical-capacity-0024",
                 "canonical-capacity-0025",
+                "canonical-capacity-0026",
                 "canonical-capacity-0027",
+                "canonical-capacity-0028",
                 "canonical-capacity-0029",
-                "canonical-capacity-0031",
-                "canonical-capacity-0033",
             ],
             "rerecall": [
                 "canonical-capacity-0048",
                 "canonical-capacity-0049",
+                "canonical-capacity-0050",
                 "canonical-capacity-0051",
+                "canonical-capacity-0052",
                 "canonical-capacity-0053",
-                "canonical-capacity-0055",
-                "canonical-capacity-0057",
             ],
         },
     }
     assert len(rows) == 60
-    assert {row["prompt_tokens"] for row in rows} == {
-        (80 + request.suffix_blocks) * smaller.block_tokens
-        for request in smaller.requests
-    }
-    assert manifest["output_probe"]["target_request_id"] == (
-        "canonical-capacity-0059"
-    )
+    assert {request.suffix_blocks for request in smaller.requests} == {0}
+    assert {row["suffix_tokens"] for row in rows} == {0}
+    assert all(row["prompt_tokens"] == row["prefix_tokens"] for row in rows)
+    assert {row["prompt_tokens"] for row in rows} == {80 * smaller.block_tokens}
+    assert manifest["output_probe"]["target_request_id"] is None
     assert manifest["output_probe"]["expected_source"] == "any_reused"
 
     assert build_capacity_point(6).nodes[0].block_count == 1
@@ -311,18 +328,18 @@ def test_capacity_720_scores_first_request_for_each_root_after_each_barrier():
     assert score_ids[:6] == [
         "canonical-capacity-0024",
         "canonical-capacity-0025",
+        "canonical-capacity-0026",
         "canonical-capacity-0027",
+        "canonical-capacity-0028",
         "canonical-capacity-0029",
-        "canonical-capacity-0031",
-        "canonical-capacity-0033",
     ]
     assert score_ids[6:] == [
         "canonical-capacity-0048",
         "canonical-capacity-0049",
+        "canonical-capacity-0050",
         "canonical-capacity-0051",
+        "canonical-capacity-0052",
         "canonical-capacity-0053",
-        "canonical-capacity-0055",
-        "canonical-capacity-0057",
     ]
 
 

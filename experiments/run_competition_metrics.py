@@ -60,6 +60,9 @@ def _validated_capacity_contract(
     score_request_ids = tuple(
         contract.get("score_request_ids") or ()
     ) if isinstance(contract, dict) else ()
+    score_rows_by_id = {
+        str(row.get("request_id") or ""): row for row in rows
+    }
     score_ids_by_phase = (
         contract.get("score_request_ids_by_phase")
         if isinstance(contract, dict)
@@ -74,7 +77,20 @@ def _validated_capacity_contract(
         if isinstance(contract, dict)
         else 0
     )
+    capacity_phases = ("learn", "shift", "recall", "reshift", "rerecall")
     phase_order = tuple(dict.fromkeys(str(row.get("phase") or "") for row in rows))
+    rows_by_phase = {
+        phase: tuple(row for row in rows if row.get("phase") == phase)
+        for phase in capacity_phases
+    }
+    roots_by_phase = {
+        phase: tuple(
+            str(row["content_path"][0])
+            for row in phase_rows
+            if row.get("content_path")
+        )
+        for phase, phase_rows in rows_by_phase.items()
+    }
     first_by_root_by_phase: dict[str, dict[str, dict[str, Any]]] = {}
     for phase in ("recall", "rerecall"):
         first_by_root: dict[str, dict[str, Any]] = {}
@@ -161,7 +177,31 @@ def _validated_capacity_contract(
         or contract.get("score_grain")
         != "first_request_per_root_per_phase"
         or score_phases != ("recall", "rerecall")
-        or phase_order != ("learn", "shift", "recall", "reshift", "rerecall")
+        or phase_order != capacity_phases
+        or any(len(rows_by_phase[phase]) != 12 for phase in capacity_phases)
+        or any(
+            len(roots_by_phase[phase]) != 12
+            or len(set(roots_by_phase[phase])) != 6
+            or any(
+                roots_by_phase[phase].count(root) != 2
+                for root in set(roots_by_phase[phase])
+            )
+            for phase in capacity_phases
+        )
+        or roots_by_phase["learn"] != roots_by_phase["recall"]
+        or roots_by_phase["learn"] != roots_by_phase["rerecall"]
+        or roots_by_phase["shift"] != roots_by_phase["reshift"]
+        or tuple(
+            learn_roots.index(root) for root in roots_by_phase["learn"]
+        ) != tuple(
+            pressure_roots.index(root) for root in roots_by_phase["shift"]
+        )
+        or any(
+            int(row.get("suffix_tokens", -1)) != 0
+            or int(row.get("prompt_tokens", -1))
+            != int(row.get("prefix_tokens", -2))
+            for row in rows
+        )
         or not score_request_ids
         or len(set(score_request_ids)) != len(score_request_ids)
         or tuple(phase_score_ids) != score_phases
@@ -175,6 +215,13 @@ def _validated_capacity_contract(
             for request_id in phase_score_ids[phase]
         )
         != score_request_ids
+        or any(
+            int(score_rows_by_id.get(request_id, {}).get(
+                "eligible_reuse_tokens", -1
+            ))
+            != int(score_rows_by_id.get(request_id, {}).get("prefix_tokens", -2))
+            for request_id in score_request_ids
+        )
         or any(
             phase_score_ids[phase] != trace_score_ids_by_phase[phase]
             for phase in score_phases

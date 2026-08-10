@@ -38,7 +38,7 @@ class RequestSpec:
 @dataclass(frozen=True)
 class CapacityExperimentSpec:
     value: int
-    invariant_id: str = "fixed-12-roots-5-phases-v1"
+    invariant_id: str = "fixed-6-score-roots-equal-pressure-5-phases-v3"
     score_grain: str = "first_request_per_root_per_phase"
 
 
@@ -156,8 +156,10 @@ class WorkloadPointSpec:
         requests_by_id: dict[str, RequestSpec] = {}
         for request in self.requests:
             path = self.content_path(request.leaf_id)
-            if request.suffix_blocks <= 0 or request.output_tokens <= 0:
-                raise ValueError("request suffix and output length must be positive")
+            if request.suffix_blocks < 0 or request.output_tokens <= 0:
+                raise ValueError(
+                    "request suffix must be nonnegative and output length positive"
+                )
             if request.namespace not in namespaces:
                 raise ValueError("request namespace is outside the resource pool")
             if any(node.namespace != request.namespace for node in path):
