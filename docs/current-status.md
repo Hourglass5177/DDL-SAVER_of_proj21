@@ -1077,6 +1077,22 @@ throughput均至少保留LRU的95%，request throughput同时至少2.85 RPS。�
 不单独否决。任一条件失败即退役该veto，不关闭ordinary ranking挽救、不调priority、64窗口、Ghost阈值、
 rate、capacity、seed或geometry，也不外推capacity；通过后才重复一次chain并另定容量验证。
 
+`ae9e7d7`首次A/B在LRU后按正确性门禁停止，chain未启动。LRU主workload为48/48，动态target B09的正式
+cached boundary为1,088 tokens，输出与完整1,600-token GPU reference一致；但当前probe用完整B09先prime，
+vLLM reference按`prompt_length - 1`上限命中1,584 tokens，因此只有
+`gpu_reference_cache_boundary_mismatch`使output qualification无效。这是测量oracle没有为增长链构造同一
+producer、同一boundary的恢复对照，不是策略或正式请求失败；原始工件保留在
+`/root/autodl-tmp/lastcopy-chain-first-overflow-tier-growing-ae9e7d7/lru`，不得原命令重跑或放宽边界检查。
+
+当前唯一源码修复Go为`growing-cold-producer-output-isolation.v1`。保持主B09的正式物理source与完整prompt
+GPU文本对照；仅在二者text、prompt和output shape一致而cached boundary不同时，沿B09的parent链固定回溯
+到同family冷producer B01。性能指标冻结后清空GPU APC，无salt完整重放B01，必须真实完成CPU/SSD到GPU
+load；随后以唯一salt对完整B01做cold prime和GPU-only reference。两边prompt、output、text和560-token
+boundary必须完全一致，reference不得使用外部tier。该代表性恢复闭合后才能消除主probe的boundary mismatch；
+主B09自身的真实复用source资格仍保留。若B01已无lower-tier副本则直接资格失败，不动态换root、不重试、不改
+workload、policy或数据面。聚焦测试通过后提交推送，只允许重跑一次LRU；LRU全部资格有效后runner才自动进入
+原chain固定点，其余Fast门槛保持不变。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。

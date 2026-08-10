@@ -532,51 +532,125 @@ async def run_output_isolation(
     requests: list[dict[str, Any]],
     probe_run: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Replay a mismatching target alone after clearing only GPU APC."""
+    """Isolate text mismatches or a same-shape cached-boundary mismatch."""
     if not isinstance(probe_run, dict):
         return None
     measured = probe_run.get("measured_target", {})
     reference_rows = probe_run.get("reference_rows", [])
     reference = reference_rows[1] if len(reference_rows) == 2 else {}
-    if measured.get("text") == reference.get("text"):
+    text_mismatch = measured.get("text") != reference.get("text")
+    boundary_mismatch = (
+        measured.get("text") == reference.get("text")
+        and measured.get("prompt_tokens") == reference.get("prompt_tokens")
+        and measured.get("output_tokens") == reference.get("output_tokens")
+        and isinstance(measured.get("cached_tokens"), int)
+        and measured.get("cached_tokens", 0) > 0
+        and isinstance(reference.get("cached_tokens"), int)
+        and reference.get("cached_tokens", 0) > 0
+        and measured.get("cached_tokens") != reference.get("cached_tokens")
+    )
+    if not text_mismatch and not boundary_mismatch:
         return None
     target_id = str(probe_run.get("target_request_id") or "")
-    target = next(
-        (request for request in requests if str(request["request_id"]) == target_id),
-        None,
-    )
+    request_by_id = {
+        str(request["request_id"]): request for request in requests
+    }
+    target = request_by_id.get(target_id)
     if target is None:
         return None
     model = _model_for_request(args, target)
     if model is None:
         return None
 
-    item = dict(target)
-    item.update(
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=args.request_timeout)
+    if text_mismatch:
+        item = dict(target)
+        item.update(
+            {
+                "request_id": f"probe-external-{target_id}",
+                "prompt": _prompt_token_ids(
+                    args.model_path, str(target["prompt"])
+                ),
+            }
+        )
+        item.pop("cache_salt", None)
+        _reset_gpu_prefix_cache(args)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            row = await _completion(
+                session,
+                url=f"http://{args.host}:{args.port}/v1/completions",
+                model=model,
+                request=item,
+            )
+        return {
+            "comparison_mode": (
+                "singleton_external_vs_same_boundary_gpu_reference"
+            ),
+            "expected_source": probe_run.get("expected_source"),
+            "expected_cached_tokens": measured.get("cached_tokens"),
+            "external_row": row,
+            "gpu_reference": reference,
+            "target_matches_gpu_reference": (
+                row.get("text") == reference.get("text")
+            ),
+        }
+
+    root = target
+    while root.get("parent_request_id"):
+        root = request_by_id[str(root["parent_request_id"])]
+    model = _model_for_request(args, root)
+    if model is None:
+        return None
+    prompt_token_ids = _prompt_token_ids(args.model_path, str(root["prompt"]))
+    root_id = str(root["request_id"])
+    external = dict(root)
+    external.update(
         {
-            "request_id": f"probe-external-{target_id}",
-            "prompt": _prompt_token_ids(args.model_path, str(target["prompt"])),
+            "request_id": f"probe-root-external-{target_id}-{root_id}",
+            "prompt": prompt_token_ids,
+        }
+    )
+    external.pop("cache_salt", None)
+    salt = f"saver-output-isolation:{target_id}:{root_id}"
+    prime = dict(root)
+    prime.update(
+        {
+            "request_id": f"probe-root-prime-{target_id}-{root_id}",
+            "prompt": prompt_token_ids,
+            "cache_salt": salt,
+        }
+    )
+    reference_item = dict(root)
+    reference_item.update(
+        {
+            "request_id": f"probe-root-reference-{target_id}-{root_id}",
+            "prompt": prompt_token_ids,
+            "cache_salt": salt,
         }
     )
     _reset_gpu_prefix_cache(args)
 
-    import aiohttp
-
-    timeout = aiohttp.ClientTimeout(total=args.request_timeout)
+    rows = []
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        row = await _completion(
-            session,
-            url=f"http://{args.host}:{args.port}/v1/completions",
-            model=model,
-            request=item,
-        )
+        for item in (external, prime, reference_item):
+            row = await _completion(
+                session,
+                url=f"http://{args.host}:{args.port}/v1/completions",
+                model=model,
+                request=item,
+            )
+            rows.append(row)
+            if not row["success"]:
+                break
     return {
-        "comparison_mode": "singleton_external_vs_same_boundary_gpu_reference",
-        "expected_source": probe_run.get("expected_source"),
-        "expected_cached_tokens": measured.get("cached_tokens"),
-        "external_row": row,
-        "gpu_reference": reference,
-        "target_matches_gpu_reference": row.get("text") == reference.get("text"),
+        "comparison_mode": "cold_root_external_vs_same_boundary_gpu_reference",
+        "target_request_id": target_id,
+        "root_request_id": root_id,
+        "external_row": rows[0] if rows else {},
+        "prime_row": rows[1] if len(rows) > 1 else {},
+        "gpu_reference": rows[2] if len(rows) > 2 else {},
     }
 
 
@@ -584,14 +658,15 @@ def qualify_output_isolation(
     isolation: dict[str, Any] | None,
     saver_metrics: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Record whether the isolated replay actually exercised the requested tier."""
+    """Qualify an isolation result without changing diagnostic semantics."""
     if isolation is None:
         return None
     external_row = isolation.get("external_row", {})
+    prime = isolation.get("prime_row", {})
     reference = isolation.get("gpu_reference", {})
     request_ids = {
         str(row.get("request_id") or "")
-        for row in (external_row, reference)
+        for row in (external_row, prime, reference)
         if row.get("request_id")
     }
     sources_by_request: dict[str, set[str]] = {}
@@ -613,41 +688,81 @@ def qualify_output_isolation(
     external_sources = sources_by_request.get(
         str(external_row.get("request_id") or ""), set()
     )
+    prime_sources = sources_by_request.get(
+        str(prime.get("request_id") or ""), set()
+    )
     reference_sources = sources_by_request.get(
         str(reference.get("request_id") or ""), set()
     )
-    expected_cached_tokens = isolation.get("expected_cached_tokens")
+    if isolation.get("comparison_mode") != (
+        "cold_root_external_vs_same_boundary_gpu_reference"
+    ):
+        expected_cached_tokens = isolation.get("expected_cached_tokens")
+        boundary_qualified = (
+            external_row.get("success") is True
+            and reference.get("success") is True
+            and external_row.get("cached_tokens") == expected_cached_tokens
+            and reference.get("cached_tokens") == expected_cached_tokens
+            and external_row.get("prompt_tokens")
+            == reference.get("prompt_tokens")
+            and external_row.get("output_tokens")
+            == reference.get("output_tokens")
+        )
+        expected_source = isolation.get("expected_source")
+        if expected_source == "gpu_local":
+            source_qualified = not external_sources and int(
+                external_row.get("cached_tokens", 0) or 0
+            ) > 0
+        elif expected_source == "any_reused":
+            source_qualified = int(
+                external_row.get("cached_tokens", 0) or 0
+            ) > 0
+        elif expected_source == "any_external":
+            source_qualified = bool(external_sources)
+        else:
+            source_qualified = expected_source in external_sources
+        return {
+            **isolation,
+            "observed_external_sources": sorted(external_sources),
+            "observed_reference_sources": sorted(reference_sources),
+            "telemetry_valid": telemetry_valid,
+            "boundary_qualified": boundary_qualified,
+            "source_qualified": source_qualified,
+            "valid": (
+                isolation.get("target_matches_gpu_reference") is True
+                and telemetry_valid
+                and boundary_qualified
+                and source_qualified
+                and not reference_sources
+            ),
+        }
+
     boundary_qualified = (
         external_row.get("success") is True
+        and prime.get("success") is True
         and reference.get("success") is True
-        and external_row.get("cached_tokens") == expected_cached_tokens
-        and reference.get("cached_tokens") == expected_cached_tokens
+        and prime.get("cached_tokens") == 0
+        and isinstance(external_row.get("cached_tokens"), int)
+        and external_row.get("cached_tokens", 0) > 0
+        and external_row.get("cached_tokens") == reference.get("cached_tokens")
         and external_row.get("prompt_tokens") == reference.get("prompt_tokens")
         and external_row.get("output_tokens") == reference.get("output_tokens")
+        and external_row.get("text") == reference.get("text")
     )
-    expected_source = isolation.get("expected_source")
-    if expected_source == "gpu_local":
-        source_qualified = not external_sources and int(
-            external_row.get("cached_tokens", 0) or 0
-        ) > 0
-    elif expected_source == "any_reused":
-        source_qualified = int(external_row.get("cached_tokens", 0) or 0) > 0
-    elif expected_source == "any_external":
-        source_qualified = bool(external_sources)
-    else:
-        source_qualified = expected_source in external_sources
+    source_qualified = bool(external_sources)
     return {
         **isolation,
         "observed_external_sources": sorted(external_sources),
+        "observed_prime_sources": sorted(prime_sources),
         "observed_reference_sources": sorted(reference_sources),
         "telemetry_valid": telemetry_valid,
         "boundary_qualified": boundary_qualified,
         "source_qualified": source_qualified,
         "valid": (
-            isolation.get("target_matches_gpu_reference") is True
-            and telemetry_valid
+            telemetry_valid
             and boundary_qualified
             and source_qualified
+            and not prime_sources
             and not reference_sources
         ),
     }
@@ -952,6 +1067,7 @@ def build_output_qualification(
     manifest: dict[str, Any],
     probe_run: dict[str, Any] | None = None,
     saver_metrics: dict[str, Any] | None = None,
+    isolation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a measured target against a same-server GPU reference."""
     probe = manifest.get("output_probe")
@@ -1049,6 +1165,14 @@ def build_output_qualification(
                 invalid_reasons.append("target_external_load_not_observed")
             if expected_source and expected_source not in target_sources:
                 invalid_reasons.append("target_external_source_mismatch")
+    if (
+        invalid_reasons == ["gpu_reference_cache_boundary_mismatch"]
+        and isolation is not None
+        and isolation.get("comparison_mode")
+        == "cold_root_external_vs_same_boundary_gpu_reference"
+        and isolation.get("valid") is True
+    ):
+        invalid_reasons.clear()
     return {
         "required": True,
         "valid": not invalid_reasons,
@@ -1187,7 +1311,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if output_isolation_run is not None:
         _write_json(output_dir / "output-isolation.json", output_isolation_run)
     output_qualification = build_output_qualification(
-        manifest, output_probe_run, probe_saver_metrics
+        manifest,
+        output_probe_run,
+        probe_saver_metrics,
+        output_isolation_run,
     )
     tier_pressure = evaluate_tier_pressure_qualification(
         manifest,

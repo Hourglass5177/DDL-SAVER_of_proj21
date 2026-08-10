@@ -521,6 +521,60 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     )
     assert qualification["valid"] is False
     assert "gpu_reference_cache_boundary_mismatch" in qualification["invalid_reasons"]
+    assert build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("cmpl-recall-one-0-server", [(0, "cpu_primary")])
+                ],
+            }
+        },
+        {"valid": True},
+    )["valid"] is False
+    isolated = build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("cmpl-recall-one-0-server", [(0, "cpu_primary")])
+                ],
+            }
+        },
+        {
+            "comparison_mode": (
+                "cold_root_external_vs_same_boundary_gpu_reference"
+            ),
+            "valid": True,
+        },
+    )
+    assert isolated["valid"] is True
+    assert isolated["invalid_reasons"] == []
+    probe_run["reference_rows"][1]["text"] = "different"
+    still_invalid = build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("cmpl-recall-one-0-server", [(0, "cpu_primary")])
+                ],
+            }
+        },
+        {
+            "comparison_mode": (
+                "cold_root_external_vs_same_boundary_gpu_reference"
+            ),
+            "valid": True,
+        },
+    )
+    assert still_invalid["valid"] is False
+    assert "target_output_mismatch" in still_invalid["invalid_reasons"]
 
 
 def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) -> None:
@@ -590,6 +644,7 @@ def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) ->
             },
         )
     )
+
     assert resets == [True]
     assert calls[0]["prompt"] == list(range(64))
     assert "cache_salt" not in calls[0]
@@ -612,6 +667,133 @@ def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) ->
     assert qualified["observed_external_sources"] == ["cpu_primary"]
     assert qualified["source_qualified"] is False
     assert qualified["valid"] is False
+
+
+def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
+    monkeypatch,
+) -> None:
+    calls = []
+    resets = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        request_id = str(request["request_id"])
+        return {
+            "request_id": request_id,
+            "success": True,
+            "error": "",
+            "text": "same-root-output",
+            "prompt_tokens": 32,
+            "output_tokens": 2,
+            "cached_tokens": 0 if "prime" in request_id else 32,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, _prompt: list(range(32)),
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args: resets.append(True),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(
+            ClientTimeout=lambda **_kwargs: None,
+            ClientSession=lambda **_kwargs: _ClientSession(),
+        ),
+    )
+    args = Namespace(
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+    )
+    requests = [
+        {
+            "request_id": "B01",
+            "phase": "learn",
+            "prompt": "root",
+            "prompt_tokens": 32,
+            "output_tokens": 2,
+        },
+        {
+            "request_id": "B05",
+            "parent_request_id": "B01",
+            "phase": "pressure",
+            "prompt": "middle",
+            "prompt_tokens": 48,
+            "output_tokens": 2,
+        },
+        {
+            "request_id": "B09",
+            "parent_request_id": "B05",
+            "phase": "recall",
+            "prompt": "target",
+            "prompt_tokens": 64,
+            "output_tokens": 2,
+        },
+    ]
+    isolation = asyncio.run(
+        run_output_isolation(
+            args,
+            requests,
+            {
+                "target_request_id": "B09",
+                "expected_source": "ssd_promotion",
+                "measured_target": {
+                    "cached_tokens": 48,
+                    "text": "same-target-output",
+                    "prompt_tokens": 64,
+                    "output_tokens": 2,
+                },
+                "reference_rows": [
+                    {"text": "prime"},
+                    {
+                        "cached_tokens": 64,
+                        "text": "same-target-output",
+                        "prompt_tokens": 64,
+                        "output_tokens": 2,
+                    },
+                ],
+            },
+        )
+    )
+    assert resets == [True]
+    assert len(calls) == 3
+    assert all(call["prompt"] == list(range(32)) for call in calls)
+    assert all(call["prompt_tokens"] == 32 for call in calls)
+    assert all(call["output_tokens"] == 2 for call in calls)
+    assert "cache_salt" not in calls[0]
+    assert calls[1]["cache_salt"] == calls[2]["cache_salt"]
+    assert isolation["root_request_id"] == "B01"
+
+    qualified = qualify_output_isolation(
+        isolation,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        "cmpl-probe-root-external-B09-B01-0-server",
+                        [(0, "cpu_primary")],
+                    )
+                ],
+            }
+        },
+    )
+    assert qualified["observed_external_sources"] == ["cpu_primary"]
+    assert qualified["source_qualified"] is True
+    assert qualified["boundary_qualified"] is True
+    assert qualified["valid"] is True
 
 
 def test_output_isolation_rejects_a_different_cached_boundary() -> None:
