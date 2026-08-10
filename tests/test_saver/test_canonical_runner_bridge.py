@@ -498,8 +498,8 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     assert len(calls) == 2
     assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
     assert all("probe-target-" not in row["request_id"] for row in calls)
-    assert calls[0]["prompt"] == list(range(48))
-    assert calls[0]["prompt_tokens"] == 48
+    assert calls[0]["prompt"] == list(range(64))
+    assert calls[0]["prompt_tokens"] == 64
     assert calls[0]["output_tokens"] == 1
     assert calls[1]["prompt"] == list(range(64))
     assert qualification["reference_cached_tokens"] == 48

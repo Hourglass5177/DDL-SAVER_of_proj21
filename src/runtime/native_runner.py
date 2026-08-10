@@ -469,8 +469,8 @@ async def run_output_probe(
     prime.update(
         {
             "request_id": f"probe-prime-{target_id}",
-            "prompt": prompt_token_ids[:cached_tokens],
-            "prompt_tokens": cached_tokens,
+            "prompt": prompt_token_ids,
+            "prompt_tokens": len(prompt_token_ids),
             "output_tokens": 1,
             "cache_salt": salt,
         }

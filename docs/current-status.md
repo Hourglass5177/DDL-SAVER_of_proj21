@@ -851,6 +851,25 @@ geometry/tier有效，fallback与event failure为0；recall和rerecall first-roo
 throughput均至少保留LRU的95%。实际出现的source-slot exchange必须全部exact成功，但数量可为0。
 任一条件失败即退役，不调capacity、rate、victim顺序、水位、retry、seed或geometry。
 
+`0ea1e21`首次Fast工件为
+`/root/autodl-tmp/pairwise-last-copy-ssd-192-0ea1e21/lru`。主workload 60/60，physical、geometry和tier
+事件有效，fallback、event failure和source-slot exchange均为0；正式first-root recall与rerecall都从
+LRU的512/3,072提升到3,072/3,072，全trace连续prefix从16,896提升到24,576。request/token throughput为
+2.988479 RPS/1,628.721 tok/s，较LRU均只下降0.5377%。正式区间134个SSD store job实际写467块，另有
+1,749次intentional-skip occurrence；后者包含同一块的重复backing提交，不能冒充1,749个唯一块。
+
+该run按退出码1停止，不能登记为正确候选：动态target `0024`由32块SSD promotion完整恢复，但输出与
+GPU reference不一致。独立复核确认这不是pairwise slot/key错配：继承的`db48156`在同一root0上也稳定
+出现cold `series...`、CPU-primary cached `string...`，而旧动态probe只抽中恰好稳定的root5/`0029`。
+临时33792-byte per-layer FP8原生GPU→CPU→GPU DMA round-trip逐字节相等，差异块数为0。
+
+真正的oracle漏洞是reference用截断的512-token prompt生产GPU snapshot，而正式CPU/SSD snapshot来自
+完整513-token prompt；两者只共享缓存边界，不共享FP8 prefill producer形状。当前唯一同义修复把prime
+改为完整513-token原prompt，仍要求reference真实GPU-local命中前512 tokens，并保持target/reference的
+513-token prompt、512-token boundary和32-token输出完全一致。聚焦测试通过后只允许重跑一次原
+`0ea1e21`固定命令；策略、模型、dtype、arrival、geometry和阈值均不改。若同producer reference仍不匹配，
+才按数据面正确性失败退役候选；若匹配，则按原Fast阈值正式判定。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
