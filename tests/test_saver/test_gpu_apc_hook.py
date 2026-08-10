@@ -13,6 +13,9 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
 
+from src.integration.vllm.offloading.connector import SAVERLastCopyGPUAPCShadow
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+
 
 def _key(content: int, group: int = 0) -> bytes:
     return bytes([content]) * 16 + group.to_bytes(4, "big")
@@ -92,6 +95,59 @@ def test_disabled_victim_selection_stays_on_native_path() -> None:
 
     assert allocated == blocks[:2]
     assert all(block.block_hash is None for block in allocated)
+
+
+def test_last_copy_shadow_preserves_native_victim_and_tracks_actual_applied() -> None:
+    class Metrics:
+        def __init__(self) -> None:
+            self.events = []
+
+        def record(self, event, **fields):
+            self.events.append((event, fields))
+
+    metrics = Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        metrics=metrics,
+        ssd_enabled=True,
+    )
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(4)
+    keys = tuple(_key(content) for content in range(80, 84))
+    for block, key in zip(blocks, keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    coordinator.mark_cpu_resident(keys[0], True)
+    coordinator.observe_ssd_resident(keys[1])
+    coordinator.mark_gpu_resident(keys)
+    pool.set_gpu_apc_hook(SAVERLastCopyGPUAPCShadow(coordinator))
+
+    allocated = pool.get_new_blocks(2, "native-shadow-owner")
+
+    assert allocated == blocks[:2]
+    assert all(block.block_hash is None for block in allocated)
+    assert not coordinator.gpu_is_resident(keys[0])
+    assert not coordinator.gpu_is_resident(keys[1])
+    assert coordinator.gpu_is_resident(keys[2])
+    assert metrics.events == [
+        (
+            "last_copy_gpu_native_victim_shadow",
+            {
+                "success": True,
+                "request_id": "native-shadow-owner",
+                "selected_blocks": 2,
+                "applied_blocks": 2,
+                "selected_cpu_ready_blocks": 1,
+                "selected_ssd_ready_blocks": 1,
+                "selected_cpu_ssd_ready_blocks": 0,
+                "applied_cpu_ready_blocks": 1,
+                "applied_ssd_ready_blocks": 1,
+                "applied_cpu_ssd_ready_blocks": 0,
+            },
+        )
+    ]
 
 
 def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() -> None:

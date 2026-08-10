@@ -351,7 +351,9 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
         manager=SimpleNamespace(
             record_cache_geometry=lambda blocks: calls.append(
                 ("geometry", blocks)
-            )
+            ),
+            last_copy_shadow_enabled=False,
+            coordinator=SimpleNamespace(),
         )
     )
     pool = SimpleNamespace(
