@@ -1014,11 +1014,12 @@ chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能�
 实际selected->applied及clean finish；在线学习带来的跨workload适应性仍是组合策略的核心特色，pairwise容量
 不得重复计作学习收益。zero-I/O terminal job压缩的收益上限仅约1.8%，继续延后到组合策略容量闭合之后。
 
-静态审查发现旧production顺序不满足该组合语义：promotion在完成动作分类前先调用chain排序，学习器因此能选择
-partial或不能安全完成的victim。`f3cf766`先做allocator eligibility、deferred安全分类和完整KV group闭合，修对了
-执行顺序，但把所有CPU-only victim都排除在学习外又属于过度收缩。已有source-slot exchange会先完整读入incoming、
-把完整CPU-only victim原子写入其SSD source slots，再由exact CPU reserve实际逐出；失败恢复source，且原offer不训练。
-所以这类victim是transactionally demotable，不是可以直接drop，也不是不能学习。
+静态审查发现旧production顺序不满足该组合语义：promotion在判断CPU victim是否已有可靠下层副本前先调用
+chain排序，学习器因此能选择unsafe victim并决定source-slot offer。当前修复把allocator eligibility、deferred
+backing安全分类和完整KV group闭合放在chain之前；只有oldest-64窗口内足以释放所需blocks的完整safe residual
+才进入现有Evidence-Gated排序。safe residual不足时由原物理LRU前缀确定backing/source-slot动作，chain不排名
+unsafe或partial group；`n>64`继续走全局LRU。SSD last-copy intentional skip、exact plan、allocator/ref、payload、
+selected->applied及clean/abort反馈边界均不改，且没有新增状态、参数、I/O或阈值。
 
 C576不能作为当前组合Fast：每个root为96 blocks，超过固定64-block candidate window，正式评分promotion会
 hard-LRU。C378每root虽为63 blocks，但`63 <= 64`只解除硬阻断，不能证明运行时已有clean-committed Ghost证据、
@@ -1026,36 +1027,29 @@ hard-LRU。C378每root虽为63 blocks，但`63 <= 64`只解除硬阻断，不能
 `policy=lru`，其24次source-slot exchange只能证明确定性三级压力，不能预证明chain动作。此前写入的
 `last-copy-chain-residual-c378.v1`因此在执行前由独立审计判为No-Go，未运行模型、没有学习收益数字。
 
-当前唯一实现任务为terminal-safe residual frontier：promotion只遍历first-`n`个allocator-eligible LRU候选再加
-固定64个residual候选，先按完整KV group分类为direct-drop-safe、exact-demote-required和unavailable；chain统一
-排序前两类，但动作层对demote-required只能生成exact source-slot offer，绝不能直接drop。partial、ref/protected、
-not-ready仍不可学习；证据不足或actionable不足`n`时严格复现first-`n` LRU base。engine不再二次截断总共64个
-candidates，adapter成为唯一scope authority，单次排名工作集最多`n+64`且不做resident全局排名。last-copy intentional
-skip、allocator/ref、payload、clean/abort和terminal selected->applied反馈边界不改。
+`832da1f`曾实现`ghost-chain-survival-residual-frontier.v1`：promotion把本次释放所需的`n`个基础候选与固定
+64-block terminal-safe residual合并后交给chain，CPU-only完整group只能通过existing source-slot exact transaction
+demote，active backing、partial、ref/protected和not-ready group仍不可选。72项聚焦测试闭合后，按书面Go只运行
+一次C576；工件为`/root/autodl-tmp/lastcopy-chain-c576-832da1f/chain`。
 
-C378由63个base加64个residual形成127-block scope；C576由96个base加64个residual形成160-block scope。后者
-既有每次96-block promotion中只有7--32个direct-safe、另有64--89个exact-demote blocks，证明safe-only必然没有
-足够动作而terminal-safe分类有真实结构空间。实现只给offer和terminal事件增加residual-selected、demote-required
-及exact-applied三个非key计数，不新增开关、状态机或配置。聚焦测试和production同义闭合后才另写C576唯一模型Go；
-在此之前不运行组合模型点，也不把C378/C576的pairwise收益归给chain。
+该次原生run为60/60，same-producer output、physical、geometry和tier有效，fallback、event failure、parse error
+及resource skip全为0，16次source-slot exchange全部exact success。策略真实完成64个residual selected->applied，
+但唯一residual exact动作发生在`0049`，即第二个评分barrier已经开始后的第二个first-root请求；它来不及改变recall、
+reshift形成的下一道survivor集合。两个first-root barrier仍各为6,144/9,216，合计12,288，与pairwise完全相同，
+低于预写12,800继续线。request/token throughput为2.40853 RPS/3,778.98 tok/s，较同点pairwise再下降0.86%；
+TTFT/E2E P95为1,226.49/1,537.59 ms，也更差。
 
-`ghost-chain-survival-residual-frontier.v1`实现已完成：promotion adapter是`n+64` scope的唯一authority，engine不再
-二次截断64；active backing group也显式归为unavailable，避免与SSD transaction争用。低压力、证据不足或完整
-actionable不足`n`时仍使用first-`n` base；若选中demote-required，首次只产生exact offer且Ghost不变，只有原victim
-在terminal exact reserve中真实selected->applied后才训练，safe retry或失败的旧offer记0 applied。三个直接状态机
-文件共72项聚焦测试、受影响文件compileall及diff-check通过。
+独立因果审计确认request-begin证据冻结、`(heat,-position)`排序、content/cohort身份、完整KV group、动作分类和
+terminal反馈均无实现错误。失败来自当前capacity trace的六root对称phase切换：clean feedback天然晚于形成当前
+barrier保留集合，学习器只能事后适应刚结束的family，无法预知下一次切回。因此本次提交精确退役832的residual
+扩域、identity和专属计数，保留pairwise last-copy、通用source-slot事务、request-begin snapshot、`f3cf766`的
+base-first安全顺序及原有Ghost/chain核心；C576继续只作为pairwise确定性placement下界，不计在线学习收益。
 
-当前唯一原生Go为`last-copy-chain-terminal-frontier-c576.v1`：只运行一次现有C576的
-`policy=chain + ssd-last-copy-admission`，继承`78f8b5c`同点LRU与pairwise工件，不重跑任何reference；模型、FP8、
-trace、3 RPS、160/192/224 geometry、字节预算、arrival和输出长度全部不变。继续条件为60/60、same-producer
-output、physical、geometry和tier有效；fallback、event failure、parse error和resource skip全为0；所有实际
-source-slot exchange terminal success，且`residual_applied_blocks`总和至少1。
-
-主要指标固定为两个first-root barrier各不低于6,144 tokens，合计至少12,800 tokens，即在pairwise 12,288上增加
-至少512 tokens。request/token throughput必须分别至少为同点LRU的95%，即2.34681 RPS和3,682.16 tok/s。C576
-baseline本身低于2.85 RPS，所以通过只能推进pure-placement与组合结构，不能推进3 RPS service-qualified下界。
-任一条件失败即停止，不调64、Ghost阈值、rate、capacity、seed或geometry；last-copy原有收益继续单独归因，只有
-相对同点pairwise的residual applied、first-root增量和性能差值能归给chain。
+当前唯一任务转为审计现有recurrent/growing活跃workload及历史原始工件，寻找明确的
+`clean feedback -> 后续pressure -> 再访问`因果间隔。优先复核曾有逻辑净`+656`证据的tier-growing方向，直接
+检查活跃物化请求的parent edge、长度序列、token LCP、arrival、三级geometry和逐请求selected->applied时序；
+只有在评分revisit之前静态或shadow证明存在非零可行动作，才另写last-copy基础上的chain单点Go并运行模型。
+不得恢复本次frontier、改变64窗口或Ghost阈值，也不得用capacity对称barrier继续验证在线学习。
 
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
@@ -1072,8 +1066,9 @@ LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与�
   这些真实事务失败，不扩写恢复体系。
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
-- 不恢复旧通用second-touch或整套tier-exchange框架；本轮只允许上述同identity精简同义实现，不得微调
-  priority、Ghost阈值、rate、seed或geometry。当前只执行已预证明的C576单点Go，不扩成容量扫描。
+- 不恢复旧通用second-touch或整套tier-exchange框架；不得恢复C576 residual-frontier、改变64窗口或微调
+  priority、Ghost阈值、rate、seed或geometry。capacity对称barrier只保留为pairwise确定性放置证据，不再作为
+  chain在线学习Fast；新的学习候选必须先证明反馈发生在后续评分压力和再访问之前。
 - demotion-recency已由A06/B06 exact-output No-Go，禁止恢复、调参或追加模型run。
 - direct-to-reserved-CPU仅限普通identity promotion；不得把source-slot exchange改成direct read，也不得
   为候选新增staging pool、codec分支、placement动作或容量搜索。

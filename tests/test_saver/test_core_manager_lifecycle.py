@@ -720,8 +720,6 @@ def _start_exchange(manager, tier, request_id, incoming, victims):
         victim_keys=tuple(victims),
         exchange_keys=tuple(victims),
         initial_safe_blocks=0,
-        selected_from_residual_blocks=1,
-        demote_required_blocks=len(victims),
     )
     manager._start_source_slot_exchange(
         _scan(request_id, incoming),
@@ -777,9 +775,6 @@ def test_source_slot_exchange_shared_cancel_keeps_flight_and_exact_publish():
         "exchange_blocks": 2,
         "incoming_ssd_blocks": 2,
         "actual_evicted_blocks": 2,
-        "selected_from_residual_blocks": 1,
-        "demote_required_blocks": 2,
-        "residual_applied_blocks": 1,
         "read_bytes": 20,
         "rewrite_bytes": 20,
         "success": True,
@@ -829,9 +824,6 @@ def test_source_slot_exchange_safe_retry_commits_without_fallback():
     assert event["success"] is True
     assert event["actual_evicted_blocks"] == 1
     assert event["cpu_reserve_path"] == "safe_retry"
-    assert event["selected_from_residual_blocks"] == 1
-    assert event["demote_required_blocks"] == 2
-    assert event["residual_applied_blocks"] == 0
     manager._release_promotion_plan(context.req_id, "gpu_load_prepared")
     _assert_empty(manager)
 
@@ -877,7 +869,6 @@ def test_source_slot_exchange_cpu_reserve_failure_restores_ssd_sources():
     assert event["failure_code"] == "cpu_reserve_failed"
     assert event["actual_evicted_blocks"] == 0
     assert event["cpu_reserve_path"] == "safe_retry"
-    assert event["residual_applied_blocks"] == 0
     _assert_empty(manager)
 
 

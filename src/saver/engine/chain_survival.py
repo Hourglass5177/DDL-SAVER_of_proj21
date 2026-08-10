@@ -14,7 +14,7 @@ from typing import Any
 
 
 EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID = (
-    "ghost-chain-survival-residual-frontier.v1"
+    "ghost-chain-survival-evidence-gated-takeover.v1"
 )
 CHAIN_SURVIVAL_CONTENT_METADATA_CAPACITY = 4096
 CHAIN_SURVIVAL_GHOST_CAPACITY = 1024
@@ -162,8 +162,8 @@ class EvidenceGatedChainSurvivalEngine:
         return MappingProxyType(
             {
                 "algorithm": "ghost_evidence_gated_chain_survival_ewma",
-                "candidate_scope": "adapter_bounded_residual_frontier",
-                "residual_frontier_blocks": CHAIN_SURVIVAL_CANDIDATE_WINDOW,
+                "candidate_scope": "oldest_64_physical_candidates_only",
+                "candidate_window": CHAIN_SURVIVAL_CANDIDATE_WINDOW,
                 "fast_alpha": self._FAST_ALPHA,
                 "slow_alpha": self._SLOW_ALPHA,
                 "heat": "fast_plus_slow_over_4",
@@ -520,15 +520,14 @@ class EvidenceGatedChainSurvivalEngine:
     ) -> ChainSurvivalDecision:
         if required_free_units <= 0:
             return ChainSurvivalDecision((), (), "no_eviction_required", False)
+        window = tuple(candidates[:CHAIN_SURVIVAL_CANDIDATE_WINDOW])
         fallback_reason = self.preflight_lru_fallback_reason(
             pressure=pressure,
             generation=generation,
         )
         if fallback_reason is not None:
             return ChainSurvivalDecision((), (), fallback_reason, True)
-        complete = tuple(
-            candidate for candidate in candidates if candidate.complete
-        )
+        complete = tuple(candidate for candidate in window if candidate.complete)
         if sum(candidate.release_units for candidate in complete) < required_free_units:
             return ChainSurvivalDecision(
                 (), (), "chain_survival_multi_victim_hard_lru", True

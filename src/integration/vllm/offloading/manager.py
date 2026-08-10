@@ -1254,15 +1254,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             "exchange_blocks": token.exchange_blocks,
             "incoming_ssd_blocks": len(token.keys),
             "actual_evicted_blocks": actual_evicted_blocks,
-            "selected_from_residual_blocks": (
-                offer.selected_from_residual_blocks
-            ),
-            "demote_required_blocks": offer.demote_required_blocks,
-            "residual_applied_blocks": (
-                offer.selected_from_residual_blocks
-                if success and cpu_reserve_path == "exact"
-                else 0
-            ),
             "read_bytes": len(token.keys) * self._backing_block_bytes,
             "rewrite_bytes": token.exchange_blocks * self._backing_block_bytes,
             "success": success,
