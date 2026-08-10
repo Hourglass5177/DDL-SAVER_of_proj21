@@ -277,6 +277,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
     def capacity_blocks(self) -> int:
         return self._num_blocks
 
+    def has_inflight_blocks(self) -> bool:
+        return any(block.ref_cnt != 0 for block in self._policy.blocks.values())
+
     def reserve_promotion(
         self,
         keys: Collection[OffloadKey],
@@ -1432,7 +1435,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 return True
             if ready_keys:
                 self.primary_tier.complete_read(ready_keys, scan.req_context)
-            if self._promotion_plans:
+            if self._promotion_plans or self.primary_tier.has_inflight_blocks():
                 return False
             self._mark_promotion_bypass(req_id, "cpu_allocation_unavailable")
             return True

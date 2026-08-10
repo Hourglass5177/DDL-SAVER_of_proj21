@@ -107,6 +107,11 @@ class _Primary:
     def capacity_blocks(self):
         return self._capacity_blocks
 
+    def has_inflight_blocks(self):
+        return any(count > 0 for count in self.pins.values()) or any(
+            value is None for value in self.state.values()
+        )
+
     def prepare_read(self, keys, _context):
         keys = list(keys)
         for key in keys:
@@ -546,6 +551,59 @@ def test_cpu_reserve_unavailable_retries_while_promotion_plan_is_active():
     assert "retry" in manager._promotion_plans
     assert "retry" not in manager._promotion_bypass
     assert primary.pins[ready_key] == 1
+
+
+def test_cpu_reserve_unavailable_retries_while_gpu_load_is_active(monkeypatch):
+    load_key = _key(39)
+    ready_key = _key(40)
+    retry_key = _key(41)
+    primary, tier = _Primary(3), _Secondary([load_key, retry_key])
+    primary.state[ready_key] = True
+    manager = _manager(primary, tier)
+    load_context = ReqContext("loading")
+
+    assert manager._reserve_scan(_scan(load_context.req_id, [load_key]))
+    tier.finish(True)
+    manager._process_finished_jobs()
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda _manager, keys, context: primary.prepare_read(keys, context),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda _manager, keys, context: primary.complete_read(keys, context),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "on_request_finished",
+        lambda *_args: None,
+    )
+    manager.prepare_load([load_key], load_context)
+    manager.on_request_finished(load_context)
+
+    assert manager._promotion_plans == {}
+    assert manager._external_gpu_load_attributions == {}
+    assert primary.pins[load_key] == 1
+
+    retry_scan = _scan("retry", [ready_key, retry_key])
+    manager._promotion_scans["retry"] = retry_scan
+    primary.prepare_write = lambda _keys, _context: None
+    manager._finalize_promotion_scans()
+
+    assert manager._promotion_scans == {"retry": retry_scan}
+    assert "retry" not in manager._promotion_bypass
+    assert primary.pins[ready_key] == 0
+
+    manager.complete_load([load_key], load_context)
+    assert primary.pins[load_key] == 0
+    manager._finalize_promotion_scans()
+
+    assert manager._external_gpu_load_attributions == {}
+    assert manager._promotion_scans == {}
+    assert "retry" in manager._promotion_bypass
+    assert primary.pins[ready_key] == 0
 
 
 def test_cpu_reserve_unavailable_without_active_plan_bypasses_immediately():

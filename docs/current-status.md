@@ -947,6 +947,25 @@ arrival、160/192/224 geometry、字节预算和命令其余部分不变。继�
 60/60及same-producer output继续有效、两个first-root barrier各至少60%，request/token throughput各至少
 保留同点LRU的95%。任一失败即停止并按新证据审计，不运行696、不调参数；全部通过后再另写696/确认点Go。
 
+`93821ce`的首次源码修复复跑目录为
+`/root/autodl-tmp/pairwise-capacity-boundary-retry-93821ce`。60/60、same-producer output、physical geometry
+和tier事件仍有效，candidate request/token throughput为2.33609 RPS/4,375.50 tok/s，较同点LRU的
+2.32664 RPS/4,357.79 tok/s都提高0.41%；因此不存在相对LRU吞吐退化。但它仍低于3 RPS的2.85 goodput
+门槛，两个barrier仍各为3,680/11,040=33.33%，allocation fallback只从4降到3，完整容量合同继续失败。
+
+剩余竞态位于已有promotion plan释放之后：locked vLLM的CPU `prepare_load`已把真实source block
+`ref_cnt`加一，GPU DMA完成后的`complete_load`才减回零；SAVER在两者之间释放plan是正确的，因为plan
+自己的额外read pin必须归还，但只检查active plan会漏掉仍被DMA占用的CPU slots。allocator本身也只允许
+`ref_cnt == 0`的block成为victim，因此primary原生block状态是唯一正确的临时占用authority。
+
+当前唯一书面Go改为`promotion-inflight-cpu-slot-retry-690.v2`。只在CPU reserve和exact source-slot offer
+都失败后，短路检查primary现有block中是否仍有`ref_cnt != 0`；若有则归还本轮ready pin并保留scan到下一
+scheduler周期，否则保持原fail-open。该检查不进入正常成功热路径，不新增owner状态、timer、线程、队列、
+参数或ref写入；attribution继续只做遥测，plan生命周期不变。29项聚焦生命周期测试通过后，只允许在新
+commit上再运行一次原690 candidate命令并继承既有LRU690。继续门槛仍为fallback 0、两个barrier各至少
+60%、same-producer output有效、相对LRU request/token throughput均至少95%，且绝对goodput至少2.85 RPS。
+任一失败即停止该点并转入干净边界定位，不运行696、不再次修补或调参。
+
 边界闭合后的组合方向固定为`last-copy + chain`：last-copy先确定性保护最后副本并从动作空间删除这些位置；
 chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能反转intentional skip。在线反馈只取
 实际selected->applied及clean finish；在线学习带来的跨workload适应性仍是组合策略的核心特色，pairwise容量
