@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import islice
-from typing import Any, Callable, Iterable
+from typing import Any, cast
 
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -22,6 +23,8 @@ from src.saver.engine.chain_survival import (
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
 )
+
+
 class Tier(IntEnum):
     GPU = 0
     CPU = 1
@@ -701,6 +704,28 @@ class SAVERPolicyCoordinator:
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
 
+    def placement_takeover_active(self, *, req_id: str) -> bool:
+        return bool(
+            self.eviction_engine is not None
+            and self.eviction_engine.placement_takeover_active(
+                pressure=self._cpu_pressure,
+                generation=self._chain_generations.get(req_id),
+            )
+        )
+
+    def placement_priority(
+        self, key: OffloadKey, *, req_id: str
+    ) -> tuple[float, int]:
+        engine = self.eviction_engine
+        return cast(
+            tuple[float, int],
+            engine.placement_priority(
+                self.content_id(key),
+                pressure=self._cpu_pressure,
+                generation=self._chain_generations.get(req_id),
+            ),
+        )
+
     def update_ssd_stats(self, stats: dict[str, Any]) -> None:
         del stats
 
@@ -1002,6 +1027,46 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         for key in reversed(tuple(keys)):
             if key in self.blocks:
                 self.blocks.move_to_end(key)
+
+    def first_admission_reference(
+        self,
+        offered: Collection[OffloadKey],
+        *,
+        req_id: str,
+    ) -> tuple[tuple[OffloadKey, ...], tuple[float, int]] | None:
+        offered_keys = set(offered)
+        grouped: OrderedDict[
+            bytes, list[tuple[OffloadKey, BlockStatus]]
+        ] = OrderedDict()
+        for key, block in islice(
+            self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW
+        ):
+            grouped.setdefault(self.coordinator.content_id(key), []).append(
+                (key, block)
+            )
+        expected = self.coordinator.expected_kv_groups
+        for entries in grouped.values():
+            keys = tuple(key for key, _block in entries)
+            if (
+                len(keys) == expected
+                and {int(get_offload_group_idx(key)) for key in keys}
+                == set(range(expected))
+                and all(
+                    block.ref_cnt == 0 and key not in offered_keys
+                    for key, block in entries
+                )
+                and all(
+                    self.coordinator.can_evict_without_backing(key)
+                    for key in keys
+                )
+            ):
+                return (
+                    keys,
+                    self.coordinator.placement_priority(
+                        keys[0], req_id=req_id
+                    ),
+                )
+        return None
 
     def evict(
         self, n: int, protected: set[OffloadKey]

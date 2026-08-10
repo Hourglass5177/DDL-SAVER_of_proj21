@@ -177,6 +177,70 @@ def test_lru_policy_skips_referenced_and_protected_blocks() -> None:
     assert keys[0] in policy.blocks and keys[1] in policy.blocks
 
 
+def test_admission_reference_is_first_complete_direct_safe_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+        expected_kv_groups=2,
+    )
+    policy = SAVERAdvisoryCachePolicy(10, coordinator)
+    offered = (_key(80, 0), _key(80, 1))
+    referenced = (_key(81, 0), _key(81, 1))
+    partial = (_key(82, 0),)
+    unsafe = (_key(83, 0), _key(83, 1))
+    safe = (_key(84, 0), _key(84, 1))
+    residents = (*offered, *referenced, *partial, *unsafe, *safe)
+    for index, key in enumerate(residents):
+        policy.insert(key, _block(index))
+    policy.blocks[referenced[0]].ref_cnt = 1
+    coordinator.request_urgent_backing(unsafe)
+    for key in safe:
+        coordinator.mark_ssd_result(key, success=True)
+    monkeypatch.setattr(
+        coordinator,
+        "placement_priority",
+        lambda key, *, req_id: (float(key[0]), -1),
+    )
+    before = tuple(policy.blocks.items())
+
+    reference = policy.first_admission_reference(
+        offered,
+        req_id="admission",
+    )
+
+    assert reference == (safe, (84.0, -1))
+    assert tuple(policy.blocks.items()) == before
+
+
+def test_admission_reference_does_not_scan_beyond_oldest_64() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(
+        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
+        coordinator,
+    )
+    window = tuple(
+        _key(100 + index)
+        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW)
+    )
+    outside = _key(200)
+    for index, key in enumerate((*window, outside)):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(window)
+    coordinator.mark_ssd_result(outside, success=True)
+
+    assert policy.first_admission_reference((), req_id="bounded") is None
+    assert tuple(policy.blocks) == (*window, outside)
+
+
 def test_eviction_shortfall_reports_candidate_shortage_and_pop_clears() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,

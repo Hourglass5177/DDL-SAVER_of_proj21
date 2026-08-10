@@ -139,6 +139,79 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         finally:
             self._policy.discard_staged_eviction()
 
+    def _apply_chain_admission_veto(
+        self,
+        key_list: list[OffloadKey],
+        *,
+        req_id: str,
+    ) -> list[OffloadKey]:
+        if not (
+            self._policy_mode == "chain"
+            and self._coordinator.store_admission_mode == "adaptive"
+            and self._coordinator.backing_mode == "deferred"
+            and self._coordinator.ssd_enabled
+            and self._get_num_free_blocks() == 0
+            and self._coordinator.placement_takeover_active(req_id=req_id)
+        ):
+            return key_list
+
+        expected = self._coordinator.expected_kv_groups
+        incoming_by_content: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in key_list:
+            incoming_by_content.setdefault(
+                self._coordinator.content_id(key), []
+            ).append(key)
+        overflow_content = None
+        overflow_keys: tuple[OffloadKey, ...] = ()
+        for content, group_keys in incoming_by_content.items():
+            keys = tuple(group_keys)
+            if (
+                len(keys) == expected
+                and {int(get_offload_group_idx(key)) for key in keys}
+                == set(range(expected))
+                and all(self._policy.get(key) is None for key in keys)
+            ):
+                overflow_content = content
+                overflow_keys = keys
+                break
+        if overflow_content is None:
+            return key_list
+
+        reference = self._policy.first_admission_reference(
+            key_list,
+            req_id=req_id,
+        )
+        if reference is None:
+            return key_list
+        _resident_keys, resident_priority = reference
+        incoming_priority = self._coordinator.placement_priority(
+            overflow_keys[0], req_id=req_id
+        )
+        if incoming_priority >= resident_priority:
+            return key_list
+
+        reject = False
+        rejected_contents: set[bytes] = set()
+        for content, group_keys in incoming_by_content.items():
+            if content == overflow_content:
+                reject = True
+            if reject and all(self._policy.get(key) is None for key in group_keys):
+                rejected_contents.add(content)
+        accepted = [
+            key
+            for key in key_list
+            if self._coordinator.content_id(key) not in rejected_contents
+        ]
+        self._metrics.record(
+            "chain_admission_veto",
+            request_id=req_id,
+            comparisons=1,
+            incoming_rejections=1,
+            rejected_blocks=len(key_list) - len(accepted),
+            rejected_groups=len(rejected_contents),
+        )
+        return accepted
+
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
@@ -187,6 +260,10 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
+        key_list = self._apply_chain_admission_veto(
+            key_list,
+            req_id=req_context.req_id,
+        )
         for (accepted, reason, target_tier, backing_tier), count in (
             admission_batches.items()
         ):

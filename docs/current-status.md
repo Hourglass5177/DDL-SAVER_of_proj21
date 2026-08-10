@@ -1045,11 +1045,37 @@ barrier保留集合，学习器只能事后适应刚结束的family，无法预�
 扩域、identity和专属计数，保留pairwise last-copy、通用source-slot事务、request-begin snapshot、`f3cf766`的
 base-first安全顺序及原有Ghost/chain核心；C576继续只作为pairwise确定性placement下界，不计在线学习收益。
 
-当前唯一任务转为审计现有recurrent/growing活跃workload及历史原始工件，寻找明确的
-`clean feedback -> 后续pressure -> 再访问`因果间隔。优先复核曾有逻辑净`+656`证据的tier-growing方向，直接
-检查活跃物化请求的parent edge、长度序列、token LCP、arrival、三级geometry和逐请求selected->applied时序；
-只有在评分revisit之前静态或shadow证明存在非零可行动作，才另写last-copy基础上的chain单点Go并运行模型。
-不得恢复本次frontier、改变64窗口或Ghost阈值，也不得用capacity对称barrier继续验证在线学习。
+`tier-growing-recall`活跃语义和历史raw已重新闭合。当前Qwen canonical bundle位于
+`/root/autodl-tmp/lastcopy-chain-tier-growing-2c7891f/workload/tier-growing-recall`，48请求、42条parent
+edge、3 RPS及160/192/224 geometry有效，物化后的五phase完整工作集为137/335/352/508/557 blocks。
+runner严格等待A6/B6所在`cpu-recall`全部terminal，才执行E/F压力，再以A7→A6、B7→B6继续增长revisit；
+因此它具备capacity对称trace缺失的`clean feedback -> pressure -> scored revisit`因果窗口。
+
+历史`1372485/910e3f0`的`+656`是原生物理token收益，不是逻辑replay：`cpu-recall`相对LRU为-144，后续
+`recall`为+800，全phase净+656，真实CPU/SSD GPU load、output和physical qualification均有效。逐事件复核
+又纠正了原因果解释：E/F turn02--06恰好每请求一次comparison和incoming rejection，首个overflow group
+更冷后即截断整段新tail；该区间ranked victim为0。16个ranked victim全发生在A7/B7 external load完成之后，
+不可能产生当次A7/B7收益，只可能影响后续tail。故不能直接复活旧236行EvidenceRankedStorePlan，也不能声称
+当前victim-only chain已有pre-revisit动作。
+
+当前唯一实现任务为first-overflow admission veto：保留last-copy、`f3cf766` base-first安全顺序、oldest-64
+窗口和现有ordinary chain victim排序，只恢复request-snapshot-gated `(heat,-position)` priority。CPU没有free
+slot时，只把base admission后的第一个完整新group与oldest-64内第一个allocator-eligible、完整且direct-safe
+resident group比较；incoming严格更冷才截断本次新tail，否则完全走现有路径。它不选择或暂存victim、不扩大
+窗口、不扫描resident全集、不创建Ghost，不新增参数、I/O、状态机或阈值。SSD last-copy veto和source-slot
+transaction继续先决定其已有确定答案的动作。
+
+唯一原生Go为`last-copy-chain-first-overflow-veto-tier-growing.v1`。同一新commit下先运行一次
+`policy=lru + ssd-last-copy-admission`，再运行一次`policy=chain + ssd-last-copy-admission`；不能继承未启用
+last-copy的旧LRU。两侧使用上述同一bundle、Qwen3-4B、FP8/Triton、3 RPS、GPU/CPU/SSD 160/192/224、
+CPU/SSD固定字节预算、`max-model-len=2048`、32 output和相同arrival。LRU输入、geometry或资格无效即停止。
+
+候选必须48/48、same-producer output、physical和tier有效，fallback、event failure、parse error及resource
+skip全为0；E/F turn02--06应各形成一次first-overflow comparison/veto且`cpu-recall`前不得提前veto。主要
+指标为`cpu-recall+recall`连续prefix和全phase连续prefix都严格高于同点last-copy LRU；request/token
+throughput均至少保留LRU的95%，request throughput同时至少2.85 RPS。逐phase、TTFT/E2E和资源完整报告但
+不单独否决。任一条件失败即退役该veto，不关闭ordinary ranking挽救、不调priority、64窗口、Ghost阈值、
+rate、capacity、seed或geometry，也不外推capacity；通过后才重复一次chain并另定容量验证。
 
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及

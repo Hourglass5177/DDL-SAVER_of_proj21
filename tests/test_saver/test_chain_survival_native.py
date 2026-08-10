@@ -68,6 +68,10 @@ def test_request_generation_freezes_takeover_evidence_at_begin() -> None:
     assert engine.placement_takeover_active(
         pressure=1.0, generation=1
     ) is False
+    assert engine.placement_priority(
+        b"content", pressure=1.0, generation=1
+    ) is None
+    assert engine.placement_priority(b"content", pressure=1.0) == (0.0, 1)
     old_request = engine.select_victims(
         candidates,
         1,
@@ -80,6 +84,9 @@ def test_request_generation_freezes_takeover_evidence_at_begin() -> None:
     )
 
     engine.begin_chain(2)
+    assert engine.placement_priority(
+        b"content", pressure=1.0, generation=2
+    ) == (0.0, 1)
     new_request = engine.select_victims(
         candidates,
         1,
