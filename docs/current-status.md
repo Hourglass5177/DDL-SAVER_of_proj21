@@ -730,6 +730,23 @@ P95为60.552/347.542 ms。正式first-root `recall/rerecall`分别为1,600/1,920
 逐root/逐层事件预证明策略行动空间并另写唯一Go；不得把全phase 94.58%或同phase第二次即时重复混入
 正式first-root容量口径。
 
+逐层事件已经闭合下一固定点选择：120点有16次/308块完整SSD promotion、30次/296块SSD store，CPU
+192槽上累计600块成功新分配，replacement动作充足；但正式缺口只有32/240个评分块且集中于SSD retention。
+公开chain仍只控制CPU victim，GPU hook和SSD victim保持原生LRU，因此`chain@120`容量信息量低，不运行。
+LRU的`gpu_apc_*` hook计数为0也是显式`set_gpu_apc_hook(None)`的预期，只表示未注册custom GPU hook，
+不能解释为vLLM没有发生原生GPU victim。
+
+下一唯一书面Go为`steady-state-capacity-structural-knee-192.v4`。仍使用同一v4 capacity family，只把每个
+scored/pressure family从120增至192 blocks，即每个root从20增至32 blocks；单family首次超过GPU 160
+且等于CPU 192，两family合计384恰等于GPU160+SSD224的理想exclusive union，任何跨层重复和迁移暂态
+都会在该点暴露。先只运行一次FP8 LRU，不运行chain；Qwen3-4B、3 RPS、160/192/224 geometry、CPU/SSD
+字节预算、1-token suffix、五phase和arrival均与120点相同。
+
+继续条件为60/60、output/physical/geometry有效，fallback和event failure为0，recall与rerecall两个
+first-root barrier各自至少60%，request throughput至少2.85 RPS。通过只把观测下界推进到192；若复用率
+失败但数据面闭合，192才成为后续覆盖GPU/SSD放置候选的唯一同点baseline。不得在本run调value、rate、
+dtype、geometry或阈值，也不得把120与192拼成有效上下文倍率。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
