@@ -851,8 +851,9 @@ geometry/tier有效，fallback与event failure为0；recall和rerecall first-roo
 throughput均至少保留LRU的95%。实际出现的source-slot exchange必须全部exact成功，但数量可为0。
 任一条件失败即退役，不调capacity、rate、victim顺序、水位、retry、seed或geometry。
 
-`0ea1e21`首次Fast工件为
-`/root/autodl-tmp/pairwise-last-copy-ssd-192-0ea1e21/lru`。主workload 60/60，physical、geometry和tier
+`0ea1e21`首次Fast云端目录曾为
+`/root/autodl-tmp/pairwise-last-copy-ssd-192-0ea1e21/lru`，摘要闭合后已删除该262 MB可再生目录。主workload
+60/60，physical、geometry和tier
 事件有效，fallback、event failure和source-slot exchange均为0；正式first-root recall与rerecall都从
 LRU的512/3,072提升到3,072/3,072，全trace连续prefix从16,896提升到24,576。request/token throughput为
 2.988479 RPS/1,628.721 tok/s，较LRU均只下降0.5377%。正式区间134个SSD store job实际写467块，另有
@@ -869,6 +870,22 @@ GPU reference不一致。独立复核确认这不是pairwise slot/key错配：�
 513-token prompt、512-token boundary和32-token输出完全一致。聚焦测试通过后只允许重跑一次原
 `0ea1e21`固定命令；策略、模型、dtype、arrival、geometry和阈值均不改。若同producer reference仍不匹配，
 才按数据面正确性失败退役候选；若匹配，则按原Fast阈值正式判定。
+
+同义修复后的唯一Fast工件为
+`/root/autodl-tmp/pairwise-last-copy-ssd-192-468b423/lru`，退出码0。60/60、output、physical、geometry和
+tier资格均有效；target `0024`真实完成32块/512 tokens SSD promotion，与完整513-token同producer
+GPU reference输出一致。fallback、event failure、parse error和source-slot exchange均为0。
+
+正式first-root recall与rerecall均为3,072/3,072=100%，较LRU各增加2,560 tokens；全trace连续prefix为
+24,576/24,576，较LRU 16,896增加7,680 tokens/+45.46%。request/token throughput为2.991875 RPS/
+1,630.572 tok/s，较LRU均仅下降0.4247%，通过95% guardrail。TTFT/E2E P95为77.314/366.939 ms，较LRU
+64.348/353.188 ms增加20.15%/3.89%，如实保留但不否决当前prefix优先的Fast。144个SSD terminal中实际
+写467块、intentional skip为1,915次重复occurrence，resource skip为0；不得把occurrence当作唯一容量。
+
+Fast通过，当前唯一下一步是同commit、同命令重复一次pairwise候选；LRU继续只读继承。重复必须保持
+60/60、output/physical/geometry/tier有效、两个first-root barrier各100%、fallback和event failure为0，
+request/token throughput至少为LRU的95%。不改策略、prime、dtype、rate、capacity、geometry或遥测；
+若重复失败则停止候选，若通过才另写容量边界或heldout Go。
 
 ## 停止条件
 
