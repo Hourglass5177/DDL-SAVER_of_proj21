@@ -1021,20 +1021,17 @@ backing安全分类和完整KV group闭合放在chain之前；只有oldest-64窗
 unsafe或partial group；`n>64`继续走全局LRU。SSD last-copy intentional skip、exact plan、allocator/ref、payload、
 selected->applied及clean/abort反馈边界均不改，且没有新增状态、参数、I/O或阈值。
 
-C576不能作为组合Fast：每个root为96 blocks，超过固定64-block candidate window，正式评分promotion会hard-LRU，
-直接运行只能重复测pairwise并把噪声误报为在线学习收益。当前唯一书面Go改为
-`last-copy-chain-residual-c378.v1`。C378每root为63 blocks，落在既有窗口内；继承已闭合的同点
-`policy=lru + ssd-last-copy-admission` pairwise结果作为唯一baseline，不重跑vanilla LRU。候选只运行一次同模型、
-FP8、trace、3 RPS、160/192/224 geometry的`policy=chain + ssd-last-copy-admission`，主要指标为raw request
-throughput。
+C576不能作为当前组合Fast：每个root为96 blocks，超过固定64-block candidate window，正式评分promotion会
+hard-LRU。C378每root虽为63 blocks，但`63 <= 64`只解除硬阻断，不能证明运行时已有clean-committed Ghost证据、
+足够的完整safe residual或实际selected->applied；而且最多只有1 block的额外选择。既有pairwise raw使用
+`policy=lru`，其24次source-slot exchange只能证明确定性三级压力，不能预证明chain动作。此前写入的
+`last-copy-chain-residual-c378.v1`因此在执行前由独立审计判为No-Go，未运行模型、没有学习收益数字。
 
-继续条件固定为：60/60及same-producer output、physical、geometry和tier有效；recall/rerecall first-root各保持
-6,048/6,048；request throughput严格高于同点pairwise且至少2.85 RPS，token throughput至少保留pairwise的95%；
-fallback、event failure、parse error和resource skip为0，实际source-slot exchange全部terminal success；TTFT P95
-不超过346.789 ms、E2E P95不超过742.257 ms。还必须观测到至少一个完整safe residual group真实
-selected->applied，并使后续正式评分请求的SSD promotion blocks相对pairwise减少；否则即使吞吐数值上涨也只算
-噪声，不算学习收益。任一条件失败即停止，不追加seed、rate、capacity、window或阈值。通过只证明组合顺序和
-在线residual action成立，last-copy既有容量收益仍不得归给chain；是否推进更大动作空间另立结构Go。
+当前唯一任务转为结构性修复固定窗口：研究把candidate scope从“总共oldest-64 physical blocks”改为“完成本次
+释放所需的`n`个基础候选，加一个固定大小的safe residual frontier”，使大root仍有常数级不确定动作空间，复杂度
+保持`O(n + 常数frontier)`且不扫描resident全集。last-copy veto、backing安全分类和完整KV group仍必须先于
+学习排序；unsafe/partial group继续由确定性LRU/backing/source-slot处理。完成静态动作密度、production反馈同义
+和新的单点Go前不运行组合模型点，也不把C378/C576的pairwise收益归给chain。
 
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
