@@ -122,7 +122,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         max_pending_write_jobs: int | None = None,
         max_pending_write_bytes: int | None = None,
         coordinator: "SAVERPolicyCoordinator | None" = None,
-        last_copy_shadow_enabled: bool = False,
     ) -> None:
         super().__init__(offloading_spec, primary_kv_view, tier_type)
         self._primary_bytes = primary_kv_view.cast("B")
@@ -168,7 +167,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             int(extra.get("ssd_io_stripe_bytes", 8 * 1024 * 1024)),
         )
         self._coordinator = coordinator
-        self._last_copy_shadow_enabled = bool(last_copy_shadow_enabled)
         self._codec = IdentityCodec()
         self._metrics = OffloadMetrics(
             str(extra.get("metrics_dir", Path(root_dir) / "metrics")),
@@ -519,7 +517,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         key_map = {_key_text(key): key for key in keys}
         now_ns = time.monotonic_ns()
         with self._lock:
-            free_slots_before = len(self._free_slots)
             existing = tuple(key_id for key_id in key_map if key_id in self._catalog)
             new = [
                 (index, key)
@@ -565,81 +562,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 required_bytes = 0
             else:
                 slots, evicted = reservation
-                if (
-                    self._last_copy_shadow_enabled
-                    and self._coordinator is not None
-                    and evicted
-                ):
-                    paired_incoming = [
-                        key
-                        for _index, key in new[
-                            free_slots_before : free_slots_before + len(evicted)
-                        ]
-                    ]
-                    paired_victims = [
-                        self._coordinator.key_by_text(key_id)
-                        for key_id in evicted
-                    ]
-                    incoming_cpu_ready = [
-                        self._coordinator.cpu_is_ready(incoming)
-                        for incoming in paired_incoming
-                    ]
-                    incoming_gpu_resident = [
-                        self._coordinator.gpu_is_resident(incoming)
-                        for incoming in paired_incoming
-                    ]
-                    incoming_duplicates = [
-                        cpu or gpu
-                        for cpu, gpu in zip(
-                            incoming_cpu_ready, incoming_gpu_resident
-                        )
-                    ]
-                    victim_ssd_only = [
-                        victim is not None
-                        and not self._coordinator.cpu_is_ready(victim)
-                        and not self._coordinator.gpu_is_resident(victim)
-                        for victim in paired_victims
-                    ]
-                    owner_counts: dict[str, int] = {}
-                    for incoming, qualified in zip(
-                        paired_incoming,
-                        (
-                            incoming and victim
-                            for incoming, victim in zip(
-                                incoming_duplicates, victim_ssd_only
-                            )
-                        ),
-                    ):
-                        if not qualified:
-                            continue
-                        owner = self._coordinator.latest_request_id(incoming)
-                        owner = owner or "unknown"
-                        owner_counts[owner] = owner_counts.get(owner, 0) + 1
-                    self._metrics.record(
-                        "last_copy_ssd_replacement_shadow",
-                        success=True,
-                        request_id=self._coordinator.recent_request_id,
-                        paired_blocks=len(evicted),
-                        incoming_cpu_ready_blocks=sum(incoming_cpu_ready),
-                        incoming_gpu_resident_blocks=sum(incoming_gpu_resident),
-                        incoming_cpu_and_gpu_blocks=sum(
-                            cpu and gpu
-                            for cpu, gpu in zip(
-                                incoming_cpu_ready, incoming_gpu_resident
-                            )
-                        ),
-                        incoming_cpu_or_gpu_duplicate_blocks=sum(
-                            incoming_duplicates
-                        ),
-                        victim_ssd_only_blocks=sum(victim_ssd_only),
-                        duplicate_to_ssd_only_blocks=sum(
-                            incoming and victim
-                            for incoming, victim in zip(
-                                incoming_duplicates, victim_ssd_only
-                            )
-                        ),
-                        duplicate_to_ssd_only_owner_counts=owner_counts,
-                    )
                 assignments = tuple(
                     (key, int(job_metadata.block_ids[index]), slot)
                     for (index, key), slot in zip(new, slots)
