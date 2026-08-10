@@ -1107,6 +1107,45 @@ KV pages都由同shape B01 producer生成，两侧再执行相同577-token conti
 文本和shape资格不变。聚焦测试通过后允许最后一次原LRU命令复跑；若仍失败，不换root/token、不再修补或重跑，
 chain保持未运行并停止该Fast。若LRU闭合，才自动进入原chain固定点。
 
+`b782e3d`同commit Fast A/B已完成并通过，工件为
+`/root/autodl-tmp/lastcopy-chain-first-overflow-tier-growing-b782e3d`。两侧均48/48、commit clean、
+Qwen3-4B/FP8/Triton/3 RPS/160-192-224 geometry与字节预算一致；output、cold-root 577-token
+same-producer isolation、physical和tier资格全部有效，fallback、event failure、parse error及resource skip
+均为0。B01 external与GPU reference都在576-token boundary得到相同577-token prompt和32-token输出，前者
+真实来源为`cpu_primary`，prime cold且prime/reference无外部source。
+
+chain相对last-copy LRU的`cpu-recall/recall`连续prefix为`1,920/6,992`对`1,920/6,272`，正式score
+增加720 tokens；全trace为38,400对37,056，增加1,344 tokens/+3.35 pp。额外624来自`cpu-spill`，
+`gpu-fit/ssd-spill`不变；GPU-local总量不变，completed external `cpu_primary`从4,032增至5,376 tokens，
+因此收益来自真实跨层GPU load，不是pairwise基座重复计分。request/token throughput为2.957609 RPS/
+3,117.320 tok/s，相对LRU 2.964602/3,124.690均只下降0.2359%，且绝对goodput高于2.85 RPS。
+
+metrics freeze前共有16次`chain_admission_veto`：`cpu-recall`前为0；E/F turn01各1次，turn02--06每个请求
+恰好1次comparison和1次incoming rejection；recall的A/B turn08--09各1次。probe另有4次事件且已排除在
+正式指标之外。TTFT/E2E P95为113.651/417.278 ms，较LRU增加12.77%/4.21%；GPU峰值不变，RSS增加3.13%，
+写字节增加21.77%，均如实保留。该单次Fast证明last-copy基座之上的chain在线动作有正物理收益，但不能
+冒充容量倍数或Release结论，也不把pairwise的确定性收益算入学习收益。
+
+当前唯一原生Go为同commit Candidate repeat：只复用上述只读LRU目录，以完全相同模型、trace、arrival、
+FP8、geometry、字节预算和native参数再运行一次chain；LRU不得重跑。重复必须继续48/48、全部资格有效、
+fallback/event failure/parse error/resource skip为0，`cpu-recall+recall`和全trace连续prefix都严格高于
+LRU，request/token throughput均至少保留LRU的95%且request throughput至少2.85 RPS。实际veto仍必须在
+cpu-recall前为0并覆盖E/F turn02--06。任一失败即停止并退役first-overflow veto，不调priority、窗口、
+阈值、rate、capacity、seed或geometry；全部通过才保留组合并另写适应性heldout或容量验证Go。
+
+同commit chain-only Candidate repeat工件为
+`/root/autodl-tmp/lastcopy-chain-first-overflow-tier-growing-repeat-b782e3d`，复用上述LRU且再次通过。48/48、
+output/same-producer isolation/physical/tier全部有效，fallback、event failure、parse error及resource skip仍为0；
+`cpu-recall/recall`仍为1,920/6,992，全trace仍为38,400，external仍为5,376 tokens，三项相对LRU收益
+精确保持`0/+720/+1,344`。metrics freeze前仍为16次veto，E/F turn02--06仍恰好10次。
+
+repeat request/token throughput为2.952772 RPS/3,112.222 tok/s，较LRU均下降0.3990%，继续通过95%与
+2.85 RPS门槛；TTFT/E2E P95为116.338/412.290 ms，较LRU增加15.43%/2.97%，GPU峰值不变，RSS增加
+1.58%，写字节增加21.77%。两次candidate物理prefix与动作完全稳定，吞吐下降0.24%--0.40%；
+`last-copy + chain first-overflow veto`作为当前组合Candidate保留。下一步只从现有canonical场景中静态选择
+一个具备`clean feedback -> pressure -> scored revisit`的独立适应性heldout；动作密度与时序未预证明前不跑
+模型，capacity对称trace继续只作为pairwise确定性placement证据。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
