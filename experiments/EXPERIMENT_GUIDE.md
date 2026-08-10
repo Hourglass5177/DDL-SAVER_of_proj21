@@ -104,8 +104,10 @@ python -m experiments.run_competition_metrics ab \
 可持续RPS倍数。未确认的边界不会发布倍数。边界搜索只运行LRU与chain；每次原生执行仍保存完整的
 `result.json`与请求明细。
 
-容量 family 只改变 12 个 root 的 block 数；请求数固定为 60，五个 phase 的访问顺序和 arrival
-不变。family 值表示 12 个可复用 root 的 blocks 总数；每请求固定的一次性suffix不计入该变量：
+容量 family 只改变 root 的 block 数；请求数固定为 60，五个 phase 的访问顺序和 arrival不变。
+family 值表示正式评分的 6 个 learn root 的 blocks 总数；另有 6 个等量、独立的 shift root施加
+pressure，因此两组root合计为`2 × value` blocks。每请求固定的一次性suffix不计入该变量。容量评分
+只使用recall与rerecall中每个learn root跨barrier后的第一次请求，并要求两个barrier分别达标：
 
 ```bash
 python -m experiments.workload_generation \
