@@ -170,33 +170,7 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
-    assert config["kv_connector_extra_config"]["gpu_restore_shadow"] is False
     assert "metrics_mode" not in config["kv_connector_extra_config"]
-
-
-def test_native_cli_passes_gpu_restore_shadow_to_connector(tmp_path):
-    parsed = parse_args(
-        [
-            "--model-path",
-            "model",
-            "--trace",
-            "requests.jsonl",
-            "--output-dir",
-            str(tmp_path),
-            "--policy",
-            "lru",
-            "--gpu-restore-shadow",
-        ]
-    )
-    parsed.ssd_root = tmp_path / "ssd"
-
-    command = build_server_command(
-        parsed, metrics_dir=tmp_path / "events", run_id="run"
-    )
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-
-    assert parsed.gpu_restore_shadow is True
-    assert config["kv_connector_extra_config"]["gpu_restore_shadow"] is True
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):

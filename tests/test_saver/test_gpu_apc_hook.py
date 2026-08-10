@@ -135,28 +135,6 @@ def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() ->
     assert all(block.block_hash is None for block in allocated)
 
 
-def test_gpu_restore_closure_inspection_is_read_only() -> None:
-    pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
-    block = pool.get_new_blocks(1)[0]
-    incoming_key = _key(49)
-    block.block_hash = incoming_key
-    pool.cached_block_hash_to_block.insert(incoming_key, block)
-
-    assert pool.inspect_gpu_restore_closure(
-        block.block_id, (block.block_id,)
-    ) == (True, True, True)
-
-    block.ref_cnt += 1
-    assert pool.inspect_gpu_restore_closure(
-        block.block_id, (block.block_id,)
-    ) == (True, False, True)
-    block.ref_cnt -= 1
-    assert pool.cached_block_hash_to_block.pop(incoming_key, block.block_id) is block
-    assert pool.inspect_gpu_restore_closure(
-        block.block_id, (block.block_id,)
-    ) == (True, True, False)
-
-
 def test_hook_can_replace_native_victim_by_free_queue_handle() -> None:
     pool = BlockPool(num_gpu_blocks=7, enable_caching=True, hash_block_size=16)
     blocks = pool.get_new_blocks(5)

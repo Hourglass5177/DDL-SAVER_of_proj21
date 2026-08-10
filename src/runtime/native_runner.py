@@ -90,7 +90,6 @@ def build_server_command(
         "ssd_backing_mode": "deferred",
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
-        "gpu_restore_shadow": args.gpu_restore_shadow,
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -1313,7 +1312,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="map a canonical model_route to a served base or LoRA model name",
     )
     parser.add_argument("--gpu-blocks", type=int)
-    parser.add_argument("--gpu-restore-shadow", action="store_true")
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)

@@ -7,19 +7,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
-    OffloadingConnector,
-)
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
-from src.integration.vllm.offloading.connector import (
-    SAVERGPURestoreShadow,
-    SAVEROffloadingConnector,
-)
+from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
     SAVERTieringOffloadingManager,
     _ExternalGpuLoadAttribution,
@@ -368,181 +362,6 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
     connector.bind_gpu_block_pool(pool)
 
     assert calls == [("geometry", 727), ("hook", None)]
-
-
-def test_connector_binds_gpu_restore_shadow_only_when_enabled():
-    calls = []
-    manager = SimpleNamespace(
-        gpu_restore_shadow_enabled=True,
-        record_cache_geometry=lambda blocks: calls.append(("geometry", blocks)),
-    )
-    connector = object.__new__(SAVEROffloadingConnector)
-    connector.connector_scheduler = SimpleNamespace(manager=manager)
-    pool = SimpleNamespace(
-        num_gpu_blocks=160,
-        set_gpu_apc_hook=lambda hook: calls.append(("hook", hook)),
-    )
-
-    connector.bind_gpu_block_pool(pool)
-
-    assert calls[0] == ("geometry", 160)
-    assert isinstance(calls[1][1], SAVERGPURestoreShadow)
-    assert calls[1][1]._manager is manager
-    assert calls[1][1]._gpu_block_pool is pool
-
-
-def _restore_shadow(cpu_ready=True, inspection=(True, True, True)):
-    events = []
-    inspections = []
-    manager = SimpleNamespace(
-        gpu_restore_shadow_cpu_ready=lambda _key: cpu_ready,
-        record_gpu_restore_shadow=lambda **fields: events.append(fields),
-    )
-    pool = SimpleNamespace(
-        inspect_gpu_restore_closure=lambda block_id, block_ids: (
-            inspections.append((block_id, tuple(block_ids))) or inspection
-        )
-    )
-    return SAVERGPURestoreShadow(manager, pool), events, inspections
-
-
-def test_gpu_restore_shadow_preserves_first_identity_and_closes_clean_finish():
-    hook, events, inspections = _restore_shadow()
-    old_key = _key(61)
-    selected = ((0, 17, old_key),)
-
-    hook.stage_new_blocks("learn-owner", ((7, old_key),))
-    hook.stage_hits("later-owner", ((19, old_key),))
-    token, alternate = hook.prepare_native_victims(
-        "shift-owner", selected, (0,)
-    )
-    hook.close_native_victims(
-        "shift-owner", token, selected, selected
-    )
-    hook.finish_request("shift-owner", (17, 22), clean=True)
-
-    assert alternate is None
-    assert inspections == [(17, (17, 22))]
-    assert events == [
-        {
-            "request_id": "shift-owner",
-            "content_id": 1,
-            "first_request_id": "learn-owner",
-            "logical_position": 7,
-            "block_id": 17,
-            "clean": True,
-            "preempted": False,
-            "cpu_ready": True,
-            "request_owned": True,
-            "sole_owner": True,
-            "incoming_complete": True,
-            "closed": True,
-        }
-    ]
-
-
-@pytest.mark.parametrize(
-    ("cpu_ready", "inspection"),
-    (
-        (False, (True, True, True)),
-        (True, (True, False, True)),
-    ),
-)
-def test_gpu_restore_shadow_does_not_close_without_cpu_or_sole_owner(
-    cpu_ready,
-    inspection,
-):
-    hook, events, _inspections = _restore_shadow(cpu_ready, inspection)
-    old_key = _key(62)
-    applied = ((0, 18, old_key),)
-    hook.stage_new_blocks("learn-owner", ((8, old_key),))
-    hook.close_native_victims("shift-owner", None, applied, applied)
-
-    hook.finish_request("shift-owner", (18,), clean=True)
-
-    assert events[0]["closed"] is False
-    assert events[0]["cpu_ready"] is cpu_ready
-    assert events[0]["sole_owner"] is inspection[1]
-
-
-def test_gpu_restore_shadow_abort_is_unclosed_and_skips_inspection():
-    hook, events, inspections = _restore_shadow()
-    old_key = _key(63)
-    applied = ((0, 19, old_key),)
-    hook.stage_new_blocks("learn-owner", ((9, old_key),))
-    hook.close_native_victims("abort-owner", None, applied, applied)
-
-    hook.finish_request("abort-owner", (19,), clean=False)
-
-    assert inspections == []
-    assert events[0]["clean"] is False
-    assert events[0]["closed"] is False
-
-
-def test_gpu_restore_shadow_preemption_never_closes_stale_applied_record():
-    hook, events, inspections = _restore_shadow()
-    old_key = _key(64)
-    applied = ((0, 20, old_key),)
-    hook.stage_new_blocks("learn-owner", ((10, old_key),))
-    hook.close_native_victims("reused-owner", None, applied, applied)
-
-    hook.finish_request(
-        "reused-owner",
-        (20,),
-        clean=True,
-        preempted=True,
-    )
-
-    assert inspections == []
-    assert events[0]["preempted"] is True
-    assert events[0]["closed"] is False
-
-
-def test_connector_all_groups_closes_shadow_before_policy_and_super(
-    monkeypatch,
-):
-    calls = []
-    connector = object.__new__(SAVEROffloadingConnector)
-    connector._gpu_restore_shadow = SimpleNamespace(
-        finish_request=lambda request_id, block_ids, **fields: calls.append(
-            ("shadow", request_id, tuple(block_ids), fields)
-        )
-    )
-    connector.connector_scheduler = SimpleNamespace(
-        manager=SimpleNamespace(
-            finish_request_policy=lambda request_id, **fields: calls.append(
-                ("policy", request_id, fields)
-            )
-        )
-    )
-
-    def finish_super(_self, request, block_ids):
-        calls.append(("super", request.request_id, block_ids))
-        return "finished"
-
-    monkeypatch.setattr(
-        OffloadingConnector,
-        "request_finished_all_groups",
-        finish_super,
-    )
-    request = SimpleNamespace(
-        request_id="hma-owner",
-        status=RequestStatus.FINISHED_STOPPED,
-        num_preemptions=0,
-    )
-    groups = ([4, 5], [9])
-
-    assert connector.request_finished_all_groups(request, groups) == "finished"
-    assert calls == [
-        (
-            "shadow",
-            "hma-owner",
-            (4, 5, 9),
-            {"clean": True, "preempted": False},
-        ),
-        ("policy", "hma-owner", {"commit_allowed": True}),
-        ("super", "hma-owner", groups),
-    ]
 
 
 @pytest.mark.parametrize(
