@@ -248,6 +248,11 @@ def test_capacity_family_changes_only_blocks_per_root():
         for point in build_native_workloads()
         for request in point.requests
     } == {4}
+    assert {
+        request.suffix_tokens
+        for point in build_native_workloads()
+        for request in point.requests
+    } == {None}
 
     rows = materialize_canonical_rows(smaller, _CharacterTokenizer(), request_rate=3.0)
     manifest = build_canonical_manifest(
@@ -265,7 +270,7 @@ def test_capacity_family_changes_only_blocks_per_root():
         "pressure_blocks": 480,
         "pressure_root_count": 6,
         "pressure_relationship": "equal_independent_shift_roots",
-        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v3",
+        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v4",
         "score_grain": "first_request_per_root_per_phase",
         "score_root_count_per_barrier": 6,
         "score_request_ids": [
@@ -303,9 +308,18 @@ def test_capacity_family_changes_only_blocks_per_root():
     }
     assert len(rows) == 60
     assert {request.suffix_blocks for request in smaller.requests} == {0}
-    assert {row["suffix_tokens"] for row in rows} == {0}
-    assert all(row["prompt_tokens"] == row["prefix_tokens"] for row in rows)
-    assert {row["prompt_tokens"] for row in rows} == {80 * smaller.block_tokens}
+    assert {request.suffix_tokens for request in smaller.requests} == {1}
+    assert {row["suffix_tokens"] for row in rows} == {1}
+    assert all(row["prompt_tokens"] == row["prefix_tokens"] + 1 for row in rows)
+    assert {row["prompt_tokens"] for row in rows} == {
+        80 * smaller.block_tokens + 1
+    }
+    score_ids = set(manifest["capacity_experiment"]["score_request_ids"])
+    assert all(
+        row["eligible_reuse_tokens"] == row["prefix_tokens"]
+        for row in rows
+        if row["request_id"] in score_ids
+    )
     assert manifest["output_probe"]["target_request_id"] is None
     assert manifest["output_probe"]["expected_source"] == "any_reused"
 

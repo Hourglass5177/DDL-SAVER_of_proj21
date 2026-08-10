@@ -693,16 +693,29 @@ first-root grain的`recall/rerecall`分别为960/1,920=50%与1,920/1,920=100%，
 frontier，但在更大root点会越过frontier，使所谓单变量family同时改变真实admission/placement语义。
 缩小value、增加等待、只计rerecall或改eager backing都只会掩盖该缺陷。
 
-下一唯一书面Go改为`steady-state-capacity-lower-bound-120.v3`。继续修同一capacity family，不新建场景：
+`steady-state-capacity-lower-bound-120.v3`在`69ecde1`完成了同一capacity family的结构修复：
 learn与shift都按六个root各两次的平衡顺序预热，capacity请求不再生成可驻留的一次性suffix；recall、
 reshift和rerecall使用同一平衡顺序，评分仍只取recall/rerecall各root跨barrier首访。invariant更新以禁止
-旧bundle混入；output probe从实际命中的12个评分首访中选择，不再验证同phase即时重复。先用真实Qwen
-物化验证60请求、每phase12条、每root两次、prompt恰为20个完整block、
-scored/pressure各120 blocks，再只运行一次相同FP8/Qwen3-4B/3 RPS/160-192-224的LRU 120点。
+旧bundle混入；output probe从实际命中的12个评分首访中选择，不再验证同phase即时重复。真实Qwen物化
+已验证60请求、每phase12条、每root两次、prompt恰为20个完整block、scored/pressure各120 blocks。
+
+唯一原生工件为`/root/autodl-tmp/steady-state-capacity-lower-bound-120-69ecde1/lru`。主workload 60/60、
+physical和geometry有效，fallback与event failure为0，request throughput为3.012343 RPS；正式
+`recall/rerecall`分别为1,600/1,920=83.33%与1,728/1,920=90%，已消除旧50%→100%的预热偏置。
+但run按预期以退出码1阻断：动态target `0025`真实从SSD恢复320 tokens且输出文本一致，随后构造的
+GPU reference却从CPU恢复末尾1 block，`gpu_reference_used_external_load`使output qualification无效。
+因此v3不登记为通过下界，也不重跑原命令。
+
+根因是零suffix令完整320-token prefix同时成为full prompt；锁定vLLM在full-prompt hit上必须重算最后
+一个token，reference因而再次查询低层末块。下一唯一书面Go为
+`subblock-suffix-capacity-lower-bound-120.v4`：capacity请求保留恰好1-token suffix，使20个完整prefix
+block仍是唯一可驻留/评分工作集，但同边界GPU reference的320-token boundary不再等于prompt终点。
+其它workload继续64-token suffix；模型、FP8/Triton、3 RPS、160/192/224 geometry和字节预算不变。
+先完成IR/materializer、active trace validator和聚焦测试，再只重跑一次新的v4 LRU 120点。
 
 继续条件不变：60/60、output/physical/geometry有效，fallback和event failure为0，recall与rerecall
 各自至少60%，request throughput至少2.85 RPS。通过只登记steady-state观测下界，不发布容量倍率；失败
-则登记真实placement下界失败并停止，不改value、rate、dtype、geometry、arrival或策略。
+则登记真实placement或output失败并停止，不改value、rate、dtype、geometry、arrival或策略。
 
 ## 停止条件
 

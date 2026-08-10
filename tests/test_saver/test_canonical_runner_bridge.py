@@ -259,6 +259,7 @@ def test_capacity_family_value_is_scored_blocks_with_equal_pressure_geometry():
         "capacity-learn-3",
     ]
     assert {request.suffix_blocks for request in point.requests} == {0}
+    assert {request.suffix_tokens for request in point.requests} == {1}
     assert len(point.requests) == 60
 
     minimum = build_capacity_point(6)

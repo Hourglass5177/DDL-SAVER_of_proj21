@@ -33,12 +33,13 @@ class RequestSpec:
     model_route: str = "model-a"
     parent_request_id: str | None = None
     depends_on_request_id: str | None = None
+    suffix_tokens: int | None = None
 
 
 @dataclass(frozen=True)
 class CapacityExperimentSpec:
     value: int
-    invariant_id: str = "fixed-6-score-roots-equal-pressure-5-phases-v3"
+    invariant_id: str = "fixed-6-score-roots-equal-pressure-5-phases-v4"
     score_grain: str = "first_request_per_root_per_phase"
 
 
@@ -156,7 +157,12 @@ class WorkloadPointSpec:
         requests_by_id: dict[str, RequestSpec] = {}
         for request in self.requests:
             path = self.content_path(request.leaf_id)
-            if request.suffix_blocks < 0 or request.output_tokens <= 0:
+            if (
+                request.suffix_blocks < 0
+                or request.suffix_tokens is not None
+                and request.suffix_tokens < 0
+                or request.output_tokens <= 0
+            ):
                 raise ValueError(
                     "request suffix must be nonnegative and output length positive"
                 )

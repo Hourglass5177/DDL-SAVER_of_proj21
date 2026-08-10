@@ -44,6 +44,8 @@ SCORE_IDS = tuple(
 def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     blocks_per_root = value // 6
+    block_tokens = 16
+    prefix_tokens = blocks_per_root * block_tokens
     rows = []
     for phase, root_kind in (
         ("learn", "learn"),
@@ -63,15 +65,15 @@ def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
                         ),
                         "phase": phase,
                         "content_path": [f"{root_kind}-{label}"],
-                        "prefix_tokens": blocks_per_root,
-                        "prompt_tokens": blocks_per_root,
-                        "suffix_tokens": 0,
+                        "prefix_tokens": prefix_tokens,
+                        "prompt_tokens": prefix_tokens + 1,
+                        "suffix_tokens": 1,
                         "eligible_reuse_tokens": (
-                            blocks_per_root
+                            prefix_tokens
                             if phase in {"recall", "rerecall"}
                             else 0
                         ),
-                        "block_tokens": 1,
+                        "block_tokens": block_tokens,
                     }
                 )
     trace = directory / "requests.jsonl"
@@ -81,6 +83,7 @@ def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
     (directory / "manifest.json").write_text(
         json.dumps(
             {
+                "block_tokens": block_tokens,
                 "score_phases": ["recall", "rerecall"],
                 "capacity_experiment": {
                     "schema_version": "saver.capacity-single-variable.v1",
@@ -90,7 +93,7 @@ def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
                     "pressure_blocks": value,
                     "pressure_root_count": 6,
                     "pressure_relationship": "equal_independent_shift_roots",
-                    "invariant_id": "fixed-shape",
+                    "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v4",
                     "score_grain": "first_request_per_root_per_phase",
                     "score_root_count_per_barrier": 6,
                     "score_request_ids": list(SCORE_IDS),
@@ -974,7 +977,17 @@ def test_capacity_trace_requires_explicit_single_variable_contract(tmp_path) -> 
         validate_capacity_contract(trace, 10)
 
     trace = _write_capacity_contract(tmp_path, 12)
-    assert validate_capacity_contract(trace, 12) == "fixed-shape"
+    assert validate_capacity_contract(trace, 12) == (
+        "fixed-6-score-roots-equal-pressure-5-phases-v4"
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["capacity_experiment"]["invariant_id"] = (
+        "fixed-6-score-roots-equal-pressure-5-phases-v3"
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 12)
 
 
 def test_capacity_trace_contract_rejects_score_and_root_drift(tmp_path) -> None:
@@ -1056,7 +1069,7 @@ def test_capacity_trace_contract_rejects_score_and_root_drift(tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
-    "drift", ["unbalanced", "suffix", "prompt", "eligibility"]
+    "drift", ["unbalanced", "suffix", "prompt", "eligibility", "block_tokens"]
 )
 def test_capacity_trace_contract_rejects_nonsteady_rows(tmp_path, drift) -> None:
     trace = _write_capacity_contract(tmp_path, 12)
@@ -1067,11 +1080,22 @@ def test_capacity_trace_contract_rejects_nonsteady_rows(tmp_path, drift) -> None
         )
         row["content_path"] = ["learn-a"]
     elif drift == "suffix":
-        rows[0]["suffix_tokens"] = 1
+        rows[0]["suffix_tokens"] = 2
         rows[0]["prompt_tokens"] += 1
     elif drift == "eligibility":
         row = next(row for row in rows if row["request_id"] == "recall-a")
         row["eligible_reuse_tokens"] = 0
+    elif drift == "block_tokens":
+        manifest_path = tmp_path / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["block_tokens"] = 8
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        for row in rows:
+            row["block_tokens"] = 8
+            row["prefix_tokens"] //= 2
+            row["prompt_tokens"] = row["prefix_tokens"] + 1
+            if row["request_id"] in SCORE_IDS:
+                row["eligible_reuse_tokens"] = row["prefix_tokens"]
     else:
         rows[0]["prompt_tokens"] += 1
     trace.write_text(

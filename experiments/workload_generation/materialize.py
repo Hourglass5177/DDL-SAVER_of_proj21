@@ -161,8 +161,13 @@ def materialize_canonical_rows(
             node_text[node.content_id] = (prefix, prefix_tokens)
         else:
             prefix, prefix_tokens = materialize_node(node)
-        prompt_target = prefix_tokens + request.suffix_blocks * point.block_tokens
-        if request.suffix_blocks == 0:
+        suffix_tokens = (
+            request.suffix_tokens
+            if request.suffix_tokens is not None
+            else request.suffix_blocks * point.block_tokens
+        )
+        prompt_target = prefix_tokens + suffix_tokens
+        if suffix_tokens == 0:
             suffix = ""
             prompt_tokens = prefix_tokens
         elif request.request_id == point.output_probe_request_id:
@@ -171,7 +176,7 @@ def materialize_canonical_rows(
                 if len(tokenizer.encode(" A", add_special_tokens=False)) == 1
                 else "A"
             )
-            suffix = anchor * (request.suffix_blocks * point.block_tokens)
+            suffix = anchor * suffix_tokens
             prompt_tokens = len(
                 tokenizer.encode(prefix + suffix, add_special_tokens=False)
             )
@@ -228,7 +233,7 @@ def materialize_canonical_rows(
                 "prompt": prompt,
                 "prompt_tokens": prompt_tokens,
                 "prefix_tokens": prefix_tokens,
-                "suffix_tokens": request.suffix_blocks * point.block_tokens,
+                "suffix_tokens": suffix_tokens,
                 "output_tokens": request.output_tokens,
                 "block_tokens": point.block_tokens,
                 "namespace": request.namespace,

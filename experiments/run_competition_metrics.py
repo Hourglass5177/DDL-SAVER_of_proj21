@@ -145,6 +145,7 @@ def _validated_capacity_contract(
         for root in pressure_roots
     }
     expected_blocks_per_root = value // 6 if value >= 6 and value % 6 == 0 else -1
+    manifest_block_tokens = int(manifest.get("block_tokens", 0) or 0)
 
     def row_blocks(row: dict[str, Any]) -> int | None:
         block_tokens = int(row.get("block_tokens", 0))
@@ -157,6 +158,11 @@ def _validated_capacity_contract(
         not isinstance(contract, dict)
         or value < 6
         or value % 6
+        or manifest_block_tokens != 16
+        or any(
+            int(row.get("block_tokens", 0) or 0) != manifest_block_tokens
+            for row in rows
+        )
         or contract.get("schema_version") != "saver.capacity-single-variable.v1"
         or contract.get("variable")
         not in {
@@ -172,8 +178,8 @@ def _validated_capacity_contract(
         or int(contract.get("pressure_root_count", 0)) != 6
         or contract.get("pressure_relationship")
         != "equal_independent_shift_roots"
-        or not isinstance(contract.get("invariant_id"), str)
-        or not contract["invariant_id"]
+        or contract.get("invariant_id")
+        != "fixed-6-score-roots-equal-pressure-5-phases-v4"
         or contract.get("score_grain")
         != "first_request_per_root_per_phase"
         or score_phases != ("recall", "rerecall")
@@ -197,9 +203,9 @@ def _validated_capacity_contract(
             pressure_roots.index(root) for root in roots_by_phase["shift"]
         )
         or any(
-            int(row.get("suffix_tokens", -1)) != 0
+            int(row.get("suffix_tokens", -1)) != 1
             or int(row.get("prompt_tokens", -1))
-            != int(row.get("prefix_tokens", -2))
+            != int(row.get("prefix_tokens", -2)) + 1
             for row in rows
         )
         or not score_request_ids

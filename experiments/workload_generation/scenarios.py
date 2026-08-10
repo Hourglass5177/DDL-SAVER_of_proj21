@@ -37,6 +37,7 @@ def _flat_requests(
     phases: tuple[tuple[str, tuple[str, ...]], ...],
     *,
     suffix_blocks: int = 4,
+    suffix_tokens: int | None = None,
 ) -> tuple[RequestSpec, ...]:
     rows: list[RequestSpec] = []
     for phase, leaves in phases:
@@ -51,6 +52,7 @@ def _flat_requests(
                     phase=phase,
                     scenario=scenario,
                     tenant_id="-".join(leaf.split("-", 2)[:2]),
+                    suffix_tokens=suffix_tokens,
                 )
             )
     return tuple(rows)
@@ -641,6 +643,7 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
                 ("rerecall", ordered_learn),
             ),
             suffix_blocks=0,
+            suffix_tokens=1,
         ),
         (
             f"Fixed 12-root, five-phase capacity point with {blocks_per_root} "
@@ -653,7 +656,7 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
         dynamic_output_probe=True,
         capacity_experiment=CapacityExperimentSpec(
             total_blocks,
-            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v3",
+            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v4",
         ),
     )
 
