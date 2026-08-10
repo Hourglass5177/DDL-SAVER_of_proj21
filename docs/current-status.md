@@ -882,10 +882,21 @@ GPU reference输出一致。fallback、event failure、parse error和source-slot
 64.348/353.188 ms增加20.15%/3.89%，如实保留但不否决当前prefix优先的Fast。144个SSD terminal中实际
 写467块、intentional skip为1,915次重复occurrence，resource skip为0；不得把occurrence当作唯一容量。
 
-Fast通过，当前唯一下一步是同commit、同命令重复一次pairwise候选；LRU继续只读继承。重复必须保持
-60/60、output/physical/geometry/tier有效、两个first-root barrier各100%、fallback和event failure为0，
-request/token throughput至少为LRU的95%。不改策略、prime、dtype、rate、capacity、geometry或遥测；
-若重复失败则停止候选，若通过才另写容量边界或heldout Go。
+Candidate重复工件为
+`/root/autodl-tmp/pairwise-last-copy-ssd-192-repeat-b2bfae8/lru`，退出码0。60/60、output、physical、
+geometry和tier资格再次有效；target `0024`仍为32块SSD promotion并与同producer GPU reference一致。
+两个first-root barrier、全phase及全trace prefix逐项保持100%，fallback、event failure、parse error、
+resource skip和source-slot exchange仍为0；142个SSD terminal实际写467块，intentional skip为1,883次
+重复occurrence。
+
+重复的request/token throughput为2.985851 RPS/1,627.289 tok/s，较LRU均下降0.6252%，继续通过95%
+guardrail。TTFT/E2E P95为115.890/402.760 ms，较LRU增加80.10%/14.04%；两次候选prefix完全稳定、
+吞吐只下降0.42%–0.63%，但SSD load P95与TTFT尾延迟存在明显波动，后续容量结论必须同时报告该代价。
+Candidate通过并保留。
+
+当前不再重复192点，也不把120→192直接宣称1.6倍有效上下文：LRU只证明120通过、192失败，真实边界
+尚未搜索；本场景还是多root reusable working set，不是单请求最大上下文。下一步只做比赛指标与现有
+capacity runner的只读结构审查，预证明一个能够给出候选/LRU可比较物理容量边界的最小运行方案后另写Go。
 
 ## 停止条件
 
