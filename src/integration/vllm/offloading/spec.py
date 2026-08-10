@@ -46,9 +46,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(
             self.extra_config.get("policy_mode", "chain")
         ).lower()
-        self.gpu_last_copy_shadow = bool(
-            self.extra_config.get("gpu_last_copy_shadow", False)
-        )
         if self.policy_mode not in {"chain", "lru"}:
             raise ValueError("policy_mode must be chain or lru")
         self.promotion_max_owners = int(
@@ -299,7 +296,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             coordinator=coordinator,
-            last_copy_shadow_enabled=self.gpu_last_copy_shadow,
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "

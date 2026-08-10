@@ -171,8 +171,6 @@ class SAVERPolicyCoordinator:
         self._cpu_pressure: float | None = None
         self._ssd_load_cost_us: float | None = None
         self._ssd_store_cost_us: float | None = None
-        self._gpu_resident_keys: set[OffloadKey] = set()
-        self._recent_request_id: str | None = None
 
     @staticmethod
     def content_id(key: OffloadKey) -> bytes:
@@ -229,8 +227,6 @@ class SAVERPolicyCoordinator:
                     self._keys_by_content.pop(content)
 
     def begin_request(self, req_id: str) -> bool:
-        if req_id != "__saver_deferred_backing__":
-            self._recent_request_id = req_id
         created = req_id not in self._active_request_ids
         self._active_request_ids.add(req_id)
         if created and self.eviction_engine is not None:
@@ -239,62 +235,6 @@ class SAVERPolicyCoordinator:
             self._chain_generations[req_id] = generation
             self.eviction_engine.begin_chain(generation)
         return created
-
-    @property
-    def recent_request_id(self) -> str | None:
-        return self._recent_request_id
-
-    def observe_gpu_request(self, req_id: str) -> None:
-        if req_id:
-            self._recent_request_id = req_id
-
-    def mark_gpu_resident(self, keys: Iterable[OffloadKey]) -> None:
-        self._gpu_resident_keys.update(keys)
-
-    def mark_gpu_absent(self, keys: Iterable[OffloadKey]) -> None:
-        self._gpu_resident_keys.difference_update(keys)
-
-    def gpu_is_resident(self, key: OffloadKey) -> bool:
-        return key in self._gpu_resident_keys
-
-    def key_by_text(self, key_id: str) -> OffloadKey | None:
-        return self._keys_by_text.get(key_id)
-
-    def record_gpu_native_victims(
-        self,
-        req_id: str,
-        selected: Iterable[OffloadKey],
-        applied: Iterable[OffloadKey],
-    ) -> None:
-        selected_keys = tuple(selected)
-        applied_keys = tuple(applied)
-
-        def ready_counts(keys: tuple[OffloadKey, ...]) -> tuple[int, int, int]:
-            cpu = sum(self.cpu_is_ready(key) for key in keys)
-            ssd = sum(self.ssd_is_ready(key) for key in keys)
-            both = sum(
-                self.cpu_is_ready(key) and self.ssd_is_ready(key)
-                for key in keys
-            )
-            return cpu, ssd, both
-
-        selected_cpu, selected_ssd, selected_both = ready_counts(selected_keys)
-        applied_cpu, applied_ssd, applied_both = ready_counts(applied_keys)
-        if self.metrics is not None:
-            self.metrics.record(
-                "last_copy_gpu_native_victim_shadow",
-                success=True,
-                request_id=req_id,
-                selected_blocks=len(selected_keys),
-                applied_blocks=len(applied_keys),
-                selected_cpu_ready_blocks=selected_cpu,
-                selected_ssd_ready_blocks=selected_ssd,
-                selected_cpu_ssd_ready_blocks=selected_both,
-                applied_cpu_ready_blocks=applied_cpu,
-                applied_ssd_ready_blocks=applied_ssd,
-                applied_cpu_ssd_ready_blocks=applied_both,
-            )
-        self.mark_gpu_absent(applied_keys)
 
     def observe_request(
         self,
@@ -849,8 +789,6 @@ class SAVERPolicyCoordinator:
         self._urgent_backing.clear()
         self._inflight_backing.clear()
         self._recompute_profiles.clear()
-        self._gpu_resident_keys.clear()
-        self._recent_request_id = None
         if self.eviction_engine is not None:
             self.eviction_engine.reset()
 

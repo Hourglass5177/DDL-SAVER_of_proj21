@@ -477,7 +477,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
-        last_copy_shadow_enabled: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -488,7 +487,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
-        self._last_copy_shadow_enabled = bool(last_copy_shadow_enabled)
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -530,14 +528,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
-
-    @property
-    def coordinator(self) -> SAVERPolicyCoordinator:
-        return self._coordinator
-
-    @property
-    def last_copy_shadow_enabled(self) -> bool:
-        return self._last_copy_shadow_enabled
 
     def finish_request_policy(
         self,
