@@ -229,8 +229,6 @@ class SAVERPolicyCoordinator:
                     self._keys_by_content.pop(content)
 
     def begin_request(self, req_id: str) -> bool:
-        if req_id != "__saver_deferred_backing__":
-            self._recent_request_id = req_id
         created = req_id not in self._active_request_ids
         self._active_request_ids.add(req_id)
         if created and self.eviction_engine is not None:
@@ -259,6 +257,12 @@ class SAVERPolicyCoordinator:
 
     def key_by_text(self, key_id: str) -> OffloadKey | None:
         return self._keys_by_text.get(key_id)
+
+    def latest_request_id(self, key: OffloadKey) -> str | None:
+        state = self._states.get(key)
+        if state is None or not state.request_positions:
+            return None
+        return next(reversed(state.request_positions))
 
     def record_gpu_native_victims(
         self,

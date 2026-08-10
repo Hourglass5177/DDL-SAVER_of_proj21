@@ -13,7 +13,10 @@ from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
-from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
+from src.integration.vllm.offloading.connector import (
+    SAVERLastCopyGPUAPCShadow,
+    SAVEROffloadingConnector,
+)
 from src.integration.vllm.offloading.manager import (
     SAVERTieringOffloadingManager,
     _ExternalGpuLoadAttribution,
@@ -364,6 +367,31 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
     connector.bind_gpu_block_pool(pool)
 
     assert calls == [("geometry", 727), ("hook", None)]
+
+
+def test_connector_binds_last_copy_shadow_only_when_enabled():
+    calls = []
+    coordinator = SimpleNamespace()
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(
+        manager=SimpleNamespace(
+            record_cache_geometry=lambda blocks: calls.append(
+                ("geometry", blocks)
+            ),
+            last_copy_shadow_enabled=True,
+            coordinator=coordinator,
+        )
+    )
+    pool = SimpleNamespace(
+        num_gpu_blocks=160,
+        set_gpu_apc_hook=lambda hook: calls.append(("hook", hook)),
+    )
+
+    connector.bind_gpu_block_pool(pool)
+
+    assert calls[0] == ("geometry", 160)
+    assert isinstance(calls[1][1], SAVERLastCopyGPUAPCShadow)
+    assert calls[1][1]._coordinator is coordinator
 
 
 @pytest.mark.parametrize(

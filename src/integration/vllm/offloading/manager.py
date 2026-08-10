@@ -97,6 +97,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         metrics_dir: str,
         metrics_run_id: str,
         coordinator: SAVERPolicyCoordinator,
+        last_copy_shadow_enabled: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, cache_policy="lru", **kwargs)
@@ -104,6 +105,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._policy_mode = policy_mode
         self._admission_enabled = admission_enabled
         self._coordinator = coordinator
+        self._last_copy_shadow_enabled = bool(last_copy_shadow_enabled)
         self._metrics = OffloadMetrics(
             metrics_dir,
             metrics_run_id,
@@ -300,6 +302,26 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         action = self._policy.pop_promotion_eviction_action()
         offer = self._policy.pop_promotion_source_slot_offer()
         self._promotion_source_slot_offer = offer
+        if self._last_copy_shadow_enabled:
+            observed_offer_blocks = (
+                len(offer.exchange_keys)
+                if offer is not None
+                else int(shortfall["exchangeable_complete_blocks"])
+                if shortfall is not None
+                else 0
+            )
+            self._metrics.record(
+                "last_copy_promotion_reserve_shadow",
+                success=True,
+                request_id=req_context.req_id,
+                missing_blocks=len(keys),
+                source_blocks=sum(
+                    self._coordinator.ssd_is_ready(key) for key in keys
+                ),
+                exchangeable_complete_blocks=observed_offer_blocks,
+                exchange_evidence="observed_offer_blocks",
+                counterfactual_exact=False,
+            )
         if result is not None and action is not None:
             self._metrics.record(
                 "promotion_backing_aware_eviction",

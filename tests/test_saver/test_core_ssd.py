@@ -22,6 +22,10 @@ def _key(seed: int, group: int = 0) -> bytes:
     return bytes([seed]) * 16 + group.to_bytes(4, "big")
 
 
+def _wide_key(seed: int, group: int = 0) -> bytes:
+    return seed.to_bytes(16, "big") + group.to_bytes(4, "big")
+
+
 def _job(
     job_id: int,
     keys: list[bytes],
@@ -61,6 +65,126 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
                 return result
         time.sleep(0.005)
     raise AssertionError(f"job {job_id} did not finish")
+
+
+def test_last_copy_shadow_pairs_only_slots_replaced_after_free_capacity(tmp_path):
+    class Metrics:
+        def __init__(self) -> None:
+            self.events = []
+
+        def record(self, event, **fields):
+            self.events.append((event, fields))
+
+        def flush(self):
+            return None
+
+    rows = np.arange(352 * 96, dtype=np.uint8).reshape(352, 96)
+    victims = [_wide_key(index) for index in range(160)]
+    incoming = [_wide_key(1_000 + index) for index in range(192)]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=192 * slot_size,
+        coordinator=coordinator,
+        last_copy_shadow_enabled=True,
+    )
+    metrics = Metrics()
+    tier._metrics = metrics
+    try:
+        tier.submit_store(_job(1, victims, list(range(160))))
+        assert _finished(tier, 1).success
+        for key in victims:
+            coordinator.mark_cpu_resident(key, False)
+            coordinator.mark_gpu_absent((key,))
+        for key in incoming:
+            coordinator.mark_cpu_resident(key, True)
+            coordinator.observe_request((key,), "canonical-shift-owner")
+        coordinator.mark_gpu_resident(incoming)
+        coordinator.observe_gpu_request("canonical-shift-owner")
+
+        tier.submit_store(_job(2, incoming, list(range(160, 352))))
+        assert _finished(tier, 2).success
+
+        assert set(tier._catalog) == {
+            ssd_module._key_text(key) for key in incoming
+        }
+        shadow_events = [
+            event for event in metrics.events
+            if event[0] == "last_copy_ssd_replacement_shadow"
+        ]
+        assert shadow_events == [
+            (
+                "last_copy_ssd_replacement_shadow",
+                {
+                    "success": True,
+                    "request_id": "canonical-shift-owner",
+                    "paired_blocks": 160,
+                    "incoming_cpu_ready_blocks": 160,
+                    "incoming_gpu_resident_blocks": 160,
+                    "incoming_cpu_and_gpu_blocks": 160,
+                    "incoming_cpu_or_gpu_duplicate_blocks": 160,
+                    "victim_ssd_only_blocks": 160,
+                    "duplicate_to_ssd_only_blocks": 160,
+                    "duplicate_to_ssd_only_owner_counts": {
+                        "canonical-shift-owner": 160
+                    },
+                },
+            )
+        ]
+    finally:
+        tier.shutdown()
+
+
+def test_last_copy_shadow_does_not_count_unqualified_pair(tmp_path):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    victim, incoming = _key(30), _key(31)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=slot_size,
+        coordinator=coordinator,
+        last_copy_shadow_enabled=True,
+    )
+    events = []
+    tier._metrics = SimpleNamespace(
+        record=lambda event, **fields: events.append((event, fields)),
+        flush=lambda: None,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+        coordinator.mark_cpu_resident(victim, True)
+        coordinator.mark_cpu_resident(incoming, True)
+
+        tier.submit_store(_job(2, [incoming], [1]))
+        assert _finished(tier, 2).success
+
+        event = next(
+            fields for name, fields in events
+            if name == "last_copy_ssd_replacement_shadow"
+        )
+        assert event["paired_blocks"] == 1
+        assert event["incoming_cpu_ready_blocks"] == 1
+        assert event["incoming_gpu_resident_blocks"] == 0
+        assert event["incoming_cpu_and_gpu_blocks"] == 0
+        assert event["incoming_cpu_or_gpu_duplicate_blocks"] == 1
+        assert event["victim_ssd_only_blocks"] == 0
+        assert event["duplicate_to_ssd_only_blocks"] == 0
+        assert event["duplicate_to_ssd_only_owner_counts"] == {}
+    finally:
+        tier.shutdown()
 
 
 def test_promotion_load_reads_directly_into_reserved_primary_rows(

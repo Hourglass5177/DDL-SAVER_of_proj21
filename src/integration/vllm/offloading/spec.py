@@ -246,6 +246,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_dir=metrics_dir,
             metrics_run_id=metrics_run_id,
             coordinator=coordinator,
+            last_copy_shadow_enabled=self.gpu_last_copy_shadow,
         )
         secondary = []
         if self.ssd_bytes:
@@ -278,6 +279,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                         else None
                     ),
                     coordinator=coordinator,
+                    last_copy_shadow_enabled=self.gpu_last_copy_shadow,
                 )
             )
             coordinator.update_ssd_stats(secondary[-1].stats())

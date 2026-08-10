@@ -63,6 +63,7 @@ def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
     manager._recent_store_blocks = 0
     manager._backing_burst_ewma = 0.0
     manager._backing_group_defer_signature = None
+    manager._last_copy_shadow_enabled = False
     return manager
 
 
@@ -185,6 +186,39 @@ def test_failed_promotion_reserve_exposes_exact_source_slot_offer() -> None:
     assert offer.initial_safe_blocks == 1
     assert manager.pop_promotion_source_slot_offer() is None
     assert _promotion_exchange_events(manager) == []
+
+
+def test_last_copy_promotion_shadow_labels_offer_as_observed_not_exact() -> None:
+    manager = _manager(policy_mode="lru")
+    manager._last_copy_shadow_enabled = True
+    residents = [_key(index) for index in range(CAPACITY)]
+    _insert(manager, residents)
+    manager._coordinator.request_urgent_backing(residents)
+    manager._coordinator.mark_ssd_result(residents[0], success=True)
+    incoming = [_key(70), _key(71)]
+    for key in incoming:
+        manager._coordinator.mark_ssd_result(key, success=True)
+
+    assert manager.reserve_promotion(
+        incoming, ReqContext("promotion-shadow-owner")
+    ) is None
+
+    events = [
+        fields
+        for event, fields in manager._metrics.events
+        if event == "last_copy_promotion_reserve_shadow"
+    ]
+    assert events == [
+        {
+            "success": True,
+            "request_id": "promotion-shadow-owner",
+            "missing_blocks": 2,
+            "source_blocks": 2,
+            "exchangeable_complete_blocks": 1,
+            "exchange_evidence": "observed_offer_blocks",
+            "counterfactual_exact": False,
+        }
+    ]
 
 
 def test_promotion_reserve_uses_global_ssd_backed_victims() -> None:
