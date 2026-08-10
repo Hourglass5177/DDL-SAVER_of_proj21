@@ -778,6 +778,19 @@ passthrough GPU hook仍原样选择vLLM native victim，只补齐actual GPU resi
 实现Go；任一密度不足立即No-Go并精确删除shadow，不运行候选模型。理论score上限为两个barrier各从32
 提升到192 blocks，即合计最多增加320 blocks/5,120 tokens；该上限不是收益结论。
 
+`e10427e`的唯一原生shadow工件为
+`/root/autodl-tmp/last-copy-shadow-192-e10427e/lru`。主workload 60/60、output、physical和geometry
+有效，fallback与event failure为0；passthrough GPU hook的native selected/applied相同，正式主指标与
+既有LRU一致，确认shadow没有改变placement。排除metrics freeze之后的output probe事件，正式区间40次
+SSD replacement shadow在shift与reshift各观察到160个完整
+`duplicate incoming -> SSD-only victim`块，54次SSD store及4次SSD load全部terminal success。
+
+但实际`promotion_source_slot_exchange`事件为0、exact swap blocks为0；四次promotion observed offer的
+exchangeable blocks也全为0且明确标记`counterfactual_exact=false`。因此预写的两个barrier后续各160个
+exact swap条件均未满足，`last-copy-aware-ssd-shadow-192.v1`严格No-Go。不得把replacement配对本身当作
+可兑现收益，不实现write-admission候选、不运行候选模型；专用GPU/SSD shadow、CLI和测试精确退役。
+下一方向必须先证明一个不依赖不存在source-slot swap的GPU或三级迁移动作，并另写单变量Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
