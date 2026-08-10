@@ -895,37 +895,46 @@ guardrail。TTFT/E2E P95为115.890/402.760 ms，较LRU增加80.10%/14.04%；两�
 吞吐只下降0.42%–0.63%，但SSD load P95与TTFT尾延迟存在明显波动，后续容量结论必须同时报告该代价。
 Candidate通过并保留。
 
-当前不再重复192点，也不把120→192直接宣称1.6倍有效上下文：LRU只证明120通过、192失败，真实边界
-尚未搜索；本场景还是多root reusable working set，不是单请求最大上下文。比赛指标、运行时开销与现有
-capacity runner的独立只读审查已经闭合，结论是先测物理容量边界，暂缓收益上限仅约1.8%的zero-I/O job压缩。
+`pairwise-physical-working-set-boundary.v1`已在同FP8/Qwen3-4B/3 RPS/160-192-224条件下完成。LRU 132
+两次通过，recall/rerecall分别为66.67%/60.61%，138则为50.00%/55.80%且只因physical reuse失败，故
+LRU离散边界已闭合为`[132 pass, 138 fail]`。pairwise 372通过，378又连续两次在两个barrier都达到100%；
+378两次request/token throughput相对同点LRU分别保留98.49%和98.21%，60/60且same-producer output、
+physical、geometry和tier有效，fallback、event failure、parse error及resource skip均为0。
 
-容量边界闭合后的组合方向固定为`last-copy + chain`：last-copy继续作为确定性的基础放置规则，先保护已经
-验证有收益的最后副本；chain只处理last-copy没有确定答案的剩余admission/victim/keep-demote-drop动作，
-不得反转last-copy结论。这样结构收益保持为下界，在线学习负责跨workload适应性，继续作为项目的核心特色。
+378首轮TTFT mean/P95为158.08/283.49 ms，对应LRU为103.85/141.82 ms；E2E mean/P95为
+499.29/643.36 ms，对应LRU为436.59/499.20 ms。该代价如实保留，但没有越过95%吞吐guardrail。由于378
+仍通过且没有first failing，`capacity.json`正确记录pairwise `confirmed=false`、正式extension factor为N/A；
+当前只能称为上述固定六root、等量独立pressure、双barrier、60%物理连续复用条件下的稳态有效可复用
+prefix working-set扩展下界`>=378/132=2.8636x`，不能称为exact或单请求最大上下文。
 
-当前唯一书面Go为`pairwise-physical-working-set-boundary.v1`，本次决定取代旧的“heldout通过后才运行容量
-边界”顺序。现有120 LRU通过、192 LRU placement失败、192 pairwise两次通过的同FP8/Qwen3-4B/3 RPS/
-160-192-224证据全部继承，不重跑。正式边界仍使用固定六个等长learn root、六个独立等量pressure root、
-recall/rerecall各root首访、每个barrier物理连续复用至少60%的现有capacity family；它测量的是稳态有效
-可复用prefix working-set，不是单请求最大上下文。
+先前把SSD 224当作候选唯一容量的静态预测错误。378每轮24次source-slot exchange全部成功，exchange
+合计1,033 blocks；每次先把63个SSD incoming完整读入有界staging，再把无SSD副本的CPU victim写入即将
+释放的source slots，随后exact CPU reserve把incoming放入CPU。staging不形成resident容量，真实可恢复
+learn上限是CPU 192 + SSD 224 = 416 blocks；GPU在等量shift/reshift后已由native LRU换成pressure family，
+不能计入barrier起点。完整GPU-load事件与逐请求reducer确认收益来自真实三级滚动换位，不需要新增探针或
+production补丁。
 
-先把capacity runner最窄地接成vanilla LRU baseline与`policy=lru + --ssd-last-copy-admission` candidate，
-candidate-only参数不得污染baseline，报告名称固定为pairwise；允许显式继承已有闭合点，不建立通用variant
-框架。随后LRU只探132、138；若预测的132 pass/138 fail成立，只重复132一次。132 fail时只补126，138 pass
-时只补144，仍未相邻才在当前括号内按6 blocks二分。pairwise先跑同点LRU reference与candidate 372；372
-通过才跑同点378 A/B，最后只重复candidate 372并复用其reference。372失败则不跑378，以192为下界按6
-blocks二分；378仍达到60%则立即停止检查归因，不继续向上扫。正常路径新增8次原生run。
+当前唯一书面Go改为`pairwise-physical-working-set-boundary.v2`。现有capacity family、资源、模型、dtype、
+arrival、60%门槛与输出资格全部不变，只新增相邻6-block点690与696：它们分别为115/116 blocks per root，
+输入1841/1857 tokens加32 output仍低于2048；690需要414个可恢复blocks，容量上可行，696需要418而物理
+上限只有416，必然失败。先各运行同点vanilla LRU throughput reference与pairwise 690；690通过后才运行
+696 A/B，最后只重复pairwise 690并复用其reference，正常路径5次原生run。690失败则不跑696，只在
+378--690内按6 blocks二分；696仍通过则立即停止并审计归因，不向上扫。
 
-每个有效点必须60/60、same-producer output probe、physical/geometry/tier有效，fallback、event failure、
-parse error和resource skip为0；recall与rerecall分别按六个first-root请求达到60%。LRU request throughput至少
-2.85 RPS，pairwise request/token throughput均至少保留同点LRU的95%；TTFT/E2E P95与SSD load延迟如实报告
-但不单独否决prefix-first边界。output、physical、geometry或数据面失败不是容量上界，源码修复后只重跑原
-失败命令一次。最终通过点重复失败则边界不confirmed，不追加seed、rate或geometry。
+每个candidate点仍必须60/60、same-producer output、physical/geometry/tier有效，fallback、event failure、
+parse error和resource skip为0，recall与rerecall分别达到60%，request/token throughput均至少保留同点LRU
+的95%。高点LRU因没有实际复用target而output probe为N/A，只作为60/60同输入吞吐reference，不能作为
+passing容量点。若690 pass、696仅因physical reuse fail且690重复通过，则pairwise边界为`[690,696]`，正式
+扩展倍数为`690/132=5.2273x`；否则按实际相邻括号报告，不追加seed、rate或geometry。
 
-预期离散括号是LRU `[132 pass, 138 fail]`、pairwise `[372 pass, 378 fail]`。闭合后只发布
-`pairwise_max_passing / lru_max_passing`，准确称为“固定六root、等量独立pressure、双barrier、60%物理
-连续复用条件下的稳态有效可复用prefix working-set扩展倍数”，并同时给出两个6-block括号；不得称为单请求
-最大上下文、通用8K能力或任意Agent workload的上下文扩展。
+边界闭合后的组合方向固定为`last-copy + chain`：last-copy先确定性保护最后副本并从动作空间删除这些位置；
+chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能反转intentional skip。在线反馈只取
+实际selected->applied及clean finish；pairwise容量不重复计作学习收益。zero-I/O terminal job压缩的收益上限
+仅约1.8%，继续延后到组合策略容量闭合之后。
+
+当前容量目录只保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU 132通过点、138失败点、
+同点378 LRU reference、pairwise 378最佳点和`capacity.json`；冗余372、确认副本及已被新边界取代的旧
+120/192原始工件均在摘要闭合后删除，Git历史与本状态保留结论。
 
 ## 停止条件
 
@@ -938,7 +947,7 @@ parse error和resource skip为0；recall与rerecall分别按六个first-root请�
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
 - 不恢复旧通用second-touch或整套tier-exchange框架；本轮只允许上述同identity精简同义实现，不得微调
-  priority、Ghost阈值、rate、capacity、seed或geometry。当前heldout通过后才可另写容量边界Go。
+  priority、Ghost阈值、rate、seed或geometry。当前只执行已预证明的690/696容量边界Go，不扩成容量扫描。
 - demotion-recency已由A06/B06 exact-output No-Go，禁止恢复、调参或追加模型run。
 - direct-to-reserved-CPU仅限普通identity promotion；不得把source-slot exchange改成direct read，也不得
   为候选新增staging pool、codec分支、placement动作或容量搜索。
