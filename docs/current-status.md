@@ -927,10 +927,30 @@ parse error和resource skip为0，recall与rerecall分别达到60%，request/tok
 passing容量点。若690 pass、696仅因physical reuse fail且690重复通过，则pairwise边界为`[690,696]`，正式
 扩展倍数为`690/132=5.2273x`；否则按实际相邻括号报告，不追加seed、rate或geometry。
 
+`f09fd68`的690点已完成，目录为
+`/root/autodl-tmp/pairwise-capacity-boundary-final-f09fd68`；696因690失败而未运行。690候选60/60、
+same-producer output、physical geometry和tier事件有效，但recall/rerecall first-root都只有
+3,680/11,040=33.33%，request throughput为2.27636 RPS，并出现4次
+`promotion_fallback=cpu_allocation_unavailable`，因此完整容量合同失败，不能作为纯placement上界。
+四次fallback都发生在前一个promotion仍占用CPU slots期间：后一请求需要102或115 blocks，当时只有77个
+eligible victims；前一source-slot exchange在其后58--142 ms即成功完成，全部SSD I/O和exchange事件本身
+均无失败。当前实现把该短暂资源竞争误判成永久容量不足并立即删除scan，污染了物理prefix与goodput。
+
+当前唯一书面Go改为`promotion-transient-cpu-slot-retry-690.v1`。最小源码修复只在CPU reserve和exact
+source-slot offer都不可用、且另一个promotion plan仍活跃时保留当前scan到下一scheduler周期；本轮已取得的
+CPU ready pin必须先归还。已有plan完成、stall、request finish和shutdown生命周期继续负责释放；等待scan
+不持slot、pin、SSD job或reserved key。没有active plan时仍按原路径立即fail-open，不新增线程、timer、
+参数、通用队列或独立状态机。
+
+聚焦生命周期测试通过后，只重跑一次原690 pairwise候选并继承同点LRU reference；模型、FP8、trace、
+arrival、160/192/224 geometry、字节预算和命令其余部分不变。继续条件为4次allocation fallback降为0、
+60/60及same-producer output继续有效、两个first-root barrier各至少60%，request/token throughput各至少
+保留同点LRU的95%。任一失败即停止并按新证据审计，不运行696、不调参数；全部通过后再另写696/确认点Go。
+
 边界闭合后的组合方向固定为`last-copy + chain`：last-copy先确定性保护最后副本并从动作空间删除这些位置；
 chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能反转intentional skip。在线反馈只取
-实际selected->applied及clean finish；pairwise容量不重复计作学习收益。zero-I/O terminal job压缩的收益上限
-仅约1.8%，继续延后到组合策略容量闭合之后。
+实际selected->applied及clean finish；在线学习带来的跨workload适应性仍是组合策略的核心特色，pairwise容量
+不得重复计作学习收益。zero-I/O terminal job压缩的收益上限仅约1.8%，继续延后到组合策略容量闭合之后。
 
 当前容量目录只保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU 132通过点、138失败点、
 同点378 LRU reference、pairwise 378最佳点和`capacity.json`；冗余372、确认副本及已被新边界取代的旧

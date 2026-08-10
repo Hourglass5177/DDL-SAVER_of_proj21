@@ -1338,7 +1338,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             coalesced_blocks=sum(len(keys) for keys in dependencies.values()),
         )
 
-    def _reserve_scan(self, scan: _PromotionScan, now_ns: int | None = None) -> bool:
+    def _reserve_scan(
+        self,
+        scan: _PromotionScan,
+        now_ns: int | None = None,
+        retained_scans: int = 0,
+    ) -> bool:
         now_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         req_id = scan.req_context.req_id
         if req_id in self._promotion_plans or req_id in self._promotion_bypass:
@@ -1388,7 +1393,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         if not decision.admit:
             self._mark_promotion_bypass(req_id, f"policy_{decision.reason}")
             return True
-        if len(self._promotion_plans) >= self._promotion_max_owners:
+        if (
+            len(self._promotion_plans) + retained_scans
+            >= self._promotion_max_owners
+        ):
             self._mark_promotion_bypass(req_id, "owner_unavailable")
             return True
         if any(not self._tier_read_slot_available(tier) for tier in missing_by_tier):
@@ -1424,6 +1432,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 return True
             if ready_keys:
                 self.primary_tier.complete_read(ready_keys, scan.req_context)
+            if self._promotion_plans:
+                return False
             self._mark_promotion_bypass(req_id, "cpu_allocation_unavailable")
             return True
         allocated = list(reserve.keys_to_store) if reserve is not None else []
@@ -1501,9 +1511,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         return True
 
     def _finalize_promotion_scans(self) -> None:
+        retained_scans = 0
         for req_id, scan in tuple(self._promotion_scans.items()):
-            self._reserve_scan(scan)
-            self._promotion_scans.pop(req_id, None)
+            if self._reserve_scan(scan, retained_scans=retained_scans):
+                self._promotion_scans.pop(req_id, None)
+            else:
+                retained_scans += 1
 
 
 
