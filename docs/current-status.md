@@ -1146,6 +1146,42 @@ repeat request/token throughput为2.952772 RPS/3,112.222 tok/s，较LRU均下降
 一个具备`clean feedback -> pressure -> scored revisit`的独立适应性heldout；动作密度与时序未预证明前不跑
 模型，capacity对称trace继续只作为pairwise确定性placement证据。
 
+独立静态筛选已确认现有其它canonical点不能作为该组合的同geometry heldout，本轮不启动模型。`conversation-
+growing-recall`与`gradual-drift`虽有正确增长/漂移时序，但最大prompt分别约3,648/3,008 tokens，无法进入当前
+GPU160 blocks对应的2,560-token上限；`agent-branching-recall`最大请求约2,080 tokens，越过本Fast固定的
+2,048，且两条scored retry之间没有terminal barrier，request-begin冻结的证据无法预证明在第二条评分前行动。
+`hot-cold-scan`没有feedback-pressure-revisit窗口，其余点也不同时具备强制160/192/224 geometry和独立适应性
+因果。旧heldout bundle使用727 GPU blocks、1/2 GiB CPU/SSD及4,096 max length，不能继承为本候选baseline。
+不得为了产出heldout数字而改geometry、放宽barrier或把IR描述当作运行语义。
+
+当前只读任务转回尚未产生动作的GPU APC residual：审查在同一已闭合tier-growing窗口中，能否在A/B clean
+feedback后对E/F冷pressure做GPU admission bypass或victim选择，使chain只处理last-copy没有确定答案且已有
+可靠下层副本的完整group；必须先证明hook时序、证据可用性和非零动作，并与已退役GPU候选区分。审查Go前
+不实现、不跑模型、不新增trace、参数或状态机。
+
+GPU APC residual审查结论为No-Go，不实现也不跑shadow。现有`admit()`在vLLM已经完成GPU slot分配和native
+victim eviction之后才调用；返回false只是不发布APC hash，不能回收本次slot或保住已被E/F挤出的A/B，物理
+收益上限为0。victim hook虽能在理论上补回scored recall尚缺的最多67 blocks/1,072 tokens，但它仍是已退役
+Stage F/Q的oldest-64替换动作；当前E/F新块尚未进入free queue且热A/B与可替换冷块通常不在同窗，clean
+feedback没有创造新的victim可达性。不得以passthrough shadow重复证明该动作仍为0，也不复活旧GPU hook。
+
+组合候选现有主要代价转为写字节增加21.77%及TTFT P95增加12.8%--15.4%。当前只读审查先前延后的
+zero-I/O terminal job收敛：只判断all-intentional-skip/zero-payload deferred backing是否仍创建queue/future/
+worker和等待；若可在不改变last-copy decision、catalog、ref、owner、payload或学习反馈的情况下直接terminal，
+才写单点Go。审查前不实现、不新增参数、状态或防御门禁。
+
+zero-I/O terminal审查同样为No-Go，不实现、不跑模型。含probe的LRU `ssd_store_complete`为1,016次，其中
+990次all-intentional-skip/zero-payload；chain为106/83次，metrics freeze前总job分别为945/102。
+all-skip只创建已经完成的Future、SSD与manager两个job记录，并在下一scheduler poll释放CPU read ref和记录
+terminal；它不进入executor/worker，不构造payload/header、不发布catalog且没有SSD I/O或阻塞等待。chain
+no-op比LRU少约90%，却仍有TTFT相对代价，因此该路径既不能解释写字节增加21.77%，也不能解释相对延迟；
+按旧1.8%上限随job数外推，chain单侧收益约0.15%，低于可靠单次测量。共享优化还会优先加速no-op多约12倍的
+LRU并扩大相对差距，故不为它增加direct-terminal分支或模型run。
+
+下一结构审查只追踪真实payload成本：正式区间chain相对LRU多82个CPU store blocks、16个SSD store blocks，
+同时多84个/1,344 tokens真实external GPU load。先判断这些额外写入是否正是形成后续收益所需的survivor，或
+是否存在不影响38,400 prefix与16次在线动作的重复驻留/无用backing；因果未闭合前不实现、不跑模型。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
