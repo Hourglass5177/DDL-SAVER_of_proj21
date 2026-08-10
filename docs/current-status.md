@@ -835,8 +835,9 @@ SSD-backed CPU副本循环替代的exchange误当成收益必要条件。因此a
 victim，不扫描或重排；只有完整KV group的incoming在CPU/GPU已有副本、而本次native victim是SSD-only
 最后一份时，job-local地跳过该incoming写入、保留victim和slot。intentional skip不登记SSD pending、
 不增加backing attempt或retry-exhausted，不保存pair/lease/等待；同job其它keys照常异步写，manager仍
-对原metadata完成CPU source release。passthrough GPU hook只维护actual residency，native selected与
-applied不变。既有source-slot事务、CPU victim、allocator/ref、payload、容量和I/O实现不改。
+对原metadata完成CPU source release。GPU hook保持`None`，reservation只读取vLLM原生BlockPool的实时
+APC映射，不维护第二份residency状态；native victim、allocator和applied路径不变。既有source-slot事务、
+CPU victim、allocator/ref、payload、容量和I/O实现不改。
 
 同192固定点的块守恒预证明为：learn末CPU/SSD均为192 learn；shift只写32个free-slot shift并跳过160个
 有害覆盖，phase末CPU为192 shift、SSD为192 learn+32 shift，L/S unique各192。后续每次32-block

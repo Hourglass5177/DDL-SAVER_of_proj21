@@ -7,7 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import islice
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -83,6 +83,7 @@ class _SignalState:
     request_positions: dict[str, int] = field(default_factory=dict)
     active_requests: set[str] = field(default_factory=set)
     finished_owners: int = 0
+    latest_request_id: str = ""
     cpu_resident: bool = False
     ssd_resident: bool = False
     ssd_backing_state: str = "unavailable"
@@ -171,6 +172,7 @@ class SAVERPolicyCoordinator:
         self._cpu_pressure: float | None = None
         self._ssd_load_cost_us: float | None = None
         self._ssd_store_cost_us: float | None = None
+        self._gpu_residency_probe: Callable[[OffloadKey], bool] | None = None
 
     @staticmethod
     def content_id(key: OffloadKey) -> bytes:
@@ -284,6 +286,7 @@ class SAVERPolicyCoordinator:
             state.logical_position_known = True
             state.request_positions.setdefault(req_id, position)
             state.active_requests.add(req_id)
+            state.latest_request_id = req_id
             request_keys.add(key)
 
     def touch(self, keys: Iterable[OffloadKey], req_id: str | None = None) -> None:
@@ -614,6 +617,32 @@ class SAVERPolicyCoordinator:
             return False
         block = self._cpu_blocks.get(key)
         return block is None or block.is_ready
+
+    def gpu_is_ready(self, key: OffloadKey) -> bool:
+        probe = self._gpu_residency_probe
+        return probe is not None and probe(key)
+
+    def set_gpu_residency_probe(
+        self,
+        probe: Callable[[OffloadKey], bool] | None,
+    ) -> None:
+        self._gpu_residency_probe = probe
+
+    def request_owner_counts(
+        self,
+        keys: Iterable[OffloadKey],
+    ) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for key in keys:
+            state = self._states.get(key)
+            if state is None or not state.latest_request_id:
+                continue
+            request_id = state.latest_request_id
+            counts[request_id] = counts.get(request_id, 0) + 1
+        return counts
+
+    def key_by_text(self, key_text: str) -> OffloadKey | None:
+        return self._keys_by_text.get(key_text)
 
     def ssd_is_ready(self, key: OffloadKey) -> bool:
         state = self._states.get(key)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
@@ -476,6 +476,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_block_bytes: int,
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
+        ssd_last_copy_admission_enabled: bool,
         coordinator: SAVERPolicyCoordinator,
         **kwargs,
     ) -> None:
@@ -521,6 +522,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             0, int(backing_max_active_requests)
         )
         self._backing_max_inflight_jobs = max(1, int(backing_max_inflight_jobs))
+        self._ssd_last_copy_admission_enabled = bool(
+            ssd_last_copy_admission_enabled
+        )
         self._backing_pressure_active = False
         self._backing_pressure_episode = 0
         self._backing_pressure_credit_blocks = 0
@@ -528,6 +532,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
+
+    @property
+    def ssd_last_copy_admission_enabled(self) -> bool:
+        return self._ssd_last_copy_admission_enabled
+
+    def set_gpu_residency_probe(
+        self,
+        probe: Callable[[OffloadKey], bool] | None,
+    ) -> None:
+        self._coordinator.set_gpu_residency_probe(probe)
 
     def finish_request_policy(
         self,

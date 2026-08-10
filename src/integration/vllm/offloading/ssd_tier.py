@@ -64,6 +64,7 @@ class _Outcome:
     completed_keys: tuple[str, ...] = ()
     existing_keys: tuple[str, ...] = ()
     resource_skipped_keys: tuple[str, ...] = ()
+    intentional_skipped_keys: tuple[str, ...] = ()
     failure_code: str = ""
     failed_key: str = ""
     worker_us: float = 0.0
@@ -84,6 +85,7 @@ class _PendingJob:
     read_bytes: int = 0
     cancel_event: threading.Event | None = None
     origin: str = "unknown"
+    request_id: str = ""
     source_slot_exchange: _SourceSlotExchange | None = None
 
 
@@ -104,6 +106,14 @@ class _SourceSlotExchangeResult:
     write_bytes: int
 
 
+@dataclass(frozen=True)
+class _StoreReservationPlan:
+    rows: tuple[tuple[int, OffloadKey], ...]
+    free_count: int
+    victims: tuple[tuple[str, int], ...]
+    intentional_skip_positions: frozenset[int]
+
+
 class SAVERSSDSecondaryTier(SecondaryTierManager):
     """Ephemeral SSD cache with complete-block publication and staged loads."""
 
@@ -121,6 +131,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         max_pending_read_jobs: int | None = None,
         max_pending_write_jobs: int | None = None,
         max_pending_write_bytes: int | None = None,
+        last_copy_admission_enabled: bool = False,
         coordinator: "SAVERPolicyCoordinator | None" = None,
     ) -> None:
         super().__init__(offloading_spec, primary_kv_view, tier_type)
@@ -167,6 +178,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             int(extra.get("ssd_io_stripe_bytes", 8 * 1024 * 1024)),
         )
         self._coordinator = coordinator
+        self._last_copy_admission_enabled = bool(last_copy_admission_enabled)
         self._codec = IdentityCodec()
         self._metrics = OffloadMetrics(
             str(extra.get("metrics_dir", Path(root_dir) / "metrics")),
@@ -283,6 +295,125 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._free_slots.append(slot)
         slots = [self._free_slots.popleft() for _ in range(count)]
         return slots, tuple(key_id for key_id, _slot in victims)
+
+    def _complete_store_groups(
+        self,
+        rows: tuple[tuple[int, OffloadKey], ...],
+    ) -> tuple[tuple[tuple[int, OffloadKey], ...], ...]:
+        expected_groups = int(
+            getattr(self._coordinator, "expected_kv_groups", 1)
+        )
+        grouped: OrderedDict[bytes, list[tuple[int, OffloadKey]]] = OrderedDict()
+        for position, key in rows:
+            grouped.setdefault(_key_parts(key)[0], []).append((position, key))
+        expected = set(range(expected_groups))
+        return tuple(
+            tuple(sorted(group, key=lambda row: get_offload_group_idx(row[1])))
+            for group in grouped.values()
+            if len(group) == expected_groups
+            and {
+                int(get_offload_group_idx(key))
+                for _position, key in group
+            }
+            == expected
+        )
+
+    def _plan_last_copy_store_locked(
+        self,
+        rows: tuple[tuple[int, OffloadKey], ...],
+        protected: set[str],
+    ) -> _StoreReservationPlan | None:
+        count = len(rows)
+        free_count = min(count, len(self._free_slots))
+        needed = count - free_count
+        victims: list[tuple[str, int]] = []
+        for key_id, entry in self._catalog.items():
+            if key_id in protected or key_id in self._active_key_refs:
+                continue
+            victims.append((key_id, entry.slot))
+            if len(victims) == needed:
+                break
+        if len(victims) != needed:
+            return None
+
+        intentional_skip_positions: set[int] = set()
+        if needed and self._coordinator is not None:
+            incoming_rows = tuple(
+                (position, key)
+                for position, (_index, key) in enumerate(rows)
+                if position >= free_count
+            )
+            victim_rows: list[tuple[int, OffloadKey]] = []
+            for position, (key_id, _slot) in enumerate(
+                victims, start=free_count
+            ):
+                key = self._coordinator.key_by_text(key_id)
+                if key is None:
+                    victim_rows = []
+                    break
+                victim_rows.append((position, key))
+            incoming_groups = self._complete_store_groups(incoming_rows)
+            victim_groups = self._complete_store_groups(tuple(victim_rows))
+            victims_by_positions = {
+                frozenset(position for position, _key in group): group
+                for group in victim_groups
+            }
+            for incoming_group in incoming_groups:
+                positions = frozenset(
+                    position for position, _key in incoming_group
+                )
+                victim_group = victims_by_positions.get(positions)
+                if victim_group is None:
+                    continue
+                incoming_duplicate = all(
+                    self._coordinator.cpu_is_ready(key)
+                    or self._coordinator.gpu_is_ready(key)
+                    for _position, key in incoming_group
+                )
+                victim_ssd_only = all(
+                    not self._coordinator.cpu_is_ready(key)
+                    and not self._coordinator.gpu_is_ready(key)
+                    for _position, key in victim_group
+                )
+                if incoming_duplicate and victim_ssd_only:
+                    intentional_skip_positions.update(positions)
+        return _StoreReservationPlan(
+            rows,
+            free_count,
+            tuple(victims),
+            frozenset(intentional_skip_positions),
+        )
+
+    def _commit_store_reservation_locked(
+        self,
+        plan: _StoreReservationPlan,
+    ) -> tuple[
+        tuple[tuple[int, OffloadKey], ...],
+        list[int],
+        tuple[str, ...],
+        tuple[str, ...],
+    ]:
+        free_slots = [
+            self._free_slots.popleft() for _ in range(plan.free_count)
+        ]
+        admitted: list[tuple[int, OffloadKey]] = []
+        slots: list[int] = []
+        evicted: list[str] = []
+        intentional_skipped: list[str] = []
+        for position, row in enumerate(plan.rows):
+            _index, key = row
+            if position in plan.intentional_skip_positions:
+                intentional_skipped.append(_key_text(key))
+                continue
+            admitted.append(row)
+            if position < plan.free_count:
+                slots.append(free_slots[position])
+                continue
+            victim_id, slot = plan.victims[position - plan.free_count]
+            del self._catalog[victim_id]
+            slots.append(slot)
+            evicted.append(victim_id)
+        return admitted, slots, tuple(evicted), tuple(intentional_skipped)
 
     @staticmethod
     def _advance_iov(views: list[memoryview], count: int) -> None:
@@ -457,6 +588,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         results: list[Any],
         assignments: tuple[tuple[OffloadKey, int, int], ...],
         existing: tuple[str, ...],
+        intentional_skipped: tuple[str, ...] = (),
     ) -> _Outcome:
         failure = next(
             (
@@ -477,6 +609,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 False,
                 len(assignments),
                 existing_keys=existing,
+                intentional_skipped_keys=intentional_skipped,
                 failure_code=(
                     failure.failure_code
                     if isinstance(failure, _Outcome)
@@ -495,6 +628,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             len(assignments),
             completed_keys=completed,
             existing_keys=existing,
+            intentional_skipped_keys=intentional_skipped,
             worker_us=worker_us,
         )
 
@@ -524,37 +658,81 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if _key_text(key) not in self._catalog
                 and _key_text(key) not in self._active_key_refs
             ]
-            required_bytes = len(new) * self._slot_size
+            plan = None
+            candidate_new = tuple(new)
+            if self._last_copy_admission_enabled and new:
+                plan = self._plan_last_copy_store_locked(
+                    tuple(new), set(key_map)
+                )
+                if plan is not None:
+                    candidate_new = tuple(
+                        row
+                        for position, row in enumerate(plan.rows)
+                        if position not in plan.intentional_skip_positions
+                    )
+            required_bytes = len(candidate_new) * self._slot_size
             over_budget = (
-                sum(job.write_bytes > 0 for job in self._jobs.values())
-                + sum(
-                    result.write_bytes > 0
-                    for result in self._source_slot_exchange_results.values()
-                )
-                >= self._max_pending_write_jobs
-                or self._pending_write_bytes + required_bytes
-                > self._max_pending_write_bytes
-                or not self._executor.can_submit(
-                    len(self._stripe_assignments(tuple(new)))
+                bool(candidate_new)
+                and (
+                    sum(job.write_bytes > 0 for job in self._jobs.values())
+                    + sum(
+                        result.write_bytes > 0
+                        for result in self._source_slot_exchange_results.values()
+                    )
+                    >= self._max_pending_write_jobs
+                    or self._pending_write_bytes + required_bytes
+                    > self._max_pending_write_bytes
+                    or not self._executor.can_submit(
+                        len(self._stripe_assignments(candidate_new))
+                    )
                 )
             )
-            reservation = None if over_budget else self._reserve_slots_locked(
-                len(new), set(key_map)
-            )
+            if over_budget:
+                reservation = None
+                intentional_skipped: tuple[str, ...] = ()
+                if plan is not None:
+                    intentional_skipped = tuple(
+                        _key_text(key)
+                        for position, (_index, key) in enumerate(plan.rows)
+                        if position in plan.intentional_skip_positions
+                    )
+            elif plan is not None:
+                reservation = self._commit_store_reservation_locked(plan)
+                candidate_new, slots, evicted, intentional_skipped = reservation
+                reservation = (slots, evicted)
+            else:
+                reservation = self._reserve_slots_locked(
+                    len(new), set(key_map)
+                )
+                intentional_skipped = ()
             if not new:
                 future = self._terminal_future(
                     _Outcome(True, len(keys), existing_keys=existing)
                 )
                 active = frozenset()
                 required_bytes = 0
-            elif reservation is None:
-                skipped = tuple(_key_text(key) for _index, key in new)
+            elif plan is not None and not candidate_new:
                 future = self._terminal_future(
                     _Outcome(
                         True,
-                        len(keys),
+                        len(keys) - len(intentional_skipped),
+                        existing_keys=existing,
+                        intentional_skipped_keys=intentional_skipped,
+                    )
+                )
+                active = frozenset()
+                required_bytes = 0
+            elif reservation is None:
+                skipped = tuple(
+                    _key_text(key) for _index, key in candidate_new
+                )
+                future = self._terminal_future(
+                    _Outcome(
+                        True,
+                        len(keys) - len(intentional_skipped),
                         existing_keys=existing,
                         resource_skipped_keys=skipped,
+                        intentional_skipped_keys=intentional_skipped,
                         failure_code="write_backpressure",
                     )
                 )
@@ -564,13 +742,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 slots, evicted = reservation
                 assignments = tuple(
                     (key, int(job_metadata.block_ids[index]), slot)
-                    for (index, key), slot in zip(new, slots)
+                    for (index, key), slot in zip(candidate_new, slots)
                 )
-                active = frozenset(_key_text(key) for _index, key in new)
+                active = frozenset(
+                    _key_text(key) for _index, key in candidate_new
+                )
                 self._hold_keys_locked(active)
                 self._pending_write_bytes += required_bytes
                 if self._coordinator is not None:
-                    for _index, key in new:
+                    for _index, key in candidate_new:
                         self._coordinator.mark_ssd_pending(key)
                     for key_id in evicted:
                         self._coordinator.mark_ssd_absent_by_id(key_id)
@@ -586,7 +766,10 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     future = self._combine_futures(
                         stripe_futures,
                         lambda results: self._finish_store_stripes(
-                            results, assignments, existing
+                            results,
+                            assignments,
+                            existing,
+                            intentional_skipped,
                         ),
                     )
                 except Exception:
@@ -598,11 +781,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     future = self._terminal_future(
                         _Outcome(
                             True,
-                            len(keys),
+                            len(keys) - len(intentional_skipped),
                             existing_keys=existing,
                             resource_skipped_keys=tuple(
-                                _key_text(key) for _index, key in new
+                                _key_text(key) for _index, key in candidate_new
                             ),
+                            intentional_skipped_keys=intentional_skipped,
                             failure_code="write_backpressure",
                         )
                     )
@@ -614,6 +798,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 now_ns,
                 write_bytes=required_bytes,
                 origin=self._job_origin(job_metadata, "store"),
+                request_id=job_metadata.req_context.req_id,
             )
 
     def _retire_corrupt_key(self, key_id: str) -> None:
@@ -1112,6 +1297,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 read_bytes=read_bytes,
                 cancel_event=cancel_event,
                 origin="promotion_source_slot_exchange",
+                request_id=job_metadata.req_context.req_id,
                 source_slot_exchange=exchange,
             )
         return len(exchange_victims)
@@ -1195,6 +1381,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 read_bytes=read_bytes,
                 cancel_event=cancel_event,
                 origin=self._job_origin(job_metadata, "load"),
+                request_id=job_metadata.req_context.req_id,
             )
 
     def cancel_load(self, job_id: int) -> CancelDisposition:
@@ -1314,6 +1501,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     ),
                 )
             exchange = pending.source_slot_exchange
+            intentional_owner_counts: dict[str, int] = {}
+            if self._coordinator is not None and outcome.intentional_skipped_keys:
+                intentional_owner_counts = self._coordinator.request_owner_counts(
+                    pending.keys[key_id]
+                    for key_id in outcome.intentional_skipped_keys
+                )
             with self._lock:
                 retained = (
                     exchange.victim_key_ids
@@ -1335,7 +1528,10 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if pending.direction == "store":
                     completed = set(outcome.completed_keys) | set(outcome.existing_keys)
                     skipped = set(outcome.resource_skipped_keys)
+                    intentional_skipped = set(outcome.intentional_skipped_keys)
                     for key_id, key in pending.keys.items():
+                        if key_id in intentional_skipped:
+                            continue
                         if key_id in skipped:
                             self._coordinator.mark_ssd_skipped(
                                 key, reason=outcome.failure_code
@@ -1359,6 +1555,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             self._metrics.record(
                 f"ssd_{pending.direction}_complete",
                 job_id=job_id,
+                request_id=pending.request_id,
                 success=outcome.success,
                 attempted_blocks=outcome.attempted_blocks,
                 completed_blocks=outcome.completed_blocks,
@@ -1366,10 +1563,18 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 bytes=completed_bytes,
                 completed_bytes=completed_bytes,
                 key_ids=sorted(pending.keys),
-                attempted_key_ids=sorted(pending.keys),
+                attempted_key_ids=sorted(
+                    key_id
+                    for key_id in pending.keys
+                    if key_id not in outcome.intentional_skipped_keys
+                ),
                 completed_key_ids=list(outcome.completed_keys),
                 skipped_existing_key_ids=list(outcome.existing_keys),
                 resource_skipped_key_ids=list(outcome.resource_skipped_keys),
+                intentional_skipped_blocks=len(
+                    outcome.intentional_skipped_keys
+                ),
+                intentional_skipped_owner_counts=intentional_owner_counts,
                 failure_code=outcome.failure_code,
                 failed_key=outcome.failed_key,
                 latency_s=(time.monotonic_ns() - pending.start_ns) / 1e9,

@@ -18,10 +18,13 @@ class SAVEROffloadingConnector(OffloadingConnector):
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.manager.record_cache_geometry(
-            gpu_block_pool.num_gpu_blocks
-        )
+        manager = self.connector_scheduler.manager
+        manager.record_cache_geometry(gpu_block_pool.num_gpu_blocks)
         gpu_block_pool.set_gpu_apc_hook(None)
+        if manager.ssd_last_copy_admission_enabled:
+            manager.set_gpu_residency_probe(
+                gpu_block_pool.is_gpu_apc_resident
+            )
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int

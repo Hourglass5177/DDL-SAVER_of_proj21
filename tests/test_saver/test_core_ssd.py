@@ -63,6 +63,209 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
     raise AssertionError(f"job {job_id} did not finish")
 
 
+def test_last_copy_admission_off_keeps_native_ssd_replacement(tmp_path):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    victim, incoming = _key(70), _key(71)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    coordinator.mark_cpu_resident(incoming, True)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+
+        tier.submit_store(_job(2, [incoming], [1]))
+        assert _finished(tier, 2).success
+
+        assert not tier.lookup(victim, ReqContext("victim-replaced"))
+        assert tier.lookup(incoming, ReqContext("incoming-published"))
+    finally:
+        tier.shutdown()
+
+
+def test_last_copy_admission_uses_free_slot_and_skips_native_victim(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    victim, free_incoming, skipped_incoming = (
+        _key(72),
+        _key(73),
+        _key(74),
+    )
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+        last_copy_admission_enabled=True,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+        coordinator.observe_request(
+            [free_incoming, skipped_incoming],
+            "shift-0",
+        )
+        coordinator.finish_request("shift-0")
+        coordinator.mark_cpu_resident(free_incoming, True)
+        coordinator.mark_cpu_resident(skipped_incoming, True)
+        stored: list[bytes] = []
+        real_store = tier._store_stripe
+
+        def observed_store(assignments):
+            stored.extend(key for key, _block, _slot in assignments)
+            return real_store(assignments)
+
+        monkeypatch.setattr(tier, "_store_stripe", observed_store)
+        tier.submit_store(
+            _job(2, [free_incoming, skipped_incoming], [1, 2])
+        )
+        assert _finished(tier, 2).success
+
+        assert stored == [free_incoming]
+        assert tier.lookup(victim, ReqContext("victim-preserved"))
+        assert tier.lookup(free_incoming, ReqContext("free-slot-published"))
+        assert not tier.lookup(skipped_incoming, ReqContext("incoming-skipped"))
+        state = coordinator._states[skipped_incoming]
+        assert state.ssd_backing_attempts == 0
+        assert skipped_incoming not in coordinator._inflight_backing
+        assert coordinator.ssd_is_ready(skipped_incoming) is False
+        assert tier.stats()["pending_write_bytes"] == 0
+
+        events = [
+            json.loads(line)
+            for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+        ]
+        completion = next(
+            event
+            for event in events
+            if event.get("event") == "ssd_store_complete"
+            and event.get("job_id") == 2
+        )
+        assert completion["completed_blocks"] == 1
+        assert completion["attempted_blocks"] == 1
+        assert completion["intentional_skipped_blocks"] == 1
+        assert completion["request_id"] == "request-2"
+        assert completion["intentional_skipped_owner_counts"] == {
+            "shift-0": 1
+        }
+        assert completion["resource_skipped_key_ids"] == []
+        assert ssd_module._key_text(skipped_incoming) not in completion[
+            "attempted_key_ids"
+        ]
+    finally:
+        tier.shutdown()
+
+
+def test_last_copy_admission_all_skip_is_success_without_payload_io(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    victim, incoming = _key(75), _key(76)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=slot_size,
+        coordinator=coordinator,
+        last_copy_admission_enabled=True,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+        gpu_resident = {incoming}
+        coordinator.set_gpu_residency_probe(gpu_resident.__contains__)
+        assert coordinator.gpu_is_ready(incoming) is True
+        gpu_resident.clear()
+        assert coordinator.gpu_is_ready(incoming) is False
+        gpu_resident.add(incoming)
+        monkeypatch.setattr(
+            tier._executor,
+            "submit_batch",
+            lambda *_args, **_kwargs: pytest.fail("all-skip submitted SSD I/O"),
+        )
+
+        tier.submit_store(_job(2, [incoming], [1]))
+        assert _finished(tier, 2).success
+
+        assert tier.lookup(victim, ReqContext("all-skip-victim"))
+        assert not tier.lookup(incoming, ReqContext("all-skip-incoming"))
+        assert tier.stats()["pending_jobs"] == 0
+        assert tier.stats()["pending_write_bytes"] == 0
+        assert coordinator._states[incoming].ssd_backing_attempts == 0
+        events = [
+            json.loads(line)
+            for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+        ]
+        completion = next(
+            event
+            for event in events
+            if event.get("event") == "ssd_store_complete"
+            and event.get("job_id") == 2
+        )
+        assert completion["attempted_blocks"] == 0
+        assert completion["intentional_skipped_blocks"] == 1
+        assert completion["attempted_key_ids"] == []
+    finally:
+        tier.shutdown()
+
+
+def test_last_copy_admission_never_partially_skips_complete_group(tmp_path):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    victims = [_key(77, 0), _key(77, 1)]
+    incoming = [_key(78, 0), _key(78, 1)]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        expected_kv_groups=2,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+        last_copy_admission_enabled=True,
+    )
+    try:
+        tier.submit_store(_job(1, victims, [0, 1]))
+        assert _finished(tier, 1).success
+        coordinator.mark_cpu_resident(incoming[0], True)
+
+        tier.submit_store(_job(2, incoming, [2, 3]))
+        assert _finished(tier, 2).success
+
+        assert all(
+            not tier.lookup(key, ReqContext("group-victim")) for key in victims
+        )
+        assert all(
+            tier.lookup(key, ReqContext("group-incoming")) for key in incoming
+        )
+    finally:
+        tier.shutdown()
+
+
 def test_promotion_load_reads_directly_into_reserved_primary_rows(
     tmp_path, monkeypatch
 ):

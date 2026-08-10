@@ -59,6 +59,37 @@ class _DormantVictimHook(_FailVictimHook):
     victim_selection_enabled = False
 
 
+def test_native_residency_probe_tracks_duplicate_blocks_until_last_evict() -> None:
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(2)
+    key = _key(31)
+    for block in blocks:
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+
+    assert pool.is_gpu_apc_resident(key) is True
+    pool.evict_blocks({blocks[0].block_id})
+    assert pool.is_gpu_apc_resident(key) is True
+    pool.evict_blocks({blocks[1].block_id})
+    assert pool.is_gpu_apc_resident(key) is False
+
+
+def test_native_residency_probe_tracks_explicit_evict_and_reset() -> None:
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(2)
+    evicted_key, reset_key = _key(32), _key(33)
+    for block, key in zip(blocks, (evicted_key, reset_key)):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+
+    pool.evict_blocks({blocks[0].block_id})
+    assert pool.is_gpu_apc_resident(evicted_key) is False
+    assert pool.is_gpu_apc_resident(reset_key) is True
+    pool.free_blocks(blocks)
+    assert pool.reset_prefix_cache() is True
+    assert pool.is_gpu_apc_resident(reset_key) is False
+
+
 def test_no_hook_uses_native_path_before_window_allocation() -> None:
     source = inspect.getsource(BlockPool.get_new_blocks)
     assert source.index("hook is None") < source.index("window:")

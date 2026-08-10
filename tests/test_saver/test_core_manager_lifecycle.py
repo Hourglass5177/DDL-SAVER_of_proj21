@@ -349,6 +349,7 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
         manager=SimpleNamespace(
+            ssd_last_copy_admission_enabled=False,
             record_cache_geometry=lambda blocks: calls.append(
                 ("geometry", blocks)
             )
@@ -362,6 +363,30 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
     connector.bind_gpu_block_pool(pool)
 
     assert calls == [("geometry", 727), ("hook", None)]
+
+
+def test_connector_registers_last_copy_residency_probe_without_gpu_hook():
+    hooks = []
+    probes = []
+    residency_probe = lambda _key: True
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(
+        manager=SimpleNamespace(
+            ssd_last_copy_admission_enabled=True,
+            record_cache_geometry=lambda _blocks: None,
+            set_gpu_residency_probe=probes.append,
+        )
+    )
+    pool = SimpleNamespace(
+        num_gpu_blocks=160,
+        set_gpu_apc_hook=hooks.append,
+        is_gpu_apc_resident=residency_probe,
+    )
+
+    connector.bind_gpu_block_pool(pool)
+
+    assert hooks == [None]
+    assert probes == [residency_probe]
 
 
 @pytest.mark.parametrize(

@@ -88,6 +88,7 @@ def build_server_command(
         "ssd_root": str(args.ssd_root),
         "ssd_persistence_mode": "run",
         "ssd_backing_mode": "deferred",
+        "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
         "metrics_dir": str(metrics_dir),
@@ -1315,6 +1316,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
+    parser.add_argument("--ssd-last-copy-admission", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-concurrency", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
