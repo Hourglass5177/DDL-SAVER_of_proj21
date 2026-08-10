@@ -759,6 +759,25 @@ TTFT/E2E P95为64.348/353.188 ms。
 精确边界或倍率。下一步只从该run的raw事件预证明一个覆盖GPU/SSD放置的结构候选；CPU-only chain不运行，
 在动作与目标score blocks闭合前没有新的模型Go。
 
+raw已定位确定根因：learn先写满192块，shift再写192块时SSD 224只有32个空槽，物理LRU必然覆盖160个
+旧learn块，所以首次barrier只剩一个完整root；第二次barrier的13/19块碎片仍合计32。CPU累计28次/
+864块store与4次/96块promotion，容量守恒至少发生768块eviction；SSD 54次/864块store且无skip，至少
+发生640块victim删除。全部48个可复用请求GPU-local均为0。失败不是load、source-slot或fallback。
+
+发布时才执行的lower-tier-ready GPU admission无法修复：GPU allocation/victim早于admission，bypass
+incoming时旧learn已经被覆盖，对12个正式first-root请求可直接挽回0块，因此不实现、不运行。
+
+下一唯一书面Go为`last-copy-aware-ssd-shadow-192.v1`，只做一次同192 LRU diagnostic，不作性能A/B。
+passthrough GPU hook仍原样选择vLLM native victim，只补齐actual GPU residency；SSD reservation同时统计
+完整组的`incoming已有CPU/GPU副本 -> native victim为SSD-only最后一份`，promotion reserve反事实统计
+现有source-slot事务能形成的exact swap blocks。opaque key只透传，不新增hash、摘要、等待、I/O、容量、
+策略动作或恢复分支；shadow结果不计吞吐候选，也不改变LRU baseline。
+
+只有shift和reshift各至少出现160个完整duplicate-incoming/SSD-only-victim blocks，并且后续各至少存在
+160个exact source-slot swap blocks，才另写`last-copy-aware SSD write admission + source-slot swap`的
+实现Go；任一密度不足立即No-Go并精确删除shadow，不运行候选模型。理论score上限为两个barrier各从32
+提升到192 blocks，即合计最多增加320 blocks/5,120 tokens；该上限不是收益结论。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
