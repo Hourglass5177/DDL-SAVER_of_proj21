@@ -66,6 +66,8 @@ class PromotionSourceSlotOffer:
     victim_keys: tuple[OffloadKey, ...]
     exchange_keys: tuple[OffloadKey, ...]
     initial_safe_blocks: int
+    selected_from_residual_blocks: int = 0
+    demote_required_blocks: int = 0
 
     @property
     def required_victims(self) -> int:
@@ -648,6 +650,9 @@ class SAVERPolicyCoordinator:
         state = self._states.get(key)
         return state is not None and state.ssd_resident
 
+    def ssd_is_inflight(self, key: OffloadKey) -> bool:
+        return key in self._inflight_backing
+
     def mark_ssd_pending(self, key: OffloadKey) -> None:
         state = self._state(key)
         state.ssd_backing_state = "pending"
@@ -826,7 +831,7 @@ class SAVERPolicyCoordinator:
 
 
 class SAVERAdvisoryCachePolicy(CachePolicy):
-    """vLLM-owned block map with an oldest-64 advisory victim window."""
+    """vLLM-owned block map with bounded chain victim frontiers."""
 
     def __init__(
         self,
@@ -884,6 +889,9 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self,
         candidates: list[tuple[OffloadKey, BlockStatus]],
         safe: list[tuple[OffloadKey, BlockStatus]],
+        *,
+        demote_required: set[OffloadKey] | None = None,
+        selected_from_residual_blocks: int = 0,
     ) -> PromotionSourceSlotOffer | None:
         victim_keys = tuple(key for key, block in candidates if block.is_ready)
         if len(victim_keys) != len(candidates):
@@ -899,13 +907,105 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 return None
             visited.update(complete)
             exchange.extend(
-                item for item in complete if not self.coordinator.ssd_is_ready(item)
+                item
+                for item in complete
+                if (
+                    item in demote_required
+                    if demote_required is not None
+                    else not self.coordinator.ssd_is_ready(item)
+                )
             )
         return PromotionSourceSlotOffer(
             victim_keys=victim_keys,
             exchange_keys=tuple(exchange),
             initial_safe_blocks=len(safe),
+            selected_from_residual_blocks=selected_from_residual_blocks,
+            demote_required_blocks=(
+                len(demote_required) if demote_required is not None else 0
+            ),
         )
+
+    def _allocator_candidates(
+        self,
+        protected: set[OffloadKey],
+        limit: int,
+    ) -> list[tuple[OffloadKey, BlockStatus]]:
+        candidates: list[tuple[OffloadKey, BlockStatus]] = []
+        for key, block in self.blocks.items():
+            if not block.is_ready or block.ref_cnt != 0 or key in protected:
+                continue
+            candidates.append((key, block))
+            if len(candidates) == limit:
+                break
+        return candidates
+
+    def _terminal_safe_promotion_candidates(
+        self,
+        candidates: list[tuple[OffloadKey, BlockStatus]],
+    ) -> tuple[list[tuple[OffloadKey, BlockStatus]], set[OffloadKey]]:
+        candidate_keys = {key for key, _block in candidates}
+        available_contents: set[bytes] = set()
+        demote_required: set[OffloadKey] = set()
+        visited_contents: set[bytes] = set()
+        for key, _block in candidates:
+            content = self.coordinator.content_id(key)
+            if content in visited_contents:
+                continue
+            visited_contents.add(content)
+            complete = self.coordinator.complete_content_keys(key)
+            if complete is None or any(
+                item not in candidate_keys for item in complete
+            ):
+                continue
+            if all(
+                self.coordinator.can_evict_without_backing(item)
+                for item in complete
+            ):
+                available_contents.add(content)
+                continue
+            if all(
+                not self.coordinator.ssd_is_ready(item)
+                and not self.coordinator.ssd_is_inflight(item)
+                for item in complete
+            ):
+                available_contents.add(content)
+                demote_required.update(complete)
+        return (
+            [
+                candidate
+                for candidate in candidates
+                if self.coordinator.content_id(candidate[0]) in available_contents
+            ],
+            demote_required,
+        )
+
+    def _stage_chain_promotion_offer(
+        self,
+        selected: list[OffloadKey],
+        demote_required: set[OffloadKey],
+        base_keys: set[OffloadKey],
+    ) -> bool:
+        selected_candidates = [(key, self.blocks[key]) for key in selected]
+        selected_demote = set(selected) & demote_required
+        if not selected_demote:
+            return False
+        self.coordinator.request_urgent_backing(selected_demote)
+        offer = self._build_promotion_source_slot_offer(
+            selected_candidates,
+            [
+                candidate
+                for candidate in selected_candidates
+                if candidate[0] not in selected_demote
+            ],
+            demote_required=selected_demote,
+            selected_from_residual_blocks=sum(
+                key not in base_keys for key in selected
+            ),
+        )
+        if offer is None:
+            return False
+        self._promotion_source_slot_offer = offer
+        return True
 
     def _capture_eviction_shortfall(
         self,
@@ -1023,14 +1123,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self.coordinator.update_cpu_pressure(
             len(self.blocks) / max(1, self.cache_capacity)
         )
-        physical_window = tuple(
-            islice(self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW)
-        )
-        window_candidates = [
-            (key, block)
-            for key, block in physical_window
-            if block.ref_cnt == 0 and key not in protected
-        ]
         if exact_plan is not None:
             selected = list(exact_plan.victim_keys)
             selected_set = set(selected)
@@ -1057,16 +1149,91 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 return None
         else:
             selected: list[OffloadKey] | None = None
+            if (
+                promotion
+                and self.coordinator.policy_mode == "chain"
+                and self.coordinator.backing_mode == "deferred"
+            ):
+                frontier = self._allocator_candidates(
+                    protected,
+                    n + CHAIN_SURVIVAL_CANDIDATE_WINDOW,
+                )
+                base = frontier[:n]
+                if len(base) < n:
+                    return None
+                actionable, demote_required = (
+                    self._terminal_safe_promotion_candidates(frontier)
+                )
+                engine = self.coordinator.eviction_engine
+                takeover = bool(
+                    engine is not None
+                    and engine.preflight_lru_fallback_reason(
+                        pressure=self.coordinator._cpu_pressure,
+                        generation=generation,
+                    )
+                    is None
+                    and len(actionable) >= n
+                )
+                if takeover:
+                    selected = self.coordinator.rank_eviction_candidates(
+                        actionable,
+                        n,
+                        generation,
+                    )
+                    selected_actionable, selected_demote = (
+                        self._terminal_safe_promotion_candidates(
+                            [(key, self.blocks[key]) for key in selected]
+                        )
+                    )
+                    takeover = len(selected_actionable) == n
+                    if takeover:
+                        demote_required = selected_demote
+                if not takeover:
+                    actionable, demote_required = (
+                        self._terminal_safe_promotion_candidates(base)
+                    )
+                    if len(actionable) < n:
+                        safe = [
+                            candidate
+                            for candidate in base
+                            if self.coordinator.can_evict_without_backing(
+                                candidate[0]
+                            )
+                        ]
+                        safe_keys = {key for key, _block in safe}
+                        self.coordinator.request_urgent_backing(
+                            key
+                            for key, _block in base
+                            if key not in safe_keys
+                        )
+                        return None
+                    selected = [key for key, _block in base]
+                selected_demote = set(selected) & demote_required
+                if selected_demote:
+                    if self._stage_chain_promotion_offer(
+                        selected,
+                        demote_required,
+                        {key for key, _block in base},
+                    ):
+                        return None
+                    return None
+                victims = [(key, self.blocks[key]) for key in selected]
+                for key, _block in victims:
+                    del self.blocks[key]
+                    self.coordinator.record_eviction(key)
+                self.coordinator.close_eviction(selected, selected, generation)
+                return victims
+            physical_window = tuple(
+                islice(self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW)
+            )
+            window_candidates = [
+                (key, block)
+                for key, block in physical_window
+                if block.ref_cnt == 0 and key not in protected
+            ]
             chain_window = (
                 self.coordinator.policy_mode == "chain"
-                and (
-                    len(window_candidates) >= n
-                    or (
-                        promotion
-                        and self.coordinator.backing_mode == "deferred"
-                        and n <= CHAIN_SURVIVAL_CANDIDATE_WINDOW
-                    )
-                )
+                and len(window_candidates) >= n
             )
             candidates = window_candidates
             if not chain_window:
@@ -1089,48 +1256,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     for candidate in candidates
                     if self.coordinator.can_evict_without_backing(candidate[0])
                 ]
-                if promotion and chain_window:
-                    safe_keys = {key for key, _block in safe}
-                    complete_safe = [
-                        candidate
-                        for candidate in safe
-                        if (
-                            complete := self.coordinator.complete_content_keys(
-                                candidate[0]
-                            )
-                        )
-                        is not None
-                        and all(key in safe_keys for key in complete)
-                    ]
-                    if len(complete_safe) >= n:
-                        candidates = complete_safe
-                    else:
-                        self.coordinator.request_urgent_backing(
-                            key
-                            for key, _block in candidates
-                            if key not in safe_keys
-                        )
-                        offer_candidates = candidates[:n]
-                        offer_safe = [
-                            candidate
-                            for candidate in offer_candidates
-                            if candidate[0] in safe_keys
-                        ]
-                        offer = self._build_promotion_source_slot_offer(
-                            offer_candidates,
-                            offer_safe,
-                        )
-                        if offer is not None:
-                            self._promotion_source_slot_offer = offer
-                            return None
-                        self._capture_eviction_shortfall(
-                            n,
-                            protected,
-                            candidates,
-                            safe,
-                        )
-                        return None
-                elif len(safe) < n:
+                if len(safe) < n:
                     safe_keys = {key for key, _block in safe}
                     self.coordinator.request_urgent_backing(
                         key

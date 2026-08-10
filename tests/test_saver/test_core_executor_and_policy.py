@@ -420,39 +420,9 @@ def test_nonpromotion_eviction_does_not_scan_global_ssd_backed_blocks() -> None:
     assert policy.pop_eviction_shortfall() is not None
 
 
-def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        ssd_enabled=True,
-        backing_mode="deferred",
-    )
-    policy = SAVERAdvisoryCachePolicy(
-        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
-        coordinator,
-    )
-    window = [
-        _key(130 + index)
-        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW)
-    ]
-    outside = _key(250)
-    for index, key in enumerate((*window, outside)):
-        policy.insert(key, _block(index))
-    coordinator.request_urgent_backing(window)
-    coordinator.mark_ssd_result(outside, success=True)
-    policy.stage_eviction_once("chain-promotion", promotion=True)
-
-    assert policy.evict(1, set()) is None
-    assert tuple(policy.blocks) == (*window, outside)
-    assert policy.pop_promotion_eviction_action() is None
-    offer = policy.pop_promotion_source_slot_offer()
-    assert offer is not None
-    assert offer.victim_keys == (window[0],)
-    assert outside not in offer.victim_keys
-    assert policy.pop_eviction_shortfall() is None
-
-
-def test_active_chain_promotion_offers_lru_victim_without_ranking_unsafe(
+@pytest.mark.parametrize("required", (63, 96))
+def test_active_chain_promotion_scopes_base_plus_residual_frontier(
+    required: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     coordinator = SAVERPolicyCoordinator(
@@ -460,54 +430,86 @@ def test_active_chain_promotion_offers_lru_victim_without_ranking_unsafe(
         policy_mode="chain",
         ssd_enabled=True,
         backing_mode="deferred",
-        expected_kv_groups=2,
     )
     engine = coordinator.eviction_engine
     assert engine is not None
     _activate_chain(engine)
-    oldest = (_key(251, 0), _key(251, 1))
-    chain_victim = (_key(252, 0), _key(252, 1))
-    _make_chain_content_hot(coordinator, oldest[0])
-    residents = (*oldest, *chain_victim)
+    scope_size = required + CHAIN_SURVIVAL_CANDIDATE_WINDOW
+    residents = tuple(_key(index) for index in range(scope_size))
+    policy = SAVERAdvisoryCachePolicy(scope_size, coordinator)
+    for index, key in enumerate(residents):
+        policy.insert(key, _block(index))
+        coordinator.mark_ssd_result(key, success=True)
+    ranked: list[bytes] = []
+
+    def select_residual(
+        candidates: list[tuple[bytes, BlockStatus]],
+        n: int,
+        _generation: int | None,
+    ) -> list[bytes]:
+        ranked.extend(key for key, _block_status in candidates)
+        return [key for key, _block_status in candidates[-n:]]
+
+    monkeypatch.setattr(coordinator, "rank_eviction_candidates", select_residual)
+    policy.stage_eviction_once("chain-promotion", promotion=True)
+
+    victims = policy.evict(required, set())
+
+    assert victims is not None
+    assert len(ranked) == scope_size
+    assert [key for key, _block_status in victims] == list(residents[-required:])
+    assert any(key in residents[required:] for key, _block_status in victims)
+
+
+def test_active_chain_promotion_ranks_direct_and_demotable_together() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    _activate_chain(engine)
+    direct = _key(251)
+    demotable = _key(252)
+    _make_chain_content_hot(coordinator, direct)
+    residents = (direct, demotable)
     policy = SAVERAdvisoryCachePolicy(len(residents), coordinator)
     for index, key in enumerate(residents):
         policy.insert(key, _block(index))
-    coordinator.request_urgent_backing((oldest[1], chain_victim[1]))
-    coordinator.mark_ssd_result(oldest[0], success=True)
-    coordinator.mark_ssd_result(chain_victim[0], success=True)
-    monkeypatch.setattr(
-        coordinator,
-        "rank_eviction_candidates",
-        lambda *_args, **_kwargs: pytest.fail(
-            "chain must not rank unsafe promotion victims"
-        ),
-    )
+    coordinator.mark_ssd_result(direct, success=True)
+    coordinator.request_urgent_backing((demotable,))
     policy.stage_eviction_once("promotion", promotion=True)
-
-    assert policy.evict(2, set()) is None
-    offer = policy.pop_promotion_source_slot_offer()
-    assert offer == PromotionSourceSlotOffer(
-        victim_keys=oldest,
-        exchange_keys=(oldest[1],),
-        initial_safe_blocks=1,
-    )
 
     evicted_before = engine.state_summary()["ghost"][
         "actual_evicted_physical_blocks"
     ]
+    assert policy.evict(1, set()) is None
+    offer = policy.pop_promotion_source_slot_offer()
+    assert offer == PromotionSourceSlotOffer(
+        victim_keys=(demotable,),
+        exchange_keys=(demotable,),
+        initial_safe_blocks=0,
+        selected_from_residual_blocks=1,
+        demote_required_blocks=1,
+    )
+    assert engine.state_summary()["ghost"]["actual_evicted_physical_blocks"] == (
+        evicted_before
+    )
     policy.stage_eviction_once("promotion", offer, promotion=True)
-    victims = policy.evict(2, set())
+    victims = policy.evict(1, set())
     assert victims is not None
-    assert [key for key, _block_status in victims] == list(oldest)
+    assert [key for key, _block_status in victims] == [demotable]
     summary = engine.state_summary()
     assert (
         summary["ghost"]["actual_evicted_physical_blocks"]
-        == evicted_before + 2
+        == evicted_before + 1
     )
     assert summary["ghost"]["count"] == 1
 
 
-def test_active_chain_promotion_ranks_only_safe_candidates(
+def test_chain_promotion_excludes_incomplete_busy_and_protected_groups(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     coordinator = SAVERPolicyCoordinator(
@@ -520,17 +522,28 @@ def test_active_chain_promotion_ranks_only_safe_candidates(
     engine = coordinator.eviction_engine
     assert engine is not None
     _activate_chain(engine)
-    unsafe = (_key(246, 0), _key(246, 1))
-    partial = (_key(247, 0), _key(247, 1))
-    oldest_safe = (_key(248, 0), _key(248, 1))
-    chain_victim = (_key(249, 0), _key(249, 1))
-    _make_chain_content_hot(coordinator, oldest_safe[0])
-    residents = (*unsafe, *partial, *oldest_safe, *chain_victim)
+    base = (_key(246, 0), _key(246, 1))
+    partial = (_key(247, 0),)
+    referenced = (_key(248, 0), _key(248, 1))
+    protected_group = (_key(249, 0), _key(249, 1))
+    not_ready = (_key(250, 0), _key(250, 1))
+    residual = (_key(251, 0), _key(251, 1))
+    _make_chain_content_hot(coordinator, base[0])
+    residents = (
+        *base,
+        *partial,
+        *referenced,
+        *protected_group,
+        *not_ready,
+        *residual,
+    )
     policy = SAVERAdvisoryCachePolicy(len(residents), coordinator)
     for index, key in enumerate(residents):
         policy.insert(key, _block(index))
-    coordinator.request_urgent_backing((*unsafe, partial[1]))
-    for key in (partial[0], *oldest_safe, *chain_victim):
+        coordinator.mark_ssd_result(key, success=True)
+    policy.blocks[referenced[0]].ref_cnt = 1
+    policy.blocks[not_ready[0]].ref_cnt = -1
+    for key in (*base, *residual):
         coordinator.mark_ssd_result(key, success=True)
     ranked: list[bytes] = []
     original_rank = coordinator.rank_eviction_candidates
@@ -550,12 +563,44 @@ def test_active_chain_promotion_ranks_only_safe_candidates(
     )
     policy.stage_eviction_once("promotion", promotion=True)
 
-    victims = policy.evict(2, set())
+    victims = policy.evict(2, {protected_group[0]})
     assert victims is not None
-    assert ranked == [*oldest_safe, *chain_victim]
-    assert [key for key, _block_status in victims] == list(chain_victim)
-    assert all(key in policy.blocks for key in (*unsafe, *partial))
+    assert ranked == [*base, *residual]
+    assert [key for key, _block_status in victims] == list(residual)
+    assert all(
+        key in policy.blocks
+        for key in (*partial, *referenced, *protected_group, *not_ready)
+    )
     assert policy.pop_promotion_source_slot_offer() is None
+
+
+def test_chain_promotion_excludes_inflight_backing_group() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    _activate_chain(engine)
+    base, inflight, residual = (_key(252), _key(253), _key(254))
+    _make_chain_content_hot(coordinator, base)
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    for index, key in enumerate((base, inflight, residual)):
+        policy.insert(key, _block(index))
+    coordinator.mark_ssd_result(base, success=True)
+    coordinator.request_urgent_backing((inflight, residual))
+    coordinator.mark_ssd_pending(inflight)
+    policy.stage_eviction_once("promotion", promotion=True)
+
+    assert policy.evict(1, set()) is None
+    offer = policy.pop_promotion_source_slot_offer()
+
+    assert offer is not None
+    assert offer.victim_keys == (residual,)
+    assert offer.demote_required_blocks == 1
+    assert inflight in policy.blocks
 
 
 def test_chain_promotion_evidence_fallback_offers_lru_victim() -> None:
@@ -569,7 +614,9 @@ def test_chain_promotion_evidence_fallback_offers_lru_victim() -> None:
     residents = (_key(254), _key(255), _key(249))
     for index, key in enumerate(residents):
         policy.insert(key, _block(index))
-    coordinator.request_urgent_backing(residents)
+    coordinator.request_urgent_backing((residents[0],))
+    coordinator.mark_ssd_result(residents[1], success=True)
+    coordinator.mark_ssd_result(residents[2], success=True)
     policy.stage_eviction_once("promotion", promotion=True)
 
     assert policy.evict(1, set()) is None
@@ -577,6 +624,7 @@ def test_chain_promotion_evidence_fallback_offers_lru_victim() -> None:
         victim_keys=(residents[0],),
         exchange_keys=(residents[0],),
         initial_safe_blocks=0,
+        demote_required_blocks=1,
     )
 
 
@@ -648,6 +696,7 @@ def test_chain_promotion_larger_than_window_offers_exact_global_lru(
         victim_keys=residents,
         exchange_keys=residents,
         initial_safe_blocks=0,
+        demote_required_blocks=required,
     )
     protected: set[bytes] = set()
     if change == "ref":

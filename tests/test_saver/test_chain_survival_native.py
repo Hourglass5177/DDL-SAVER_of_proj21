@@ -88,3 +88,25 @@ def test_request_generation_freezes_takeover_evidence_at_begin() -> None:
     )
     assert new_request.lru_fallback is False
     assert new_request.physical_keys == (b"key",)
+
+
+def test_engine_ranks_the_complete_adapter_frontier_beyond_64() -> None:
+    engine = EvidenceGatedChainSurvivalEngine()
+    _activate(engine)
+    hot_contents = tuple(f"hot-{index}".encode() for index in range(64))
+    for generation, content in enumerate(hot_contents, start=1):
+        _commit_content(engine, generation, content, reused=True)
+    residual = b"residual-cold"
+
+    decision = engine.select_victims(
+        tuple(
+            ChainSurvivalCandidate(content, (content + b"-key",), 1)
+            for content in (*hot_contents, residual)
+        ),
+        1,
+        pressure=1.0,
+    )
+
+    assert decision.lru_fallback is False
+    assert decision.logical_content_ids == (residual,)
+    assert engine.policy_id == "ghost-chain-survival-residual-frontier.v1"
