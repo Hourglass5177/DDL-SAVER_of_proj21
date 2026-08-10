@@ -83,7 +83,7 @@ index 4202f52..69cf1dd 100644
  class BlockHashToBlockMap:
      """
      Cache of blocks that are used for prefix caching. It caches blocks
-@@ -180,6 +230,10 @@ class BlockPool:
+@@ -180,6 +230,31 @@ class BlockPool:
          self.kv_event_queue: list[KVCacheEvent] = []
  
          self.metrics_collector = metrics_collector
@@ -91,10 +91,31 @@ index 4202f52..69cf1dd 100644
 +
 +    def set_gpu_apc_hook(self, hook: GPUAPCHook | None) -> None:
 +        self.gpu_apc_hook = hook
- 
++
++    def inspect_gpu_restore_closure(
++        self,
++        block_id: int,
++        authoritative_block_ids: Sequence[int],
++    ) -> tuple[bool, bool, bool]:
++        """Read request ownership and the current complete APC publication."""
++        block = self.blocks[block_id]
++        request_owned = block_id in authoritative_block_ids
++        sole_owner = block.ref_cnt == 1
++        incoming_key = block.block_hash
++        cache_entry = self.cached_block_hash_to_block._cache.get(incoming_key)
++        incoming_complete = bool(
++            incoming_key is not None
++            and (
++                cache_entry is block
++                or isinstance(cache_entry, dict)
++                and cache_entry.get(block_id) is block
++            )
++        )
++        return request_owned, sole_owner, incoming_complete
+
      def get_cached_block(
          self, block_hash: BlockHash, kv_cache_group_ids: list[int]
-@@ -261,9 +315,39 @@ class BlockPool:
+@@ -261,9 +336,39 @@ class BlockPool:
              )
  
          new_block_hashes = block_hashes[num_cached_blocks:]
@@ -134,7 +155,7 @@ index 4202f52..69cf1dd 100644
          for i, blk in enumerate(new_full_blocks):
              # Some blocks may be null or masked out when enabling sparse attention
              # like sliding window attention, or Mamba models with prefix-caching
-@@ -277,11 +361,31 @@ class BlockPool:
+@@ -277,11 +382,31 @@ class BlockPool:
              block_hash_with_group_id = make_block_hash_with_group_id(
                  block_hash, kv_cache_group_id
              )
@@ -166,7 +187,7 @@ index 4202f52..69cf1dd 100644
          if self.enable_kv_cache_events:
              if num_cached_blocks == 0:
                  parent_block_hash: ExternalBlockHash | None = None
-@@ -305,6 +409,11 @@ class BlockPool:
+@@ -305,6 +430,11 @@ class BlockPool:
                      continue
                  if block_mask is not None and not block_mask[i - num_cached_blocks]:
                      continue
@@ -178,7 +199,7 @@ index 4202f52..69cf1dd 100644
                  block_start = i * block_size
                  block_end = block_start + block_size
                  extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-@@ -330,7 +439,9 @@ class BlockPool:
+@@ -330,7 +460,9 @@ class BlockPool:
                  )
              )
  
@@ -189,7 +210,7 @@ index 4202f52..69cf1dd 100644
          """Get new blocks from the free block pool.
  
          Note that we do not check block cache in this function.
-@@ -344,22 +455,99 @@ class BlockPool:
+@@ -344,22 +476,99 @@ class BlockPool:
          if num_blocks > self.get_num_free_blocks():
              raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
  

@@ -477,6 +477,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
+        gpu_restore_shadow: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -487,6 +488,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
+        self._gpu_restore_shadow = bool(gpu_restore_shadow)
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -528,6 +530,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
+
+    @property
+    def gpu_restore_shadow_enabled(self) -> bool:
+        return self._gpu_restore_shadow
+
+    def gpu_restore_shadow_cpu_ready(self, key: OffloadKey) -> bool:
+        return self._coordinator.cpu_is_ready(key)
+
+    def record_gpu_restore_shadow(self, **fields: Any) -> None:
+        self._saver_metrics.record("gpu_restore_shadow_closure", **fields)
 
     def finish_request_policy(
         self,
