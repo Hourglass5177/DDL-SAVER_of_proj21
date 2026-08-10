@@ -747,6 +747,18 @@ first-root barrier各自至少60%，request throughput至少2.85 RPS。通过只
 失败但数据面闭合，192才成为后续覆盖GPU/SSD放置候选的唯一同点baseline。不得在本run调value、rate、
 dtype、geometry或阈值，也不得把120与192拼成有效上下文倍率。
 
+`steady-state-capacity-structural-knee-192.v4`已在`db48156`完成，工件为
+`/root/autodl-tmp/steady-state-capacity-knee-192-db48156/lru`。60/60、output、physical和160/192/224
+geometry有效；target `0029`从SSD真实恢复512 tokens并与同一513-token prompt、512-token GPU reference
+输出一致。fallback与全部event failure为0，request/token throughput为3.004636 RPS/1,637.527 tok/s，
+TTFT/E2E P95为64.348/353.188 ms。
+
+该点只因placement正式失败：first-root `recall`只有`0029`完整恢复，512/3,072=16.67%；`rerecall`只有
+`0051/0052`分别恢复208/304 tokens，合计仍为512/3,072=16.67%。全phase的58.33%主要来自同phase第二次
+即时访问，不能替代正式grain。192由此成为当前数据面闭合的LRU失败点，但120只跑过一次，因此仍不发布
+精确边界或倍率。下一步只从该run的raw事件预证明一个覆盖GPU/SSD放置的结构候选；CPU-only chain不运行，
+在动作与目标score blocks闭合前没有新的模型Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
