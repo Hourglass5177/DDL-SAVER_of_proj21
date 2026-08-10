@@ -717,6 +717,19 @@ block仍是唯一可驻留/评分工作集，但同边界GPU reference的320-tok
 各自至少60%，request throughput至少2.85 RPS。通过只登记steady-state观测下界，不发布容量倍率；失败
 则登记真实placement或output失败并停止，不改value、rate、dtype、geometry、arrival或策略。
 
+`subblock-suffix-capacity-lower-bound-120.v4`已在`6456e77`完成，工件为
+`/root/autodl-tmp/subblock-suffix-capacity-lower-bound-120-6456e77/lru`。60/60、output、physical和
+160/192/224 geometry有效；动态target `0025`由`ssd_promotion`真实恢复320 tokens，并与同一
+321-token prompt、320-token GPU-resident boundary的reference输出一致，reference没有访问CPU或SSD。
+fallback与全部event failure为0，request/token throughput为3.016257 RPS/1,064.739 tok/s，TTFT/E2E
+P95为60.552/347.542 ms。正式first-root `recall/rerecall`分别为1,600/1,920=83.33%与
+1,728/1,920=90%，合计3,328/3,840=86.67%；两个barrier分别通过60%条件。
+
+因此120 blocks只登记为当前稳态capacity family和当前LRU数据面的观测通过下界。它没有失败点括号、
+没有候选对照，也没有单请求长上下文语义，仍不得发布有效上下文扩展倍数。下一模型点必须先由该run的
+逐root/逐层事件预证明策略行动空间并另写唯一Go；不得把全phase 94.58%或同phase第二次即时重复混入
+正式first-root容量口径。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
