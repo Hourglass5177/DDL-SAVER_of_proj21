@@ -778,8 +778,9 @@ passthrough GPU hook仍原样选择vLLM native victim，只补齐actual GPU resi
 实现Go；任一密度不足立即No-Go并精确删除shadow，不运行候选模型。理论score上限为两个barrier各从32
 提升到192 blocks，即合计最多增加320 blocks/5,120 tokens；该上限不是收益结论。
 
-`e10427e`的唯一原生shadow工件为
-`/root/autodl-tmp/last-copy-shadow-192-e10427e/lru`。主workload 60/60、output、physical和geometry
+`e10427e`的唯一原生shadow运行目录曾为
+`/root/autodl-tmp/last-copy-shadow-192-e10427e/lru`；摘要闭合后已删除该262 MB可再生目录，120通过
+baseline与192 LRU失败工件继续保留。主workload 60/60、output、physical和geometry
 有效，fallback与event failure为0；passthrough GPU hook的native selected/applied相同，正式主指标与
 既有LRU一致，确认shadow没有改变placement。排除metrics freeze之后的output probe事件，正式区间40次
 SSD replacement shadow在shift与reshift各观察到160个完整
@@ -790,6 +791,19 @@ exchangeable blocks也全为0且明确标记`counterfactual_exact=false`。因�
 exact swap条件均未满足，`last-copy-aware-ssd-shadow-192.v1`严格No-Go。不得把replacement配对本身当作
 可兑现收益，不实现write-admission候选、不运行候选模型；专用GPU/SSD shadow、CLI和测试精确退役。
 下一方向必须先证明一个不依赖不存在source-slot swap的GPU或三级迁移动作，并另写单变量Go。
+
+当前唯一书面Go为`request-finish-cpu-backed-gpu-restore-shadow-192.v1`，仍只运行一次同192 LRU diagnostic，
+不作性能A/B。它保留native LRU victim、allocation、forward和free语义，只记录actual applied GPU victim；
+在clean request finish且vLLM尚未free其block table时，核对旧key仍有完整CPU副本、目标slot仍由该请求
+单独持有、当前incoming已形成完整APC块。key只作为进程内不透明对象，事件用单调整数identity、首次观测
+request及logical position表达，不序列化key、不新增hash、I/O、等待、allocator/ref修改或placement动作。
+
+正式离线归属只使用metrics freeze前事件和canonical request ID。shift与reshift各自必须观察到至少160个
+不同的learn-family完整块满足上述finish closure，并且按六个root的原logical position汇总可组成至少160个
+连续浅prefix块；block occurrence、深尾scatter、abort、ref共享或CPU副本已失效都不计。任一phase不足
+160立即No-Go并删除shadow；通过也只证明动作密度，先用既有CPU→GPU handler测32-block恢复wall和是否可
+在3 RPS间隙异步完成，再另写实际restore候选Go。实际候选不得先free再抢slot、不得由SAVER改ref count或
+复制allocator；只能由vLLM拥有窄的request-owned restore begin/commit和正常free生命周期。
 
 ## 停止条件
 
