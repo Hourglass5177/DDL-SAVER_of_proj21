@@ -966,6 +966,35 @@ commit上再运行一次原690 candidate命令并继承既有LRU690。继续门�
 60%、same-producer output有效、相对LRU request/token throughput均至少95%，且绝对goodput至少2.85 RPS。
 任一失败即停止该点并转入干净边界定位，不运行696、不再次修补或调参。
 
+`2298162`的最终690复跑目录为
+`/root/autodl-tmp/pairwise-capacity-boundary-retry2-2298162`。60/60、same-producer output和physical
+geometry继续有效，allocation fallback降到1，但两个正式first-root barrier都只到
+5,520/11,040=50%；candidate request/token throughput为2.23419 RPS/4,184.63 tok/s，仅保留同点LRU的
+96.03%，且绝对goodput仍低于2.85 RPS。因此690严格No-Go，不再修补或重跑，也不运行696；它不是干净的
+placement上界，当前正式service-qualified与pure-placement下界都仍为378。
+
+唯一terminal failure发生在非first-root评分请求`0054`：115-block SSD source-slot exchange本身成功，
+但157.0 ms后的CPU exact reserve因planned victims被并发读取而失败；rollback正确恢复source，没有错误
+payload或部分CPU发布。该失败不造成正式50% barrier，但暴露了真实性能竞态。最小修复在exact reserve全或
+全无失败后只尝试一次普通safe reserve；它只能选择当下`ref_cnt == 0`且已有SSD backing或可安全丢弃的
+victim。成功则从现有有界staging发布incoming，原planned victims保留为CPU+SSD duplicate；再次失败则
+丢弃新offer并走既有rollback，不等待、不递归exchange、不新增跨周期状态或参数。该修复不再用690验证，
+只做聚焦事务测试并进入下一固定点。
+
+当前唯一原生Go为`pairwise-physical-working-set-boundary-c576.v1`。选择576而非数值中点534，因为它是
+六个96-block root，`2 × 96 = 192`恰好等于CPU容量，是两个并发root promotion不超配的最大结构点；
+lower-tier 416 blocks相对60%门槛所需346 blocks仍有70-block余量。prompt固定为1,537 tokens加32 output，
+模型、FP8、3 RPS、160/192/224 geometry、五phase、arrival和1-token suffix全部不变。
+
+先运行一次同点vanilla LRU576作为吞吐reference；其60/60、输入与geometry无效则立即停止。随后只运行一次
+pairwise576，不重复、不跑534/690/696。正式通过必须同时满足60/60、same-producer output、physical/
+geometry/tier有效，fallback、event failure、parse error和resource skip全为0，全部实际source-slot
+exchange terminal success；recall与rerecall分别至少5,536/9,216 tokens；request throughput至少
+2.85 RPS，request/token throughput分别至少保留同点LRU的95%。全通过则可复用working-set下界推进到
+`>=576/132=4.3636x`但仍不称exact；physical通过而绝对goodput失败只推进pure-placement下界，正式服务
+下界仍为378；任一barrier在干净数据面下失败则形成非相邻`[378,576]` placement bracket；数据面再失败则
+576不作为placement fail。
+
 边界闭合后的组合方向固定为`last-copy + chain`：last-copy先确定性保护最后副本并从动作空间删除这些位置；
 chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能反转intentional skip。在线反馈只取
 实际selected->applied及clean finish；在线学习带来的跨workload适应性仍是组合策略的核心特色，pairwise容量
@@ -982,11 +1011,12 @@ chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能�
   和geometry，后续压缩研究必须独立归因。
 - 不复制scheduler/allocator，不直接修改GPU/CPU ref count；vLLM继续拥有allocator和物理槽生命周期。
 - source-slot exchange必须先完整读取incoming并保留现有有界staging；catalog发布前失败不得覆盖source，
-  catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。
+  catalog发布后CPU exact reserve只允许一次普通safe reserve；两者均失败必须从staging恢复source。只处理
+  这些真实事务失败，不扩写恢复体系。
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
 - 不恢复旧通用second-touch或整套tier-exchange框架；本轮只允许上述同identity精简同义实现，不得微调
-  priority、Ghost阈值、rate、seed或geometry。当前只执行已预证明的690/696容量边界Go，不扩成容量扫描。
+  priority、Ghost阈值、rate、seed或geometry。当前只执行已预证明的C576单点Go，不扩成容量扫描。
 - demotion-recency已由A06/B06 exact-output No-Go，禁止恢复、调参或追加模型run。
 - direct-to-reserved-CPU仅限普通identity promotion；不得把source-slot exchange改成direct read，也不得
   为候选新增staging pool、codec分支、placement动作或容量搜索。

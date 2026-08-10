@@ -740,12 +740,22 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     )
                     published = bool(completed_job.success and consumers)
                     reserve = None
+                    cpu_reserve_path = None
                     if published:
+                        cpu_reserve_path = "exact"
                         reserve = self.primary_tier.reserve_promotion_exact(
                             token.keys,
                             metadata.req_context,
                             token.source_slot_offer,
                         )
+                        if reserve is None:
+                            cpu_reserve_path = "safe_retry"
+                            reserve = self.primary_tier.reserve_promotion(
+                                token.keys,
+                                metadata.req_context,
+                            )
+                            if reserve is None:
+                                self.primary_tier.pop_promotion_source_slot_offer()
                         published = reserve is not None
                     actual_evicted = (
                         len(reserve.evicted_keys) if reserve is not None else 0
@@ -764,6 +774,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                             actual_evicted_blocks=actual_evicted,
                             success=False,
                             failure_code=failure_code,
+                            cpu_reserve_path=cpu_reserve_path,
                         )
                         for consumer_id in consumers:
                             plan = self._promotion_plans.get(consumer_id)
@@ -790,6 +801,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         actual_evicted_blocks=actual_evicted,
                         success=True,
                         failure_code="",
+                        cpu_reserve_path=cpu_reserve_path,
                     )
                     self._finish_promotion_consumers(
                         job_id, token, consumers, True
@@ -1230,23 +1242,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         actual_evicted_blocks: int,
         success: bool,
         failure_code: str,
+        cpu_reserve_path: str | None = None,
     ) -> None:
         offer = token.source_slot_offer
         if offer is None:
             return
-        self._saver_metrics.record(
-            "promotion_source_slot_exchange",
-            request_id=token.req_id,
-            required_evictions=offer.required_victims,
-            initial_safe_blocks=offer.initial_safe_blocks,
-            exchange_blocks=token.exchange_blocks,
-            incoming_ssd_blocks=len(token.keys),
-            actual_evicted_blocks=actual_evicted_blocks,
-            read_bytes=len(token.keys) * self._backing_block_bytes,
-            rewrite_bytes=token.exchange_blocks * self._backing_block_bytes,
-            success=success,
-            failure_code=failure_code,
-        )
+        fields = {
+            "request_id": token.req_id,
+            "required_evictions": offer.required_victims,
+            "initial_safe_blocks": offer.initial_safe_blocks,
+            "exchange_blocks": token.exchange_blocks,
+            "incoming_ssd_blocks": len(token.keys),
+            "actual_evicted_blocks": actual_evicted_blocks,
+            "read_bytes": len(token.keys) * self._backing_block_bytes,
+            "rewrite_bytes": token.exchange_blocks * self._backing_block_bytes,
+            "success": success,
+            "failure_code": failure_code,
+        }
+        if cpu_reserve_path is not None:
+            fields["cpu_reserve_path"] = cpu_reserve_path
+        self._saver_metrics.record("promotion_source_slot_exchange", **fields)
 
     def _start_source_slot_exchange(
         self,

@@ -64,6 +64,12 @@ class _Primary:
         self.touch_calls = []
         self.exact_reserve_success = True
         self.exact_reserve_calls = []
+        self.reserve_promotion_success = True
+        self.reserve_promotion_calls = []
+        self.reserve_promotion_evicted_keys = []
+        self.next_promotion_source_slot_offer = None
+        self.promotion_source_slot_offer = None
+        self.pop_promotion_source_slot_offer_calls = 0
 
     def lookup(self, key, _context):
         return self.state.get(key, False)
@@ -100,6 +106,30 @@ class _Primary:
             store_spec=CPULoadStoreSpec(np.arange(200, 200 + len(keys))),
             evicted_keys=list(offer.victim_keys),
         )
+
+    def reserve_promotion(self, keys, context):
+        keys = list(keys)
+        self.reserve_promotion_calls.append((keys, context.req_id))
+        if not self.reserve_promotion_success:
+            self.promotion_source_slot_offer = (
+                self.next_promotion_source_slot_offer
+            )
+            return None
+        for key in self.reserve_promotion_evicted_keys:
+            self.state.pop(key, None)
+        for key in keys:
+            self.state[key] = None
+        return PrepareStoreOutput(
+            keys_to_store=keys,
+            store_spec=CPULoadStoreSpec(np.arange(300, 300 + len(keys))),
+            evicted_keys=list(self.reserve_promotion_evicted_keys),
+        )
+
+    def pop_promotion_source_slot_offer(self):
+        self.pop_promotion_source_slot_offer_calls += 1
+        offer = self.promotion_source_slot_offer
+        self.promotion_source_slot_offer = None
+        return offer
 
     complete_store = complete_write
 
@@ -749,17 +779,67 @@ def test_source_slot_exchange_shared_cancel_keeps_flight_and_exact_publish():
         "rewrite_bytes": 20,
         "success": True,
         "failure_code": "",
+        "cpu_reserve_path": "exact",
     }
+    assert primary.reserve_promotion_calls == []
     manager._release_promotion_plan("exchange-consumer", "gpu_load_prepared")
     _assert_empty(manager)
 
 
-def test_source_slot_exchange_cpu_reserve_failure_restores_ssd_sources():
+def test_source_slot_exchange_safe_retry_commits_without_fallback():
     incoming = [_key(92, group) for group in (0, 1)]
     victims = [_key(93, group) for group in (0, 1)]
+    safe_victim = _key(94)
+    primary, tier = _Primary(6), _Secondary(incoming)
+    primary.state.update({key: True for key in [*victims, safe_victim]})
+    primary.exact_reserve_success = False
+    primary.reserve_promotion_evicted_keys = [safe_victim]
+    manager = _manager(primary, tier)
+    context, offer = _start_exchange(
+        manager,
+        tier,
+        "exchange-safe-retry",
+        incoming,
+        victims,
+    )
+
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    assert primary.exact_reserve_calls == [(incoming, context.req_id, offer)]
+    assert primary.reserve_promotion_calls == [(incoming, context.req_id)]
+    assert all(primary.state[key] is True for key in victims)
+    assert safe_victim not in primary.state
+    assert all(primary.state[key] is True for key in incoming)
+    assert tier.source_exchange_completed == [
+        (tier.jobs[0].job_id, (300, 301))
+    ]
+    assert tier.source_exchange_rollbacks == []
+    assert context.req_id not in manager._promotion_bypass
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_source_slot_exchange"
+    )
+    assert event["success"] is True
+    assert event["actual_evicted_blocks"] == 1
+    assert event["cpu_reserve_path"] == "safe_retry"
+    manager._release_promotion_plan(context.req_id, "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_source_slot_exchange_cpu_reserve_failure_restores_ssd_sources():
+    incoming = [_key(95, group) for group in (0, 1)]
+    victims = [_key(96, group) for group in (0, 1)]
     primary, tier = _Primary(4), _Secondary(incoming)
     primary.state.update({key: True for key in victims})
     primary.exact_reserve_success = False
+    primary.reserve_promotion_success = False
+    primary.next_promotion_source_slot_offer = PromotionSourceSlotOffer(
+        victim_keys=(_key(97),),
+        exchange_keys=(_key(97),),
+        initial_safe_blocks=0,
+    )
     manager = _manager(primary, tier)
     context, _offer = _start_exchange(
         manager,
@@ -773,8 +853,12 @@ def test_source_slot_exchange_cpu_reserve_failure_restores_ssd_sources():
     manager._process_finished_jobs()
 
     assert all(primary.pins[key] == 0 for key in victims)
+    assert all(primary.state[key] is True for key in victims)
+    assert set(incoming) <= tier.resident
     assert tier.source_exchange_completed == []
     assert tier.source_exchange_rollbacks == [tier.jobs[0].job_id]
+    assert primary.pop_promotion_source_slot_offer_calls == 1
+    assert primary.promotion_source_slot_offer is None
     assert context.req_id in manager._promotion_bypass
     event = next(
         fields
@@ -784,6 +868,7 @@ def test_source_slot_exchange_cpu_reserve_failure_restores_ssd_sources():
     assert event["success"] is False
     assert event["failure_code"] == "cpu_reserve_failed"
     assert event["actual_evicted_blocks"] == 0
+    assert event["cpu_reserve_path"] == "safe_retry"
     _assert_empty(manager)
 
 
