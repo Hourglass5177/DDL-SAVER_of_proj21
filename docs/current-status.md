@@ -1182,6 +1182,16 @@ LRU并扩大相对差距，故不为它增加direct-terminal分支或模型run�
 同时多84个/1,344 tokens真实external GPU load。先判断这些额外写入是否正是形成后续收益所需的survivor，或
 是否存在不影响38,400 prefix与16次在线动作的重复驻留/无用backing；因果未闭合前不实现、不跑模型。
 
+真实payload因果审查也为No-Go，不增加未来访问驱动的store skip。82个额外CPU-store occurrence中57个随后
+在主run成为成功external source，25个到主run结束未再读；前者形成C/D深尾与A/B recall的真实CPU resident
+survivor。写入当时没有可观测future-read信号区分这两类，统一削写会同时删除已兑现收益的57块。额外16个
+SSD-store blocks都位于A06/B06 `cpu-recall` backing区间，而新增1,344 external tokens全来自`cpu_primary`；
+现有跨进程opaque key证据不能安全归因其中哪块后续必要，因此不反推oracle、不新增阈值或状态。可行动的在线
+边界继续是现有request-snapshot `(heat, position)`对完整冷tail的first-overflow拒绝。
+
+当前组合Candidate与可复核收益已闭合，下一有效扩展必须先解决独立heldout的geometry与terminal barrier
+缺口，或出现新的可观测三级动作空间；在此之前不继续微调策略、不重复tier-growing、不运行无效heldout。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
