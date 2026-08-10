@@ -882,8 +882,9 @@ GPU reference输出一致。fallback、event failure、parse error和source-slot
 64.348/353.188 ms增加20.15%/3.89%，如实保留但不否决当前prefix优先的Fast。144个SSD terminal中实际
 写467块、intentional skip为1,915次重复occurrence，resource skip为0；不得把occurrence当作唯一容量。
 
-Candidate重复工件为
-`/root/autodl-tmp/pairwise-last-copy-ssd-192-repeat-b2bfae8/lru`，退出码0。60/60、output、physical、
+Candidate重复工件曾为
+`/root/autodl-tmp/pairwise-last-copy-ssd-192-repeat-b2bfae8/lru`，退出码0；摘要与独立性能审计闭合后已删除
+该262 MB可再生云端目录，最佳Fast与LRU边界工件继续保留。60/60、output、physical、
 geometry和tier资格再次有效；target `0024`仍为32块SSD promotion并与同producer GPU reference一致。
 两个first-root barrier、全phase及全trace prefix逐项保持100%，fallback、event failure、parse error、
 resource skip和source-slot exchange仍为0；142个SSD terminal实际写467块，intentional skip为1,883次
@@ -895,8 +896,36 @@ guardrail。TTFT/E2E P95为115.890/402.760 ms，较LRU增加80.10%/14.04%；两�
 Candidate通过并保留。
 
 当前不再重复192点，也不把120→192直接宣称1.6倍有效上下文：LRU只证明120通过、192失败，真实边界
-尚未搜索；本场景还是多root reusable working set，不是单请求最大上下文。下一步只做比赛指标与现有
-capacity runner的只读结构审查，预证明一个能够给出候选/LRU可比较物理容量边界的最小运行方案后另写Go。
+尚未搜索；本场景还是多root reusable working set，不是单请求最大上下文。比赛指标、运行时开销与现有
+capacity runner的独立只读审查已经闭合，结论是先测物理容量边界，暂缓收益上限仅约1.8%的zero-I/O job压缩。
+
+容量边界闭合后的组合方向固定为`last-copy + chain`：last-copy继续作为确定性的基础放置规则，先保护已经
+验证有收益的最后副本；chain只处理last-copy没有确定答案的剩余admission/victim/keep-demote-drop动作，
+不得反转last-copy结论。这样结构收益保持为下界，在线学习负责跨workload适应性，继续作为项目的核心特色。
+
+当前唯一书面Go为`pairwise-physical-working-set-boundary.v1`，本次决定取代旧的“heldout通过后才运行容量
+边界”顺序。现有120 LRU通过、192 LRU placement失败、192 pairwise两次通过的同FP8/Qwen3-4B/3 RPS/
+160-192-224证据全部继承，不重跑。正式边界仍使用固定六个等长learn root、六个独立等量pressure root、
+recall/rerecall各root首访、每个barrier物理连续复用至少60%的现有capacity family；它测量的是稳态有效
+可复用prefix working-set，不是单请求最大上下文。
+
+先把capacity runner最窄地接成vanilla LRU baseline与`policy=lru + --ssd-last-copy-admission` candidate，
+candidate-only参数不得污染baseline，报告名称固定为pairwise；允许显式继承已有闭合点，不建立通用variant
+框架。随后LRU只探132、138；若预测的132 pass/138 fail成立，只重复132一次。132 fail时只补126，138 pass
+时只补144，仍未相邻才在当前括号内按6 blocks二分。pairwise先跑同点LRU reference与candidate 372；372
+通过才跑同点378 A/B，最后只重复candidate 372并复用其reference。372失败则不跑378，以192为下界按6
+blocks二分；378仍达到60%则立即停止检查归因，不继续向上扫。正常路径新增8次原生run。
+
+每个有效点必须60/60、same-producer output probe、physical/geometry/tier有效，fallback、event failure、
+parse error和resource skip为0；recall与rerecall分别按六个first-root请求达到60%。LRU request throughput至少
+2.85 RPS，pairwise request/token throughput均至少保留同点LRU的95%；TTFT/E2E P95与SSD load延迟如实报告
+但不单独否决prefix-first边界。output、physical、geometry或数据面失败不是容量上界，源码修复后只重跑原
+失败命令一次。最终通过点重复失败则边界不confirmed，不追加seed、rate或geometry。
+
+预期离散括号是LRU `[132 pass, 138 fail]`、pairwise `[372 pass, 378 fail]`。闭合后只发布
+`pairwise_max_passing / lru_max_passing`，准确称为“固定六root、等量独立pressure、双barrier、60%物理
+连续复用条件下的稳态有效可复用prefix working-set扩展倍数”，并同时给出两个6-block括号；不得称为单请求
+最大上下文、通用8K能力或任意Agent workload的上下文扩展。
 
 ## 停止条件
 

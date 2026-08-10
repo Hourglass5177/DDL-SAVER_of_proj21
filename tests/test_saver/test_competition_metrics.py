@@ -707,7 +707,7 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
             {"value": 12, "attempt": 1, "passed": True, "reason": ""}
         ],
     }
-    assert report["capacity"]["chain"] == report["capacity"]["lru"]
+    assert report["capacity"]["pairwise"] == report["capacity"]["lru"]
     assert report["effective_context_extension_factor"] is None
     assert report["capacity_contract"]["score_grain"] == (
         "first_request_per_root_per_phase"
@@ -740,6 +740,128 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
             "first_request_per_root_per_phase",
         )
     ] * 2
+
+
+def test_capacity_runner_uses_role_ranges_and_pairwise_only_native_arg(
+    tmp_path, monkeypatch
+) -> None:
+    for value in (132, 138, 372, 378):
+        _write_capacity_contract(tmp_path / str(value), value)
+    calls = []
+
+    def fake_run_native(_args, **kwargs):
+        calls.append(kwargs)
+        return {"requests": {"request_rate": 3.0}}, []
+
+    def fake_evaluate(*_args, policy, **_kwargs):
+        call = calls[-1]
+        value = int(call["trace"].parent.name)
+        maximum = 372 if policy == "chain" else 132
+        return {
+            "passed": value <= maximum,
+            "failures": [] if value <= maximum else ["physical_reuse"],
+            "checks": {"chain_token_throughput": True},
+        }
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.run_native", fake_run_native
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.evaluate_capacity_point",
+        fake_evaluate,
+    )
+    report = _run_capacity(
+        Namespace(
+            output_dir=tmp_path / "out",
+            trace=tmp_path / "{value}" / "requests.jsonl",
+            request_rate=3.0,
+            start_capacity=12,
+            max_capacity=24,
+            lru_start_capacity=132,
+            lru_max_capacity=138,
+            pairwise_start_capacity=372,
+            pairwise_max_capacity=378,
+            capacity_resolution=6,
+            confirmations=2,
+            minimum_reuse_rate=0.60,
+            inherit_capacity=[],
+        )
+    )
+
+    assert len(calls) == 8
+    candidate_calls = [
+        call for call in calls if call.get("extra_native_args")
+    ]
+    assert len(candidate_calls) == 3
+    assert all(call["policy"] == "lru" for call in calls)
+    assert all(
+        call["extra_native_args"] == ("--ssd-last-copy-admission",)
+        for call in candidate_calls
+    )
+    assert all(
+        call.get("extra_native_args", ()) == ()
+        for call in calls
+        if call not in candidate_calls
+    )
+    assert report["capacity"]["lru"]["max_passing"] == 132
+    assert report["capacity"]["pairwise"]["max_passing"] == 372
+    assert report["effective_context_extension_factor"] == pytest.approx(372 / 132)
+    assert report["capacity_comparison"] == (
+        "pairwise-last-copy-vs-vanilla-lru"
+    )
+    assert "chain" not in json.dumps(report)
+
+
+def test_capacity_runner_inherits_closed_pairwise_points_without_native(
+    tmp_path, monkeypatch
+) -> None:
+    trace = _write_capacity_contract(tmp_path / "12", 12)
+    result = {"requests": {"request_rate": 3.0}}
+    rows = []
+    inherited = {}
+    for role in ("lru", "pairwise"):
+        directory = tmp_path / f"closed-{role}"
+        directory.mkdir()
+        (directory / "result.json").write_text(
+            json.dumps(result), encoding="utf-8"
+        )
+        (directory / "requests.jsonl").write_text("", encoding="utf-8")
+        inherited[role] = directory
+
+    native_calls = []
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.run_native",
+        lambda *_args, **kwargs: native_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.evaluate_capacity_point",
+        lambda *_args, **_kwargs: {"passed": True, "failures": []},
+    )
+    report = _run_capacity(
+        Namespace(
+            output_dir=tmp_path / "out",
+            trace=trace,
+            request_rate=3.0,
+            start_capacity=12,
+            max_capacity=12,
+            lru_start_capacity=None,
+            lru_max_capacity=None,
+            pairwise_start_capacity=None,
+            pairwise_max_capacity=None,
+            capacity_resolution=6,
+            confirmations=1,
+            minimum_reuse_rate=0.60,
+            inherit_capacity=[
+                f"lru:12={inherited['lru']}",
+                f"pairwise:12={inherited['pairwise']}",
+            ],
+        )
+    )
+
+    assert native_calls == []
+    assert report["evidence"]["lru"][0]["inherited"] is True
+    assert report["evidence"]["pairwise"][0]["inherited"] is True
+    assert report["evidence"]["pairwise"][0]["native_policy"] == "lru"
 
 
 @pytest.mark.parametrize("drift", ["ids", "roots", "repeat", "order"])
@@ -893,6 +1015,27 @@ def test_native_command_preserves_single_runner_and_same_resources() -> None:
     assert command[command.index("--policy") + 1] == "chain"
     assert command[command.index("--gpu-blocks") + 1] == "727"
     assert command[command.index("--reference-result") + 1] == "out/lru"
+
+    baseline = build_native_command(
+        args,
+        policy="lru",
+        trace=Path("trace/requests.jsonl"),
+        output_dir=Path("out/lru"),
+        request_rate=3.0,
+        reference_result=None,
+    )
+    pairwise = build_native_command(
+        args,
+        policy="lru",
+        trace=Path("trace/requests.jsonl"),
+        output_dir=Path("out/pairwise"),
+        request_rate=3.0,
+        reference_result=Path("out/lru"),
+        extra_native_args=("--ssd-last-copy-admission",),
+    )
+    assert "--ssd-last-copy-admission" not in baseline
+    assert "--ssd-last-copy-admission" in pairwise
+    assert pairwise[pairwise.index("--policy") + 1] == "lru"
 
 
 def test_ab_can_inherit_closed_lru_directory(tmp_path, monkeypatch) -> None:
@@ -1202,6 +1345,44 @@ def test_scorecard_rejects_pre_audit_capacity_artifact(tmp_path) -> None:
     )
     assert report["effective_context_extension_factor"] is None
     assert report["legacy_evidence_rejected"]["capacity"] is True
+
+
+def test_scorecard_preserves_pairwise_capacity_name(tmp_path) -> None:
+    capacity = tmp_path / "capacity.json"
+    capacity.write_text(
+        json.dumps(
+            {
+                "capacity_contract": {"qualified": True},
+                "capacity": {
+                    "lru": {
+                        "max_passing": 132,
+                        "first_failing": 138,
+                        "confirmed": True,
+                        "records": [],
+                    },
+                    "pairwise": {
+                        "max_passing": 372,
+                        "first_failing": 378,
+                        "confirmed": True,
+                        "records": [],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = _build_scorecard(
+        Namespace(
+            fixed_result=None,
+            capacity_result=capacity,
+            throughput_result=None,
+            output_dir=tmp_path / "scorecard",
+        )
+    )
+
+    assert report["effective_context_extension_factor"] == pytest.approx(372 / 132)
+    assert set(report["capacity"]) == {"lru", "pairwise"}
 
 
 def test_fixed_point_uses_role_score_phases_fallback_and_tier() -> None:
