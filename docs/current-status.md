@@ -805,8 +805,9 @@ request及logical position表达，不序列化key、不新增hash、I/O、等�
 在3 RPS间隙异步完成，再另写实际restore候选Go。实际候选不得先free再抢slot、不得由SAVER改ref count或
 复制allocator；只能由vLLM拥有窄的request-owned restore begin/commit和正常free生命周期。
 
-`5e7d21e`的唯一原生工件为
-`/root/autodl-tmp/gpu-restore-closure-shadow-192-5e7d21e/lru`。60/60、output、physical和geometry有效，
+`5e7d21e`的唯一原生运行目录曾为
+`/root/autodl-tmp/gpu-restore-closure-shadow-192-5e7d21e/lru`；摘要闭合后删除该264 MB可再生目录，
+正式120通过baseline与192 LRU失败工件继续保留。60/60、output、physical和geometry有效，
 fallback与event failure为0；主物理结果仍为16,896/24,576 tokens，native selected/applied及LRU placement
 未被shadow改变。metrics freeze前共有1,881个actual victim closure事件，全部clean、无preemption；其中
 1,736个同时满足finish时CPU ready、request-owned、sole-owner和完整incoming APC映射。
