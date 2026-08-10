@@ -17,7 +17,7 @@ python -m experiments.workload_generation \
 输出目录包含 canonical v2 `requests.jsonl`与`manifest.json`。同一 phase 内按固定 offset 发请求；phase 之间有
 完成 barrier。只有显式传入`--request-rate`时才等比例改变 phase 内 arrival。
 
-当前 suite 可用 `--list` 查看，共十个互补点。`tier-growing-recall` 依次进入 nominal GPU、CPU、SSD
+当前 suite 可用 `--list` 查看，共十三个互补点。`tier-growing-recall` 依次进入 nominal GPU、CPU、SSD
 压力区间，并在 manifest 中记录边界和阶段累计工作集；正式tier资格仍要求真实geometry、CPU/SSD store
 和CPU→SSD store path，具体复用source只作诊断。
 相同 prefix 的行为仅由低压 guardrail 覆盖。独立 root 的首个完整 token block 必须不同；物化器
@@ -35,6 +35,9 @@ python -m experiments.workload_generation \
 | `rag-long-doc` | 两个稳定长文档经过一轮检索文档扫描后再次复用 |
 | `multi-tenant-abrupt-recall` | 等长 A/B→C/D→A/B 校准点，用于隔离突发租户切换 |
 | `agent-model-switch` | 单个 agent 在基础模型与真实 LoRA 路由间切换并分别 recall |
+| `request-preemption-stress` | 8 个活跃对话同时续写，不同上下文成本下有多个 victim 能单次覆盖缺口 |
+| `rag-preemption-burst` | 6 个已缓存长文档同时做 384/512-token 摘要，比较多个大 victim |
+| `agent-preemption-burst` | 10 个独立 agent 任务进入 256–768-token 规划洪峰，缺口大于任一 victim |
 
 parent/depends-on edge 等待父请求终态；同 phase 无依赖请求保持并发。每个点都把测量阶段的显式
 target 输出与同一 server 内串行生成的 salted GPU reference 比较；target 的物理来源只取测量阶段
@@ -83,6 +86,37 @@ target 与 GPU reference 的正确性资格。`result.json`保存commit/dirty、
 `server.log`保存服务输出。runner只终止自己启动的独立进程组。
 
 旧实验矩阵和双runner入口已删除。需要新固定点时扩展canonical workload IR，不再新增另一套runner。
+
+### 请求抢占压力点
+
+三个抢占点必须使用各自固定的并发几何，避免退化成“不抢占”、
+“只有一个可行 victim”或“单请求饥饿”：
+
+| point | request rate | GPU blocks | 预期选择形态 |
+|---|---:|---:|---|
+| `request-preemption-stress` | 16 | 520 | 多个 victim 可单次覆盖缺口 |
+| `rag-preemption-burst` | 12 | 680 | 多个长 prompt victim 可选 |
+| `agent-preemption-burst` | 20 | 560 | 无单一 victim 足够，需要连续决策 |
+
+```bash
+python -m experiments.workload_generation \
+  --point request-preemption-stress --format canonical \
+  --model-path /path/to/Qwen3-4B --request-rate 16 \
+  --output-dir tmp/preemption-workload
+
+python -m src.runtime.native_runner \
+  --model-path /path/to/Qwen3-4B \
+  --trace tmp/preemption-workload/request-preemption-stress/requests.jsonl \
+  --output-dir tmp/native/preemption-native \
+  --policy lru --request-preemption-policy native \
+  --request-rate 16 --gpu-blocks 520 --max-model-len 4096 \
+  --cpu-gb 0.003 --ssd-gb 0
+```
+
+对 `min_recompute` 复用同一 bundle 和全部资源参数，只改
+`--request-preemption-policy min_recompute`，并用 native 结果目录作 `--reference-result`。
+`0.003 GiB` CPU 只用于满足当前 offloading connector 至少一个 KV block 的启动约束；
+该固定点不用 CPU/SSD 容量缓解 GPU 压力。
 
 ## 4. 比赛边界与汇总
 

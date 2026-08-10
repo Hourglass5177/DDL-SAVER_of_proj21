@@ -30,10 +30,15 @@ GPU replacement 使用 vLLM 原生 LRU。历史研究事件只作诊断，不能
 `request_preemption_policy=native|min_recompute`：
 
 - `native`（默认）通过观测 wrapper 保持 vLLM FCFS 队尾或 priority 原生选择；
-- `min_recompute` 只读取 running 请求的顺序、优先级、到达时间、已计算 token、已分配物理 block
-  数和历史抢占次数，在同一 priority 边界内选择预计重算代价较低的 victim。
+- `min_recompute` 只读取 running 请求的顺序、优先级、到达时间、已计算/剩余 token、
+  已分配物理 block、当前 free blocks 和历史抢占次数。它估算 running set 完成生成前的
+  projected capacity shortfall，并在同一 priority 边界内求解覆盖缺口的 victim 集合。
+  集合目标依次为最小化丢弃的已计算 token、victim 数量和超额释放 block；不再在无单一
+  victim 足够时逐个按 token/projected-relief 贪心选择。
 
-策略只返回请求 ID。vLLM 校验选择后负责本轮 token/encoder/spec 状态回滚、请求状态转换和 KV
+策略规划完整 victim 集合，但 hook 每轮只返回集合中的第一个请求 ID。vLLM 校验选择后负责本轮
+token/encoder/spec 状态回滚、请求状态转换和 KV
 释放；Connector、CPU/SSD store、promotion 与 GPU load 不受策略控制。策略异常、空结果或非法请求 ID
 均回退到原生 victim 选择。每次决策写入 `request_preemption_decision`，包含候选快照、策略选择、
-Scheduler 最终采用的 victim、选择原因、策略延迟和回退原因；指标回传不参与 KV 生命周期。
+规划集合及其总 token/relief、Scheduler 最终采用的 victim、projected shortfall/relief、选择原因、策略延迟和
+回退原因；指标回传不参与 KV 生命周期。

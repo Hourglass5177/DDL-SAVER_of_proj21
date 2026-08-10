@@ -28,9 +28,10 @@ canonical workload -> native runner -> vLLM
 
 锁定的 vLLM 0.23.0 GPU APC victim/admission hook 已实现，但多个原生固定点已经证伪 custom victim、
 admission bypass 和同步 demote，production connector 因此不注册该 hook。CPU→SSD staging 与
-promotion 仍走原生物理数据面。当前 canonical suite 有十个互补点，覆盖
+promotion 仍走原生物理数据面。当前 canonical suite 有十三个互补点，覆盖
 tier 增长压力、conversation 暂停恢复、agent 分支、稳定/冷热、渐进 drift、长文档 RAG、突发
-多租户 recall 和真实 base/LoRA 模型切换。最新验证状态与重新运行 A/B 的限制见
+多租户 recall、真实 base/LoRA 模型切换，以及 conversation/RAG/agent 三种请求级抢占压力。
+最新验证状态与重新运行 A/B 的限制见
 [当前状态](docs/current-status.md)。
 
 ## 快速开始
@@ -46,7 +47,8 @@ python -m src.runtime.native_runner --help
 
 请求级 KV 压力策略默认保持 vLLM 原生行为；可在实验时增加
 `--request-preemption-policy min_recompute`。该策略只选择 victim，现有 KV 驱逐、offload 和加载路径
-仍由 vLLM/SAVER 数据面执行。原始决策写入 `events/`，聚合计数和 fallback 原因位于结果文件的
+仍由 vLLM/SAVER 数据面执行；策略内部会先规划覆盖容量缺口的最低总重算成本 victim 集合，再逐轮
+向 Scheduler 返回一个受害者。原始决策写入 `events/`，聚合计数和 fallback 原因位于结果文件的
 `request_preemption` 字段。
 
 ## 目录

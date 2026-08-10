@@ -52,10 +52,12 @@ vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue �
 
 ## 请求抢占 hook
 
-KV allocation 失败后的请求级抢占使用单独的纯选择 hook。Scheduler 向 hook 提供只读候选快照，hook
-只返回一个 request ID；Scheduler 继续拥有当前 step 回滚、`_preempt_request()`、KV block 释放以及
+KV allocation 失败后的请求级抢占使用单独的纯规划 hook。Scheduler 向 hook 提供只读候选快照，hook
+计算覆盖 projected shortfall 的最低重算成本 victim 集合，并只返回本轮应执行的第一个 request ID；
+Scheduler 继续拥有当前 step 回滚、`_preempt_request()`、KV block 释放以及
 后续恢复。默认 `native` 保持原生选择；实验模式 `min_recompute` 在不跨越 priority 边界的前提下，
-优先选择历史抢占少、单位分配 block 重算 token 少的请求。观测 wrapper 记录候选、策略 victim、
+根据已分配 block 和剩余生成 token 估算 projected capacity shortfall，用有界动态规划最小化集合的
+总丢弃 token、victim 数和超额释放。观测 wrapper 记录候选、规划集合、策略 victim、
 Scheduler 最终 victim、原因、延迟和 fallback；该入口不调用 CPU/SSD 驱逐和加载机制。
 
 ## 指标

@@ -410,7 +410,7 @@ index 478effc..82999fb 100644
 +
  from vllm.compilation.cuda_graph import CUDAGraphStat
  from vllm.config import VllmConfig
-@@ -62,6 +62,38 @@
+@@ -62,6 +62,41 @@
  logger = init_logger(__name__)
 -
 +
@@ -428,6 +428,7 @@ index 478effc..82999fb 100644
 +    total_tokens: int
 +    allocated_blocks: int
 +    num_preemptions: int
++    remaining_tokens: int
 +
 +
 +class RequestPreemptionHook(Protocol):
@@ -438,6 +439,8 @@ index 478effc..82999fb 100644
 +        candidates: Sequence[RequestPreemptionCandidate],
 +        requester_id: str,
 +        scheduling_policy: str,
++        free_blocks: int,
++        block_size: int,
 +    ) -> tuple[Any, str | None]: ...
 +
 +    def close_selection(
@@ -451,7 +454,7 @@ index 478effc..82999fb 100644
  class Scheduler(SchedulerInterface):
      def __init__(
          self,
-@@ -244,8 +276,14 @@
+@@ -244,8 +279,14 @@
          )
          # Bind GPU block pool to the KV connector. This must happen after
          # kv_cache_manager is constructed so block_pool is available.
@@ -467,7 +470,7 @@ index 478effc..82999fb 100644
 +
          self.use_pp = self.parallel_config.pipeline_parallel_size > 1
          self.use_v2_model_runner = vllm_config.use_v2_model_runner
-@@ -290,6 +328,92 @@
+@@ -290,6 +331,100 @@
          # async KV loads). Their remaining-block reservation gates async loads.
          self._inflight_prefills: set[Request] = set()
 -
@@ -492,6 +495,12 @@ index 478effc..82999fb 100644
 +                        ).blocks
 +                    ),
 +                    num_preemptions=candidate.num_preemptions,
++                    remaining_tokens=max(
++                        0,
++                        candidate.num_prompt_tokens
++                        + candidate.max_tokens
++                        - candidate.num_computed_tokens,
++                    ),
 +                )
 +                for position, candidate in enumerate(self.running)
 +            )
@@ -503,6 +512,8 @@ index 478effc..82999fb 100644
 +                    candidates,
 +                    requester.request_id,
 +                    str(self.policy.value),
++                    self.kv_cache_manager.block_pool.get_num_free_blocks(),
++                    self.block_size,
 +                )
 +            except Exception:
 +                fallback_reason = "hook_exception"
@@ -561,7 +572,7 @@ index 478effc..82999fb 100644
      def _mamba_block_aligned_split(
          self,
          request: Request,
-@@ -469,34 +593,30 @@
+@@ -469,34 +604,30 @@
                          # The request can be scheduled.
                          break
 -

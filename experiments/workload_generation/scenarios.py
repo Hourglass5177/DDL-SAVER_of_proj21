@@ -16,6 +16,7 @@ from .model import (
 
 BLOCK_TOKENS = 16
 OUTPUT_TOKENS = 32
+PREEMPTION_STRESS_OUTPUT_TOKENS = 512
 CAPACITY_PREFIX_BLOCKS = 240
 
 
@@ -606,6 +607,141 @@ def build_agent_model_switch_point() -> WorkloadPointSpec:
     )
 
 
+def _build_reused_branch_preemption_point(
+    *,
+    point_id: str,
+    scenario: str,
+    branch_prefix: str,
+    root_blocks: tuple[int, ...],
+    extension_blocks: tuple[int, ...],
+    stress_output_tokens: tuple[int, ...],
+    capacity_blocks: int,
+    description: str,
+) -> WorkloadPointSpec:
+    """Build independent reused branches that overlap during long decode."""
+    branch_count = len(root_blocks)
+    if not (
+        branch_count
+        == len(extension_blocks)
+        == len(stress_output_tokens)
+    ):
+        raise ValueError("preemption branch geometries must have equal lengths")
+    nodes: list[ContentNode] = []
+    requests: list[RequestSpec] = []
+
+    for index, (root_count, child_count) in enumerate(
+        zip(root_blocks, extension_blocks, strict=True)
+    ):
+        branch = f"{branch_prefix}-{index:02d}"
+        root_id = f"{branch}-root"
+        child_id = f"{branch}-long"
+        warmup_id = f"{point_id}-{branch}-warmup"
+        nodes.extend(
+            (
+                ContentNode(root_id, None, root_count),
+                ContentNode(child_id, root_id, child_count),
+            )
+        )
+        requests.append(
+            RequestSpec(
+                request_id=warmup_id,
+                timestamp=float(len(requests)),
+                leaf_id=root_id,
+                suffix_blocks=4,
+                output_tokens=OUTPUT_TOKENS,
+                phase="warmup",
+                scenario=scenario,
+                tenant_id=branch,
+            )
+        )
+
+    for index, output_tokens in enumerate(stress_output_tokens):
+        branch = f"{branch_prefix}-{index:02d}"
+        requests.append(
+            RequestSpec(
+                request_id=f"{point_id}-{branch}-stress",
+                timestamp=float(len(requests)),
+                leaf_id=f"{branch}-long",
+                suffix_blocks=4,
+                output_tokens=output_tokens,
+                phase="stress",
+                scenario=scenario,
+                tenant_id=branch,
+                parent_request_id=f"{point_id}-{branch}-warmup",
+            )
+        )
+
+    return _point(
+        point_id,
+        "calibration",
+        scenario,
+        tuple(nodes),
+        tuple(requests),
+        description,
+        capacity_blocks=capacity_blocks,
+        score_phases=("stress",),
+        output_probe_request_id=(
+            f"{point_id}-{branch_prefix}-00-stress"
+        ),
+        output_probe_expected_source="any_reused",
+    )
+
+
+def build_request_preemption_stress_point() -> WorkloadPointSpec:
+    """Concurrent conversation continuations with several sufficient victims."""
+    branch_count = 8
+    return _build_reused_branch_preemption_point(
+        point_id="request-preemption-stress",
+        scenario="request_preemption_conversation",
+        branch_prefix="preempt-branch",
+        root_blocks=(32,) * branch_count,
+        extension_blocks=tuple(
+            8 * (index + 1) for index in range(branch_count)
+        ),
+        stress_output_tokens=(PREEMPTION_STRESS_OUTPUT_TOKENS,) * branch_count,
+        capacity_blocks=520,
+        description=(
+            "Eight active conversations resume together with increasing context "
+            "costs; use 16 RPS and 520 GPU blocks so several victims can cover "
+            "the projected shortfall alone."
+        ),
+    )
+
+
+def build_rag_preemption_burst_point() -> WorkloadPointSpec:
+    """Long-document RAG summaries with several large viable victims."""
+    return _build_reused_branch_preemption_point(
+        point_id="rag-preemption-burst",
+        scenario="rag_preemption_burst",
+        branch_prefix="rag-query",
+        root_blocks=(72, 80, 88, 96, 104, 112),
+        extension_blocks=(8, 8, 12, 12, 16, 16),
+        stress_output_tokens=(384, 512, 384, 512, 384, 512),
+        capacity_blocks=680,
+        description=(
+            "Six cached long documents receive simultaneous summary queries with "
+            "mixed generation lengths; use 12 RPS and 680 GPU blocks."
+        ),
+    )
+
+
+def build_agent_preemption_burst_point() -> WorkloadPointSpec:
+    """Independent agent tasks whose combined deficit needs several victims."""
+    return _build_reused_branch_preemption_point(
+        point_id="agent-preemption-burst",
+        scenario="agent_preemption_burst",
+        branch_prefix="agent-task",
+        root_blocks=(24,) * 10,
+        extension_blocks=(8, 12, 16, 20, 24, 28, 32, 36, 40, 44),
+        stress_output_tokens=(256, 384, 512, 640, 768) * 2,
+        capacity_blocks=560,
+        description=(
+            "Ten independent agent tasks enter mixed 256-768-token planning "
+            "bursts; use 20 RPS and 560 GPU blocks so no single victim is enough."
+        ),
+    )
+
+
 def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
     """Build a fixed-shape member of the single-variable capacity family."""
     root_count = 12
@@ -658,16 +794,23 @@ def build_native_workloads() -> tuple[WorkloadPointSpec, ...]:
         build_rag_long_doc_point(),
         build_multi_tenant_abrupt_recall_point(),
         build_agent_model_switch_point(),
+        build_request_preemption_stress_point(),
+        build_rag_preemption_burst_point(),
+        build_agent_preemption_burst_point(),
     )
 
 
 __all__ = [
     "BLOCK_TOKENS",
     "CAPACITY_PREFIX_BLOCKS",
+    "PREEMPTION_STRESS_OUTPUT_TOKENS",
     "build_capacity_point",
+    "build_agent_preemption_burst_point",
     "build_agent_model_switch_point",
     "build_high_stable_hot_cold_point",
     "build_multi_tenant_abrupt_recall_point",
     "build_native_workloads",
+    "build_request_preemption_stress_point",
+    "build_rag_preemption_burst_point",
     "build_rag_long_doc_point",
 ]

@@ -38,6 +38,9 @@ def test_suite_restores_growth_branch_stable_scan_and_drift_semantics():
         "rag-long-doc",
         "multi-tenant-abrupt-recall",
         "agent-model-switch",
+        "request-preemption-stress",
+        "rag-preemption-burst",
+        "agent-preemption-burst",
     }
     tier = points["tier-growing-recall"]
     conversation = points["conversation-growing-recall"]
@@ -58,6 +61,117 @@ def test_suite_restores_growth_branch_stable_scan_and_drift_semantics():
         "shift",
         "recall",
     }
+
+
+def test_request_preemption_stress_has_multi_victim_decode_overlap():
+    point = _points()["request-preemption-stress"]
+    warmup = [request for request in point.requests if request.phase == "warmup"]
+    stress = [request for request in point.requests if request.phase == "stress"]
+
+    assert len(warmup) == len(stress) == 8
+    assert all(request.parent_request_id is None for request in warmup)
+    assert all(request.parent_request_id is not None for request in stress)
+    assert {request.tenant_id for request in warmup} == {
+        request.tenant_id for request in stress
+    }
+    assert {request.output_tokens for request in warmup} == {32}
+    assert {request.output_tokens for request in stress} == {512}
+    assert [
+        sum(node.block_count for node in point.content_path(request.leaf_id))
+        for request in stress
+    ] == [40, 48, 56, 64, 72, 80, 88, 96]
+    assert point.resource_pool.capacity_bytes == 520
+    assert point.output_probe_request_id == stress[0].request_id
+    assert point.output_probe_expected_source == "any_reused"
+
+    rows = materialize_canonical_rows(
+        point, _CharacterTokenizer(), request_rate=16.0
+    )
+    stress_rows = [row for row in rows if row["phase"] == "stress"]
+    assert all(row["depends_on_request_id"] for row in stress_rows)
+    assert all(row["eligible_reuse_tokens"] > 0 for row in stress_rows)
+    assert [row["prompt_tokens"] // point.block_tokens for row in stress_rows] == [
+        44,
+        52,
+        60,
+        68,
+        76,
+        84,
+        92,
+        100,
+    ]
+    assert sum(
+        row["prompt_tokens"] // point.block_tokens
+        + row["output_tokens"] // point.block_tokens
+        for row in stress_rows
+    ) == 832
+
+    manifest = build_canonical_manifest(
+        point, rows, _CharacterTokenizer(), request_rate=16.0
+    )
+    assert manifest["arrival_process"] == {
+        "kind": "fixed_rate",
+        "request_rate": 16.0,
+        "phase_barriers": True,
+        "phase_order": ["warmup", "stress"],
+    }
+
+
+def test_rag_preemption_burst_has_multiple_large_realistic_victims():
+    point = _points()["rag-preemption-burst"]
+    stress = [request for request in point.requests if request.phase == "stress"]
+
+    assert len(stress) == 6
+    assert [request.output_tokens for request in stress] == [
+        384,
+        512,
+        384,
+        512,
+        384,
+        512,
+    ]
+    assert point.resource_pool.capacity_bytes == 680
+    rows = materialize_canonical_rows(
+        point, _CharacterTokenizer(), request_rate=12.0
+    )
+    stress_rows = [row for row in rows if row["phase"] == "stress"]
+    assert [row["prompt_tokens"] // point.block_tokens for row in stress_rows] == [
+        84,
+        92,
+        104,
+        112,
+        124,
+        132,
+    ]
+    final_blocks = [
+        row["prompt_tokens"] // point.block_tokens
+        + row["output_tokens"] // point.block_tokens
+        for row in stress_rows
+    ]
+    assert final_blocks == [108, 124, 128, 144, 148, 164]
+    assert sum(final_blocks) == 816
+    assert sum(blocks >= 816 - 680 for blocks in final_blocks) == 3
+
+
+def test_agent_preemption_burst_requires_a_multi_victim_sequence():
+    point = _points()["agent-preemption-burst"]
+    stress = [request for request in point.requests if request.phase == "stress"]
+
+    assert len(stress) == 10
+    assert point.resource_pool.capacity_bytes == 560
+    rows = materialize_canonical_rows(
+        point, _CharacterTokenizer(), request_rate=20.0
+    )
+    stress_rows = [row for row in rows if row["phase"] == "stress"]
+    final_blocks = [
+        row["prompt_tokens"] // point.block_tokens
+        + row["output_tokens"] // point.block_tokens
+        for row in stress_rows
+    ]
+    assert final_blocks == [52, 64, 76, 88, 100, 72, 84, 96, 108, 120]
+    projected_shortfall = sum(final_blocks) - point.resource_pool.capacity_bytes
+    assert projected_shortfall == 300
+    assert max(final_blocks) < projected_shortfall
 
 
 def test_growth_points_advance_content_instead_of_replaying_exact_leaves():

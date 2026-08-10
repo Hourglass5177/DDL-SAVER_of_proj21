@@ -6,7 +6,13 @@ from .model import (
     ResourcePoolSpec,
     WorkloadPointSpec,
 )
-from .scenarios import build_capacity_point, build_native_workloads
+from .scenarios import (
+    build_capacity_point,
+    build_agent_preemption_burst_point,
+    build_native_workloads,
+    build_rag_preemption_burst_point,
+    build_request_preemption_stress_point,
+)
 
 __all__ = [
     "ContentNode",
@@ -14,5 +20,8 @@ __all__ = [
     "ResourcePoolSpec",
     "WorkloadPointSpec",
     "build_capacity_point",
+    "build_agent_preemption_burst_point",
     "build_native_workloads",
+    "build_rag_preemption_burst_point",
+    "build_request_preemption_stress_point",
 ]
