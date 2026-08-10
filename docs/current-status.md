@@ -819,6 +819,37 @@ prefix，shift与reshift结果完全相同：六个learn root分别为`0/23/32/3
 不实现restore、不运行CPU→GPU microbench或模型Fast。专用hook、只读inspection、CLI和测试精确退役；
 下一结构不得把同一151-block post-forward restore改名后恢复。
 
+后续两个替代动作已静态证伪，不写shadow。GPU-resident incoming的CPU exclusive handoff按字面条件没有
+可逐出的CPU-only last-copy块，动作密度为0；放宽后则重新组合已失败的duplicate-first、同步pre-forward
+demote与lease/reciprocal状态机。CPU-primary-load-coupled GPU↔CPU source-slot swap在shift与reshift各有
+192-block load/victim occurrence上限，但这些请求逐出的全是shift family，learn连续victim上限均为0，
+不能改善下一barrier。recall/rerecall的192-block learn victim已经晚于对应首访，不得混入pressure证据。
+
+复审同时纠正了`last-copy-aware-ssd-shadow-192.v1`的解释：它按当时预写的复合门槛确实No-Go，但该门槛
+错误地要求由第一动作创造的后续catalog和source slots提前出现在未处理baseline中，并把可由安全
+SSD-backed CPU副本循环替代的exchange误当成收益必要条件。因此actual exchange=0只证伪“预先必须有
+160 exchange”的诊断设计，不能证伪pairwise SSD store admission本身；这不是把151-block GPU restore
+改名恢复。
+
+当前唯一书面Go为`pairwise-last-copy-ssd-store-admission-192.v2`。SSD仍按原LRU选择free slots与native
+victim，不扫描或重排；只有完整KV group的incoming在CPU/GPU已有副本、而本次native victim是SSD-only
+最后一份时，job-local地跳过该incoming写入、保留victim和slot。intentional skip不登记SSD pending、
+不增加backing attempt或retry-exhausted，不保存pair/lease/等待；同job其它keys照常异步写，manager仍
+对原metadata完成CPU source release。passthrough GPU hook只维护actual residency，native selected与
+applied不变。既有source-slot事务、CPU victim、allocator/ref、payload、容量和I/O实现不改。
+
+同192固定点的块守恒预证明为：learn末CPU/SSD均为192 learn；shift只写32个free-slot shift并跳过160个
+有害覆盖，phase末CPU为192 shift、SSD为192 learn+32 shift，L/S unique各192。后续每次32-block
+promotion可由安全SSD-backed CPU victim循环或既有exact source-slot exchange任意组合完成；exchange
+合法最小值为0，不能为了制造事件而禁止安全路径。
+
+聚焦测试通过后只运行一次同192 FP8/Qwen3-4B/3 RPS/160-192-224 Fast，继承`db48156` LRU。正式shift
+区间必须intentional skip 160个完整块且SSD payload只写32个free-slot块；60/60、output/physical/
+geometry/tier有效，fallback与event failure为0；recall和rerecall first-root各至少116/192 blocks，
+即至少1,856 tokens且各自较LRU增加至少1,344 tokens；request throughput至少2.85 RPS，request/token
+throughput均至少保留LRU的95%。实际出现的source-slot exchange必须全部exact成功，但数量可为0。
+任一条件失败即退役，不调capacity、rate、victim顺序、水位、retry、seed或geometry。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
