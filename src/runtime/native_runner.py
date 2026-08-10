@@ -598,18 +598,30 @@ async def run_output_isolation(
         }
 
     root = target
+    root_child = None
     while root.get("parent_request_id"):
+        root_child = root
         root = request_by_id[str(root["parent_request_id"])]
+    assert root_child is not None
     model = _model_for_request(args, root)
     if model is None:
         return None
-    prompt_token_ids = _prompt_token_ids(args.model_path, str(root["prompt"]))
+    root_token_ids = _prompt_token_ids(args.model_path, str(root["prompt"]))
+    child_token_ids = _prompt_token_ids(
+        args.model_path, str(root_child["prompt"])
+    )
+    root_length = len(root_token_ids)
+    assert child_token_ids[:root_length] == root_token_ids
+    probe_token_ids = child_token_ids[: root_length + 1]
+    assert len(probe_token_ids) == root_length + 1
     root_id = str(root["request_id"])
-    external = dict(root)
+    external = dict(root_child)
     external.update(
         {
             "request_id": f"probe-root-external-{target_id}-{root_id}",
-            "prompt": prompt_token_ids,
+            "prompt": probe_token_ids,
+            "prompt_tokens": len(probe_token_ids),
+            "output_tokens": int(root["output_tokens"]),
         }
     )
     external.pop("cache_salt", None)
@@ -618,15 +630,19 @@ async def run_output_isolation(
     prime.update(
         {
             "request_id": f"probe-root-prime-{target_id}-{root_id}",
-            "prompt": prompt_token_ids,
+            "prompt": root_token_ids,
+            "prompt_tokens": root_length,
+            "output_tokens": 1,
             "cache_salt": salt,
         }
     )
-    reference_item = dict(root)
+    reference_item = dict(root_child)
     reference_item.update(
         {
             "request_id": f"probe-root-reference-{target_id}-{root_id}",
-            "prompt": prompt_token_ids,
+            "prompt": probe_token_ids,
+            "prompt_tokens": len(probe_token_ids),
+            "output_tokens": int(root["output_tokens"]),
             "cache_salt": salt,
         }
     )
@@ -648,6 +664,7 @@ async def run_output_isolation(
         "comparison_mode": "cold_root_external_vs_same_boundary_gpu_reference",
         "target_request_id": target_id,
         "root_request_id": root_id,
+        "expected_cached_tokens": root_length,
         "external_row": rows[0] if rows else {},
         "prime_row": rows[1] if len(rows) > 1 else {},
         "gpu_reference": rows[2] if len(rows) > 2 else {},
@@ -742,9 +759,10 @@ def qualify_output_isolation(
         and prime.get("success") is True
         and reference.get("success") is True
         and prime.get("cached_tokens") == 0
-        and isinstance(external_row.get("cached_tokens"), int)
-        and external_row.get("cached_tokens", 0) > 0
-        and external_row.get("cached_tokens") == reference.get("cached_tokens")
+        and external_row.get("cached_tokens")
+        == isolation.get("expected_cached_tokens")
+        and reference.get("cached_tokens")
+        == isolation.get("expected_cached_tokens")
         and external_row.get("prompt_tokens") == reference.get("prompt_tokens")
         and external_row.get("output_tokens") == reference.get("output_tokens")
         and external_row.get("text") == reference.get("text")

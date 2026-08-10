@@ -1093,6 +1093,20 @@ boundary必须完全一致，reference不得使用外部tier。该代表性恢�
 workload、policy或数据面。聚焦测试通过后提交推送，只允许重跑一次LRU；LRU全部资格有效后runner才自动进入
 原chain固定点，其余Fast门槛保持不变。
 
+`47d7595`按上述Go完成唯一LRU复跑，48个主请求完成且主B09仍为1,088-token `cpu_primary`真实恢复、
+完整1,600-token GPU reference文本一致；chain继续未启动。冷producer回溯正确找到B01，external真实从
+`cpu_primary`恢复576 tokens，唯一salt prime为cold且无外部source，GPU reference也无外部source；但B01
+本身恰好是36个完整block，external connector能加载全部576 tokens，而vLLM GPU APC对576-token prompt受
+`prompt_length - 1`限制只能命中560。两边输出在末尾稳定为`identifier or hash`与`hash or identifier`，故
+新isolation正确保持无效。这是冷producer方案少了continuation token的可修复测量构造错误，不是数据面损坏。
+
+最后一次测量source修复Go固定使用B01沿B09 parent路径的直接child B02真实第577个token：无salt external和
+GPU reference都使用`B01完整576 tokens + 1 token`的577-token prompt，预期并必须同为576-token cached
+boundary；唯一salt prime仍使用完整576-token B01 cold prefill且只生成1 token。这样CPU/SSD与GPU的576个
+KV pages都由同shape B01 producer生成，两侧再执行相同577-token continuation和32-token output。其余source、
+文本和shape资格不变。聚焦测试通过后允许最后一次原LRU命令复跑；若仍失败，不换root/token、不再修补或重跑，
+chain保持未运行并停止该Fast。若LRU闭合，才自动进入原chain固定点。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。

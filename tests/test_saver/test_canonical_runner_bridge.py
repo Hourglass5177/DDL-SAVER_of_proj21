@@ -683,8 +683,8 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
             "success": True,
             "error": "",
             "text": "same-root-output",
-            "prompt_tokens": 32,
-            "output_tokens": 2,
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
             "cached_tokens": 0 if "prime" in request_id else 32,
         }
 
@@ -695,7 +695,9 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
     monkeypatch.setattr(
         "src.runtime.native_runner._prompt_token_ids",
-        lambda _model_path, _prompt: list(range(32)),
+        lambda _model_path, prompt: list(
+            range(32 if prompt == "root" else 48)
+        ),
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
@@ -723,10 +725,10 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
             "phase": "learn",
             "prompt": "root",
             "prompt_tokens": 32,
-            "output_tokens": 2,
+            "output_tokens": 32,
         },
         {
-            "request_id": "B05",
+            "request_id": "B02",
             "parent_request_id": "B01",
             "phase": "pressure",
             "prompt": "middle",
@@ -735,7 +737,7 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
         },
         {
             "request_id": "B09",
-            "parent_request_id": "B05",
+            "parent_request_id": "B02",
             "phase": "recall",
             "prompt": "target",
             "prompt_tokens": 64,
@@ -769,31 +771,39 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     )
     assert resets == [True]
     assert len(calls) == 3
-    assert all(call["prompt"] == list(range(32)) for call in calls)
-    assert all(call["prompt_tokens"] == 32 for call in calls)
-    assert all(call["output_tokens"] == 2 for call in calls)
+    assert [call["prompt"] for call in calls] == [
+        list(range(33)),
+        list(range(32)),
+        list(range(33)),
+    ]
+    assert [call["prompt_tokens"] for call in calls] == [33, 32, 33]
+    assert [call["output_tokens"] for call in calls] == [32, 1, 32]
     assert "cache_salt" not in calls[0]
     assert calls[1]["cache_salt"] == calls[2]["cache_salt"]
     assert isolation["root_request_id"] == "B01"
+    assert isolation["expected_cached_tokens"] == 32
 
-    qualified = qualify_output_isolation(
-        isolation,
-        {
-            "external_gpu_loads": {
-                "valid": True,
-                "completed_request_signatures": [
-                    _signature(
-                        "cmpl-probe-root-external-B09-B01-0-server",
-                        [(0, "cpu_primary")],
-                    )
-                ],
-            }
-        },
-    )
+    isolation_metrics = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [
+                _signature(
+                    "cmpl-probe-root-external-B09-B01-0-server",
+                    [(0, "cpu_primary")],
+                )
+            ],
+        }
+    }
+    qualified = qualify_output_isolation(isolation, isolation_metrics)
     assert qualified["observed_external_sources"] == ["cpu_primary"]
     assert qualified["source_qualified"] is True
     assert qualified["boundary_qualified"] is True
     assert qualified["valid"] is True
+    isolation["external_row"]["cached_tokens"] = 16
+    isolation["gpu_reference"]["cached_tokens"] = 16
+    assert qualify_output_isolation(
+        isolation, isolation_metrics
+    )["boundary_qualified"] is False
 
 
 def test_output_isolation_rejects_a_different_cached_boundary() -> None:
