@@ -995,14 +995,34 @@ exchange terminal success；recall与rerecall分别至少5,536/9,216 tokens；re
 下界仍为378；任一barrier在干净数据面下失败则形成非相邻`[378,576]` placement bracket；数据面再失败则
 576不作为placement fail。
 
+`78f8b5c`的C576目录为`/root/autodl-tmp/pairwise-capacity-c576-78f8b5c`。LRU与pairwise都为60/60、
+commit clean、physical geometry和tier事件有效；LRU因六个first-root全部0复用而没有可用output target，
+只作为同点吞吐reference。pairwise same-producer target由96-block/1,536-token SSD promotion完整恢复并与
+GPU reference一致，fallback、event failure、parse error和resource skip均为0；16次source-slot exchange
+全部走exact路径并成功，没有触发新safe retry。
+
+pairwise recall与rerecall first-root都为6,144/9,216=66.67%，即每道barrier四个完整96-block root；因此
+pure-placement有效可复用working-set下界从378推进到576，相对LRU132为`>=4.3636x`，仍因没有first failing
+point而不称exact。pairwise request/token throughput为2.42943 RPS/3,811.78 tok/s，较同点LRU的
+2.47033 RPS/3,875.96 tok/s下降1.66%，通过95%相对guardrail；但两者都低于2.85 RPS绝对goodput，故
+3 RPS service-qualified下界仍为378，并形成非相邻服务观测括号`[378 pass, 576 fail]`。pairwise TTFT
+mean/P95为616.90/1,011.19 ms，较LRU增加19.91%/14.91%；E2E mean/P95为915.15/1,305.22 ms，增加
+12.88%/10.02%。这些是扩展working set的真实延迟代价，不能被物理命中汇总掩盖。
+
 边界闭合后的组合方向固定为`last-copy + chain`：last-copy先确定性保护最后副本并从动作空间删除这些位置；
 chain只排序剩余完整KV group的admission/victim/keep-demote-drop，不能反转intentional skip。在线反馈只取
 实际selected->applied及clean finish；在线学习带来的跨workload适应性仍是组合策略的核心特色，pairwise容量
 不得重复计作学习收益。zero-I/O terminal job压缩的收益上限仅约1.8%，继续延后到组合策略容量闭合之后。
 
-当前容量目录只保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU 132通过点、138失败点、
-同点378 LRU reference、pairwise 378最佳点和`capacity.json`；冗余372、确认副本及已被新边界取代的旧
-120/192原始工件均在摘要闭合后删除，Git历史与本状态保留结论。
+当前唯一任务转为组合策略静态审查：确认现有production chain在开启last-copy时只接管CPU backed-safe等
+deterministic base没有唯一答案的victim，不得改变last-copy skip或把其576容量收益计作学习收益。C576暴露的
+当前最大可控瓶颈是四个SSD root恢复带来的TTFT和goodput代价；组合候选应优先把高survival内容留在CPU、减少
+SSD promotion，同时保持两个barrier不低于66.67%。在预证明实际residual action密度、production/replay同义
+及一次新的书面Go前，不运行组合模型点、不调chain阈值或新增学习器。
+
+当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
+LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
+原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
 
 ## 停止条件
 
