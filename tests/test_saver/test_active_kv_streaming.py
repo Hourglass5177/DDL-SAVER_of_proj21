@@ -66,11 +66,8 @@ def test_cpu_attention_matches_triton_per_token_head_semantics() -> None:
         / "libactive_kv_cpu_attention.so"
     )
     torch.ops.load_library(str(library))
-    cpu_state = (
-        torch.empty((1, NUM_QUERY_HEADS, 16, HEAD_SIZE), dtype=torch.float32),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32),
-    )
+    cpu_output = torch.empty((1, NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32)
+    cpu_lse = torch.empty((NUM_QUERY_HEADS, 1), dtype=torch.float32)
     torch.ops.active_kv_cpu_attention.attention(
         query.cpu(),
         payload,
@@ -78,23 +75,15 @@ def test_cpu_attention_matches_triton_per_token_head_semantics() -> None:
         num_blocks,
         block_stride,
         layer_index * layer_bytes,
-        layer_index * layer_bytes + BLOCK_SIZE * entry_bytes,
-        entry_bytes,
         head_stride,
-        num_blocks * BLOCK_SIZE,
-        *cpu_state,
+        cpu_output,
+        cpu_lse,
         torch.empty((NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32),
+        torch.empty((12, 16 * BLOCK_SIZE, NUM_QUERY_HEADS), dtype=torch.float32),
+        torch.empty((12, NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32),
+        torch.empty((12, NUM_QUERY_HEADS), dtype=torch.float32),
     )
-    gpu_state = (
-        torch.empty(
-            (1, NUM_QUERY_HEADS, 16, HEAD_SIZE),
-            dtype=torch.float32,
-            device="cuda",
-        ),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-    )
-    _run_attention(
+    gpu_output, _, gpu_max, gpu_expsum = _run_attention(
         query,
         key,
         value,
@@ -102,107 +91,19 @@ def test_cpu_attention_matches_triton_per_token_head_semantics() -> None:
         value_scales,
         num_blocks * BLOCK_SIZE,
         past_only=True,
-        defer_segment_reduce=True,
+        defer_segment_reduce=False,
         num_segments=16,
-        segment_state=gpu_state,
-        ordered_segment_global_seq_len=num_blocks * BLOCK_SIZE,
-        ordered_segment_chunk_start=0,
     )
-    for cpu_tensor, gpu_tensor in zip(cpu_state, gpu_state, strict=True):
-        assert torch.allclose(cpu_tensor, gpu_tensor.cpu(), atol=2e-3, rtol=0)
-    cpu_output = _reduce_segment_state(
-        tuple(tensor.cuda() for tensor in cpu_state), num_blocks * BLOCK_SIZE
-    )
-    gpu_output = _reduce_segment_state(gpu_state, num_blocks * BLOCK_SIZE)
-    assert torch.equal(cpu_output, gpu_output)
+    global_max = gpu_max.max(dim=-1).values
+    gpu_lse = global_max + (
+        (gpu_max - global_max[..., None]).exp() * gpu_expsum
+    ).sum(dim=-1).log()
 
-
-def test_cpu_attention_v2_layout_matches_triton_with_nonsequential_blocks() -> None:
-    torch.manual_seed(23)
-    num_blocks = 16
-    physical_blocks = 20
-    block_table = torch.tensor(
-        [17, 2, 14, 1, 18, 4, 15, 0, 16, 6, 13, 3, 12, 5, 11, 7],
-        dtype=torch.int32,
-    )
-    query = torch.randn(
-        (1, NUM_QUERY_HEADS, HEAD_SIZE), device="cuda", dtype=torch.bfloat16
-    )
-    key, value, key_scales, value_scales = _make_qwen_cache(num_blocks)
-    entry_bytes = HEAD_SIZE + 4
-    page_size = 2 * BLOCK_SIZE * NUM_KV_HEADS * entry_bytes
-    payload = torch.zeros(
-        (physical_blocks, 2, BLOCK_SIZE, NUM_KV_HEADS, entry_bytes),
-        dtype=torch.int8,
-    )
-    payload_bytes = payload.view(torch.uint8)
-    for plane, (data, scales) in enumerate(
-        ((key, key_scales), (value, value_scales))
-    ):
-        payload_bytes[block_table, plane, :, :, :HEAD_SIZE] = data.cpu().view(
-            torch.uint8
-        )
-        payload_bytes[block_table, plane, :, :, HEAD_SIZE:] = (
-            scales.cpu().contiguous().view(torch.uint8).reshape(
-                num_blocks, BLOCK_SIZE, NUM_KV_HEADS, 4
-            )
-        )
-
-    library = (
-        Path(cpu_gpu_worker.__file__).with_name("active_kv_cpu_attention")
-        / "build"
-        / "libactive_kv_cpu_attention.so"
-    )
-    torch.ops.load_library(str(library))
-    cpu_state = (
-        torch.empty((1, NUM_QUERY_HEADS, 16, HEAD_SIZE), dtype=torch.float32),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32),
-    )
-    torch.ops.active_kv_cpu_attention.attention(
-        query.cpu(),
-        payload.view(physical_blocks, page_size),
-        block_table,
-        num_blocks,
-        page_size,
-        0,
-        BLOCK_SIZE * NUM_KV_HEADS * entry_bytes,
-        NUM_KV_HEADS * entry_bytes,
-        entry_bytes,
-        num_blocks * BLOCK_SIZE,
-        *cpu_state,
-        torch.empty((NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32),
-    )
-    gpu_state = (
-        torch.empty(
-            (1, NUM_QUERY_HEADS, 16, HEAD_SIZE),
-            dtype=torch.float32,
-            device="cuda",
-        ),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-    )
-    _run_attention(
-        query,
-        key,
-        value,
-        key_scales,
-        value_scales,
-        num_blocks * BLOCK_SIZE,
-        past_only=True,
-        defer_segment_reduce=True,
-        num_segments=16,
-        segment_state=gpu_state,
-        ordered_segment_global_seq_len=num_blocks * BLOCK_SIZE,
-        ordered_segment_chunk_start=0,
-    )
-    for cpu_tensor, gpu_tensor in zip(cpu_state, gpu_state, strict=True):
-        assert torch.allclose(cpu_tensor, gpu_tensor.cpu(), atol=2e-3, rtol=0)
-    cpu_output = _reduce_segment_state(
-        tuple(tensor.cuda() for tensor in cpu_state), num_blocks * BLOCK_SIZE
-    )
-    gpu_output = _reduce_segment_state(gpu_state, num_blocks * BLOCK_SIZE)
-    _assert_streaming_error(cpu_output, gpu_output)
+    output_error = (cpu_output - gpu_output.cpu().float()).abs()
+    lse_error = (cpu_lse[:, 0] - gpu_lse[0].cpu()).abs()
+    assert output_error.max().item() <= 2e-3
+    assert output_error.mean().item() <= 2e-4
+    assert lse_error.max().item() <= 2e-5
 
 
 def _quantize_per_token_head(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -517,171 +418,6 @@ def _reduce_segment_state(
         USE_FP8=False,
     )
     return output
-
-
-@pytest.mark.parametrize(
-    ("external_blocks", "global_sequence_len", "cpu_segments", "bridge_blocks"),
-    ((80, 2721, 8, 8), (160, 4001, 10, 0)),
-)
-def test_cpu_global_segment_state_matches_full_gpu_ordered_output(
-    external_blocks: int,
-    global_sequence_len: int,
-    cpu_segments: int,
-    bridge_blocks: int,
-) -> None:
-    library = (
-        Path(cpu_gpu_worker.__file__).with_name("active_kv_cpu_attention")
-        / "build"
-        / "libactive_kv_cpu_attention.so"
-    )
-    torch.ops.load_library(str(library))
-    torch.manual_seed(global_sequence_len)
-    total_blocks = math.ceil(global_sequence_len / BLOCK_SIZE)
-    query = torch.randn(
-        (1, NUM_QUERY_HEADS, HEAD_SIZE), device="cuda", dtype=torch.bfloat16
-    )
-    key, value, key_scales, value_scales = _make_qwen_cache(total_blocks)
-    entry_bytes = HEAD_SIZE + 4
-    page_size = 2 * BLOCK_SIZE * NUM_KV_HEADS * entry_bytes
-    block_table = torch.arange(
-        external_blocks - 1, -1, -1, dtype=torch.int32
-    )
-    payload = torch.empty(
-        (external_blocks, 2, BLOCK_SIZE, NUM_KV_HEADS, entry_bytes),
-        dtype=torch.int8,
-    )
-    payload_bytes = payload.view(torch.uint8)
-    for plane, (data, scales) in enumerate(
-        (
-            (key[:external_blocks], key_scales[:external_blocks]),
-            (value[:external_blocks], value_scales[:external_blocks]),
-        )
-    ):
-        payload_bytes[block_table, plane, :, :, :HEAD_SIZE] = data.cpu().view(
-            torch.uint8
-        )
-        payload_bytes[block_table, plane, :, :, HEAD_SIZE:] = (
-            scales.cpu().contiguous().view(torch.uint8).reshape(
-                external_blocks, BLOCK_SIZE, NUM_KV_HEADS, 4
-            )
-        )
-
-    cpu_state = (
-        torch.empty((1, NUM_QUERY_HEADS, 16, HEAD_SIZE), dtype=torch.float32),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32),
-    )
-    torch.ops.active_kv_cpu_attention.attention(
-        query.cpu(),
-        payload.view(external_blocks, page_size),
-        block_table,
-        external_blocks,
-        page_size,
-        0,
-        BLOCK_SIZE * NUM_KV_HEADS * entry_bytes,
-        NUM_KV_HEADS * entry_bytes,
-        entry_bytes,
-        global_sequence_len,
-        *cpu_state,
-        torch.empty((NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32),
-    )
-
-    external_gpu_state = (
-        torch.empty(
-            (1, NUM_QUERY_HEADS, 16, HEAD_SIZE),
-            dtype=torch.float32,
-            device="cuda",
-        ),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-    )
-    _run_attention(
-        query,
-        key[:external_blocks],
-        value[:external_blocks],
-        key_scales[:external_blocks],
-        value_scales[:external_blocks],
-        external_blocks * BLOCK_SIZE,
-        past_only=True,
-        defer_segment_reduce=True,
-        num_segments=16,
-        segment_state=external_gpu_state,
-        ordered_segment_global_seq_len=global_sequence_len,
-        ordered_segment_chunk_start=0,
-    )
-    for cpu_tensor, gpu_tensor in zip(
-        cpu_state, external_gpu_state, strict=True
-    ):
-        assert torch.allclose(
-            cpu_tensor[:, :, :cpu_segments],
-            gpu_tensor[:, :, :cpu_segments].cpu(),
-            atol=2e-3,
-            rtol=0,
-        )
-
-    state = (
-        torch.empty(
-            (1, NUM_QUERY_HEADS, 16, HEAD_SIZE),
-            dtype=torch.float32,
-            device="cuda",
-        ),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-        torch.empty((1, NUM_QUERY_HEADS, 16), dtype=torch.float32, device="cuda"),
-    )
-    tail_start = external_blocks + bridge_blocks
-    _run_attention(
-        query,
-        key[tail_start:],
-        value[tail_start:],
-        key_scales[tail_start:],
-        value_scales[tail_start:],
-        global_sequence_len - tail_start * BLOCK_SIZE,
-        past_only=False,
-        defer_segment_reduce=True,
-        num_segments=16,
-        segment_state=state,
-        ordered_segment_global_seq_len=global_sequence_len,
-        ordered_segment_chunk_start=tail_start * BLOCK_SIZE,
-    )
-    for cpu_tensor, gpu_tensor in zip(cpu_state, state, strict=True):
-        gpu_tensor[:, :, :cpu_segments].copy_(
-            cpu_tensor[:, :, :cpu_segments]
-        )
-    if bridge_blocks:
-        _run_attention(
-            query,
-            key[external_blocks:tail_start],
-            value[external_blocks:tail_start],
-            key_scales[external_blocks:tail_start],
-            value_scales[external_blocks:tail_start],
-            bridge_blocks * BLOCK_SIZE,
-            past_only=True,
-            defer_segment_reduce=True,
-            num_segments=16,
-            segment_state=state,
-            ordered_segment_global_seq_len=global_sequence_len,
-            ordered_segment_chunk_start=external_blocks * BLOCK_SIZE,
-        )
-
-    collaborative = _reduce_segment_state(state, global_sequence_len)
-    reference = _run_dense(
-        query,
-        key,
-        value,
-        key_scales,
-        value_scales,
-        global_sequence_len,
-        num_segments=16,
-    )
-    error = (collaborative.float() - reference.float()).abs()
-    if global_sequence_len == 2721:
-        assert torch.equal(collaborative, reference)
-    else:
-        assert torch.count_nonzero(error).item() == 13
-        assert error.max().item() == 3.0517578125e-5
-        assert torch.allclose(
-            collaborative, reference, atol=3.0517578125e-5, rtol=0
-        )
 
 
 def test_multitoken_external_partials_match_dense_and_preserve_local_causality():

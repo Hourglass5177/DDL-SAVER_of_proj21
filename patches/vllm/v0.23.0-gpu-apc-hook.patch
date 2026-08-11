@@ -358,7 +358,7 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b
                      )
 
                  elif isinstance(layer_kv_cache_spec, MambaSpec):
-@@ -181,6 +191,114 @@ class OffloadingConnectorWorker:
+@@ -181,6 +191,108 @@ class OffloadingConnectorWorker:
          )
 
          self._register_handlers(canonical_kv_caches)
@@ -434,21 +434,15 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b
 +        self._active_kv_handler.start_active_kv_cpu_attention(query)
 +
 +    def finish_active_kv_cpu_attention(
-+        self,
-+        acc: torch.Tensor,
-+        max_state: torch.Tensor,
-+        expsum: torch.Tensor,
-+        global_sequence_len: int,
++        self, output: torch.Tensor, lse: torch.Tensor
 +    ) -> None:
 +        lease = self.get_active_kv_plan()
 +        assert lease is not None
 +        layer_name = self._active_kv_current_layer
 +        assert layer_name is not None
 +        num_bytes = self._active_kv_handler.finish_active_kv_cpu_attention(
-+            acc,
-+            max_state,
-+            expsum,
-+            global_sequence_len=global_sequence_len,
++            output,
++            lse,
 +            layer_index=self._active_kv_layer_indices[layer_name],
 +            num_layers=self._active_kv_num_layers,
 +            num_kv_heads=self._active_kv_num_heads,
@@ -473,7 +467,7 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b
 
      def register_cross_layers_kv_cache(
          self, kv_cache: torch.Tensor, attn_backend: type[AttentionBackend]
-@@ -228,6 +346,14 @@ class OffloadingConnectorWorker:
+@@ -228,6 +340,14 @@ class OffloadingConnectorWorker:
          )
 
          self._register_handlers(canonical_kv_caches)
@@ -488,7 +482,7 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b
 
      def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
-@@ -239,6 +365,12 @@ class OffloadingConnectorWorker:
+@@ -239,6 +359,12 @@ class OffloadingConnectorWorker:
              self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
      def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
@@ -501,7 +495,7 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
              success = self.worker.transfer_async(job_id, transfer_spec)
              assert success
-@@ -291,7 +423,10 @@ class OffloadingConnectorWorker:
+@@ -291,7 +417,10 @@ class OffloadingConnectorWorker:
 
      def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
          """Return completed transfer job IDs since the last call."""
@@ -513,7 +507,7 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b
              return None
          meta = self._connector_worker_meta
          self._connector_worker_meta = OffloadingWorkerMetadata()
-@@ -312,5 +447,7 @@ class OffloadingConnectorWorker:
+@@ -312,5 +441,7 @@ class OffloadingConnectorWorker:
      def shutdown(self) -> None:
          self._unsubmitted_store_jobs.clear()
          self._load_jobs.clear()
@@ -534,7 +528,7 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.p
 
      def save_kv_layer(
          self,
-@@ -101,7 +102,51 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -101,7 +102,45 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
          attn_metadata: "AttentionMetadata",
          **kwargs,
      ) -> None:
@@ -574,16 +568,10 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.p
 +        self.connector_worker.start_active_kv_cpu_attention(query)
 +
 +    def finish_active_kv_cpu_attention(
-+        self,
-+        acc: torch.Tensor,
-+        max_state: torch.Tensor,
-+        expsum: torch.Tensor,
-+        global_sequence_len: int,
++        self, output: torch.Tensor, lse: torch.Tensor
 +    ) -> None:
 +        assert self.connector_worker is not None
-+        self.connector_worker.finish_active_kv_cpu_attention(
-+            acc, max_state, expsum, global_sequence_len
-+        )
++        self.connector_worker.finish_active_kv_cpu_attention(output, lse)
 
      def wait_for_save(self):
          # Store deferral is handled in get_finished(), which always runs even
@@ -607,7 +595,12 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
  from vllm.platforms.interface import DeviceCapability
  from vllm.utils.math_utils import next_power_of_2
  from vllm.utils.torch_utils import async_tensor_h2d, is_quantized_kv_cache
-@@ -36,7 +37,10 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+@@ -32,11 +33,15 @@ from vllm.v1.attention.backend import (
+ )
+ from vllm.v1.attention.backends.utils import get_kv_cache_layout
+ from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
++from vllm.v1.attention.ops.triton_merge_attn_states import merge_attn_states
+ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
      triton_reshape_and_cache_flash,
      triton_reshape_and_cache_flash_per_token_head_quant,
  )
@@ -619,7 +612,7 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
  from vllm.v1.kv_cache_interface import (
      AttentionSpec,
      KVQuantMode,
-@@ -52,6 +56,24 @@ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
+@@ -52,6 +57,23 @@ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
  NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
 
 
@@ -634,11 +627,10 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
 +    local_block_table: torch.Tensor
 +    local_seq_lens: torch.Tensor
 +    reduce_seq_lens: torch.Tensor
-+    bridge_block_count: int
-+    bridge_block_table: torch.Tensor
-+    bridge_seq_lens: torch.Tensor
-+    tail_block_table: torch.Tensor
-+    tail_seq_lens: torch.Tensor
++    cpu_output: torch.Tensor | None
++    cpu_lse: torch.Tensor | None
++    local_output: torch.Tensor | None
++    local_lse: torch.Tensor | None
 +
 +
  @dataclass
@@ -662,26 +654,6 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
 +            min(64, plan.external_block_count - chunk_index * 64)
 +            for chunk_index in range(external_chunks)
 +        )
-+        tiles_per_segment = (
-+            plan.sequence_len + NUM_PAR_SOFTMAX_SEGMENTS * 16 - 1
-+        ) // (NUM_PAR_SOFTMAX_SEGMENTS * 16)
-+        partial_segment_blocks = plan.external_block_count % tiles_per_segment
-+        bridge_block_count = (
-+            0
-+            if partial_segment_blocks == 0
-+            else tiles_per_segment - partial_segment_blocks
-+        )
-+        local_seq_len = (
-+            plan.sequence_len - plan.external_block_count * plan.block_size
-+        )
-+        bridge_block_count = min(
-+            bridge_block_count, local_seq_len // plan.block_size
-+        )
-+        local_block_table = self.block_table[
-+            plan.row_index : plan.row_index + 1,
-+            plan.external_block_count :,
-+        ]
-+        bridge_tokens = bridge_block_count * plan.block_size
 +        return ActiveKVWorkspace(
 +            ordered_acc=torch.empty(
 +                (
@@ -734,25 +706,45 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
 +                )
 +                for chunk_size in chunk_sizes
 +            ),
-+            local_block_table=local_block_table,
++            local_block_table=self.block_table[
++                plan.row_index : plan.row_index + 1,
++                plan.external_block_count :,
++            ],
 +            local_seq_lens=torch.tensor(
-+                [local_seq_len],
++                [plan.sequence_len - plan.external_block_count * plan.block_size],
 +                dtype=torch.int32,
 +                device=device,
 +            ),
 +            reduce_seq_lens=torch.tensor(
 +                [plan.sequence_len], dtype=torch.int32, device=device
 +            ),
-+            bridge_block_count=bridge_block_count,
-+            bridge_block_table=local_block_table[:, :bridge_block_count],
-+            bridge_seq_lens=torch.tensor(
-+                [bridge_tokens], dtype=torch.int32, device=device
++            cpu_output=(
++                torch.empty(
++                    (1, num_heads, head_size_padded),
++                    dtype=torch.float32,
++                    device=device,
++                )
++                if query_len == 1
++                else None
 +            ),
-+            tail_block_table=local_block_table[:, bridge_block_count:],
-+            tail_seq_lens=torch.tensor(
-+                [local_seq_len - bridge_tokens],
-+                dtype=torch.int32,
-+                device=device,
++            cpu_lse=(
++                torch.empty((num_heads, 1), dtype=torch.float32, device=device)
++                if query_len == 1
++                else None
++            ),
++            local_output=(
++                torch.empty(
++                    (1, num_heads, head_size_padded),
++                    dtype=torch.float32,
++                    device=device,
++                )
++                if query_len == 1
++                else None
++            ),
++            local_lse=(
++                torch.empty((num_heads, 1), dtype=torch.float32, device=device)
++                if query_len == 1
++                else None
 +            ),
 +        )
 
@@ -828,7 +820,7 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
          unified_attention(
              q=query[:num_actual_tokens],
              k=key_cache,
-@@ -667,6 +813,253 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -667,6 +813,213 @@ class TritonAttentionImpl(AttentionImpl):
 
          return output
 
@@ -861,26 +853,22 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
 +
 +        if query_len == 1:
 +            connector.start_active_kv_cpu_attention(query_slice)
-+
-+            local_seq_len = plan.sequence_len - external_blocks * plan.block_size
-+            bridge_tokens = workspace.bridge_block_count * plan.block_size
-+            tail_seq_len = local_seq_len - bridge_tokens
-+            tail_start = external_blocks * plan.block_size + bridge_tokens
 +            unified_attention(
 +                q=query_slice,
 +                k=key_cache,
 +                v=value_cache,
-+                out=output_slice,
++                out=workspace.local_output,
 +                cu_seqlens_q=workspace.query_start_loc,
 +                max_seqlen_q=1,
-+                seqused_k=workspace.tail_seq_lens,
-+                max_seqlen_k=tail_seq_len,
++                seqused_k=workspace.local_seq_lens,
++                max_seqlen_k=plan.sequence_len
++                - external_blocks * plan.block_size,
 +                softmax_scale=self.scale,
 +                causal=True,
 +                alibi_slopes=self.alibi_slopes,
 +                use_alibi_sqrt=self.use_alibi_sqrt,
 +                window_size=self.sliding_window,
-+                block_table=workspace.tail_block_table,
++                block_table=workspace.local_block_table,
 +                softcap=self.logits_soft_cap,
 +                q_descale=q_descale,
 +                k_descale=k_descale,
@@ -901,57 +889,10 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
 +                defer_segment_reduce=True,
 +                ordered_softmax_state=None,
 +                ordered_softmax_stage=0,
-+                ordered_segment_global_seq_len=plan.sequence_len,
-+                ordered_segment_chunk_start=tail_start,
++                ordered_segment_global_seq_len=0,
++                ordered_segment_chunk_start=0,
 +            )
-+            connector.finish_active_kv_cpu_attention(
-+                workspace.ordered_acc,
-+                workspace.ordered_max,
-+                workspace.ordered_expsum,
-+                plan.sequence_len,
-+            )
-+            if workspace.bridge_block_count:
-+                unified_attention(
-+                    q=query_slice,
-+                    k=key_cache,
-+                    v=value_cache,
-+                    out=output_slice,
-+                    cu_seqlens_q=workspace.query_start_loc,
-+                    max_seqlen_q=1,
-+                    seqused_k=workspace.bridge_seq_lens,
-+                    max_seqlen_k=bridge_tokens,
-+                    softmax_scale=self.scale,
-+                    causal=True,
-+                    alibi_slopes=self.alibi_slopes,
-+                    use_alibi_sqrt=self.use_alibi_sqrt,
-+                    window_size=self.sliding_window,
-+                    block_table=workspace.bridge_block_table,
-+                    softcap=self.logits_soft_cap,
-+                    q_descale=q_descale,
-+                    k_descale=k_descale,
-+                    v_descale=v_descale,
-+                    seq_threshold_3D=attn_metadata.seq_threshold_3D,
-+                    num_par_softmax_segments=NUM_PAR_SOFTMAX_SEGMENTS,
-+                    softmax_segm_output=workspace.ordered_acc,
-+                    softmax_segm_max=workspace.ordered_max,
-+                    softmax_segm_expsum=workspace.ordered_expsum,
-+                    sinks=self.sinks,
-+                    output_scale=None,
-+                    kv_quant_mode=self._kv_quant_mode,
-+                    k_scale_cache=k_scale_cache,
-+                    v_scale_cache=v_scale_cache,
-+                    chunk_lookback=self.chunk_lookback,
-+                    use_td=self.use_td,
-+                    past_only=True,
-+                    defer_segment_reduce=True,
-+                    ordered_softmax_state=None,
-+                    ordered_softmax_stage=0,
-+                    ordered_segment_global_seq_len=plan.sequence_len,
-+                    ordered_segment_chunk_start=(
-+                        external_blocks * plan.block_size
-+                    ),
-+                )
-+
++            tile_size = 16
 +            num_queries_per_kv = self.num_heads // self.num_kv_heads
 +            block_m = (
 +                16
@@ -959,26 +900,37 @@ diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backe
 +                else next_power_of_2(num_queries_per_kv)
 +            )
 +            reduce_segments[(1, self.num_heads)](
-+                output_ptr=output_slice,
++                output_ptr=workspace.local_output,
 +                segm_output_ptr=workspace.ordered_acc,
 +                segm_max_ptr=workspace.ordered_max,
 +                segm_expsum_ptr=workspace.ordered_expsum,
-+                seq_lens_ptr=workspace.reduce_seq_lens,
++                seq_lens_ptr=workspace.local_seq_lens,
 +                num_seqs=1,
 +                num_query_heads=self.num_heads,
-+                out_scale_inv=(
-+                    1.0 if output_scale is None else 1.0 / output_scale
-+                ),
-+                output_stride_0=output_slice.stride(0),
-+                output_stride_1=output_slice.stride(1),
++                out_scale_inv=1.0,
++                output_stride_0=workspace.local_output.stride(0),
++                output_stride_1=workspace.local_output.stride(1),
 +                block_table_stride=workspace.local_block_table.stride(0),
-+                TILE_SIZE=16,
++                TILE_SIZE=tile_size,
 +                HEAD_SIZE=self.head_size,
 +                HEAD_SIZE_PADDED=head_size_padded,
 +                query_start_len_ptr=workspace.query_start_loc,
 +                BLOCK_Q=block_m // num_queries_per_kv,
 +                NUM_SEGMENTS_PER_SEQ=NUM_PAR_SOFTMAX_SEGMENTS,
 +                USE_FP8=False,
++                output_lse_ptr=workspace.local_lse,
++                RETURN_LSE=True,
++            )
++            connector.finish_active_kv_cpu_attention(
++                workspace.cpu_output, workspace.cpu_lse
++            )
++            merge_attn_states(
++                output_slice,
++                workspace.cpu_output,
++                workspace.cpu_lse,
++                workspace.local_output,
++                workspace.local_lse,
++                output_scale=output_scale,
 +            )
 +            return
 +
@@ -2178,7 +2130,7 @@ diff --git a/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/attention.cpp b/vllm
 new file mode 100644
 --- /dev/null
 +++ b/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/attention.cpp
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,95 @@
 +#include <ATen/Tensor.h>
 +#include <c10/util/BFloat16.h>
 +#include <torch/library.h>
@@ -2192,10 +2144,11 @@ new file mode 100644
 +
 +namespace {
 +constexpr int kThreads = 12;
++constexpr int kMaxBlocksPerThread = 16;
 +constexpr int kQueryHeads = 32;
-+constexpr int kKVHeads = 8;
 +constexpr int kHeadDim = 128;
-+constexpr int kSegments = 16;
++constexpr int kScoresPerThread =
++    kMaxBlocksPerThread * 16 * kQueryHeads;
 +
 +void attention(
 +    at::Tensor q,
@@ -2203,49 +2156,69 @@ new file mode 100644
 +    at::Tensor block_table,
 +    int64_t block_count,
 +    int64_t block_stride,
-+    int64_t k_base,
-+    int64_t v_base,
-+    int64_t slot_stride,
++    int64_t layer_offset,
 +    int64_t head_stride,
-+    int64_t global_sequence_len,
-+    at::Tensor acc,
-+    at::Tensor max,
-+    at::Tensor expsum,
-+    at::Tensor q_scratch) {
++    at::Tensor output,
++    at::Tensor lse,
++    at::Tensor q_scratch,
++    at::Tensor score_scratch,
++    at::Tensor output_scratch,
++    at::Tensor lse_scratch) {
 +  auto *q_bf16 = q.data_ptr<c10::BFloat16>();
 +  auto *q_ptr = q_scratch.data_ptr<float>();
 +  auto *payload_ptr = reinterpret_cast<uint8_t *>(payload.data_ptr<int8_t>());
 +  auto *block_ptr = block_table.data_ptr<int32_t>();
-+  auto *acc_ptr = acc.data_ptr<float>();
-+  auto *max_ptr = max.data_ptr<float>();
-+  auto *expsum_ptr = expsum.data_ptr<float>();
++  auto *score_ptr = score_scratch.data_ptr<float>();
++  auto *partial_output = output_scratch.data_ptr<float>();
++  auto *partial_lse = lse_scratch.data_ptr<float>();
++  auto *out_ptr = output.data_ptr<float>();
++  auto *lse_ptr = lse.data_ptr<float>();
 +  const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
 +
 +#pragma omp simd
 +  for (int i = 0; i < kQueryHeads * kHeadDim; ++i)
 +    q_ptr[i] = static_cast<float>(q_bf16[i]);
 +
-+#pragma omp parallel for schedule(static) num_threads(kThreads)
-+  for (int task = 0; task < kSegments * kKVHeads; ++task) {
-+    const int segment = task / kKVHeads;
-+    const int kv_head = task % kKVHeads;
-+    ispc::attention_segment_head(
++#pragma omp parallel num_threads(kThreads)
++  {
++    const int tid = omp_get_thread_num();
++    const int begin = block_count * tid / kThreads;
++    const int end = block_count * (tid + 1) / kThreads;
++    ispc::attention_chunk(
 +        payload_ptr,
 +        block_ptr,
-+        block_count,
++        begin,
++        end - begin,
 +        block_stride,
-+        k_base,
-+        v_base,
-+        slot_stride,
++        layer_offset,
 +        head_stride,
-+        global_sequence_len,
-+        segment,
-+        kv_head,
 +        q_ptr,
 +        scale,
-+        acc_ptr,
-+        max_ptr,
-+        expsum_ptr);
++        score_ptr + tid * kScoresPerThread,
++        partial_output + tid * kQueryHeads * kHeadDim,
++        partial_lse + tid * kQueryHeads);
++
++#pragma omp barrier
++    for (int head = tid; head < kQueryHeads; head += kThreads) {
++      float max_lse = partial_lse[head];
++      for (int part = 1; part < kThreads; ++part)
++        max_lse = std::max(max_lse, partial_lse[part * kQueryHeads + head]);
++      float denom = 0.0f;
++      float weights[kThreads];
++      for (int part = 0; part < kThreads; ++part) {
++        weights[part] =
++            std::exp(partial_lse[part * kQueryHeads + head] - max_lse);
++        denom += weights[part];
++      }
++      lse_ptr[head] = max_lse + std::log(denom);
++      for (int d = 0; d < kHeadDim; ++d) {
++        float value = 0.0f;
++        for (int part = 0; part < kThreads; ++part)
++          value += weights[part]
++              * partial_output[(part * kQueryHeads + head) * kHeadDim + d];
++        out_ptr[head * kHeadDim + d] = value / denom;
++      }
++    }
 +  }
 +}
 +}  // namespace
@@ -2257,7 +2230,7 @@ diff --git a/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/attention.ispc b/vll
 new file mode 100644
 --- /dev/null
 +++ b/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/attention.ispc
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,121 @@
 +#define Q_HEADS 32
 +#define KV_HEADS 8
 +#define HEAD_DIM 128
@@ -2283,95 +2256,101 @@ new file mode 100644
 +  return floatbits(bits & 0xffff0000);
 +}
 +
-+export void attention_segment_head(
++export void attention_chunk(
 +    const uniform uint8 payload[],
 +    const uniform int block_table[],
++    const uniform int block_start,
 +    const uniform int block_count,
 +    const uniform int64 block_stride,
-+    const uniform int64 k_base,
-+    const uniform int64 v_base,
-+    const uniform int64 slot_stride,
++    const uniform int64 layer_offset,
 +    const uniform int64 head_stride,
-+    const uniform int global_sequence_len,
-+    const uniform int segment,
-+    const uniform int kvh,
 +    const uniform float q[],
 +    const uniform float softmax_scale,
-+    uniform float acc_state[],
-+    uniform float max_state[],
-+    uniform float expsum_state[]) {
-+  uniform int tiles_per_segment =
-+      (global_sequence_len + 16 * BLOCK_SIZE - 1) / (16 * BLOCK_SIZE);
-+  uniform int block_start = segment * tiles_per_segment;
-+  uniform int block_end = min(block_count, block_start + tiles_per_segment);
-+  if (block_start >= block_end) return;
-+
-+  uniform float scores[BLOCK_SIZE * Q_PER_KV];
-+  for (uniform int b = block_start; b < block_end; ++b) {
-+    uniform int physical_block = block_table[b];
++    uniform float scores[],
++    uniform float output[],
++    uniform float lse[]) {
++  for (uniform int b = 0; b < block_count; ++b) {
++    uniform int physical_block = block_table[block_start + b];
 +    for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot) {
-+      const uniform uint8 *uniform entry =
-+          payload + (int64)physical_block * block_stride + k_base
-+          + (int64)kvh * head_stride + (int64)slot * slot_stride;
-+      const uniform float *uniform scale_ptr =
-+          (const uniform float *uniform)(entry + HEAD_DIM);
-+      uniform float scale = *scale_ptr;
-+      uniform int q_base = kvh * Q_PER_KV * HEAD_DIM;
-+      float sums[Q_PER_KV];
-+      for (uniform int qh = 0; qh < Q_PER_KV; ++qh) sums[qh] = 0.0f;
-+      foreach (d = 0 ... HEAD_DIM) {
-+        float kval = decode_e4m3fn(entry[d]);
++      uniform int token = b * BLOCK_SIZE + slot;
++      for (uniform int kvh = 0; kvh < KV_HEADS; ++kvh) {
++        const uniform uint8 *uniform entry =
++            payload + (int64)physical_block * block_stride + layer_offset
++            + (int64)kvh * head_stride + (int64)slot * ENTRY_BYTES;
++        const uniform float *uniform scale_ptr =
++            (const uniform float *uniform)(entry + HEAD_DIM);
++        uniform float scale = *scale_ptr;
++        uniform int q_base = kvh * Q_PER_KV * HEAD_DIM;
++        float sums[Q_PER_KV];
++        for (uniform int qh = 0; qh < Q_PER_KV; ++qh) sums[qh] = 0.0f;
++        foreach (d = 0 ... HEAD_DIM) {
++          float kval = decode_e4m3fn(entry[d]);
++          for (uniform int qh = 0; qh < Q_PER_KV; ++qh)
++            sums[qh] += q[q_base + qh * HEAD_DIM + d] * kval;
++        }
 +        for (uniform int qh = 0; qh < Q_PER_KV; ++qh)
-+          sums[qh] += q[q_base + qh * HEAD_DIM + d] * kval;
++          scores[token * Q_HEADS + kvh * Q_PER_KV + qh] =
++              reduce_add(sums[qh]) * (softmax_scale * scale);
 +      }
-+      for (uniform int qh = 0; qh < Q_PER_KV; ++qh)
-+        scores[slot * Q_PER_KV + qh] =
-+            reduce_add(sums[qh]) * (softmax_scale * scale);
 +    }
-+    uniform float tile_max[Q_PER_KV];
-+    uniform float tile_sum[Q_PER_KV];
-+    uniform float alpha[Q_PER_KV];
-+    for (uniform int qh = 0; qh < Q_PER_KV; ++qh) {
-+      uniform int head = kvh * Q_PER_KV + qh;
-+      uniform int state = head * 16 + segment;
-+      uniform float old_max =
-+          b == block_start ? floatbits(0xff800000) : max_state[state];
-+      tile_max[qh] = old_max;
++  }
++
++  uniform float max_score[Q_HEADS];
++  uniform float exp_sum[Q_HEADS];
++  uniform float alphas[Q_HEADS];
++  for (uniform int h = 0; h < Q_HEADS; ++h) {
++    max_score[h] = -1.0e30f;
++    exp_sum[h] = 0.0f;
++  }
++
++  memset(output, 0, Q_HEADS * HEAD_DIM * sizeof(uniform float));
++  uniform int value_plane_offset = BLOCK_SIZE * ENTRY_BYTES;
++  for (uniform int b = 0; b < block_count; ++b) {
++    uniform int physical_block = block_table[block_start + b];
++    for (uniform int h = 0; h < Q_HEADS; ++h) {
++      uniform float tile_max = max_score[h];
 +      for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot)
-+        tile_max[qh] = max(tile_max[qh], scores[slot * Q_PER_KV + qh]);
-+      alpha[qh] = exp(old_max - tile_max[qh]);
-+      tile_sum[qh] = 0.0f;
++        tile_max = max(tile_max, scores[(b * BLOCK_SIZE + slot) * Q_HEADS + h]);
++      uniform float alpha = exp(max_score[h] - tile_max);
++      uniform float tile_sum = 0.0f;
 +      for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot) {
-+        uniform int off = slot * Q_PER_KV + qh;
-+        scores[off] = exp(scores[off] - tile_max[qh]);
-+        tile_sum[qh] += scores[off];
++        uniform int off = (b * BLOCK_SIZE + slot) * Q_HEADS + h;
++        scores[off] = exp(scores[off] - tile_max);
++        tile_sum += scores[off];
 +      }
-+      uniform float old_sum = b == block_start ? 1.0f : expsum_state[state];
-+      max_state[state] = tile_max[qh];
-+      expsum_state[state] = old_sum * alpha[qh] + tile_sum[qh];
-+      foreach (d = 0 ... HEAD_DIM)
-+        acc_state[state * HEAD_DIM + d] =
-+            (b == block_start ? 0.0f : acc_state[state * HEAD_DIM + d])
-+            * alpha[qh];
++      max_score[h] = tile_max;
++      exp_sum[h] = exp_sum[h] * alpha + tile_sum;
++      alphas[h] = alpha;
 +    }
++    foreach (h = 0 ... Q_HEADS, d = 0 ... HEAD_DIM)
++      output[h * HEAD_DIM + d] *= alphas[h];
 +    for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot) {
-+      const uniform uint8 *uniform entry =
-+          payload + (int64)physical_block * block_stride + v_base
-+          + (int64)kvh * head_stride + (int64)slot * slot_stride;
-+      const uniform float *uniform scale_ptr =
-+          (const uniform float *uniform)(entry + HEAD_DIM);
-+      uniform float scale = *scale_ptr;
-+      foreach (d = 0 ... HEAD_DIM) {
-+        float vval = decode_e4m3fn(entry[d]);
-+        for (uniform int qh = 0; qh < Q_PER_KV; ++qh) {
-+          uniform int head = kvh * Q_PER_KV + qh;
-+          uniform int state = head * 16 + segment;
-+          acc_state[state * HEAD_DIM + d] +=
-+              vval * round_bfloat16(scores[slot * Q_PER_KV + qh] * scale);
++      uniform int token = b * BLOCK_SIZE + slot;
++      for (uniform int kvh = 0; kvh < KV_HEADS; ++kvh) {
++        const uniform uint8 *uniform entry =
++            payload + (int64)physical_block * block_stride + layer_offset
++            + (int64)kvh * head_stride + value_plane_offset
++            + (int64)slot * ENTRY_BYTES;
++        const uniform float *uniform scale_ptr =
++            (const uniform float *uniform)(entry + HEAD_DIM);
++        uniform float scale = *scale_ptr;
++        uniform int head_base = kvh * Q_PER_KV;
++        foreach (d = 0 ... HEAD_DIM) {
++          float vval = decode_e4m3fn(entry[d]);
++          for (uniform int qh = 0; qh < Q_PER_KV; ++qh) {
++            uniform int head = head_base + qh;
++            output[head * HEAD_DIM + d] +=
++                vval * round_bfloat16(
++                    scores[token * Q_HEADS + head] * scale);
++          }
 +        }
 +      }
 +    }
 +  }
++  for (uniform int h = 0; h < Q_HEADS; ++h)
++    lse[h] = log(exp_sum[h]) + max_score[h];
++  foreach (h = 0 ... Q_HEADS, d = 0 ... HEAD_DIM)
++    output[h * HEAD_DIM + d] /= exp_sum[h];
 +}
 diff --git a/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/build.sh b/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/build.sh
 new file mode 100755
@@ -2425,7 +2404,7 @@ diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_w
  def _select_swap_blocks_fn(
      kv_cache_groups_data_refs: list[list[CanonicalKVCacheRef]],
      gpu_to_cpu: bool,
-@@ -241,6 +257,271 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -241,6 +257,225 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._event_pool: list[torch.Event] = []
          # list of pinned descriptor buffer sets available for re-use
          self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -2457,24 +2436,23 @@ diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_w
 +                    pin_memory=True,
 +                ),
 +                torch.empty(
-+                    (1, 32, 16, 128),
++                    (1, 32, 128),
 +                    dtype=torch.float32,
 +                    device="cpu",
 +                    pin_memory=True,
 +                ),
 +                torch.empty(
-+                    (1, 32, 16),
-+                    dtype=torch.float32,
-+                    device="cpu",
-+                    pin_memory=True,
-+                ),
-+                torch.empty(
-+                    (1, 32, 16),
++                    (32, 1),
 +                    dtype=torch.float32,
 +                    device="cpu",
 +                    pin_memory=True,
 +                ),
 +                torch.empty((32, 128), dtype=torch.float32, device="cpu"),
++                torch.empty(
++                    (12, 16 * 16, 32), dtype=torch.float32, device="cpu"
++                ),
++                torch.empty((12, 32, 128), dtype=torch.float32, device="cpu"),
++                torch.empty((12, 32), dtype=torch.float32, device="cpu"),
 +            )
 +            self._active_kv_cpu_q_ready = torch.Event()
 +        compute_stream = current_platform.current_stream()
@@ -2490,11 +2468,9 @@ diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_w
 +
 +    def finish_active_kv_cpu_attention(
 +        self,
-+        acc: torch.Tensor,
-+        max_state: torch.Tensor,
-+        expsum: torch.Tensor,
++        output: torch.Tensor,
++        lse: torch.Tensor,
 +        *,
-+        global_sequence_len: int,
 +        layer_index: int,
 +        num_layers: int,
 +        num_kv_heads: int,
@@ -2502,81 +2478,38 @@ diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_w
 +        self._active_kv_cpu_q_ready.synchronize()
 +        (
 +            query_cpu,
-+            acc_cpu,
-+            max_cpu,
-+            expsum_cpu,
++            output_cpu,
++            lse_cpu,
 +            query_scratch,
++            score_scratch,
++            output_scratch,
++            lse_scratch,
 +        ) = self._active_kv_cpu_buffers
-+        if len(self.src_tensors) == 1:
-+            source = self.src_tensors[0]
-+            layer_bytes = source.shape[1] // (num_kv_heads * num_layers)
-+            k_base = layer_index * layer_bytes
-+            v_base = k_base + layer_bytes // 2
-+            slot_stride = layer_bytes // (2 * 16)
-+            head_stride = num_layers * layer_bytes
-+        else:
-+            data_ref = self.kv_cache_groups_data_refs[0][layer_index]
-+            source = self.src_tensors[data_ref.tensor_idx]
-+            entry_bytes = data_ref.page_size_bytes // (2 * 16 * num_kv_heads)
-+            k_base = 0
-+            v_base = 16 * num_kv_heads * entry_bytes
-+            slot_stride = num_kv_heads * entry_bytes
-+            head_stride = entry_bytes
++        source = self.src_tensors[0]
++        layer_bytes = source.shape[1] // (num_kv_heads * num_layers)
 +        torch.ops.active_kv_cpu_attention.attention(
 +            query_cpu,
 +            source,
 +            self._active_kv_cpu_block_table,
 +            self._active_kv_cpu_block_count,
 +            source.stride(0),
-+            k_base,
-+            v_base,
-+            slot_stride,
-+            head_stride,
-+            global_sequence_len,
-+            acc_cpu,
-+            max_cpu,
-+            expsum_cpu,
++            layer_index * layer_bytes,
++            num_layers * layer_bytes,
++            output_cpu,
++            lse_cpu,
 +            query_scratch,
++            score_scratch,
++            output_scratch,
++            lse_scratch,
 +        )
-+        tiles_per_segment = (global_sequence_len + 16 * 16 - 1) // (16 * 16)
-+        cpu_segments = (
-+            self._active_kv_cpu_block_count + tiles_per_segment - 1
-+        ) // tiles_per_segment
-+        num_copy_ops = 32 * 3
-+        if (
-+            self._active_kv_buffers is None
-+            or self._active_kv_buffers[0].numel() < num_copy_ops
-+        ):
-+            self._active_kv_buffers = _new_descriptor_buffers(num_copy_ops)
-+        batch_src, batch_dst, batch_sizes = self._active_kv_buffers
-+        src = batch_src[:num_copy_ops]
-+        dst = batch_dst[:num_copy_ops]
-+        sizes = batch_sizes[:num_copy_ops]
-+        src_ptrs = src.numpy()
-+        dst_ptrs = dst.numpy()
-+        copy_sizes = sizes.numpy()
-+        state_bytes = cpu_segments * 128 * 4
-+        scalar_bytes = cpu_segments * 4
-+        for head in range(32):
-+            src_ptrs[head] = acc_cpu[0, head].data_ptr()
-+            dst_ptrs[head] = acc[0, head].data_ptr()
-+            copy_sizes[head] = state_bytes
-+            src_ptrs[32 + head] = max_cpu[0, head].data_ptr()
-+            dst_ptrs[32 + head] = max_state[0, head].data_ptr()
-+            copy_sizes[32 + head] = scalar_bytes
-+            src_ptrs[64 + head] = expsum_cpu[0, head].data_ptr()
-+            dst_ptrs[64 + head] = expsum[0, head].data_ptr()
-+            copy_sizes[64 + head] = scalar_bytes
 +        compute_stream = current_platform.current_stream()
 +        with current_platform.stream(self._active_kv_stream):
-+            self._swap_blocks_batch(
-+                src,
-+                dst,
-+                sizes,
-+                is_src_access_order_any=True,
-+            )
++            output.copy_(output_cpu, non_blocking=True)
++            lse.copy_(lse_cpu, non_blocking=True)
 +        compute_stream.wait_stream(self._active_kv_stream)
-+        return 32 * (state_bytes + 2 * scalar_bytes)
++        return output_cpu.numel() * output_cpu.element_size() + (
++            lse_cpu.numel() * lse_cpu.element_size()
++        )
 +
 +    def _submit_active_kv_copy(
 +        self,
@@ -2697,7 +2630,7 @@ diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_w
 
      @override
      def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
-@@ -467,6 +748,11 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -467,6 +702,11 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._stream_pool.clear()
          self._event_pool.clear()
          self._buffer_pool.clear()
