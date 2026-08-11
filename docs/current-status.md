@@ -1768,6 +1768,22 @@ segment reduce分别从`6,912/9,216/2,304`减至`3,456/4,608/1,152`。5个样本
 active、1.805×容量、allocator/refcount、last-copy与chain均保持原路径。实现聚焦闭合后严格按oracle→串行baseline→candidate
 各一次执行，不先跑其它模型或矩阵。
 
+该production Fast已完成并正式No-Go，候选实现已用独立revert撤回，显式workload、probe修复与工件保留。GPU238 oracle为
+`/root/autodl-tmp/active-kv-shared-branch-e4f2748/gpu238-oracle-fixed`：3/3、两个siblings均只命中真实2,496-token
+shared parent、external为0，branch-b与同边界GPU reference输出一致。GPU160串行baseline为同目录
+`gpu160-serial-baseline`：3/3、两child各完成156-block active source，总token/request throughput为
+`1,223.546 tok/s / 0.420029 RPS`。GPU160 cohort为`gpu160-cohort-candidate`：3/3、两个输出与oracle一致，
+两request均有`1,152=36×32` logical layer-forwards；物理H2D/loads从理论串行
+`12,145,655,808/6,912`精确减半为`6,072,827,904/3,456`，physical与output资格均有效。
+
+但cohort总token/request throughput只有`736.984 tok/s / 0.252998 RPS`，相对baseline下降39.77%。两child TTFT均约
+6.323秒，TTFT后到完成约4.973秒；后者几乎等于baseline两轮decode之和4.959秒，额外wall主要来自首次B2 Triton特化，
+而稳态完整Qwen计算已由Amdahl上限主导。日志中的三次`cannot store blocks`只是在CPU被两份read ref占用时跳过本轮后台
+store，没有等待或状态阻塞，GPU→CPU store总耗时仅23ms，不是根因。唯一替代Fast在本地CUDA把共享DMA保留、attention改回
+两次single-row；q=577/1仍逐位一致且H2D/loads正确，但P50/P95从B2的`894.661/935.491 ms`退化到
+`1,267.486/1,317.264 ms`，分别差41.67%/40.81%，因此不写row-serial、不用startup warm隐藏请求成本，也不追加rate、
+cohort大小或geometry。当前production恢复为单plan ordered active-KV，1.805031×容量、last-copy与chain均未改变。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
