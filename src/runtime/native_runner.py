@@ -537,7 +537,10 @@ async def run_output_probe(
         return {"target_request_id": target_id, "error": "probe_prompt_token_mismatch"}
 
     prime_source = target
-    if target.get("scenario") == "active_kv_parent_chain":
+    if target.get("scenario") in {
+        "active_kv_parent_chain",
+        "active_kv_shared_branch",
+    }:
         parent_id = str(target.get("parent_request_id") or "")
         prime_source = next(
             (

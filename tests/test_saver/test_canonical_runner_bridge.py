@@ -826,7 +826,12 @@ def test_inherited_gpu_oracle_uses_real_target_and_active_terminal(
     assert "target_output_mismatch" in wrong_text["invalid_reasons"]
 
 
-def test_inactive_active_context_probe_primes_parent_boundary(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "scenario", ("active_kv_parent_chain", "active_kv_shared_branch")
+)
+def test_inactive_active_context_probe_primes_parent_boundary(
+    monkeypatch, scenario: str
+) -> None:
     calls = []
 
     async def fake_completion(_session, *, request, **_kwargs):
@@ -862,7 +867,7 @@ def test_inactive_active_context_probe_primes_parent_boundary(monkeypatch) -> No
     parent = {
         "request_id": "active-kv-boundary-root",
         "phase": "active-context",
-        "scenario": "active_kv_parent_chain",
+        "scenario": scenario,
         "prompt": "parent",
         "prompt_tokens": 1281,
         "output_tokens": 32,
@@ -871,7 +876,7 @@ def test_inactive_active_context_probe_primes_parent_boundary(monkeypatch) -> No
         "request_id": "active-kv-boundary-child",
         "parent_request_id": parent["request_id"],
         "phase": "active-context",
-        "scenario": "active_kv_parent_chain",
+        "scenario": scenario,
         "prompt": "target",
         "prompt_tokens": 2497,
         "output_tokens": 32,
