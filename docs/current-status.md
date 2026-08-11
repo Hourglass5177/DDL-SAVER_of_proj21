@@ -1829,6 +1829,22 @@ P50至少快10%且P95不退才能进production接线；失败立即No-Go，不�
 才能把CPU external partial与现有GPU local partial/LSE merge接入active-KV，并只跑一次现有long；last-copy、chain、allocator/
 refcount和三级放置所有权不改。
 
+该FP8微基准已在同一云端固定点一次通过，结果保留为
+`/root/autodl-tmp/proj21-fp8-pacpu-result.json`。CPU直接消费`[block,2,slot,head,132 bytes]`的
+6,488,064-byte inline FP8页，计时内完成E4M3FN解码、逐token/head scale、QK、softmax与PV；没有完整
+反量化K/V副本。CPU P50/P95为`0.477986/0.478623 ms`，同一raw页的完整H2D+FP8 Triton为
+`0.541696/0.548768 ms`，分别改善11.76%/12.78%。CPU output/LSE对量化payload dense reference的最大误差为
+`8.61e-9/9.54e-7`，GPU为`4.47e-5/9.54e-7`，全部通过预写数值条件。初版探针的varying FP8 LUT与
+GPU端四次多余D2D copy在上云前已删除；最终CPU用整数位解码，GPU直接对raw payload建立零拷贝K/V/scale view。
+
+当前唯一Go升级为production的单请求CPU/GPU collaborative attention。只在现有`ActiveKVLease`和Qwen V2
+per-layer canonical CPU primary上接入该ISPC内核：CPU计算external full-token partial output/LSE，GPU同时计算local
+partial，再用现有稳定softmax merge合并。不改GPU160/CPU192/SSD224、FP8、64 scratch、allocator/refcount、
+last-copy确定放置、chain残余学习和SSD生命周期；不让SSD直接参与attention。聚焦正确性通过后只跑一次现有
+`active-kv-long`模型Fast，继承`6ebb728`的GPU reference与原active baseline；必须3/3、最终输出逐字一致、真实CPU/GPU
+partial都非零、fallback/event failure为0，且request或total-token throughput至少一项严格高于已闭合baseline。失败只修一次
+真实正确性/接线缺陷；若无可修缺陷仍无收益即No-Go，不扫核数、sequence、chunk、dtype、rate或geometry。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
