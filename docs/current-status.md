@@ -2037,6 +2037,15 @@ allocator状态或策略分支。无模型固定点必须逐位一致、H2D/copy
 copy+ordered-attention critical P50至少改善5%且P95不退；否则立即No-Go，不运行Qwen。通过后才允许在现有
 `active-kv-long`命令上做一次模型Fast，输出/source/H2D必须不变且token throughput严格高于eager baseline。
 
+连续descriptor无模型Fast在云端RTX 4090通过：输出逐位一致，H2D仍为`6,072,827,904` bytes，batch copy与
+attention仍为3,456/4,608次，descriptor从179,712降至3,456；critical P50从`66.846`降至`61.155 ms`
+（-8.51%），P95从`72.537`降至`64.967 ms`（-10.44%）。但唯一Qwen Fast虽保持3/3、逐字输出、
+middle/target source与H2D全部正确，total-token throughput却只有`1,650.624 tok/s`，较eager
+`1,823.068 tok/s`下降9.46%；request throughput从`0.688903`降至`0.623740 RPS`，E2E mean从
+`1.451475`增至`1.603154 s`（+10.45%）。按模型Fast停止条件该候选已精确revert，不重复、不调chunk，
+也不把无模型copy收益宣传成系统收益。当前数据面恢复公平APC后的exact eager active-KV；下一主线回到
+last-copy确定性放置之后的chain残余在线学习结构优化。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
