@@ -1463,6 +1463,24 @@ active-KV路线。默认inactive的`last-copy deterministic base -> chain residu
 `2 × 1,536 = 3,072` bytes，其他layer/row逐字节不变；V1 HND、V2 integration、Triton streaming、canonical
 runner和workload语义共79项通过，组合补丁可从官方vLLM 0.23.0 clean tree应用。
 
+`35bc833`随后在同一个`boundary-active-all`固定点继续暴露了一个更窄的数据面bug：root完成，child已进入
+per-layer active copy，但`cuMemcpyBatchAsync`在第一条descriptor返回`CUDA_ERROR_INVALID_VALUE (1)`，工件为
+`/root/autodl-tmp/active-kv-streaming-35bc833/boundary-active-all`。逐项核对证明CPU layer view地址已含
+`storage_offset`、CPU row stride为1,216,512 bytes、GPU page为33,792 bytes、canonical tensor index、scratch
+IDs与host registration均正确；真正差异是active热路径直接在V2默认/legacy NULL CUDA stream提交batch copy，
+而该API明确不接受legacy NULL stream。云端method-level微检在相同33,792-byte page和相同指针上复现：默认流
+无论`is_src_access_order_any`真假均返回error 1，显式非默认流则逐字节复制一致。因此该失败不能归咎于
+active streaming结构或per-layer页布局。
+
+最小修复只在CPU->GPU handler首次active copy时懒创建并复用一条专用流：专用流先等待当前compute流，提交
+两种布局共用的batch copy后，再由compute流等待专用流。这样同时保证上一chunk/layer消费完scratch后才覆盖、
+本chunk attention读取前H2D已完成；普通async transfer pool、attention数学、策略、dtype、容量和inactive路径均不改。
+真实CUDA 33,792-byte copy已逐字节通过，stream创建/双向等待顺序、V1 HND与V2 per-layer隔离均有聚焦覆盖；
+active integration、Triton streaming、canonical runner和workload语义共80项通过，组合补丁继续可从官方vLLM
+0.23.0 clean tree应用。当前只允许将该补丁同步到云端并重跑原`boundary-active-all`一次，公平LRU继续继承；
+只有输出一致、80个source blocks、36层terminal和真实H2D同时闭合，才进入long点。若出现新的明确实现漏洞，先按
+最短路径修复；若数据面已无可修问题仍无收益，才对该结构作No-Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

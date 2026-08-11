@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ActiveKVLease,
     OffloadingConnectorMetadata,
@@ -24,6 +25,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
+from vllm.v1.kv_offload.cpu import gpu_worker as cpu_gpu_worker
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.request import RequestStatus
 from vllm.v1.attention.backends import triton_attn
@@ -32,6 +34,43 @@ from vllm.v1.worker.gpu import model_runner as gpu_v2_model_runner
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
 from src.integration.vllm.offloading.metrics import aggregate_metrics
 from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+
+
+def _install_active_stream_harness(monkeypatch, handler):
+    events = []
+    current = {"stream": None}
+
+    class FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(("wait", self.name, other.name))
+
+    class StreamContext:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            current["stream"] = self.stream
+            events.append(("enter", self.stream.name))
+
+        def __exit__(self, *args):
+            events.append(("exit", self.stream.name))
+            current["stream"] = None
+
+    compute_stream = FakeStream("compute")
+    active_stream = FakeStream("active")
+    platform = SimpleNamespace(
+        current_stream=lambda: compute_stream,
+        Stream=lambda: events.append(("create", "active")) or active_stream,
+        stream=lambda stream: StreamContext(stream),
+        is_xpu=lambda: False,
+    )
+    monkeypatch.setattr(cpu_gpu_worker, "current_platform", platform)
+    monkeypatch.setattr(cpu_gpu_worker, "is_pin_memory_available", lambda: False)
+    handler._active_kv_stream = None
+    return events, current
 
 
 def test_active_allocator_reserves_scratch_and_uses_null_prefix() -> None:
@@ -313,7 +352,9 @@ def test_cross_layer_register_initializes_hnd_copy_path() -> None:
     ]
 
 
-def test_v2_per_layer_register_and_copy_selects_complete_layer_page() -> None:
+def test_v2_per_layer_register_and_copy_selects_complete_layer_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     num_blocks = 6
     num_heads = 4
     block_size = 16
@@ -345,9 +386,11 @@ def test_v2_per_layer_register_and_copy_selects_complete_layer_page() -> None:
         cpu_layers[name].view(num_blocks, page_size) for name in tensor_order
     ]
     handler._active_kv_buffers = None
+    stream_events, current = _install_active_stream_harness(monkeypatch, handler)
     copied = {}
 
     def copy(src, dst, sizes, *, is_src_access_order_any):
+        stream_events.append(("copy", current["stream"].name))
         copied["src"] = src.clone()
         copied["dst"] = dst.clone()
         copied["sizes"] = sizes.clone()
@@ -424,6 +467,14 @@ def test_v2_per_layer_register_and_copy_selects_complete_layer_page() -> None:
     np.testing.assert_array_equal(copied["dst"].numpy(), expected_dst)
     assert copied["sizes"].tolist() == [page_size, page_size]
     assert copied["any"] is True
+    assert stream_events == [
+        ("create", "active"),
+        ("wait", "active", "compute"),
+        ("enter", "active"),
+        ("copy", "active"),
+        ("exit", "active"),
+        ("wait", "compute", "active"),
+    ]
     assert torch.equal(gpu_layers["layer.1"][2], cpu_layers["layer.1"][1])
     assert torch.equal(gpu_layers["layer.1"][4], cpu_layers["layer.1"][3])
     assert torch.all(gpu_layers["layer.1"][[0, 1, 3, 5]] == -1)
@@ -431,14 +482,70 @@ def test_v2_per_layer_register_and_copy_selects_complete_layer_page() -> None:
     assert torch.all(gpu_layers["layer.2"] == -1)
 
 
-def test_hnd_copy_descriptors_select_only_one_layer() -> None:
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_active_cuda_copy_uses_non_default_stream_for_33792_byte_page() -> None:
+    page_size = 33792
+    num_blocks = 4
+    handler = object.__new__(SingleDirectionOffloadingHandler)
+    handler.src_tensors = [
+        torch.zeros(
+            (num_blocks, page_size),
+            dtype=torch.int8,
+            pin_memory=True,
+        )
+        for _ in range(3)
+    ]
+    handler.dst_tensors = [
+        torch.full(
+            (num_blocks, page_size),
+            -1,
+            dtype=torch.int8,
+            device="cuda",
+        )
+        for _ in range(3)
+    ]
+    source_page = torch.arange(page_size, dtype=torch.int32).remainder_(127).to(
+        torch.int8
+    )
+    handler.src_tensors[1][1].copy_(source_page)
+    handler.kv_cache_groups_data_refs = [
+        [
+            SimpleNamespace(tensor_idx=layer_index, page_size_bytes=page_size)
+            for layer_index in range(3)
+        ]
+    ]
+    handler._active_kv_buffers = None
+    handler._active_kv_stream = torch.cuda.Stream()
+    handler._swap_blocks_batch = ops.swap_blocks_batch
+
+    copied = handler.copy_active_kv_layer_to_gpu(
+        (1,),
+        (2,),
+        layer_index=1,
+        num_layers=3,
+        num_kv_heads=4,
+    )
+    torch.cuda.current_stream().synchronize()
+
+    assert copied == page_size
+    assert torch.equal(handler.dst_tensors[1][2].cpu(), source_page)
+    assert torch.all(handler.dst_tensors[1][[0, 1, 3]] == -1)
+    assert torch.all(handler.dst_tensors[0] == -1)
+    assert torch.all(handler.dst_tensors[2] == -1)
+
+
+def test_hnd_copy_descriptors_select_only_one_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     handler = object.__new__(SingleDirectionOffloadingHandler)
     handler.src_tensors = [torch.empty((6, 60), dtype=torch.int8)]
     handler.dst_tensors = [torch.empty((6, 60), dtype=torch.int8)]
     handler._active_kv_buffers = None
+    stream_events, current = _install_active_stream_harness(monkeypatch, handler)
     captured = {}
 
     def copy(src, dst, sizes, *, is_src_access_order_any):
+        stream_events.append(("copy", current["stream"].name))
         captured["src"] = src.clone()
         captured["dst"] = dst.clone()
         captured["sizes"] = sizes.clone()
@@ -469,6 +576,14 @@ def test_hnd_copy_descriptors_select_only_one_layer() -> None:
     assert captured["sizes"].tolist() == [5] * 8
     assert captured["any"] is True
     assert copied == 40
+    assert stream_events == [
+        ("create", "active"),
+        ("wait", "active", "compute"),
+        ("enter", "active"),
+        ("copy", "active"),
+        ("exit", "active"),
+        ("wait", "compute", "active"),
+    ]
 
 
 def test_hnd_cross_layer_scale_views_preserve_layer_and_kv_half() -> None:

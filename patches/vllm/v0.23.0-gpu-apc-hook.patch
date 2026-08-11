@@ -1662,16 +1662,38 @@ index 478effc..68fe4ca 100644
                  self._allocated_block_reqs.add(request_id)
                  return req_blocks[prev_block_len:]
 diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_worker.py
-index 8154528..ad1d341 100644
+index 8154528..ba0e914 100644
 --- a/vllm/v1/kv_offload/cpu/gpu_worker.py
 +++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
-@@ -241,6 +241,115 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -241,6 +241,127 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._event_pool: list[torch.Event] = []
          # list of pinned descriptor buffer sets available for re-use
          self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 +        self._active_kv_buffers: tuple[
 +            torch.Tensor, torch.Tensor, torch.Tensor
 +        ] | None = None
++        self._active_kv_stream = None
++
++    def _submit_active_kv_copy(
++        self,
++        src: torch.Tensor,
++        dst: torch.Tensor,
++        sizes: torch.Tensor,
++    ) -> None:
++        compute_stream = current_platform.current_stream()
++        active_stream = self._active_kv_stream
++        if active_stream is None:
++            active_stream = current_platform.Stream()
++            self._active_kv_stream = active_stream
++        active_stream.wait_stream(compute_stream)
++        with current_platform.stream(active_stream):
++            self._swap_blocks_batch(
++                src,
++                dst,
++                sizes,
++                is_src_access_order_any=True,
++            )
++        compute_stream.wait_stream(active_stream)
 +
 +    def copy_hnd_layer_to_gpu(
 +        self,
@@ -1719,12 +1741,7 @@ index 8154528..ad1d341 100644
 +        ).ravel()
 +        all_sizes[:] = layer_bytes
 +        if num_copy_ops:
-+            self._swap_blocks_batch(
-+                src,
-+                dst,
-+                sizes,
-+                is_src_access_order_any=True,
-+            )
++            self._submit_active_kv_copy(src, dst, sizes)
 +        return num_copy_ops * layer_bytes
 +
 +    def copy_active_kv_layer_to_gpu(
@@ -1771,21 +1788,17 @@ index 8154528..ad1d341 100644
 +        )
 +        sizes.fill_(data_ref.page_size_bytes)
 +        if num_copy_ops:
-+            self._swap_blocks_batch(
-+                src,
-+                dst,
-+                sizes,
-+                is_src_access_order_any=True,
-+            )
++            self._submit_active_kv_copy(src, dst, sizes)
 +        return num_copy_ops * data_ref.page_size_bytes
 
      @override
      def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
-@@ -467,6 +576,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -467,6 +588,8 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._stream_pool.clear()
          self._event_pool.clear()
          self._buffer_pool.clear()
 +        self._active_kv_buffers = None
++        self._active_kv_stream = None
          self.src_tensors.clear()
          self.dst_tensors.clear()
          if self._mmap_region is not None:
