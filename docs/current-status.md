@@ -2111,6 +2111,24 @@ seed或workload，也不运行heldout挽救。production继续保留已经两次
 放置、原始CPU chain residual和exact active-KV。后续策略改革必须先找到新的终态安全动作或所有权边界；仅重排
 当前oldest-64 safe集合、补观测或把同类特征换成另一种公式，均不再作为新路线。
 
+## CPU冷tail完成态probation结论
+
+`d8e79c6`实现了无参数的`pre-evidence-cold-tail-probation.v1`：仅在ordinary GPU→CPU store成功、payload
+ready且ref为0之后，把first-owner、未命中、未复用的完整逻辑group按深位置放到CPU LRU前端；后续真实CPU命中
+仍由原有touch升到MRU。它不改变LRU、promotion/source-slot、last-copy、chain学习状态、payload或三级容量。
+本地与云端聚焦验证均为策略43项、生命周期2项通过。
+
+唯一云端Fast工件为`/root/autodl-tmp/chain-cold-probation-d8e79c6/fast`。同一Qwen3-4B、FP8/Triton、
+3 RPS和GPU/CPU/SSD `160/192/224`下，结果48/48，same-boundary output、physical与tier有效，fallback、event
+failure和parse error均为0。request/token throughput为`2.974181 RPS / 3,134.786 tok/s`，TTFT mean/P95为
+`54.838/86.602 ms`，E2E mean/P95为`347.512/382.138 ms`。最终recall从现chain的6,992增到7,024，
+合计从8,912增到8,944；但预写的因果主指标`cpu-recall>=1,936`未通过，仍为1,920。候选没有在声称的
+C/D pressure→cpu-recall边界保住一个完整block，晚期32-token改善不能在结果出来后替换事前主指标。
+
+因此该probation严格No-Go并由`4cb1c31`精确退役；不调整owner定义、frontier、位置顺序、窗口、rate、容量或
+workload，也不追加repeat/heldout。该结果同时说明简单改变CPU新块插入位置不足以稳定改善在线学习的核心因果
+窗口；production继续以公平统一点已两次复现的chain正收益作为正式策略结论。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
