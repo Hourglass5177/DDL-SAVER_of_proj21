@@ -1716,6 +1716,20 @@ TTFT/E2E与资源如实报告，不以已知的streaming代价否决更高优先
 原失败路径修一次，不扫描rate、capacity、scratch、dtype或geometry。通过后再把last-copy确定性基础与chain残余在线学习
 接回新的有因果反馈场景，不能让学习器推翻已验证的放置规则。
 
+该固定点已在`9fd966c`一次闭合。GPU288 oracle工件为
+`/root/autodl-tmp/active-kv-capacity-9fd966c/gpu288-oracle-fixed`：3/3成功，target的3,072-token parent boundary
+全部GPU-local、external为0，physical有效且event failure为空。GPU160 candidate工件为
+`/root/autodl-tmp/active-kv-capacity-9fd966c/gpu160-active-candidate`：3/3、output qualification与physical均有效，
+middle/target分别取得完整100/192-block active source；target terminal为`1,152=36×32` layer-forwards和
+`7,474,249,728` H2D bytes，输出与GPU288 target逐字一致。由此当前固定parent-chain的有效完整请求KV-footprint
+容量从159页提高到287页，即`287/159 = 1.805031×`；收益来自CPU staging与逐层active load，不重复计FP8压缩。
+
+该更长点的实测request/token throughput为`0.428853 RPS / 1,331.588 tok/s`，TTFT/E2E P95为
+`1,600.386/3,985.642 ms`；GPU process memory peak约8.74 GiB，process-tree RSS peak约3.81 GiB。吞吐和延迟代价
+如实保留，GPU288 oracle不作为性能baseline。下一唯一任务转为结构性接回在线学习：last-copy继续先终结有确定答案的
+keep/demote/drop与source-slot动作，chain只处理其后真实存在且反馈发生在后续压力/再访问之前的残余选择；先从现有raw和
+代码证明非零因果动作，不重跑本容量点，也不让chain改写已闭合的active执行数据面。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
