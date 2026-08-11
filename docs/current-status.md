@@ -1861,6 +1861,20 @@ request/total-token throughput达到`0.643818 RPS / 1,703.758 tok/s`，相对ord
 Triton exp与归约位序，按预写规则不再仿真tensor-core、不扫线程/sequence/NUMA或误差容忍。该方向的字节
 和吞吐正收益只作结构研究证据，不能作为可用系统收益；production恢复为`6ebb728`的exact ordered active-KV。
 
+用户在看到`14abb03`的+6.81%吞吐和-96.58% H2D后明确要求继续定位正确性，前述数值No-Go因此只保留为
+历史结果，不再作为停止实施的依据。结构复查已找到更前置且确定的production接线错误：云端Qwen V2把36层
+CPU primary保存为36个per-layer canonical tensor，但CPU attention无条件读取`src_tensors[0]`，并按单一
+cross-layer HND tensor计算offset/stride。真实单层page为33,792 bytes，旧代码却得到`layer_bytes=117`、
+`head_stride=4,212`，且把V base从16,896误算为2,112；此前测试只覆盖手工HND payload和V2 DMA，恰好没有覆盖
+V2 CPU attention。两次数值修复后错误文本完全不变也与该布局错误压倒舍入差异一致。
+
+当前唯一修复只把CPU kernel输入统一为显式`block_stride/k_base/v_base/slot_stride/head_stride`：HND继续使用
+跨层偏移；V2按当前layer的`tensor_idx`选择source，使用`k_base=0`、`v_base=16,896`、`slot_stride=1,056`、
+`head_stride=132`。不新增模式、状态、线程或门禁，不改attention数学、merge、allocator/refcount、last-copy、
+chain或三级生命周期。聚焦测试必须用打乱tensor顺序的V2 canonical页覆盖layer 0/1/35和非顺序block table，
+并闭合CPU external partial、GPU external partial及local merge。通过后只重跑一次原`active-kv-long`命令；输出
+逐字一致且request或token throughput严格高于`6ebb728`才保留，否则再正式No-Go，不追加调参或误差容忍。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
