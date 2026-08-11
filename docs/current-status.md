@@ -1257,6 +1257,29 @@ tier有效，fallback/event failure/resource skip为0，16次source-slot exchang
 必须完全保持。主要指标为source-slot terminal wall或request/token throughput至少一项严格改善，另一项不得
 退化超过1%；任一placement/prefix变化或无正收益即退役，不增加worker、stripe、rate、capacity或重复run。
 
+`5c7f0a5`的唯一C576 Fast工件为
+`/root/autodl-tmp/source-slot-rewrite-c576-5c7f0a5/pairwise`。candidate与继承baseline均60/60，output、
+physical、tier和geometry有效，fallback、event failure、parse error及resource skip均为0；16次external load
+完整恢复1,536 blocks，recall/rerecall first-root都精确保持6,144/9,216，逐请求物理prefix/source逐项相同。
+request/token throughput从2.429435 RPS/3,811.783 tok/s升至2.463218/3,864.789，均为+1.3906%；运行时间
+从24.6971 s降至24.3584 s。
+
+完整source-slot SSD job的16个`ssd_load_complete.latency_s` P50从265.535 ms降至152.883 ms，线性插值
+P95从357.748 ms降至176.680 ms；post-load `ssd_load_complete -> promotion_source_slot_exchange` terminal
+wall P50从11.284 ms降至10.770 ms，但P95因0031与0055两个约19.5 ms离群点从13.256 ms升至19.542 ms。
+因此该Fast按预写的throughput与median条件保留，但不得宣称全面tail-latency改善，也仍未通过2.85 RPS或
+TTFT/E2E SLO，不能据此提高服务合格容量边界。
+
+瞬态动作构成从1,242 source-slot rewrite blocks变为1,204，direct-safe从294增至332；required/actual eviction
+仍均为1,536，最终跨barrier保留集合与全部物理prefix不变。累计CPU/SSD store-path overlap 262->268只是
+曾经经过两层的key集合，不是最终resident snapshot；SSD actual store blocks从300增至370，作为I/O代价保留。
+进程平均CPU cores从1.432升至1.575，RSS peak降低0.55%，process write bytes降低27.11%。本点不重复、不扫参。
+
+下一唯一任务回到`last-copy -> chain residual`组合：先只读证明last-copy intentional skip与exact source-slot
+动作在chain之前已经终结，列出学习器真正仍可行动的完整group及其feedback发生在后续评分压力之前的固定场景。
+容量对称barrier不再承担chain学习验证；没有非零residual selected->applied密度与既有同点baseline时不改代码、
+不跑模型。在线Ghost/chain适应性必须保留，但不得反转last-copy已经验证的确定性收益。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
