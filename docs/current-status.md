@@ -1854,8 +1854,8 @@ partial都非零、fallback/event failure为0，且request或total-token through
 
 根因是首版ISPC复现了完整反量化dense reference，而不是Triton FP8的16-token tile online-softmax、BF16
 舍入和scale顺序。唯一允许的同义修复只调整ISPC：raw K dot后乘k-scale、`P*v_scale`按RN-even舍入BF16，
-并按16-token tile维护M/L/acc；不改线程、布局、merge、telemetry或三级所有权。修复工件为
-`/root/autodl-tmp/active-kv-cpu-gpu-14abb03/long-fast`：3/3与物理来源继续有效，H2D保持上述精确值；
+并按16-token tile维护M/L/acc；不改线程、布局、merge、telemetry或三级所有权。该修复的可再生raw已在最终根因
+闭合后删除；3/3与物理来源继续有效，H2D保持上述精确值；
 request/total-token throughput达到`0.643818 RPS / 1,703.758 tok/s`，相对ordered baseline提高6.81%，
 但target仍稳定生成相同的`9locklock...`并再次违反输出硬底线。CPU ISPC无法自然复现Ada tensor-core MMA、
 Triton exp与归约位序，按预写规则不再仿真tensor-core、不扫线程/sequence/NUMA或误差容忍。该方向的字节
