@@ -1530,6 +1530,19 @@ scheduler的lookup、lease与worker metadata均改为逐请求语义；physical 
 `cpu_primary`物理来源、无failure，以及至少LRU 95%的`1.306114 RPS / 2,509.044 tok/s`。未通过即先按一次事件
 漏斗区分普通load/allocator与调度成本，不运行long或容量搜索。
 
+resident Fast已在`93b8b7a`完成，工件为
+`/root/autodl-tmp/active-kv-streaming-93b8b7a/boundary-resident-all`：2/2成功，commit/dirty闭合，target由一次
+完整`cpu_primary` external load恢复80 blocks/1,280 tokens，`position_scope=full_prefix`，active terminal为
+N/A，输出与继承GPU reference一致，physical continuous/ordinary均为1,280/1,280且event failure为空。实测
+`2.298414 RPS / 4,415.253 tok/s`，超过预写95% LRU门槛；TTFT/E2E P95为`147.273/446.527 ms`，相比
+强制streaming分别降低96.64%/94.55%。相对较早LRU工件观测到的+67.17%吞吐包含Triton热缓存时序差异，只解释为
+明确non-regression，不夸大为resident策略吞吐提升；runner通用的绝对2.85 RPS goodput条件仍显示false，而同一两请求
+LRU也只有1.374856 RPS，因此该绝对口径不用于本Fast的单变量判断。
+
+Fast通过后按Candidate规则只允许重复一次同一resident命令，LRU继续只读继承；重复仍须完整CPU来源、输出/physical
+正确且达到95% LRU门槛。重复通过后才另立long有效上下文Go，并为long使用对应2,560-token GPU254-only oracle；不得
+把boundary的1,280-token工件或强制streaming结果当作有效上下文扩展倍数。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
