@@ -1798,6 +1798,14 @@ Triton attention与stream event依赖；要求replay逐位一致、H2D与launch�
 `cuMemcpyBatchAsync`不能被stream capture，或必须按动态shape建立多套graph，立即No-Go，不改C++ op、不改成逐descriptor
 copy，也不跑Qwen。只有单层探针通过，才允许写一次36-layer×32-forward无模型Go。
 
+该CUDA Graph探针已在本地RTX4060/CUDA13.0/PyTorch2.11/vLLM0.23完成并于Stage 1正式No-Go。固定64个
+descriptor、pinned host source与descriptor、非默认stream和固定2,162,688-byte H2D下，现有eager
+`swap_blocks_batch` P50/P95为`0.220352/0.265043 ms`；capture同一`cuMemcpyBatchAsync`直接返回CUDA error 900，
+graph为空，说明当前batch memcpy路径不支持stream capture。按预写规则未进入ordered attention、未改C++ op、未改逐
+descriptor copy、未跑36-layer或Qwen；探针保留`/tmp/proj21_active_cuda_graph_probe.result.json`。当前不再通过编排
+相同H2D、共享query batch、额外staging或Graph隐藏active成本；production best保持1.805031×单计划容量、last-copy确定
+放置与chain残余在线学习，下一优化必须具有新的真实字节减少或新可行动放置空间。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
