@@ -34,6 +34,14 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self._manager: OffloadingManager | None = None
         self._scheduler_mmap: SharedOffloadRegion | None = None
         self._worker_handlers: Any | None = None
+        self.active_kv_streaming = bool(
+            self.extra_config.get("active_kv_streaming", False)
+        )
+        self.active_kv_scratch_blocks = int(
+            self.extra_config.get("active_kv_scratch_blocks", 64)
+        )
+        if self.active_kv_streaming and self.active_kv_scratch_blocks != 64:
+            raise ValueError("active_kv_scratch_blocks must be 64")
         if self.num_blocks < 1:
             raise ValueError("cpu_bytes_to_use cannot hold one complete KV block")
 

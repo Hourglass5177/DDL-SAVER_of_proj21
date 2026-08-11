@@ -1316,6 +1316,98 @@ parallel source-slot rewrite`组合资格闭合，不重复模型、不增加遥
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
 
+后续在线策略的集成层次固定为`last-copy deterministic base -> chain residual learning`。last-copy先终结
+已有完整证据的keep/demote/drop、intentional skip和exact source-slot事务；chain只能在这些规则没有确定
+答案的完整group剩余动作中排序或准入，不能反转已经验证的结构收益。真实selected->applied terminal closure
+及后续clean recall仍可反馈给chain，使学习器在有因果间隔的recurrent/growing流量上持续适应。在线学习是
+比赛方案的核心特色，不因确定性基础规则通过而删除；相反，确定性规则缩小并净化学习动作空间，chain负责
+静态规则无法预知的租户、链增长和热点变化。
+
+比赛指标复核同时确认：现有capacity family的`value`是六个learn root的合计可复用blocks，另有六个
+独立shift root施压；`132/138/378/C576`只能称为跨请求可复用prefix working-set证据，不能称为单请求
+最大上下文或正式“有效上下文长度扩展倍数”。当前正式该指标仍为N/A。只删除native runner中
+`max_model_len <= gpu_blocks * block_size`检查也不能构成修复：锁定vLLM的full-attention `allocate_slots`
+仍要求活跃request全部KV槽位可分配，空间不足时会preempt、释放整条request并把computed tokens归零；现有
+connector只恢复已完成请求的prefix，不提供attention执行中的active-KV分页。因此160 GPU blocks上直接构造
+576/640-block单session阶梯不会验证三级迁移，只会命中allocator上限。正式单请求扩展必须先有独立的
+active-request GPU KV paging/layerwise attention数据面；在此前不得用修改runner门禁或多root求和制造倍率。
+
+下一唯一结构冲刺为`tier-backed-active-kv-streaming-attention`的无模型单层证伪，不直接改scheduler或跑
+160->640。它不同于已退役的layerwise HND prefix-copy：固定复用当前FP8/Triton 3D attention已有的
+segment accumulator/max/expsum和最终softmax reduce，让同一层的lower-tier KV分块进入有界GPU scratch，
+而不是把完整prefix恢复成GPU APC。Qwen3固定shape为32 query heads、8 KV heads、head dim 128、36 layers、
+block size 16；逻辑上下文256 blocks/4,096 tokens。相同GPU KV字节预算160 blocks必须包含scratch，故候选
+布局为96 hot resident + 64 scratch + 160 CPU source，CPU source按64/64/32 blocks处理，不能写成160
+resident外加scratch。全256 GPU reference只提供相同FP8 payload的数值与速度上界，不冒充同预算baseline。
+
+该microbench只允许一次云端固定点：逐token-head FP8 payload/scales相同，candidate最终输出相对全GPU
+reference的max/mean absolute error分别不超过`2e-2/2e-3`；GPU KV resident+scratch不得超过160-block
+物理页字节，H2D payload必须精确对应160个external blocks；candidate单层copy+attention+reduce P50不得
+超过3 ms。通过才允许设计live logical/nonresident页表与scheduler/model-runner最小切口，并把256 blocks
+登记为1.6x active-context原型目标；任一条件失败立即No-Go，不换dtype/backend、chunk、block count或模型。
+即使通过，也不得直接宣称模型级有效上下文收益，正式原生仍需同FP8、同总GPU/CPU/SSD字节预算和输出闭合。
+
+唯一云端microbench已在clean `13c39fa`、RTX 4090、锁定vLLM 0.23.0上通过，结果为
+`/root/autodl-tmp/active-kv-streaming-microbench-13c39fa.json`。相同逐token-head FP8 payload下，candidate
+相对全GPU reference的max/mean absolute error为`4.8828125e-4/3.4484e-5`；candidate单层P50/P95为
+`1.1683/1.2688 ms`，全GPU速度上界为`0.2295/0.2376 ms`。candidate每层H2D 5,406,720 bytes，按36层
+等价为每decode token 194,641,920 bytes；96 hot + 64 scratch每层5,406,720 bytes，36层等价
+194,641,920 bytes，精确闭合160个正式FP8逻辑页预算。物理copy使用分离的FP8 data与FP32 scales，字节和
+数值语义等价但未冒充vLLM inline raw page。
+
+因此书面Go进入active-KV最小架构与本地实现：live external logical blocks在vLLM request block table中用
+既有null block保持位置但不绑定GPU APC slot；SAVER CPU primary继续拥有并pin其native inline FP8页，
+attention层只消费resident suffix与64-block tier scratch。Triton先对每个external chunk执行所有query均可见的
+`past-only` partial，再对resident suffix和当前prefill chunk执行原生local-causal partial，最终以现有
+accumulator/max/expsum稳定归并。第一步必须先让`q_len>1`相对dense FP8 oracle数值闭合，并用未来KV扰动
+确认早期query没有causal泄漏；此前不得接scheduler或启动模型。
+
+该第一步已本地闭合：锁定Triton kernel的默认关闭参数新增`past_only`/
+`defer_segment_reduce`，external shard对所有query可见，local partial仍用原生causal mask，最后使用
+现有segment reducer归并。Qwen FP8_PER_TOKEN_HEAD的`q_len=16/1`两个CUDA用例均通过；相对
+dense的max absolute error均为`4.8828125e-4`，mean absolute error分别为`3.4944e-5/
+3.1095e-5`，严格满足`2e-2/2e-3`门槛。对future local KV的扰动保持前8个query逐位不变，
+证明未把未来local token泄漏给早期query。独立终审未发现kernel P0/P1；原测试过宽的
+relative-tolerance已改为直接检查上述max/mean绝对误差，未增加测试矩阵。
+
+模型Fast采用真实canonical parent chain而非人工snapshot。candidate与LRU都固定同一个160页
+vLLM cross-layer GPU KV tensor；candidate由vLLM allocator从其中保留64个physical block ID作跨36层
+scratch，剩余96页中1页是公共null block、95页可存hot data。不另建GPU pool，不把96+64
+误写成额外容量；LRU同样使用160页但scratch为0。
+长trace固定为`root80 -> middle160 -> target250`个完整prefix blocks，每条再加1-token tail和32 output；
+三条active长度分别83/163/253 blocks，external CPU prefix为0/80/160，hot部分最大93，CPU source不超过
+现有192容量且固定点实际只用160。target prompt为4,001 tokens，其中parent已完成、可从CPU
+连续复用的prefix为2,560 tokens，新墑本地prefill为1,440 tokens；4,000是target的总完整prompt
+prefix边界，不冒充可复用命中。
+vanilla LRU160在middle应因只有159个data slots而失败；GPU254全驻留同trace只作target输出oracle，不是
+同预算性能baseline。
+
+共同边界吞吐A/B固定为`root80 -> child156`，child含tail与32 output后的active长度为159 blocks，LRU160与
+candidate 96+64均能完成；candidate request/token throughput都必须至少为LRU的95%。长点通过才可登记
+`253/159 = 1.5912x` active-context扩展。active逐层重复搬运不能进入普通physical-prefix hit counter，只在
+整个请求真实完成后单独汇总logical source blocks、covered positions、completed layers和H2D bytes。失败只修
+一次明确同义接线错误，不调chunk、geometry、dtype、backend或模型。
+
+本地生产接线现已闭合到可运行Fast的最小范围。锁定vLLM补丁在同一160页cross-layer tensor内由allocator
+永久持有1个null页和64个scratch页，GPU APC实际hot容量为95页；usage分母也只统计这95页。active request
+独占batch并强制eager，external逻辑位置使用null占位且不申请GPU slot，CPU primary在request生命周期内只pin
+一次。每层按64-block chunk把HND inline FP8 data与scale搬到正式scratch ID，依次生成external past-only
+partial、local causal partial及4-slot reduce；单次forward创建一个约91.47 MiB workspace并由36层共享，层热路径
+不再分配partial tensor。
+
+独立终审发现并修复了两个模型前阻断：active HND状态原先初始化在不会被uniform cross-layer布局调用的注册路径，
+现移到真实`register_cross_layers_kv_cache`；clean request最后一个forward的worker telemetry原先晚于finish到达，
+现沿用同一个terminal dict，在同step metadata合并为精确层数/字节后才发布唯一success并删除状态，abort的晚到
+metadata直接丢弃。active integration、Triton streaming、canonical runner与workload语义组合测试现为72项通过；
+组合vLLM补丁可直接应用于官方v0.23.0源码，默认inactive路径未发现语义回归。该结论仍只是本地功能资格，未运行模型。
+
+输出oracle同时改为真实parent-boundary producer：inactive的LRU/GPU oracle先prime目标的parent request，再对完整
+target生成GPU-local reference，因此boundary/long的reference边界分别为1,280/2,560 tokens；active candidate
+必须从已完成oracle工件继承同一target，不能prime超出95页hot容量自我作证。active streamed tokens从API cached
+中扣除并只记入独立terminal摘要，不进入GPU-local、CPU/SSD external或continuous-prefix分子。下一步只允许在云端
+用Qwen tokenizer物化两条canonical chain并核对真实prompt长度、parent token LCP和3 RPS arrival；静态闭合后才运行
+共同boundary LRU/active A/B及long GPU254 oracle/active candidate，LRU160 long仅用于实际allocator失败证明。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

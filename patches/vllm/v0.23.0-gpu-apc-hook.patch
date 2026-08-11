@@ -1,8 +1,341 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py
+index c5a251a..0421423 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from dataclasses import dataclass, field
++from typing import Any
+
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+     KVConnectorMetadata,
+@@ -24,12 +25,30 @@ class TransferJob:
+     transfer_spec: TransferSpec
+
+
++@dataclass(frozen=True)
++class ActiveKVLease:
++    """Pinned CPU-primary prefix consumed layer-by-layer by attention."""
++
++    req_id: ReqId
++    keys: tuple[Any, ...]
++    cpu_block_ids: tuple[int, ...]
++    external_block_count: int
++    scratch_block_ids: tuple[int, ...]
++    block_size: int = 16
++    row_index: int = -1
++    query_start: int = 0
++    query_len: int = 0
++    sequence_len: int = 0
++
++
+ @dataclass
+ class OffloadingConnectorMetadata(KVConnectorMetadata):
+     # Keyed by scheduler-assigned job IDs.
+     load_jobs: dict[int, TransferJob]
+     store_jobs: dict[int, TransferJob]
+     jobs_to_flush: set[int] | None = None
++    active_kv_leases: dict[ReqId, ActiveKVLease] = field(default_factory=dict)
++    active_kv_request_ids: set[ReqId] = field(default_factory=set)
+
+
+ @dataclass
+@@ -43,6 +62,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
+     """
+
+     completed_jobs: dict[int, int] = field(default_factory=dict)
++    active_kv_telemetry: dict[ReqId, tuple[int, int]] = field(default_factory=dict)
+
+     def mark_completed(self, job_id: int) -> None:
+         """Record a transfer job completion from this worker."""
+@@ -57,4 +77,15 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
+         for job_id, v in other.completed_jobs.items():
+             merged[job_id] = merged.get(job_id, 0) + v
+
+-        return OffloadingWorkerMetadata(completed_jobs=merged)
++        active_kv_telemetry = dict(self.active_kv_telemetry)
++        for req_id, (layers, num_bytes) in other.active_kv_telemetry.items():
++            old_layers, old_bytes = active_kv_telemetry.get(req_id, (0, 0))
++            active_kv_telemetry[req_id] = (
++                old_layers + layers,
++                old_bytes + num_bytes,
++            )
++
++        return OffloadingWorkerMetadata(
++            completed_jobs=merged,
++            active_kv_telemetry=active_kv_telemetry,
++        )
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+index 6ee827f..fe20cb2 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -9,6 +9,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
+ from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
++    ActiveKVLease,
+     OffloadingConnectorMetadata,
+     OffloadingWorkerMetadata,
+     ReqId,
+@@ -35,8 +36,9 @@ from vllm.v1.kv_offload.base import (
+     get_offload_block_hash,
+     make_offload_key,
+ )
++from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+ from vllm.v1.outputs import KVConnectorOutput
+-from vllm.v1.request import Request
++from vllm.v1.request import Request, RequestStatus
+
+ logger = init_logger(__name__)
+
+@@ -186,6 +188,8 @@ class RequestOffloadState:
+     # In-flight job IDs. Per the connector's invariant, at any given time
+     # this contains either a single load job, or one or more store jobs.
+     transfer_jobs: set[int] = field(default_factory=set)
++    active_kv_lease: ActiveKVLease | None = None
++    active_kv_terminal_fields: dict[str, Any] | None = None
+
+     def __post_init__(self) -> None:
+         self.group_states = tuple(
+@@ -262,6 +266,13 @@ class OffloadingConnectorScheduler:
+     def __init__(self, spec: OffloadingSpec):
+         self.config = SchedulerOffloadConfig.from_spec(spec)
+         self.manager: OffloadingManager = spec.get_manager()
++        self.active_kv_streaming = bool(
++            getattr(spec, "active_kv_streaming", False)
++        )
++        self.active_kv_scratch_blocks = int(
++            getattr(spec, "active_kv_scratch_blocks", 64)
++        )
++        self._active_kv_telemetry: dict[ReqId, tuple[int, int]] = {}
+
+         full_attention_groups: list[int] = []
+         sliding_window_groups: list[int] = []
+@@ -563,6 +574,26 @@ class OffloadingConnectorScheduler:
+         req_status.update_offload_keys()
+         req_status.num_locally_computed_tokens = num_computed_tokens
+
++        if self.active_kv_streaming:
++            group_config = self.config.kv_group_configs[0]
++            group_state = req_status.group_states[0]
++            start = num_computed_tokens // group_config.offloaded_block_size
++            hit_blocks = 0
++            for key in group_state.offload_keys[
++                start : request.num_tokens // group_config.offloaded_block_size
++            ]:
++                result = self.manager.lookup_active_kv_primary(
++                    key, req_status.req_context
++                )
++                if result is None:
++                    return None, False
++                if not result:
++                    break
++                hit_blocks += 1
++            num_hit_tokens = hit_blocks * group_config.offloaded_block_size
++            req_status.update_num_hit_blocks(num_computed_tokens + num_hit_tokens)
++            return num_hit_tokens, False
++
+         num_hit_tokens = self._lookup(req_status)
+         req_status.update_num_hit_blocks(num_computed_tokens + (num_hit_tokens or 0))
+
+@@ -578,6 +609,36 @@ class OffloadingConnectorScheduler:
+
+         req_status = self._req_status[request.request_id]
+
++        if self.active_kv_streaming:
++            if req_status.active_kv_lease is not None:
++                return
++            group_config = self.config.kv_group_configs[0]
++            group_state = req_status.group_states[0]
++            external_blocks = num_external_tokens // group_config.offloaded_block_size
++            start = (
++                req_status.num_locally_computed_tokens
++                // group_config.offloaded_block_size
++            )
++            keys = tuple(group_state.offload_keys[start : start + external_blocks])
++            src_spec = self.manager.prepare_active_kv_load(
++                keys, req_status.req_context
++            )
++            assert isinstance(src_spec, CPULoadStoreSpec)
++            req_status.active_kv_lease = ActiveKVLease(
++                req_id=request.request_id,
++                keys=keys,
++                cpu_block_ids=tuple(int(i) for i in src_spec.block_ids),
++                external_block_count=external_blocks,
++                scratch_block_ids=self.manager.active_kv_scratch_block_ids,
++                block_size=group_config.gpu_block_size,
++            )
++            group_state.next_stored_block_idx = start + external_blocks
++            for group_blocks in blocks.blocks:
++                self._current_batch_allocated_block_ids.update(
++                    block.block_id for block in group_blocks if block.block_id != 0
++                )
++            return
++
+         num_locally_computed_tokens = req_status.num_locally_computed_tokens
+         num_cached_tokens = num_locally_computed_tokens + num_external_tokens
+
+@@ -934,6 +995,17 @@ class OffloadingConnectorScheduler:
+             load_jobs=self._current_batch_load_jobs,
+             store_jobs=self._build_store_jobs(scheduler_output),
+             jobs_to_flush=self._current_batch_jobs_to_flush,
++            active_kv_leases={
++                req_id: status.active_kv_lease
++                for req_id in scheduler_output.num_scheduled_tokens
++                if (status := self._req_status.get(req_id)) is not None
++                and status.active_kv_lease is not None
++            },
++            active_kv_request_ids={
++                req_id
++                for req_id in scheduler_output.num_scheduled_tokens
++                if req_id in self._req_status and self.active_kv_streaming
++            },
+         )
+         self._current_batch_load_jobs = {}
+         self._current_batch_jobs_to_flush = set()
+@@ -952,6 +1024,32 @@ class OffloadingConnectorScheduler:
+         if not isinstance(meta, OffloadingWorkerMetadata):
+             assert meta is None
+             meta = OffloadingWorkerMetadata()
++        for req_id, (layers, num_bytes) in meta.active_kv_telemetry.items():
++            req_status = self._req_status.get(req_id)
++            if req_status is None or (
++                req_status.req.is_finished()
++                and req_status.active_kv_terminal_fields is None
++            ):
++                continue
++            old_layers, old_bytes = self._active_kv_telemetry.get(req_id, (0, 0))
++            self._active_kv_telemetry[req_id] = (
++                old_layers + layers,
++                old_bytes + num_bytes,
++            )
++            terminal_fields = req_status.active_kv_terminal_fields
++            if terminal_fields is not None:
++                total_layers, total_bytes = self._active_kv_telemetry.pop(req_id)
++                terminal_fields["active_kv_completed_layers"] = total_layers
++                terminal_fields["active_kv_h2d_bytes"] = total_bytes
++                self.manager.record_active_kv_completed(
++                    req_id,
++                    source_blocks=terminal_fields["active_kv_source_blocks"],
++                    completed_layers=total_layers,
++                    h2d_bytes=total_bytes,
++                )
++                req_status.active_kv_terminal_fields = None
++                if not req_status.transfer_jobs:
++                    del self._req_status[req_id]
+         for job_id, count in meta.completed_jobs.items():
+             assert count > 0
+             if job_id < self._stale_job_threshold:
+@@ -987,7 +1085,11 @@ class OffloadingConnectorScheduler:
+
+             del self._jobs[job_id]
+             req_status.transfer_jobs.remove(job_id)
+-            if not req_status.transfer_jobs and req_status.req.is_finished():
++            if (
++                not req_status.transfer_jobs
++                and req_status.req.is_finished()
++                and req_status.active_kv_lease is None
++            ):
+                 del self._req_status[job_status.req_id]
+
+     def request_finished(
+@@ -1008,23 +1110,50 @@ class OffloadingConnectorScheduler:
+         # which may have been deferred due to async scheduling
+         req_status = self._req_status.get(request.request_id)
+
++        terminal_fields = None
++        if req_status is not None and req_status.active_kv_lease is not None:
++            lease = req_status.active_kv_lease
++            self.manager.complete_active_kv_load(
++                lease.keys, req_status.req_context
++            )
++            if request.status in {
++                RequestStatus.FINISHED_STOPPED,
++                RequestStatus.FINISHED_LENGTH_CAPPED,
++                RequestStatus.FINISHED_REPETITION,
++            }:
++                layers, num_bytes = self._active_kv_telemetry.get(
++                    request.request_id, (0, 0)
++                )
++                terminal_fields = {
++                    "active_kv_source_blocks": lease.external_block_count,
++                    "active_kv_completed_layers": layers,
++                    "active_kv_h2d_bytes": num_bytes,
++                }
++                req_status.active_kv_terminal_fields = terminal_fields
++            else:
++                self._active_kv_telemetry.pop(request.request_id, None)
++            req_status.active_kv_lease = None
++
+         req_context = (
+             req_status.req_context if req_status else _create_req_context(request)
+         )
+         self.manager.on_request_finished(req_context)
+
+         if req_status is None:
+-            return False, None
+-        if not req_status.transfer_jobs:
++            return False, terminal_fields
++        if (
++            not req_status.transfer_jobs
++            and req_status.active_kv_terminal_fields is None
++        ):
+             del self._req_status[request.request_id]
+-            return False, None
++            return False, terminal_fields
+         # Pending stores will outlive the request's block ownership.
+         # Register them so future block reuse triggers a flush.
+         for job_id in req_status.transfer_jobs:
+             job_status = self._jobs[job_id]
+             for bid in job_status.non_sliding_window_block_ids or ():
+                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
+-        return False, None
++        return False, terminal_fields
+
+     def take_events(self) -> Iterable[KVCacheEvent]:
+         """Take the KV cache events from the connector.
+@@ -1058,6 +1187,13 @@ class OffloadingConnectorScheduler:
+         # Flush all in-flight jobs
+         self._current_batch_jobs_to_flush.update(self._jobs.keys())
+
++        for status in self._req_status.values():
++            if status.active_kv_lease is not None:
++                self.manager.complete_active_kv_load(
++                    status.active_kv_lease.keys, status.req_context
++                )
++                status.active_kv_lease = None
++
+         # Reset offloading manager cache
+         self.manager.reset_cache()
+
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
-index 8957ce3..00aeb53 100644
+index 8957ce3..ecdc806 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
-@@ -94,7 +94,9 @@ class OffloadingConnectorWorker:
+@@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+     KVConnectorStats,
+ )
+ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
++    ActiveKVLease,
+     OffloadingConnectorMetadata,
+     OffloadingWorkerMetadata,
+     ReqId,
+@@ -49,6 +50,13 @@ class OffloadingConnectorWorker:
+         self._load_jobs: dict[int, ReqId] = {}
+         self._unsubmitted_store_jobs: list[tuple[int, TransferSpec]] = []
+         self._connector_worker_meta = OffloadingWorkerMetadata()
++        self._active_kv_leases: dict[ReqId, ActiveKVLease] = {}
++        self._active_kv_layer_indices: dict[str, int] = {}
++        self._active_kv_num_layers = 0
++        self._active_kv_num_heads = 0
++        self._active_kv_handler = None
++        self._active_kv_current_layer: str | None = None
++        self._active_kv_pending_bytes: dict[ReqId, int] = {}
+
+     def _register_handlers(self, kv_caches: CanonicalKVCaches):
+         for src_cls, dst_cls, handler in self.spec.get_handlers(kv_caches):
+@@ -94,7 +102,9 @@ class OffloadingConnectorWorker:
                      )
                      page_size_bytes[layer_name] = layer_kv_cache_spec.page_size_bytes
                      unpadded_page_size_bytes[layer_name] = (
@@ -11,10 +344,667 @@ index 8957ce3..00aeb53 100644
 +                        if layer_kv_cache_spec.kv_quant_mode.is_per_token_head
 +                        else layer_kv_cache_spec.real_page_size_bytes
                      )
- 
+
                  elif isinstance(layer_kv_cache_spec, MambaSpec):
+@@ -182,6 +192,74 @@ class OffloadingConnectorWorker:
+
+         self._register_handlers(canonical_kv_caches)
+
++    def bind_active_kv_request_rows(
++        self,
++        metadata: OffloadingConnectorMetadata,
++        req_id_to_index: dict[str, int],
++        num_scheduled_tokens: dict[str, int],
++        num_computed_tokens,
++    ) -> ActiveKVLease | None:
++        """Attach the model-runner request row to the sole active lease."""
++        row_query_lens = [0] * len(req_id_to_index)
++        for req_id, row_index in req_id_to_index.items():
++            row_query_lens[row_index] = int(num_scheduled_tokens.get(req_id, 0))
++        for req_id, lease in tuple(metadata.active_kv_leases.items()):
++            row_index = req_id_to_index[req_id]
++            query_len = row_query_lens[row_index]
++            bound = replace(
++                lease,
++                row_index=row_index,
++                query_start=sum(row_query_lens[:row_index]),
++                query_len=query_len,
++                sequence_len=int(num_computed_tokens[row_index]) + query_len,
++            )
++            metadata.active_kv_leases[req_id] = bound
++            return bound
++        return None
++
++    def get_active_kv_plan(self) -> ActiveKVLease | None:
++        return next(iter(self._active_kv_leases.values()), None)
++
++    def set_active_kv_layer(self, layer_name: str) -> None:
++        if self._active_kv_leases:
++            self._active_kv_current_layer = layer_name
++
++    def load_active_kv_layer_chunk(
++        self,
++        start_block: int,
++        num_blocks: int,
++    ) -> int:
++        lease = self.get_active_kv_plan()
++        assert lease is not None
++        layer_name = self._active_kv_current_layer
++        assert layer_name is not None
++        end_block = start_block + num_blocks
++        num_bytes = self._active_kv_handler.copy_hnd_layer_to_gpu(
++            lease.cpu_block_ids[start_block:end_block],
++            lease.scratch_block_ids[:num_blocks],
++            layer_index=self._active_kv_layer_indices[layer_name],
++            num_layers=self._active_kv_num_layers,
++            num_kv_heads=self._active_kv_num_heads,
++        )
++        self._active_kv_pending_bytes[lease.req_id] = (
++            self._active_kv_pending_bytes.get(lease.req_id, 0) + num_bytes
++        )
++        return num_bytes
++
++    def finish_active_kv_layer(self, layer_name: str) -> None:
++        lease = self.get_active_kv_plan()
++        if lease is None:
++            return
++        num_bytes = self._active_kv_pending_bytes.pop(lease.req_id, 0)
++        layers, old_bytes = self._connector_worker_meta.active_kv_telemetry.get(
++            lease.req_id, (0, 0)
++        )
++        self._connector_worker_meta.active_kv_telemetry[lease.req_id] = (
++            layers + 1,
++            old_bytes + num_bytes,
++        )
++        self._active_kv_current_layer = None
++
+     def register_cross_layers_kv_cache(
+         self, kv_cache: torch.Tensor, attn_backend: type[AttentionBackend]
+     ):
+@@ -228,6 +306,14 @@ class OffloadingConnectorWorker:
+         )
+
+         self._register_handlers(canonical_kv_caches)
++        if getattr(self.spec, "active_kv_streaming", False):
++            layer_names = kv_cache_groups[0].layer_names
++            self._active_kv_layer_indices = {
++                name: index for index, name in enumerate(layer_names)
++            }
++            self._active_kv_num_layers = num_layers
++            self._active_kv_num_heads = kv_cache.shape[1]
++            self._active_kv_handler = self.spec._worker_handlers.cpu_to_gpu_handler
+
+     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
+         for job_id, transfer_spec in self._unsubmitted_store_jobs:
+@@ -239,6 +325,7 @@ class OffloadingConnectorWorker:
+             self.worker.wait(kv_connector_metadata.jobs_to_flush)
+
+     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
++        self._active_kv_leases = dict(metadata.active_kv_leases)
+         for job_id, transfer_spec in self._unsubmitted_store_jobs:
+             success = self.worker.transfer_async(job_id, transfer_spec)
+             assert success
+@@ -291,7 +378,10 @@ class OffloadingConnectorWorker:
+
+     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
+         """Return completed transfer job IDs since the last call."""
+-        if not self._connector_worker_meta.completed_jobs:
++        if (
++            not self._connector_worker_meta.completed_jobs
++            and not self._connector_worker_meta.active_kv_telemetry
++        ):
+             return None
+         meta = self._connector_worker_meta
+         self._connector_worker_meta = OffloadingWorkerMetadata()
+@@ -312,5 +402,7 @@ class OffloadingConnectorWorker:
+     def shutdown(self) -> None:
+         self._unsubmitted_store_jobs.clear()
+         self._load_jobs.clear()
++        self._active_kv_leases.clear()
++        self._active_kv_pending_bytes.clear()
+         self._connector_worker_meta = OffloadingWorkerMetadata()
+         self.worker.shutdown()
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+index 20888c7..8afd9c7 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+@@ -92,7 +92,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+         self.connector_worker.start_kv_transfers(self._connector_metadata)
+
+     def wait_for_layer_load(self, layer_name: str) -> None:
+-        pass
++        assert self.connector_worker is not None
++        self.connector_worker.set_active_kv_layer(layer_name)
+
+     def save_kv_layer(
+         self,
+@@ -101,7 +102,35 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+         attn_metadata: "AttentionMetadata",
+         **kwargs,
+     ) -> None:
+-        pass
++        assert self.connector_worker is not None
++        self.connector_worker.finish_active_kv_layer(layer_name)
++
++    def bind_active_kv_request_rows(
++        self,
++        metadata: OffloadingConnectorMetadata,
++        req_id_to_index: dict[str, int],
++        num_scheduled_tokens: dict[str, int],
++        num_computed_tokens,
++    ):
++        assert self.connector_worker is not None
++        return self.connector_worker.bind_active_kv_request_rows(
++            metadata,
++            req_id_to_index,
++            num_scheduled_tokens,
++            num_computed_tokens,
++        )
++
++    def get_active_kv_plan(self):
++        assert self.connector_worker is not None
++        return self.connector_worker.get_active_kv_plan()
++
++    def load_active_kv_layer_chunk(
++        self, start_block: int, num_blocks: int
++    ) -> int:
++        assert self.connector_worker is not None
++        return self.connector_worker.load_active_kv_layer_chunk(
++            start_block, num_blocks
++        )
+
+     def wait_for_save(self):
+         # Store deferral is handled in get_finished(), which always runs even
+diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
+index 716d56e..747f34b 100644
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -3,7 +3,7 @@
+ """High-Performance Triton-only Attention layer."""
+
+ from dataclasses import dataclass
+-from typing import ClassVar
++from typing import Any, ClassVar
+
+ import torch
+
+@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     kFp8StaticTensorSym,
+ )
+ from vllm.platforms import current_platform
++from vllm.distributed.kv_transfer.kv_transfer_state import get_kv_transfer_group
+ from vllm.platforms.interface import DeviceCapability
+ from vllm.utils.math_utils import next_power_of_2
+ from vllm.utils.torch_utils import async_tensor_h2d, is_quantized_kv_cache
+@@ -36,7 +37,10 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+     triton_reshape_and_cache_flash,
+     triton_reshape_and_cache_flash_per_token_head_quant,
+ )
+-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
++from vllm.v1.attention.ops.triton_unified_attention import (
++    reduce_segments,
++    unified_attention,
++)
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     KVQuantMode,
+@@ -52,6 +56,19 @@ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
+ NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+
+
++@dataclass
++class ActiveKVWorkspace:
++    partial_output: torch.Tensor
++    partial_max: torch.Tensor
++    partial_expsum: torch.Tensor
++    query_start_loc: torch.Tensor
++    scratch_block_tables: tuple[torch.Tensor, ...]
++    external_seq_lens: tuple[torch.Tensor, ...]
++    local_block_table: torch.Tensor
++    local_seq_lens: torch.Tensor
++    reduce_seq_lens: torch.Tensor
++
++
+ @dataclass
+ class TritonAttentionMetadata:
+     # NOTE(sang): Definition of context_len, query_len, and seq_len.
+@@ -88,6 +105,69 @@ class TritonAttentionMetadata:
+     prefix_scheduler_metadata: torch.Tensor | None = None
+     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
+     mm_prefix_range_tensor: torch.Tensor | None = None
++    active_kv_plan: Any | None = None
++    active_kv_workspace: ActiveKVWorkspace | None = None
++
++    def create_active_kv_workspace(self, plan: Any) -> ActiveKVWorkspace:
++        device = self.block_table.device
++        query_len = plan.query_len
++        num_heads = self.softmax_segm_output.shape[1]
++        head_size_padded = self.softmax_segm_output.shape[3]
++        num_reduce_segments = 4
++        external_chunks = (plan.external_block_count + 63) // 64
++        chunk_sizes = tuple(
++            min(64, plan.external_block_count - chunk_index * 64)
++            for chunk_index in range(external_chunks)
++        )
++        return ActiveKVWorkspace(
++            partial_output=torch.zeros(
++                (query_len, num_heads, num_reduce_segments, head_size_padded),
++                dtype=torch.float32,
++                device=device,
++            ),
++            partial_max=torch.full(
++                (query_len, num_heads, num_reduce_segments),
++                float("-inf"),
++                dtype=torch.float32,
++                device=device,
++            ),
++            partial_expsum=torch.zeros(
++                (query_len, num_heads, num_reduce_segments),
++                dtype=torch.float32,
++                device=device,
++            ),
++            query_start_loc=torch.tensor(
++                [0, query_len], dtype=torch.int32, device=device
++            ),
++            scratch_block_tables=tuple(
++                torch.tensor(
++                    [plan.scratch_block_ids[:chunk_size]],
++                    dtype=torch.int32,
++                    device=device,
++                )
++                for chunk_size in chunk_sizes
++            ),
++            external_seq_lens=tuple(
++                torch.tensor(
++                    [chunk_size * plan.block_size],
++                    dtype=torch.int32,
++                    device=device,
++                )
++                for chunk_size in chunk_sizes
++            ),
++            local_block_table=self.block_table[
++                plan.row_index : plan.row_index + 1,
++                plan.external_block_count :,
++            ],
++            local_seq_lens=torch.tensor(
++                [plan.sequence_len - plan.external_block_count * plan.block_size],
++                dtype=torch.int32,
++                device=device,
++            ),
++            reduce_seq_lens=torch.tensor(
++                [num_reduce_segments * 16], dtype=torch.int32, device=device
++            ),
++        )
+
+     @staticmethod
+     def compute_mm_prefix_range_tensor(
+@@ -631,6 +711,22 @@ class TritonAttentionImpl(AttentionImpl):
+
+         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+
++        if attn_metadata.active_kv_plan is not None:
++            self._forward_active_kv_streaming(
++                query,
++                output,
++                key_cache,
++                value_cache,
++                attn_metadata,
++                q_descale,
++                k_descale,
++                v_descale,
++                k_scale_cache,
++                v_scale_cache,
++                output_scale,
++            )
++            return output
++
+         unified_attention(
+             q=query[:num_actual_tokens],
+             k=key_cache,
+@@ -667,6 +763,134 @@ class TritonAttentionImpl(AttentionImpl):
+
+         return output
+
++    def _forward_active_kv_streaming(
++        self,
++        query: torch.Tensor,
++        output: torch.Tensor,
++        key_cache: torch.Tensor,
++        value_cache: torch.Tensor,
++        attn_metadata: TritonAttentionMetadata,
++        q_descale,
++        k_descale,
++        v_descale,
++        k_scale_cache,
++        v_scale_cache,
++        output_scale,
++    ) -> None:
++        plan = attn_metadata.active_kv_plan
++        query_start = plan.query_start
++        query_len = plan.query_len
++        query_end = query_start + query_len
++        query_slice = query[query_start:query_end]
++        output_slice = output[query_start:query_end]
++        external_blocks = plan.external_block_count
++        external_chunks = (external_blocks + 63) // 64
++        num_reduce_segments = 4
++        head_size_padded = next_power_of_2(self.head_size)
++        workspace = attn_metadata.active_kv_workspace
++        assert workspace is not None
++        connector = get_kv_transfer_group()
++
++        def partial(
++            segment_index: int,
++            seq_len: int,
++            seq_lens: torch.Tensor,
++            block_table: torch.Tensor,
++            *,
++            past_only: bool,
++        ) -> None:
++            unified_attention(
++                q=query_slice,
++                k=key_cache,
++                v=value_cache,
++                out=output_slice,
++                cu_seqlens_q=workspace.query_start_loc,
++                max_seqlen_q=query_len,
++                seqused_k=seq_lens,
++                max_seqlen_k=seq_len,
++                softmax_scale=self.scale,
++                causal=True,
++                alibi_slopes=self.alibi_slopes,
++                use_alibi_sqrt=self.use_alibi_sqrt,
++                window_size=self.sliding_window,
++                block_table=block_table,
++                softcap=self.logits_soft_cap,
++                q_descale=q_descale,
++                k_descale=k_descale,
++                v_descale=v_descale,
++                seq_threshold_3D=attn_metadata.seq_threshold_3D,
++                num_par_softmax_segments=1,
++                softmax_segm_output=workspace.partial_output,
++                softmax_segm_max=workspace.partial_max,
++                softmax_segm_expsum=workspace.partial_expsum,
++                sinks=self.sinks,
++                output_scale=output_scale,
++                kv_quant_mode=self._kv_quant_mode,
++                k_scale_cache=k_scale_cache,
++                v_scale_cache=v_scale_cache,
++                chunk_lookback=self.chunk_lookback,
++                use_td=self.use_td,
++                past_only=past_only,
++                defer_segment_reduce=True,
++                deferred_segment_index=segment_index,
++                deferred_num_segments=num_reduce_segments,
++            )
++
++        for chunk_index, (scratch_table, seq_lens) in enumerate(
++            zip(
++                workspace.scratch_block_tables,
++                workspace.external_seq_lens,
++                strict=True,
++            )
++        ):
++            start_block = chunk_index * 64
++            chunk_blocks = min(64, external_blocks - start_block)
++            connector.load_active_kv_layer_chunk(start_block, chunk_blocks)
++            partial(
++                chunk_index,
++                chunk_blocks * plan.block_size,
++                seq_lens,
++                scratch_table,
++                past_only=True,
++            )
++
++        local_seq_len = plan.sequence_len - external_blocks * plan.block_size
++        partial(
++            external_chunks,
++            local_seq_len,
++            workspace.local_seq_lens,
++            workspace.local_block_table,
++            past_only=False,
++        )
++
++        tile_size = 16
++        num_queries_per_kv = self.num_heads // self.num_kv_heads
++        block_m = (
++            16
++            if num_queries_per_kv <= 16
++            else next_power_of_2(num_queries_per_kv)
++        )
++        reduce_segments[(query_len, self.num_heads)](
++            output_ptr=output_slice,
++            segm_output_ptr=workspace.partial_output,
++            segm_max_ptr=workspace.partial_max,
++            segm_expsum_ptr=workspace.partial_expsum,
++            seq_lens_ptr=workspace.reduce_seq_lens,
++            num_seqs=1,
++            num_query_heads=self.num_heads,
++            out_scale_inv=1 / output_scale if output_scale is not None else 1.0,
++            output_stride_0=output_slice.stride(0),
++            output_stride_1=output_slice.stride(1),
++            block_table_stride=workspace.local_block_table.stride(0),
++            TILE_SIZE=tile_size,
++            HEAD_SIZE=self.head_size,
++            HEAD_SIZE_PADDED=head_size_padded,
++            query_start_len_ptr=workspace.query_start_loc,
++            BLOCK_Q=block_m // num_queries_per_kv,
++            NUM_SEGMENTS_PER_SEQ=num_reduce_segments,
++            USE_FP8=output_scale is not None,
++        )
++
+     def _forward_encoder_attention(
+         self,
+         query: torch.Tensor,
+diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
+index 56f1d1c..93c4045 100644
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -237,6 +237,11 @@ def kernel_unified_attention(
+     # to ``[segm_idx, segm_idx+1) × tiles_per_segment`` and writes
+     # per-segment partials, finalized by ``reduce_segments``.
+     IS_3D: tl.constexpr,
++    # External historical shards contain no KV rows from the current query.
++    # Every row in such a shard is therefore visible to every query token.
++    PAST_ONLY: tl.constexpr,
++    DEFERRED_SEGMENT_INDEX: tl.constexpr,
++    DEFERRED_NUM_SEGMENTS: tl.constexpr,
+     # Parameters below default to None so Triton can skip materialising them
+     # on call sites where the corresponding constexpr branch is dead.
+     # Credit: @quinnlp identified this as a perf regression source in
+@@ -365,7 +370,7 @@ def kernel_unified_attention(
+         score_scale = scale * tl.load(q_scale) * tl.load(k_scale)
+         value_scale = tl.load(v_scale)
+
+-    context_len = seq_len - cur_batch_query_len
++    context_len = seq_len if PAST_ONLY else seq_len - cur_batch_query_len
+
+     if USE_ALIBI_SLOPES:
+         alibi_slope = tl.load(
+@@ -375,6 +380,9 @@ def kernel_unified_attention(
+     if USE_QQ_BIAS:
+         qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
+
++    active_sliding_window: tl.constexpr = 0 if PAST_ONLY else SLIDING_WINDOW
++    active_chunk_lookback: tl.constexpr = -1 if PAST_ONLY else CHUNK_LOOKBACK
++    active_chunk_size: tl.constexpr = -1 if PAST_ONLY else CHUNK_SIZE
+     loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
+         context_len,
+         seq_len,
+@@ -386,11 +394,11 @@ def kernel_unified_attention(
+         BLOCK_M,
+         BLOCK_Q,
+         num_queries_per_kv,
+-        SLIDING_WINDOW,
++        active_sliding_window,
+         USE_MM_PREFIX,
+         IS_3D,
+-        CHUNK_LOOKBACK,
+-        CHUNK_SIZE,
++        active_chunk_lookback,
++        active_chunk_size,
+     )
+
+     # iterate through tiles (now limited to the sliding window range)
+@@ -489,17 +497,20 @@ def kernel_unified_attention(
+             )
+
+         query_abs_pos = context_len + query_pos[:, None]
+-        seq_mask = compute_kv_seq_mask(
+-            query_abs_pos,
+-            seq_offset,
+-            seq_idx,
+-            mm_prefix_range_ptr,
+-            SLIDING_WINDOW,
+-            USE_MM_PREFIX,
+-            MAX_MM_RANGES,
+-            CHUNK_LOOKBACK,
+-            CHUNK_SIZE,
+-        )
++        if PAST_ONLY:
++            seq_mask = tile_mask[None, :]
++        else:
++            seq_mask = compute_kv_seq_mask(
++                query_abs_pos,
++                seq_offset,
++                seq_idx,
++                mm_prefix_range_ptr,
++                SLIDING_WINDOW,
++                USE_MM_PREFIX,
++                MAX_MM_RANGES,
++                CHUNK_LOOKBACK,
++                CHUNK_SIZE,
++            )
+
+         # S : (BLOCK_M, TILE_SIZE)
+         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+@@ -530,7 +541,7 @@ def kernel_unified_attention(
+         M, L, P, alpha = softmax_step(S, M, L)
+         acc = acc * alpha[:, None]
+
+-        if SLIDING_WINDOW:
++        if SLIDING_WINDOW and not PAST_ONLY:
+             qpos_lo = q_block_local_idx * BLOCK_Q
+             V = tl.where(
+                 (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW,
+@@ -546,6 +557,12 @@ def kernel_unified_attention(
+
+     # ---- Epilogue ---------------------------------------------------------
+     if IS_3D:
++        store_segment_idx = (
++            DEFERRED_SEGMENT_INDEX if DEFERRED_NUM_SEGMENTS else segm_idx
++        )
++        store_num_segments: tl.constexpr = (
++            DEFERRED_NUM_SEGMENTS if DEFERRED_NUM_SEGMENTS else NUM_SEGMENTS_PER_SEQ
++        )
+         if USE_FP8_Q_DESCALE:
+             acc *= value_scale
+         # Store per-segment partials; finalized by ``reduce_segments``.
+@@ -559,17 +576,17 @@ def kernel_unified_attention(
+                 + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q).to(
+                     tl.int64
+                 )
+-                * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
++                * (num_query_heads * store_num_segments * HEAD_SIZE_PADDED)
+                 + (kv_head_idx * num_queries_per_kv)
+-                * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+-                + segm_idx * HEAD_SIZE_PADDED
++                * (store_num_segments * HEAD_SIZE_PADDED)
++                + store_segment_idx * HEAD_SIZE_PADDED
+             )
+             _store_output_td(
+                 segm_base,
+                 acc,
+                 q_block_local_len,
+-                num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED,
+-                NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED,
++                num_query_heads * store_num_segments * HEAD_SIZE_PADDED,
++                store_num_segments * HEAD_SIZE_PADDED,
+                 num_queries_per_kv,
+                 BLOCK_Q,
+                 HEAD_SIZE,
+@@ -578,9 +595,9 @@ def kernel_unified_attention(
+         else:
+             segm_output_offset = (
+                 query_offset_0[:, None].to(tl.int64)
+-                * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+-                + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+-                + segm_idx * HEAD_SIZE_PADDED
++                * (num_query_heads * store_num_segments * HEAD_SIZE_PADDED)
++                + query_offset_1[:, None] * (store_num_segments * HEAD_SIZE_PADDED)
++                + store_segment_idx * HEAD_SIZE_PADDED
+                 + tl.arange(0, HEAD_SIZE_PADDED)[None, :]
+             )
+             tl.store(
+@@ -593,13 +610,13 @@ def kernel_unified_attention(
+             segm_expsum_ptr,
+             query_offset_0,
+             query_offset_1,
+-            segm_idx,
++            store_segment_idx,
+             M,
+             L,
+             query_mask_0,
+             query_mask_1,
+             num_query_heads,
+-            NUM_SEGMENTS_PER_SEQ,
++            store_num_segments,
+         )
+     else:
+         acc = acc / L[:, None]
+@@ -801,6 +818,13 @@ def unified_attention(
+     # The non-TD branch is dead-code-eliminated at Triton compile time so
+     # disabling this flag costs nothing.
+     use_td: bool = False,
++    # ``past_only`` is used for external historical shards which do not
++    # include the current query's KV rows. ``defer_segment_reduce`` leaves
++    # the 3D accumulator/max/expsum tensors for a later cross-shard reduce.
++    past_only: bool = False,
++    defer_segment_reduce: bool = False,
++    deferred_segment_index: int = 0,
++    deferred_num_segments: int = 0,
+ ):
+     assert causal, "Only causal attention is supported"
+     if sinks is not None:
+@@ -926,9 +950,14 @@ def unified_attention(
+         or softmax_segm_output is None
+         or softmax_segm_max is None
+         or softmax_segm_expsum is None
+-        or max_seqlen_q > 1
+-        or num_seqs > seq_threshold_3D
+-        or is_batch_invariant
++        or (
++            not defer_segment_reduce
++            and (
++                max_seqlen_q > 1
++                or num_seqs > seq_threshold_3D
++                or is_batch_invariant
++            )
++        )
+     )
+
+     # The kernel signature is the same for 2D and 3D — only the launch
+@@ -1027,6 +1056,9 @@ def unified_attention(
+         NUM_SEGMENTS_PER_SEQ=num_segments,
+         USE_FP8=output_scale is not None,
+         IS_3D=use_3d,
++        PAST_ONLY=past_only,
++        DEFERRED_SEGMENT_INDEX=deferred_segment_index,
++        DEFERRED_NUM_SEGMENTS=deferred_num_segments,
+         KV_QUANT_MODE=kv_quant_mode,
+         Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
+         CHUNK_LOOKBACK=chunk_lookback,
+@@ -1035,7 +1067,7 @@ def unified_attention(
+         USE_TD_QO=use_td_qo,
+     )
+
+-    if use_3d:
++    if use_3d and not defer_segment_reduce:
+         reduce_segments[(q.shape[0], num_query_heads)](
+             output_ptr=out,
+             segm_output_ptr=softmax_segm_output,
 diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
-index 4202f52..69cf1dd 100644
+index 4202f52..8221a69 100644
 --- a/vllm/v1/core/block_pool.py
 +++ b/vllm/v1/core/block_pool.py
 @@ -1,7 +1,7 @@
@@ -23,13 +1013,13 @@ index 4202f52..69cf1dd 100644
  from collections.abc import Iterable, Sequence
 -from typing import Any
 +from typing import Any, Protocol
- 
+
  from vllm.distributed.kv_events import (
      MEDIUM_GPU,
 @@ -31,6 +31,56 @@ from vllm.v1.request import Request
  logger = init_logger(__name__)
- 
- 
+
+
 +class GPUAPCHook(Protocol):
 +    """Optional scheduler policy hook for GPU prefix-cache placement."""
 +
@@ -83,23 +1073,30 @@ index 4202f52..69cf1dd 100644
  class BlockHashToBlockMap:
      """
      Cache of blocks that are used for prefix caching. It caches blocks
-@@ -180,6 +230,13 @@ class BlockPool:
+@@ -180,6 +230,20 @@ class BlockPool:
          self.kv_event_queue: list[KVCacheEvent] = []
- 
+
          self.metrics_collector = metrics_collector
 +        self.gpu_apc_hook: GPUAPCHook | None = None
++        self.active_kv_scratch_blocks: tuple[KVCacheBlock, ...] = ()
 +
 +    def set_gpu_apc_hook(self, hook: GPUAPCHook | None) -> None:
 +        self.gpu_apc_hook = hook
 +
 +    def is_gpu_apc_resident(self, key: BlockHashWithGroupId) -> bool:
 +        return self.cached_block_hash_to_block.get_one_block(key) is not None
- 
++
++    def reserve_active_kv_scratch(self, num_blocks: int) -> tuple[int, ...]:
++        """Reserve allocator-owned physical pages for active-KV layer staging."""
++        if not self.active_kv_scratch_blocks:
++            self.active_kv_scratch_blocks = tuple(self.get_new_blocks(num_blocks))
++        return tuple(block.block_id for block in self.active_kv_scratch_blocks)
+
      def get_cached_block(
          self, block_hash: BlockHash, kv_cache_group_ids: list[int]
-@@ -261,9 +315,39 @@ class BlockPool:
+@@ -261,9 +325,39 @@ class BlockPool:
              )
- 
+
          new_block_hashes = block_hashes[num_cached_blocks:]
 +        admission_mask: list[bool] | None = None
 +        hook = self.gpu_apc_hook
@@ -137,7 +1134,7 @@ index 4202f52..69cf1dd 100644
          for i, blk in enumerate(new_full_blocks):
              # Some blocks may be null or masked out when enabling sparse attention
              # like sliding window attention, or Mamba models with prefix-caching
-@@ -277,11 +361,31 @@ class BlockPool:
+@@ -277,11 +371,31 @@ class BlockPool:
              block_hash_with_group_id = make_block_hash_with_group_id(
                  block_hash, kv_cache_group_id
              )
@@ -154,7 +1151,7 @@ index 4202f52..69cf1dd 100644
 +                admitted_keys.append(block_hash_with_group_id)
              if new_hashes is not None:
                  new_hashes.append(maybe_convert_block_hash(block_hash))
- 
+
 +        if published_blocks:
 +            assert hook is not None
 +            hook.stage_new_blocks(request.request_id, published_blocks)
@@ -169,7 +1166,7 @@ index 4202f52..69cf1dd 100644
          if self.enable_kv_cache_events:
              if num_cached_blocks == 0:
                  parent_block_hash: ExternalBlockHash | None = None
-@@ -305,6 +409,11 @@ class BlockPool:
+@@ -305,6 +419,11 @@ class BlockPool:
                      continue
                  if block_mask is not None and not block_mask[i - num_cached_blocks]:
                      continue
@@ -181,21 +1178,21 @@ index 4202f52..69cf1dd 100644
                  block_start = i * block_size
                  block_end = block_start + block_size
                  extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-@@ -330,7 +439,9 @@ class BlockPool:
+@@ -330,7 +449,9 @@ class BlockPool:
                  )
              )
- 
+
 -    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
 +    def get_new_blocks(
 +        self, num_blocks: int, request_id: str = ""
 +    ) -> list[KVCacheBlock]:
          """Get new blocks from the free block pool.
- 
+
          Note that we do not check block cache in this function.
-@@ -344,22 +455,99 @@ class BlockPool:
+@@ -344,22 +465,99 @@ class BlockPool:
          if num_blocks > self.get_num_free_blocks():
              raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
- 
+
 -        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 -
 -        # In order to only iterate the list once, we duplicated code a bit
@@ -296,16 +1293,80 @@ index 4202f52..69cf1dd 100644
 +                self.metrics_collector.on_block_allocated(block)
 +        hook.close_native_victims(request_id, token, selected, applied)
          return ret
- 
+
      def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
+@@ -469,11 +667,12 @@ class BlockPool:
+             False otherwise.
+         """
+         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
+-        if num_used_blocks != 1:  # The null block is always marked as used
++        expected_used_blocks = 1 + len(self.active_kv_scratch_blocks)
++        if num_used_blocks != expected_used_blocks:
+             logger.warning(
+                 "Failed to reset prefix cache because some "
+                 "blocks (%d) are not freed yet",
+-                num_used_blocks - 1,
++                num_used_blocks - expected_used_blocks,
+             )
+             return False
+
+@@ -509,8 +708,10 @@ class BlockPool:
+             The KV cache usage (between 0.0 and 1.0).
+         """
+
+-        # Subtract 1 to account for null block.
+-        total_gpu_blocks = self.num_gpu_blocks - 1
++        # Null and active-KV scratch pages are not part of the hot APC pool.
++        total_gpu_blocks = (
++            self.num_gpu_blocks - 1 - len(self.active_kv_scratch_blocks)
++        )
+         if not total_gpu_blocks:
+             return 0
+         return 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index 89b1e84..f92f507 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -135,6 +135,7 @@ class KVCacheCoordinator(ABC):
+         total_computed_tokens: int,
+         num_tokens_main_model: int,
+         apply_admission_cap: bool = False,
++        active_kv_external_tokens: int = 0,
+     ) -> int:
+         """
+         Get the number of blocks needed to be allocated for the request.
+@@ -180,6 +181,7 @@ class KVCacheCoordinator(ABC):
+                     total_computed_tokens,
+                     num_tokens_main_model,
+                     apply_admission_cap=apply_admission_cap,
++                    active_kv_external_tokens=active_kv_external_tokens,
+                 )
+         return num_blocks_to_allocate
+
+@@ -189,6 +191,7 @@ class KVCacheCoordinator(ABC):
+         new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+         num_local_computed_tokens: int,
+         num_external_computed_tokens: int,
++        active_kv_use_null_blocks: bool = False,
+     ) -> None:
+         """
+         Add the new computed blocks to the request. Optionally allocate new
+@@ -207,6 +210,7 @@ class KVCacheCoordinator(ABC):
+                 new_computed_blocks[i],
+                 num_local_computed_tokens,
+                 num_external_computed_tokens,
++                active_kv_use_null_blocks=active_kv_use_null_blocks,
+             )
+
+     def allocate_new_blocks(
 diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index 9f0bfc5..bba9378 100644
+index 9f0bfc5..2afb059 100644
 --- a/vllm/v1/core/kv_cache_manager.py
 +++ b/vllm/v1/core/kv_cache_manager.py
 @@ -225,6 +225,22 @@ class KVCacheManager:
              )
          )
- 
+
 +        hook = self.block_pool.gpu_apc_hook
 +        if (
 +            hook is not None
@@ -326,9 +1387,9 @@ index 9f0bfc5..bba9378 100644
              assert self.prefix_cache_stats is not None
              self.prefix_cache_stats.record(
 @@ -235,6 +251,13 @@ class KVCacheManager:
- 
+
          return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
- 
+
 +    def complete_gpu_apc_access(
 +        self, request_id: str, completed_blocks: int
 +    ) -> None:
@@ -339,14 +1400,102 @@ index 9f0bfc5..bba9378 100644
      def allocate_slots(
          self,
          request: Request,
+@@ -350,6 +373,9 @@ class KVCacheManager:
+             num_local_computed_tokens + num_external_computed_tokens,
+             self.max_model_len,
+         )
++        active_kv_external_tokens = (
++            num_external_computed_tokens if request.active_kv_streaming else 0
++        )
+
+         if full_sequence_must_fit:
+             # First check and fail if the full request sequence won't fit.
+@@ -363,6 +389,7 @@ class KVCacheManager:
+                 total_computed_tokens=total_computed_tokens,
+                 num_tokens_main_model=full_num_tokens,
+                 apply_admission_cap=True,
++                active_kv_external_tokens=active_kv_external_tokens,
+             )
+             if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
+                 return None
+@@ -390,6 +417,7 @@ class KVCacheManager:
+             total_computed_tokens=num_local_computed_tokens
+             + num_external_computed_tokens,
+             num_tokens_main_model=num_tokens_main_model,
++            active_kv_external_tokens=active_kv_external_tokens,
+         )
+
+         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
+@@ -408,6 +436,7 @@ class KVCacheManager:
+                 new_computed_blocks=new_computed_block_list,
+                 num_local_computed_tokens=num_local_computed_tokens,
+                 num_external_computed_tokens=num_external_computed_tokens,
++                active_kv_use_null_blocks=bool(active_kv_external_tokens),
+             )
+
+         new_blocks = self.coordinator.allocate_new_blocks(
+@@ -416,6 +445,8 @@ class KVCacheManager:
+             num_tokens_main_model,
+             num_encoder_tokens,
+         )
++        if active_kv_external_tokens:
++            new_blocks = self.coordinator.get_blocks(request.request_id)
+
+         # P/D: delay caching blocks if we have to recv from
+         # remote. Update state for locally cached blocks.
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 889232c..48e4fa1 100644
+index 889232c..5195ea9 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -1437,6 +1437,10 @@ class Scheduler(SchedulerInterface):
+@@ -405,6 +405,9 @@ class Scheduler(SchedulerInterface):
+                 + request.num_output_placeholders
+                 - request.num_computed_tokens
+             )
++            if request.active_kv_streaming and num_scheduled_tokens:
++                req_index += 1
++                continue
+             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
+                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+             num_new_tokens = min(num_new_tokens, token_budget)
+@@ -514,6 +517,8 @@ class Scheduler(SchedulerInterface):
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens
+             token_budget -= num_new_tokens
++            if request.active_kv_streaming:
++                token_budget = 0
+             req_index += 1
+
+             # Speculative decode related.
+@@ -572,6 +577,8 @@ class Scheduler(SchedulerInterface):
+
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
++                if request.active_kv_streaming and num_scheduled_tokens:
++                    break
+
+                 # try to promote blocked statuses while traversing skipped queue.
+                 if self._is_blocked_waiting_status(
+@@ -793,6 +800,7 @@ class Scheduler(SchedulerInterface):
+                     if (
+                         self.connector_prefix_cache_stats is not None
+                         and connector_prefix_cache_queries != 0
++                        and not request.active_kv_streaming
+                     ):
+                         self.connector_prefix_cache_stats.record(
+                             num_tokens=connector_prefix_cache_queries,
+@@ -842,6 +850,8 @@ class Scheduler(SchedulerInterface):
+                 )
+                 num_scheduled_tokens[request_id] = num_new_tokens
+                 token_budget -= num_new_tokens
++                if request.active_kv_streaming:
++                    token_budget = 0
+                 request.status = RequestStatus.RUNNING
+                 request.num_computed_tokens = num_computed_tokens
+                 # Only track requests that will still be prefilling after this chunk.
+@@ -1437,6 +1447,10 @@ class Scheduler(SchedulerInterface):
                      request_id=req_id,
                  )
- 
+
 +            self.kv_cache_manager.complete_gpu_apc_access(
 +                req_id, request.num_computed_tokens // self.block_size
 +            )
@@ -354,7 +1503,7 @@ index 889232c..48e4fa1 100644
              # Free encoder inputs only after the step has actually executed.
              if request.has_encoder_inputs:
                  self._free_encoder_inputs(request)
-@@ -2177,6 +2181,10 @@ class Scheduler(SchedulerInterface):
+@@ -2177,6 +2191,10 @@ class Scheduler(SchedulerInterface):
              # Now that the blocks are ready, actually cache them.
              # This will cache the blocks iff caching is enabled.
              self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
@@ -362,24 +1511,70 @@ index 889232c..48e4fa1 100644
 +                request.request_id,
 +                request.num_computed_tokens // self.block_size,
 +            )
- 
+
              # on a full prompt hit, we need to re-compute the last token
              # in order to be able to sample the next token
 diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
-index 478effc..82999fb 100644
+index 478effc..68fe4ca 100644
 --- a/vllm/v1/core/single_type_kv_cache_manager.py
 +++ b/vllm/v1/core/single_type_kv_cache_manager.py
-@@ -246,7 +246,8 @@ class SingleTypeKVCacheManager(ABC):
+@@ -106,6 +106,7 @@ class SingleTypeKVCacheManager(ABC):
+         total_computed_tokens: int,
+         num_tokens_main_model: int,
+         apply_admission_cap: bool = False,
++        active_kv_external_tokens: int = 0,
+     ) -> int:
+         """
+         Get the number of blocks needed to be allocated for the request.
+@@ -130,6 +131,7 @@ class SingleTypeKVCacheManager(ABC):
+         """
+
+         num_required_blocks = cdiv(num_tokens, self.block_size)
++        num_required_blocks -= active_kv_external_tokens // self.block_size
+         if apply_admission_cap and self._max_admission_blocks_per_request is not None:
+             # Recycling-aware specs (SWA, chunked-local) cap the per-request
+             # reservation here so admission matches the startup pool sizer
+@@ -185,6 +187,7 @@ class SingleTypeKVCacheManager(ABC):
+         new_computed_blocks: Sequence[KVCacheBlock],
+         num_local_computed_tokens: int,
+         num_external_computed_tokens: int,
++        active_kv_use_null_blocks: bool = False,
+     ) -> None:
+         """
+         Add the new computed blocks to the request. This involves three steps:
+@@ -244,17 +247,22 @@ class SingleTypeKVCacheManager(ABC):
+         self.num_cached_block[request_id] = len(req_blocks)
+
          if num_external_computed_tokens > 0:
-             # Allocate new blocks for external computed tokens.
-             allocated_blocks = self.block_pool.get_new_blocks(
--                cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
-+                cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks),
-+                request_id,
+-            # Allocate new blocks for external computed tokens.
+-            allocated_blocks = self.block_pool.get_new_blocks(
++            num_external_blocks = (
+                 cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
              )
-             req_blocks.extend(allocated_blocks)
-             if type(self.kv_cache_spec) in (
-@@ -279,7 +280,7 @@ class SingleTypeKVCacheManager(ABC):
+-            req_blocks.extend(allocated_blocks)
+-            if type(self.kv_cache_spec) in (
+-                FullAttentionSpec,
+-                TQFullAttentionSpec,
+-                MLAAttentionSpec,
+-            ):
+-                self.new_block_ids.extend(b.block_id for b in allocated_blocks)
++            if active_kv_use_null_blocks:
++                req_blocks.extend([self._null_block] * num_external_blocks)
++            else:
++                allocated_blocks = self.block_pool.get_new_blocks(
++                    num_external_blocks, request_id
++                )
++                req_blocks.extend(allocated_blocks)
++                if type(self.kv_cache_spec) in (
++                    FullAttentionSpec,
++                    TQFullAttentionSpec,
++                    MLAAttentionSpec,
++                ):
++                    self.new_block_ids.extend(b.block_id for b in allocated_blocks)
+
+     def allocate_new_blocks(
+         self, request_id: str, num_tokens: int, num_tokens_main_model: int
+@@ -279,7 +287,7 @@ class SingleTypeKVCacheManager(ABC):
          if num_new_blocks <= 0:
              return []
          else:
@@ -388,7 +1583,7 @@ index 478effc..82999fb 100644
              req_blocks.extend(new_blocks)
              if type(self.kv_cache_spec) in (
                  FullAttentionSpec,
-@@ -1189,7 +1190,7 @@ class MambaManager(SingleTypeKVCacheManager):
+@@ -1189,7 +1197,7 @@ class MambaManager(SingleTypeKVCacheManager):
                      assert num_new_blocks <= 1
                  else:
                      assert num_new_blocks <= self.num_speculative_blocks + 1
@@ -397,3 +1592,150 @@ index 478effc..82999fb 100644
                  req_blocks.extend(new_blocks)
                  self._allocated_block_reqs.add(request_id)
                  return req_blocks[prev_block_len:]
+diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_worker.py
+index 8154528..76161b9 100644
+--- a/vllm/v1/kv_offload/cpu/gpu_worker.py
++++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
+@@ -241,6 +241,63 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+         self._event_pool: list[torch.Event] = []
+         # list of pinned descriptor buffer sets available for re-use
+         self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
++        self._active_kv_buffers: tuple[
++            torch.Tensor, torch.Tensor, torch.Tensor
++        ] | None = None
++
++    def copy_hnd_layer_to_gpu(
++        self,
++        cpu_block_ids: tuple[int, ...],
++        gpu_block_ids: tuple[int, ...],
++        *,
++        layer_index: int,
++        num_layers: int,
++        num_kv_heads: int,
++    ) -> int:
++        """Copy one HND cross-layer slice into canonical GPU scratch pages."""
++        num_blocks = len(cpu_block_ids)
++        assert num_blocks == len(gpu_block_ids)
++        num_copy_ops = num_blocks * num_kv_heads
++        if (
++            self._active_kv_buffers is None
++            or self._active_kv_buffers[0].numel() < num_copy_ops
++        ):
++            self._active_kv_buffers = _new_descriptor_buffers(num_copy_ops)
++
++        batch_src, batch_dst, batch_sizes = self._active_kv_buffers
++        src = batch_src[:num_copy_ops]
++        dst = batch_dst[:num_copy_ops]
++        sizes = batch_sizes[:num_copy_ops]
++        all_src = src.numpy()
++        all_dst = dst.numpy()
++        all_sizes = sizes.numpy()
++
++        src_tensor = self.src_tensors[0]
++        dst_tensor = self.dst_tensors[0]
++        layer_bytes = src_tensor.shape[1] // (num_kv_heads * num_layers)
++        src_blocks = np.asarray(cpu_block_ids, dtype=np.uint64)
++        dst_blocks = np.asarray(gpu_block_ids, dtype=np.uint64)
++        head_offsets = np.arange(num_kv_heads, dtype=np.uint64)
++        head_offsets = (head_offsets * num_layers + layer_index) * layer_bytes
++        all_src[:] = (
++            src_tensor.data_ptr()
++            + src_blocks[:, np.newaxis] * src_tensor.stride(0)
++            + head_offsets[np.newaxis, :]
++        ).ravel()
++        all_dst[:] = (
++            dst_tensor.data_ptr()
++            + dst_blocks[:, np.newaxis] * dst_tensor.stride(0)
++            + head_offsets[np.newaxis, :]
++        ).ravel()
++        all_sizes[:] = layer_bytes
++        if num_copy_ops:
++            self._swap_blocks_batch(
++                src,
++                dst,
++                sizes,
++                is_src_access_order_any=True,
++            )
++        return num_copy_ops * layer_bytes
+
+     @override
+     def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
+@@ -467,6 +524,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+         self._stream_pool.clear()
+         self._event_pool.clear()
+         self._buffer_pool.clear()
++        self._active_kv_buffers = None
+         self.src_tensors.clear()
+         self.dst_tensors.clear()
+         if self._mmap_region is not None:
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+index 44246e7..53f11ab 100644
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -100,6 +100,8 @@ class Request:
+
+         # P/D: Connector-specific KV transfer parameters.
+         self.kv_transfer_params: dict[str, Any] | None = None
++        # Set by an explicit connector mode before the request is scheduled.
++        self.active_kv_streaming = False
+
+         if pooling_params is not None:
+             # Pooling models.
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 801a857..73fa9bb 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -4007,6 +4007,7 @@ class GPUModelRunner(
+         scheduler_output: "SchedulerOutput",
+         intermediate_tensors: IntermediateTensors | None = None,
+     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
++        active_kv_plan = None
+         if self.execute_model_state is not None:
+             raise RuntimeError(
+                 "State error: sample_tokens() must be called "
+@@ -4090,6 +4091,17 @@ class GPUModelRunner(
+                 scheduler_output,
+                 num_scheduled_tokens_np,
+             )
++            if has_kv_transfer_group() and getattr(
++                scheduler_output.kv_connector_metadata,
++                "active_kv_leases",
++                None,
++            ):
++                active_kv_plan = get_kv_transfer_group().bind_active_kv_request_rows(
++                    scheduler_output.kv_connector_metadata,
++                    self.input_batch.req_id_to_index,
++                    scheduler_output.num_scheduled_tokens,
++                    self.input_batch.num_computed_tokens_cpu,
++                )
+
+             cascade_attn_prefix_lens = None
+             # Disable cascade attention when using microbatching (DBO)
+@@ -4113,6 +4125,8 @@ class GPUModelRunner(
+                 num_scheduled_tokens_np=num_scheduled_tokens_np,
+                 max_num_scheduled_tokens=max_num_scheduled_tokens,
+                 use_cascade_attn=cascade_attn_prefix_lens is not None,
++                allow_microbatching=active_kv_plan is None,
++                force_eager=active_kv_plan is not None,
+                 num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
+             )
+
+@@ -4228,6 +4242,18 @@ class GPUModelRunner(
+                     slot_mappings=slot_mappings_by_group,
+                 )
+             )
++            if active_kv_plan is not None:
++                assert isinstance(attn_metadata, dict)
++                active_kv_workspace = None
++                for layer_metadata in attn_metadata.values():
++                    layer_metadata.active_kv_plan = active_kv_plan
++                    if active_kv_workspace is None:
++                        active_kv_workspace = (
++                            layer_metadata.create_active_kv_workspace(
++                                active_kv_plan
++                            )
++                        )
++                    layer_metadata.active_kv_workspace = active_kv_workspace
+
+             (
+                 input_ids,

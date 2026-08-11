@@ -15,6 +15,7 @@ from typing import Any
 
 _FLUSH_INTERVAL_S = 0.1
 _IMMEDIATE_FLUSH_EVENTS = {
+    "active_kv_streaming_completed",
     "cache_geometry",
     "external_gpu_load_completed",
     "promotion_flight_completed",
@@ -303,6 +304,43 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, Any]:
+    signatures: list[dict[str, Any]] = []
+    invalid: list[str] = []
+    for event in events:
+        if event.get("event") != "active_kv_streaming_completed":
+            continue
+        request_id = str(event.get("request_id") or "")
+        source_blocks = int(event.get("source_blocks", 0) or 0)
+        completed_layers = int(event.get("completed_layers", 0) or 0)
+        h2d_bytes = int(event.get("h2d_bytes", 0) or 0)
+        if (
+            event.get("success") is not True
+            or not request_id
+            or source_blocks <= 0
+            or completed_layers <= 0
+            or h2d_bytes <= 0
+        ):
+            invalid.append(f"{request_id}:active_kv_incomplete")
+            continue
+        signatures.append(
+            {
+                "request_id": request_id,
+                "source_blocks": source_blocks,
+                "completed_layers": completed_layers,
+                "h2d_bytes": h2d_bytes,
+                "success": True,
+            }
+        )
+    return {
+        "available": bool(signatures or invalid),
+        "valid": not invalid,
+        "invalid_reasons": invalid,
+        "completed_request_count": len(signatures),
+        "completed_request_signatures": signatures,
+    }
+
+
 def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     """Reduce raw events into counters, latency distributions and GPU loads."""
     _flush_all()
@@ -385,6 +423,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             )
 
     external = _completed_external_loads(events)
+    active_kv_streaming = _completed_active_kv_streaming(events)
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
     phase_latency_us = {
         name: {field: _distribution(samples) for field, samples in fields.items()}
@@ -412,6 +451,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             for name in _GPU_APC_FUNNEL_FIELDS
         },
         "external_gpu_loads": external,
+        "active_kv_streaming": active_kv_streaming,
         "cache_geometry": {
             "available": cache_geometry is not None,
             "valid": cache_geometry is not None,

@@ -253,11 +253,86 @@ def test_gpu_blocks_reaches_vllm_override(tmp_path):
     assert command[position + 1] == "727"
 
 
+def test_active_kv_geometry_reaches_connector_without_reducing_gpu_tensor(tmp_path):
+    parsed = parse_args(
+        [
+            "--model-path", "model", "--trace", "requests.jsonl",
+            "--output-dir", str(tmp_path), "--policy", "lru",
+            "--workload-gpu-blocks", "160",
+            "--active-kv-streaming",
+            "--active-kv-scratch-blocks", "64",
+            "--output-oracle-dir", str(tmp_path / "oracle"),
+        ]
+    )
+    parsed.ssd_root = tmp_path / "ssd"
+    command = build_server_command(
+        parsed, metrics_dir=tmp_path / "events", run_id="run"
+    )
+    config = json.loads(command[command.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+
+    assert parsed.gpu_blocks == 160
+    assert parsed.output_oracle_dir == tmp_path / "oracle"
+    position = command.index("--num-gpu-blocks-override")
+    assert command[position + 1] == "160"
+    assert extra["active_kv_streaming"] is True
+    assert extra["active_kv_scratch_blocks"] == 64
+
+
+def test_active_kv_mode_allows_context_larger_than_gpu_apc_geometry():
+    args = Namespace(
+        max_model_len=4096,
+        gpu_blocks=160,
+        block_size=16,
+        active_kv_streaming=True,
+        active_kv_scratch_blocks=64,
+    )
+    requests = [{"prompt_tokens": 4001, "output_tokens": 32}]
+    validate_native_geometry(args, requests)
+
+    args.active_kv_scratch_blocks = 32
+    with pytest.raises(ValueError, match="exactly 64 scratch blocks"):
+        validate_native_geometry(args, requests)
+
+    args.active_kv_streaming = False
+    args.active_kv_scratch_blocks = 0
+    with pytest.raises(ValueError, match="2560-token GPU cache geometry"):
+        validate_native_geometry(args, requests)
+
+
+def test_explicit_lru_capacity_failure_mode_bypasses_only_gpu_static_check():
+    args = Namespace(
+        max_model_len=4096,
+        gpu_blocks=160,
+        block_size=16,
+        active_kv_streaming=False,
+        allow_gpu_capacity_failure=False,
+    )
+    requests = [{"prompt_tokens": 4001, "output_tokens": 32}]
+    with pytest.raises(ValueError, match="2560-token GPU cache geometry"):
+        validate_native_geometry(args, requests)
+
+    allowed = parse_args(
+        [
+            "--model-path", "model", "--trace", "requests.jsonl",
+            "--output-dir", "out", "--policy", "lru",
+            "--workload-gpu-blocks", "160",
+            "--allow-gpu-capacity-failure",
+        ]
+    )
+    assert allowed.allow_gpu_capacity_failure is True
+    validate_native_geometry(allowed, requests)
+    allowed.max_model_len = 4000
+    with pytest.raises(ValueError, match="below workload request length"):
+        validate_native_geometry(allowed, requests)
+
+
 def test_native_geometry_rejects_model_length_larger_than_gpu_cache():
     args = Namespace(
         max_model_len=4096,
         gpu_blocks=160,
         block_size=16,
+        active_kv_streaming=False,
     )
     requests = [{"prompt_tokens": 1600, "output_tokens": 32}]
     with pytest.raises(ValueError, match="2560-token GPU cache geometry"):
@@ -575,6 +650,199 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     )
     assert still_invalid["valid"] is False
     assert "target_output_mismatch" in still_invalid["invalid_reasons"]
+
+
+def test_inherited_gpu_oracle_uses_real_target_and_active_terminal(
+    tmp_path,
+) -> None:
+    target_id = "active-kv-long-target"
+    oracle = tmp_path / "oracle"
+    oracle.mkdir()
+    oracle_target = {
+        "request_id": target_id,
+        "success": True,
+        "error": "",
+        "text": "same",
+        "prompt_tokens": 4001,
+        "output_tokens": 32,
+        "cached_tokens": 2560,
+    }
+    (oracle / "requests.jsonl").write_text(
+        json.dumps(oracle_target) + "\n", encoding="utf-8"
+    )
+    (oracle / "result.json").write_text(
+        json.dumps(
+            {
+                "physical_prefix_reuse": {
+                    "per_request": [
+                        {
+                            "request_id": target_id,
+                            "valid": True,
+                            "gpu_local_prefix_tokens": 2560,
+                            "external_tokens": 0,
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    request = {
+        "request_id": target_id,
+        "phase": "active-context",
+        "prompt": "x",
+        "prompt_tokens": 4001,
+        "output_tokens": 32,
+        "block_tokens": 16,
+    }
+    measured = {**oracle_target}
+    manifest = {
+        "block_tokens": 16,
+        "score_phases": ["active-context"],
+        "output_probe": {
+            "required": True,
+            "comparison_mode": (
+                "measured_target_vs_inherited_gpu_reference"
+            ),
+            "target_request_id": target_id,
+            "expected_source": "active_cpu_stream",
+        },
+    }
+    args = Namespace(output_oracle_dir=oracle)
+
+    probe_run = asyncio.run(
+        run_output_probe(args, [request], [measured], manifest)
+    )
+    assert probe_run["reference_target"] == oracle_target
+    assert "reference_rows" not in probe_run
+    assert asyncio.run(
+        run_output_isolation(args, [request], probe_run)
+    ) is None
+
+    saver = {
+        "active_kv_streaming": {
+            "available": True,
+            "valid": True,
+            "completed_request_signatures": [
+                {
+                    "request_id": f"cmpl-{target_id}-0-server",
+                    "source_blocks": 160,
+                    "completed_layers": 36,
+                    "h2d_bytes": 194641920,
+                    "success": True,
+                }
+            ],
+        }
+    }
+    qualified = build_output_qualification(manifest, probe_run, saver)
+    assert qualified["valid"] is True
+    assert qualified["reference_cached_tokens"] == 2560
+    assert qualified["observed_target_sources"] == ["active_cpu_stream"]
+
+    probe_run["reference_physical_target"]["external_tokens"] = 16
+    external_oracle = build_output_qualification(manifest, probe_run, saver)
+    assert external_oracle["valid"] is False
+    assert "gpu_reference_not_gpu_resident" in external_oracle["invalid_reasons"]
+
+    probe_run["reference_physical_target"]["external_tokens"] = 0
+    probe_run["reference_target"]["text"] = "different"
+    wrong_text = build_output_qualification(manifest, probe_run, saver)
+    assert wrong_text["valid"] is False
+    assert "target_output_mismatch" in wrong_text["invalid_reasons"]
+
+
+def test_inactive_active_context_probe_primes_parent_boundary(monkeypatch) -> None:
+    calls = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        return {
+            "request_id": request["request_id"],
+            "success": True,
+            "error": "",
+            "text": "same",
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
+            "cached_tokens": 0 if "prime" in request["request_id"] else 1280,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    token_ids = {"parent": list(range(1281)), "target": list(range(2497))}
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, prompt: token_ids[prompt],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(
+            ClientTimeout=lambda **_kwargs: None,
+            ClientSession=lambda **_kwargs: _ClientSession(),
+        ),
+    )
+    parent = {
+        "request_id": "active-kv-boundary-root",
+        "phase": "active-context",
+        "scenario": "active_kv_parent_chain",
+        "prompt": "parent",
+        "prompt_tokens": 1281,
+        "output_tokens": 32,
+    }
+    target = {
+        "request_id": "active-kv-boundary-child",
+        "parent_request_id": parent["request_id"],
+        "phase": "active-context",
+        "scenario": "active_kv_parent_chain",
+        "prompt": "target",
+        "prompt_tokens": 2497,
+        "output_tokens": 32,
+    }
+    measured = {
+        "request_id": target["request_id"],
+        "success": True,
+        "error": "",
+        "text": "same",
+        "prompt_tokens": 2497,
+        "output_tokens": 32,
+        "cached_tokens": 1280,
+    }
+    manifest = {
+        "point_id": "active-kv-boundary",
+        "output_probe": {
+            "required": True,
+            "comparison_mode": "measured_target_vs_inherited_gpu_reference",
+            "target_request_id": target["request_id"],
+            "expected_source": "gpu_local",
+        },
+    }
+    args = Namespace(
+        active_kv_streaming=False,
+        output_oracle_dir=None,
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+    )
+
+    probe = asyncio.run(
+        run_output_probe(args, [parent, target], [measured], manifest)
+    )
+
+    assert probe["comparison_mode"] == (
+        "measured_target_vs_same_boundary_gpu_reference"
+    )
+    assert calls[0]["prompt"] == token_ids["parent"]
+    assert calls[0]["prompt_tokens"] == 1281
+    assert calls[0]["output_tokens"] == 1
+    assert calls[1]["prompt"] == token_ids["target"]
+    assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
+    assert probe["reference_boundary_tokens"] == 1280
 
 
 def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) -> None:
@@ -1360,6 +1628,120 @@ def test_gpu_only_prefix_remains_valid_without_external_events():
 
     assert metric["valid"] is True
     assert metric["continuous_reused_tokens"] == 32
+
+
+@pytest.mark.parametrize(
+    ("active_blocks", "expected_gpu_tokens"),
+    ((80, 0), (64, 256)),
+)
+def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse(
+    active_blocks,
+    expected_gpu_tokens,
+):
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [],
+        },
+        "active_kv_streaming": {
+            "available": True,
+            "valid": True,
+            "completed_request_signatures": [
+                {
+                    "request_id": "cmpl-target-0-server",
+                    "source_blocks": active_blocks,
+                    "completed_layers": 36,
+                    "h2d_bytes": 1,
+                    "success": True,
+                }
+            ],
+        },
+    }
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [1280],
+            "errors": [""],
+            "input_lens": [1281],
+            "output_lens": [32],
+        },
+        [
+            {
+                "request_id": "target",
+                "prompt_tokens": 1281,
+                "eligible_reuse_tokens": 1280,
+                "output_tokens": 32,
+                "block_tokens": 16,
+                "phase": "active-context",
+            }
+        ],
+        saver,
+    )
+
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == expected_gpu_tokens
+    assert metric["ordinary_reused_tokens"] == expected_gpu_tokens
+    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == (
+        expected_gpu_tokens
+    )
+    assert metric["per_request"][0]["active_streamed_tokens"] == (
+        active_blocks * 16
+    )
+    assert saver["active_kv_streaming"]["completed_request_signatures"][0][
+        "source_blocks"
+    ] == active_blocks
+
+
+def test_invalid_or_excess_active_streaming_invalidates_physical_reuse():
+    raw = {
+        "cached_tokens": [1280],
+        "errors": [""],
+        "input_lens": [1281],
+        "output_lens": [32],
+    }
+    requests = [
+        {
+            "request_id": "target",
+            "prompt_tokens": 1281,
+            "eligible_reuse_tokens": 1280,
+            "output_tokens": 32,
+            "block_tokens": 16,
+            "phase": "active-context",
+        }
+    ]
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [],
+        },
+        "active_kv_streaming": {
+            "available": True,
+            "valid": False,
+            "invalid_reasons": ["target:active_kv_incomplete"],
+            "completed_request_signatures": [],
+        },
+    }
+    invalid = build_native_physical_prefix_reuse(raw, requests, saver)
+    assert invalid["valid"] is False
+    assert invalid["invalid_reasons"] == ["target:active_kv_incomplete"]
+
+    saver["active_kv_streaming"] = {
+        "available": True,
+        "valid": True,
+        "completed_request_signatures": [
+            {
+                "request_id": "target",
+                "source_blocks": 81,
+                "completed_layers": 36,
+                "h2d_bytes": 1,
+                "success": True,
+            }
+        ],
+    }
+    excess = build_native_physical_prefix_reuse(raw, requests, saver)
+    assert excess["valid"] is False
+    assert excess["invalid_reasons"] == [
+        "active_streamed_tokens_exceed_cached_tokens"
+    ]
 
 
 def test_output_probe_events_do_not_enter_measured_physical_reuse():

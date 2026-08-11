@@ -684,6 +684,76 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
     )
 
 
+def _build_active_kv_parent_chain_point(
+    point_id: str,
+    prefix_blocks: tuple[int, ...],
+) -> WorkloadPointSpec:
+    labels = (
+        ("root", "middle", "target")
+        if len(prefix_blocks) == 3
+        else ("root", "child")
+    )
+    nodes: list[ContentNode] = []
+    requests: list[RequestSpec] = []
+    parent_node: str | None = None
+    parent_request: str | None = None
+    previous_blocks = 0
+    for index, (label, total_blocks) in enumerate(
+        zip(labels, prefix_blocks, strict=True)
+    ):
+        node_id = f"{point_id}-{label}-{total_blocks}"
+        request_id = f"{point_id}-{label}"
+        nodes.append(
+            ContentNode(
+                node_id,
+                parent_node,
+                total_blocks - previous_blocks,
+            )
+        )
+        requests.append(
+            RequestSpec(
+                request_id=request_id,
+                timestamp=float(index),
+                leaf_id=node_id,
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase="active-context",
+                scenario="active_kv_parent_chain",
+                tenant_id=point_id,
+                parent_request_id=parent_request,
+            )
+        )
+        parent_node = node_id
+        parent_request = request_id
+        previous_blocks = total_blocks
+    return _point(
+        point_id,
+        "adaptability",
+        "active_kv_parent_chain",
+        tuple(nodes),
+        tuple(requests),
+        "Canonical parent chain for active-KV context streaming.",
+        capacity_blocks=254,
+        score_phases=("active-context",),
+        output_probe_request_id=requests[-1].request_id,
+        output_probe_expected_source="active_cpu_stream",
+    )
+
+
+def build_active_kv_workloads() -> tuple[WorkloadPointSpec, ...]:
+    return (
+        _build_active_kv_parent_chain_point(
+            "active-kv-long",
+            (80, 160, 250),
+        ),
+        _build_active_kv_parent_chain_point(
+            "active-kv-boundary",
+            (80, 156),
+        ),
+    )
+
+
 def build_native_workloads() -> tuple[WorkloadPointSpec, ...]:
     return (
         build_tier_growing_point(),
@@ -702,6 +772,7 @@ def build_native_workloads() -> tuple[WorkloadPointSpec, ...]:
 __all__ = [
     "BLOCK_TOKENS",
     "CAPACITY_PREFIX_BLOCKS",
+    "build_active_kv_workloads",
     "build_capacity_point",
     "build_agent_model_switch_point",
     "build_high_stable_hot_cold_point",

@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
+import sys
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 
+from experiments.workload_generation.__main__ import main as workload_main
 from experiments.workload_generation.materialize import (
     build_canonical_manifest,
     materialize_canonical_rows,
 )
 from experiments.workload_generation.scenarios import (
+    build_active_kv_workloads,
     build_capacity_point,
     build_native_workloads,
 )
@@ -156,6 +161,107 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
         "target_request_id": "conversation-growing-recall-session-b-turn-08",
         "expected_source": "any_reused",
     }
+
+
+def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
+    tokenizer = _CharacterTokenizer()
+    long_point, boundary_point = build_active_kv_workloads()
+
+    long_rows = materialize_canonical_rows(
+        long_point, tokenizer, request_rate=3.0
+    )
+    long_manifest = build_canonical_manifest(
+        long_point, long_rows, tokenizer, request_rate=3.0
+    )
+    assert long_manifest["output_probe"]["comparison_mode"] == (
+        "measured_target_vs_inherited_gpu_reference"
+    )
+    assert long_manifest["output_probe"]["expected_source"] == (
+        "active_cpu_stream"
+    )
+    assert [node.block_count for node in long_point.nodes] == [80, 80, 90]
+    assert [row["prefix_tokens"] for row in long_rows] == [1280, 2560, 4000]
+    assert [row["prompt_tokens"] for row in long_rows] == [1281, 2561, 4001]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in long_rows
+    ] == [83, 163, 253]
+    assert [row["eligible_reuse_tokens"] for row in long_rows] == [0, 1280, 2560]
+    assert [row["parent_request_id"] for row in long_rows] == [
+        "",
+        "active-kv-long-root",
+        "active-kv-long-middle",
+    ]
+
+    boundary_rows = materialize_canonical_rows(
+        boundary_point, tokenizer, request_rate=3.0
+    )
+    assert [node.block_count for node in boundary_point.nodes] == [80, 76]
+    assert [row["prefix_tokens"] for row in boundary_rows] == [1280, 2496]
+    assert [row["prompt_tokens"] for row in boundary_rows] == [1281, 2497]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in boundary_rows
+    ] == [83, 159]
+    assert [row["eligible_reuse_tokens"] for row in boundary_rows] == [0, 1280]
+    assert boundary_rows[1]["parent_request_id"] == "active-kv-boundary-root"
+
+    for rows in (long_rows, boundary_rows):
+        assert {row["suffix_tokens"] for row in rows} == {1}
+        assert {row["output_tokens"] for row in rows} == {32}
+        assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
+            [index * 1000.0 / 3.0 for index in range(len(rows))]
+        )
+        by_id = {row["request_id"]: row for row in rows}
+        for row in rows[1:]:
+            parent = by_id[row["parent_request_id"]]
+            parent_ids = tokenizer.encode(parent["prompt"])
+            child_ids = tokenizer.encode(row["prompt"])
+            lcp = next(
+                (
+                    index
+                    for index, (left, right) in enumerate(
+                        zip(parent_ids, child_ids, strict=False)
+                    )
+                    if left != right
+                ),
+                min(len(parent_ids), len(child_ids)),
+            )
+            assert lcp >= parent["prefix_tokens"]
+
+
+def test_active_kv_point_is_explicitly_selectable_without_changing_default_suite(
+    tmp_path, monkeypatch
+):
+    class _AutoTokenizer:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            return _CharacterTokenizer()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(AutoTokenizer=_AutoTokenizer),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "workload-generation",
+            "--point",
+            "active-kv-long",
+            "--model-path",
+            str(tmp_path / "model"),
+            "--request-rate",
+            "3",
+            "--output-dir",
+            str(tmp_path / "workloads"),
+        ],
+    )
+
+    assert workload_main() == 0
+    suite = json.loads((tmp_path / "workloads" / "suite.json").read_text())
+    assert [point["point_id"] for point in suite["points"]] == ["active-kv-long"]
 
 
 def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():

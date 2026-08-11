@@ -612,10 +612,54 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
+        self._active_kv_scratch_block_ids: tuple[int, ...] = ()
 
     @property
     def ssd_last_copy_admission_enabled(self) -> bool:
         return self._ssd_last_copy_admission_enabled
+
+    @property
+    def active_kv_scratch_block_ids(self) -> tuple[int, ...]:
+        return self._active_kv_scratch_block_ids
+
+    def set_active_kv_scratch_block_ids(
+        self, block_ids: Collection[int]
+    ) -> None:
+        self._active_kv_scratch_block_ids = tuple(int(i) for i in block_ids)
+
+    def lookup_active_kv_primary(
+        self, key: OffloadKey, req_context: ReqContext
+    ) -> bool | None:
+        """Lookup only the CPU primary tier for active-KV streaming."""
+        return self.primary_tier.lookup(key, req_context)
+
+    def prepare_active_kv_load(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> LoadStoreSpec:
+        """Pin a CPU-primary prefix without creating a GPU load job."""
+        return self.primary_tier.prepare_load(keys, req_context)
+
+    def complete_active_kv_load(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        self.primary_tier.complete_load(keys, req_context)
+
+    def record_active_kv_completed(
+        self,
+        req_id: str,
+        *,
+        source_blocks: int,
+        completed_layers: int,
+        h2d_bytes: int,
+    ) -> None:
+        self._saver_metrics.record(
+            "active_kv_streaming_completed",
+            request_id=req_id,
+            source_blocks=source_blocks,
+            completed_layers=completed_layers,
+            h2d_bytes=h2d_bytes,
+            success=completed_layers > 0 and h2d_bytes > 0,
+        )
 
     def set_gpu_residency_probe(
         self,

@@ -21,15 +21,31 @@ class SAVEROffloadingConnector(OffloadingConnector):
         manager = self.connector_scheduler.manager
         manager.record_cache_geometry(gpu_block_pool.num_gpu_blocks)
         gpu_block_pool.set_gpu_apc_hook(None)
+        if self.connector_scheduler.active_kv_streaming:
+            scratch_ids = gpu_block_pool.reserve_active_kv_scratch(
+                self.connector_scheduler.active_kv_scratch_blocks
+            )
+            manager.set_active_kv_scratch_block_ids(scratch_ids)
         if manager.ssd_last_copy_admission_enabled:
             manager.set_gpu_residency_probe(
                 gpu_block_pool.is_gpu_apc_resident
             )
 
+    def on_new_request(self, request: Request) -> None:
+        assert self.connector_scheduler is not None
+        if self.connector_scheduler.active_kv_streaming:
+            request.active_kv_streaming = True
+            request.skip_reading_prefix_cache = True
+        self.connector_scheduler.on_new_request(request)
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
+        if self.connector_scheduler.active_kv_streaming:
+            return self.connector_scheduler.get_num_new_matched_tokens(
+                request, num_computed_tokens
+            )
         group_config = self.connector_scheduler.config.kv_group_configs[0]
         self.connector_scheduler.manager.set_external_lookup_position_base(
             request.request_id,

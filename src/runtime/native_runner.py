@@ -94,6 +94,8 @@ def build_server_command(
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
+        "active_kv_streaming": bool(args.active_kv_streaming),
+        "active_kv_scratch_blocks": int(args.active_kv_scratch_blocks),
     }
     transfer_config = {
         "kv_connector": "SAVEROffloadingConnector",
@@ -138,6 +140,12 @@ def validate_native_geometry(
     args: argparse.Namespace,
     requests: list[dict[str, Any]],
 ) -> None:
+    active_kv_streaming = bool(getattr(args, "active_kv_streaming", False))
+    active_kv_scratch_blocks = int(getattr(args, "active_kv_scratch_blocks", 0))
+    if active_kv_streaming and active_kv_scratch_blocks != 64:
+        raise ValueError("active-KV streaming requires exactly 64 scratch blocks")
+    if not active_kv_streaming and active_kv_scratch_blocks != 0:
+        raise ValueError("active-KV scratch blocks require active streaming")
     required_tokens = max(
         int(request["prompt_tokens"]) + int(request["output_tokens"])
         for request in requests
@@ -149,6 +157,8 @@ def validate_native_geometry(
         )
     if (
         args.gpu_blocks is not None
+        and not active_kv_streaming
+        and not getattr(args, "allow_gpu_capacity_failure", False)
         and args.max_model_len > args.gpu_blocks * args.block_size
     ):
         raise ValueError(
@@ -427,7 +437,7 @@ async def run_output_probe(
     manifest: dict[str, Any],
     target_selection: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Compare one measured target with a serial same-server GPU reference."""
+    """Compare one measured target with its selected GPU reference."""
     probe = manifest.get("output_probe")
     if not isinstance(probe, dict) or probe.get("required") is not True:
         return None
@@ -451,26 +461,102 @@ async def run_output_probe(
             "target_request_id": target_id,
             "error": "measured_probe_target_failed",
         }
-    model = _model_for_request(args, target)
-    if model is None:
-        return {"target_request_id": target_id, "error": "model_route_unmapped"}
-
     cached_tokens = measured_target.get("cached_tokens")
     if not isinstance(cached_tokens, int) or cached_tokens <= 0:
         return {"target_request_id": target_id, "error": "target_cache_boundary_missing"}
+    output_oracle_dir = getattr(args, "output_oracle_dir", None)
+    if output_oracle_dir is None and getattr(args, "active_kv_streaming", False):
+        return {
+            "target_request_id": target_id,
+            "comparison_mode": "measured_target_vs_inherited_gpu_reference",
+            "error": "output_oracle_dir_required",
+        }
+    if output_oracle_dir is not None:
+        oracle_rows = [
+            json.loads(line)
+            for line in (output_oracle_dir / "requests.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        oracle_result = json.loads(
+            (output_oracle_dir / "result.json").read_text(encoding="utf-8")
+        )
+        oracle_target = next(
+            (
+                row
+                for row in oracle_rows
+                if str(row.get("request_id") or "") == target_id
+            ),
+            {},
+        )
+        oracle_physical_target = next(
+            (
+                row
+                for row in oracle_result.get("physical_prefix_reuse", {}).get(
+                    "per_request", []
+                )
+                if str(row.get("request_id") or "") == target_id
+            ),
+            {},
+        )
+        return {
+            "target_request_id": target_id,
+            "expected_source": probe.get("expected_source"),
+            "comparison_mode": "measured_target_vs_inherited_gpu_reference",
+            "measured_target": {
+                **{
+                    key: measured_target.get(key)
+                    for key in (
+                        "request_id",
+                        "success",
+                        "error",
+                        "text",
+                        "prompt_tokens",
+                        "output_tokens",
+                        "cached_tokens",
+                    )
+                },
+                "block_tokens": int(target["block_tokens"]),
+            },
+            "reference_target": oracle_target,
+            "reference_physical_target": oracle_physical_target,
+            "output_oracle_dir": str(output_oracle_dir),
+        }
+
+    model = _model_for_request(args, target)
+    if model is None:
+        return {"target_request_id": target_id, "error": "model_route_unmapped"}
     prompt_token_ids = _prompt_token_ids(args.model_path, str(target["prompt"]))
     if len(prompt_token_ids) != int(target["prompt_tokens"]):
+        return {"target_request_id": target_id, "error": "probe_prompt_token_mismatch"}
+
+    prime_source = target
+    if target.get("scenario") == "active_kv_parent_chain":
+        parent_id = str(target.get("parent_request_id") or "")
+        prime_source = next(
+            (
+                request
+                for request in requests
+                if str(request["request_id"]) == parent_id
+            ),
+            target,
+        )
+    prime_token_ids = _prompt_token_ids(
+        args.model_path, str(prime_source["prompt"])
+    )
+    if len(prime_token_ids) != int(prime_source["prompt_tokens"]):
         return {"target_request_id": target_id, "error": "probe_prompt_token_mismatch"}
 
     import aiohttp
 
     salt = f"saver-output-reference:{manifest.get('point_id', 'point')}:{target_id}"
-    prime = dict(target)
+    prime = dict(prime_source)
     prime.update(
         {
             "request_id": f"probe-prime-{target_id}",
-            "prompt": prompt_token_ids,
-            "prompt_tokens": len(prompt_token_ids),
+            "prompt": prime_token_ids,
+            "prompt_tokens": len(prime_token_ids),
             "output_tokens": 1,
             "cache_salt": salt,
         }
@@ -534,6 +620,10 @@ async def run_output_isolation(
 ) -> dict[str, Any] | None:
     """Isolate text mismatches or a same-shape cached-boundary mismatch."""
     if not isinstance(probe_run, dict):
+        return None
+    if probe_run.get("comparison_mode") == (
+        "measured_target_vs_inherited_gpu_reference"
+    ):
         return None
     measured = probe_run.get("measured_target", {})
     reference_rows = probe_run.get("reference_rows", [])
@@ -959,7 +1049,7 @@ def build_run_contract(
     manifest_path: Path,
     manifest: dict[str, Any],
 ) -> dict[str, Any]:
-    return {
+    contract = {
         "trace_sha256": hashlib.sha256(trace_path.read_bytes()).hexdigest(),
         "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
         "model_path": str(args.model_path.resolve()),
@@ -979,6 +1069,16 @@ def build_run_contract(
         "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
     }
+    if args.active_kv_streaming or args.active_kv_scratch_blocks:
+        contract.update(
+            {
+                "active_kv_streaming": bool(args.active_kv_streaming),
+                "active_kv_scratch_blocks": int(args.active_kv_scratch_blocks),
+            }
+        )
+    if getattr(args, "allow_gpu_capacity_failure", False):
+        contract["allow_gpu_capacity_failure"] = True
+    return contract
 
 
 def evaluate_tier_pressure_qualification(
@@ -1083,13 +1183,116 @@ def evaluate_tier_pressure_qualification(
     }
 
 
+def _build_inherited_output_qualification(
+    manifest: dict[str, Any],
+    probe_run: dict[str, Any],
+    saver_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    probe = manifest["output_probe"]
+    invalid_reasons: list[str] = []
+    if probe_run.get("error"):
+        invalid_reasons.append("probe_request_failed")
+    measured = probe_run.get("measured_target", {})
+    reference = probe_run.get("reference_target", {})
+    physical = probe_run.get("reference_physical_target", {})
+    target_id = str(probe_run.get("target_request_id") or "")
+    if measured.get("success") is not True:
+        invalid_reasons.append("measured_target_failed")
+    if reference.get("success") is not True:
+        invalid_reasons.append("gpu_reference_target_failed")
+    if (
+        str(measured.get("request_id") or "") != target_id
+        or str(reference.get("request_id") or "") != target_id
+    ):
+        invalid_reasons.append("gpu_reference_target_id_mismatch")
+
+    reference_cached = reference.get("cached_tokens")
+    measured_cached = measured.get("cached_tokens")
+    if not isinstance(reference_cached, int) or reference_cached <= 0:
+        invalid_reasons.append("gpu_reference_not_cached")
+    if (
+        physical.get("valid") is not True
+        or str(physical.get("request_id") or "") != target_id
+        or physical.get("external_tokens") != 0
+        or physical.get("gpu_local_prefix_tokens") != reference_cached
+    ):
+        invalid_reasons.append("gpu_reference_not_gpu_resident")
+    if measured_cached != reference_cached:
+        invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
+
+    target_matches_reference = (
+        str(reference.get("request_id") or "") == target_id
+        and reference.get("text") == measured.get("text")
+        and reference.get("prompt_tokens") == measured.get("prompt_tokens")
+        and reference.get("output_tokens") == measured.get("output_tokens")
+    )
+    if not target_matches_reference:
+        invalid_reasons.append("target_output_mismatch")
+
+    active_signature: dict[str, Any] | None = None
+    if probe.get("expected_source") == "active_cpu_stream":
+        active = saver_metrics.get("active_kv_streaming", {})
+        if (
+            not isinstance(active, dict)
+            or active.get("available") is not True
+            or active.get("valid") is not True
+        ):
+            invalid_reasons.append("active_streaming_telemetry_invalid")
+        else:
+            active_signature = next(
+                (
+                    signature
+                    for signature in active.get(
+                        "completed_request_signatures", []
+                    )
+                    if resolve_canonical_request_id(
+                        str(signature.get("request_id") or ""), {target_id}
+                    )
+                    == target_id
+                ),
+                None,
+            )
+            block_tokens = int(measured.get("block_tokens", 0) or 0)
+            source_blocks = (
+                measured_cached // block_tokens
+                if isinstance(measured_cached, int) and block_tokens > 0
+                else -1
+            )
+            if (
+                active_signature is None
+                or active_signature.get("success") is not True
+                or not isinstance(measured_cached, int)
+                or block_tokens <= 0
+                or measured_cached % block_tokens
+                or active_signature.get("source_blocks") != source_blocks
+                or int(active_signature.get("completed_layers", 0) or 0) <= 0
+                or int(active_signature.get("h2d_bytes", 0) or 0) <= 0
+            ):
+                invalid_reasons.append("active_streaming_target_not_completed")
+
+    return {
+        "required": True,
+        "valid": not invalid_reasons,
+        "invalid_reasons": invalid_reasons,
+        "contract": probe,
+        "target_request_id": target_id,
+        "reference_cached_tokens": reference_cached,
+        "target_matches_reference": target_matches_reference,
+        "observed_target_sources": (
+            ["active_cpu_stream"] if active_signature is not None else []
+        ),
+        "active_streaming_signature": active_signature,
+        "reference_physical_target": physical,
+    }
+
+
 def build_output_qualification(
     manifest: dict[str, Any],
     probe_run: dict[str, Any] | None = None,
     saver_metrics: dict[str, Any] | None = None,
     isolation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a measured target against a same-server GPU reference."""
+    """Evaluate a measured target against its selected GPU reference."""
     probe = manifest.get("output_probe")
     required = isinstance(probe, dict) and probe.get("required") is True
     if not required:
@@ -1099,6 +1302,16 @@ def build_output_qualification(
             "invalid_reasons": [],
             "contract": probe if isinstance(probe, dict) else None,
         }
+    if (
+        isinstance(probe_run, dict)
+        and probe_run.get("comparison_mode")
+        == "measured_target_vs_inherited_gpu_reference"
+    ):
+        return _build_inherited_output_qualification(
+            manifest,
+            probe_run,
+            saver_metrics or {},
+        )
     invalid_reasons: list[str] = []
     reference_rows = (
         probe_run.get("reference_rows", []) if isinstance(probe_run, dict) else []
@@ -1448,6 +1661,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--policy", choices=("lru", "chain"), required=True)
     parser.add_argument("--reference-result", type=Path)
+    parser.add_argument("--output-oracle-dir", type=Path)
     parser.add_argument("--request-rate", type=float)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -1459,7 +1673,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="ROUTE=MODEL",
         help="map a canonical model_route to a served base or LoRA model name",
     )
-    parser.add_argument("--gpu-blocks", type=int)
+    parser.add_argument(
+        "--gpu-blocks",
+        "--workload-gpu-blocks",
+        dest="gpu_blocks",
+        type=int,
+    )
+    parser.add_argument("--active-kv-streaming", action="store_true")
+    parser.add_argument("--active-kv-scratch-blocks", type=int, default=0)
+    parser.add_argument("--allow-gpu-capacity-failure", action="store_true")
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
@@ -1480,6 +1702,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "ssd_promotion",
             "any_external",
             "any_reused",
+            "active_cpu_stream",
         ),
     )
     parser.add_argument("--server-arg", action="append", default=[])
