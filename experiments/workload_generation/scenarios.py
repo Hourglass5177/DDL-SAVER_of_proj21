@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 
 from .model import (
     CapacityExperimentSpec,
@@ -792,6 +793,102 @@ def _build_active_kv_shared_branch_point() -> WorkloadPointSpec:
     )
 
 
+def _build_active_kv_tier_growing_point() -> WorkloadPointSpec:
+    point_id = "active-kv-tier-growing"
+    scenario = "active_kv_tier_growing"
+    baseline = build_tier_growing_point()
+
+    def active_request_id(request_id: str | None) -> str | None:
+        if request_id is None:
+            return None
+        return request_id.replace(baseline.point_id, point_id, 1)
+
+    active_root = f"{point_id}-active-root-80"
+    active_middle = f"{point_id}-active-middle-160"
+    active_target = f"{point_id}-active-target-250"
+    active_root_request = f"{point_id}-active-root"
+    active_middle_request = f"{point_id}-active-middle"
+    active_repeat_request = f"{point_id}-active-middle-repeat"
+    active_target_request = f"{point_id}-active-target"
+    active_requests = (
+        RequestSpec(
+            active_root_request,
+            0.0,
+            active_root,
+            0,
+            OUTPUT_TOKENS,
+            "active-context",
+            scenario,
+            tenant_id=point_id,
+            suffix_tokens=1,
+        ),
+        RequestSpec(
+            active_middle_request,
+            1.0,
+            active_middle,
+            0,
+            OUTPUT_TOKENS,
+            "active-context",
+            scenario,
+            tenant_id=point_id,
+            parent_request_id=active_root_request,
+            suffix_tokens=1,
+        ),
+        RequestSpec(
+            active_repeat_request,
+            2.0,
+            active_middle,
+            0,
+            OUTPUT_TOKENS,
+            "active-context",
+            scenario,
+            tenant_id=point_id,
+            parent_request_id=active_root_request,
+            depends_on_request_id=active_middle_request,
+            suffix_tokens=1,
+        ),
+        RequestSpec(
+            active_target_request,
+            3.0,
+            active_target,
+            0,
+            OUTPUT_TOKENS,
+            "active-context",
+            scenario,
+            tenant_id=point_id,
+            parent_request_id=active_repeat_request,
+            suffix_tokens=1,
+        ),
+    )
+    tier_requests = tuple(
+        replace(
+            request,
+            request_id=active_request_id(request.request_id),
+            timestamp=request.timestamp + len(active_requests),
+            scenario=scenario,
+            parent_request_id=active_request_id(request.parent_request_id),
+        )
+        for request in baseline.requests
+    )
+    return _point(
+        point_id,
+        "adaptability",
+        scenario,
+        (
+            *baseline.nodes,
+            ContentNode(active_root, None, 80),
+            ContentNode(active_middle, active_root, 80),
+            ContentNode(active_target, active_middle, 90),
+        ),
+        (*active_requests, *tier_requests),
+        "Active owner prelude followed by the canonical tier-growing pressure trace.",
+        capacity_blocks=576,
+        score_phases=("cpu-recall", "recall"),
+        output_probe_request_id=active_target_request,
+        output_probe_expected_source="active_cpu_stream",
+    )
+
+
 def build_active_kv_workloads() -> tuple[WorkloadPointSpec, ...]:
     return (
         _build_active_kv_parent_chain_point(
@@ -807,6 +904,7 @@ def build_active_kv_workloads() -> tuple[WorkloadPointSpec, ...]:
             (100, 192, 284),
         ),
         _build_active_kv_shared_branch_point(),
+        _build_active_kv_tier_growing_point(),
     )
 
 

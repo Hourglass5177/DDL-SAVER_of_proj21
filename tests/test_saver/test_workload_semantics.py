@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -165,9 +166,11 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
 
 def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
     tokenizer = _CharacterTokenizer()
-    long_point, boundary_point, capacity_point, branch_point = (
-        build_active_kv_workloads()
-    )
+    points = {point.point_id: point for point in build_active_kv_workloads()}
+    long_point = points["active-kv-long"]
+    boundary_point = points["active-kv-boundary"]
+    capacity_point = points["active-kv-capacity"]
+    branch_point = points["active-kv-shared-branch"]
 
     long_rows = materialize_canonical_rows(
         long_point, tokenizer, request_rate=3.0
@@ -290,6 +293,85 @@ def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
             assert lcp >= parent["prefix_tokens"]
 
 
+def test_active_kv_tier_growing_reuses_order_with_streaming_geometry():
+    baseline = _points()["tier-growing-recall"]
+    point = {
+        candidate.point_id: candidate for candidate in build_active_kv_workloads()
+    }["active-kv-tier-growing"]
+
+    assert len(point.requests) == 52
+    assert point.nodes[: len(baseline.nodes)] == baseline.nodes
+    for expected, actual in zip(baseline.requests, point.requests[4:], strict=True):
+        request_id = expected.request_id.replace(
+            baseline.point_id, point.point_id, 1
+        )
+        parent_request_id = (
+            expected.parent_request_id.replace(
+                baseline.point_id, point.point_id, 1
+            )
+            if expected.parent_request_id
+            else None
+        )
+        assert actual == replace(
+            expected,
+            request_id=request_id,
+            timestamp=expected.timestamp + 4,
+            scenario="active_kv_tier_growing",
+            parent_request_id=parent_request_id,
+        )
+
+    active_nodes = point.nodes[len(baseline.nodes) :]
+    assert [
+        sum(node.block_count for node in point.content_path(active_node.content_id))
+        for active_node in active_nodes
+    ] == [80, 160, 250]
+    assert point.resource_pool.capacity_bytes == 576
+    assert point.tier_capacity is None
+
+    rows = materialize_canonical_rows(
+        point, _CharacterTokenizer(), request_rate=3.0
+    )
+    active_rows = rows[:4]
+    assert [row["phase"] for row in rows] == ["active-context"] * 4 + [
+        request.phase for request in baseline.requests
+    ]
+    assert [row["prefix_tokens"] for row in active_rows] == [
+        1280,
+        2560,
+        2560,
+        4000,
+    ]
+    assert [row["prompt_tokens"] for row in active_rows] == [
+        1281,
+        2561,
+        2561,
+        4001,
+    ]
+    assert [row["depends_on_request_id"] for row in active_rows] == [
+        "",
+        "active-kv-tier-growing-active-root",
+        "active-kv-tier-growing-active-middle",
+        "active-kv-tier-growing-active-middle-repeat",
+    ]
+    target = active_rows[-1]
+    assert target["eligible_reuse_tokens"] == 2560
+    assert target["scenario"] == "active_kv_tier_growing"
+    assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
+        [index * 1000.0 / 3.0 for index in range(52)]
+    )
+
+    manifest = build_canonical_manifest(
+        point, rows, _CharacterTokenizer(), request_rate=3.0
+    )
+    assert manifest["output_probe"] == {
+        "required": True,
+        "comparison_mode": "measured_target_vs_inherited_gpu_reference",
+        "score_phases": ["cpu-recall", "recall"],
+        "target_request_id": "active-kv-tier-growing-active-target",
+        "expected_source": "active_cpu_stream",
+    }
+
+
 def test_active_kv_point_is_explicitly_selectable_without_changing_default_suite(
     tmp_path, monkeypatch
 ):
@@ -309,7 +391,7 @@ def test_active_kv_point_is_explicitly_selectable_without_changing_default_suite
         [
             "workload-generation",
             "--point",
-            "active-kv-capacity",
+            "active-kv-tier-growing",
             "--model-path",
             str(tmp_path / "model"),
             "--request-rate",
@@ -322,7 +404,7 @@ def test_active_kv_point_is_explicitly_selectable_without_changing_default_suite
     assert workload_main() == 0
     suite = json.loads((tmp_path / "workloads" / "suite.json").read_text())
     assert [point["point_id"] for point in suite["points"]] == [
-        "active-kv-capacity"
+        "active-kv-tier-growing"
     ]
 
 

@@ -29,7 +29,8 @@ def main() -> int:
         default="all",
         help=(
             "workload point ID; active-kv-long, active-kv-boundary, "
-            "active-kv-capacity, and active-kv-shared-branch are "
+            "active-kv-capacity, active-kv-shared-branch, and "
+            "active-kv-tier-growing are "
             "explicit-only, while all preserves the default native suite"
         ),
     )

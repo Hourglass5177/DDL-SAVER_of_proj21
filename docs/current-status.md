@@ -1914,6 +1914,30 @@ V-only前置证伪已在相同external160/global4001 payload上收口：CPU与Tr
 接近恢复完整K+V传输，不再有可预证明的结构收益。collaborative CPU attention路线至此正式结束，不实现V-only、
 top-k K correction、动态误差gate或容差放宽；production恢复`6ebb728` exact ordered active-KV。
 
+## 当前唯一冲刺：exact active-KV + last-copy + chain统一固定点
+
+已完成且不重做：`6ebb728/9fd966c`已经分别闭合exact ordered active-KV的`1.5912×/1.805031×`
+有效完整请求KV-footprint；`cefe897`已经闭合last-copy确定性放置之后的chain residual在线学习，取得
+计分prefix `+720 tokens`、全trace `+1,344 tokens`，吞吐代价`-0.4894%`。collaborative CPU
+attention已因输出错误和吞吐退化完整退役，production保持exact GPU ordered attention，不再开启新attention方向。
+
+当前唯一任务是一次统一原生A/B，不新增策略或数据面。显式only `active-kv-tier-growing`先运行四请求
+active parent chain：`80 -> 160 -> repeat 160 -> 250 blocks`；repeat使adaptive admission在不改阈值的
+情况下发布完整160-block CPU source，target在GPU160下执行exact active streaming并继续证明
+`253/159 = 1.5912×`完整请求KV-footprint。随后原样复用`tier-growing-recall`的48请求、五phase、
+42条parent edge和`clean feedback -> E/F pressure -> A/B scored revisit`时序。active prelude放在学习阶段
+之前，避免takeover后的first-overflow选择污染其完整source；在线阶段仍由last-copy/source-slot先终结确定动作，
+chain只处理ordinary backing-safe完整group和既有first-overflow residual。
+
+固定比较为同一Qwen3-4B、FP8 per-token-head/Triton、3 RPS、GPU/CPU/SSD=`160/192/224 blocks`、
+adaptive+deferred、last-copy启用和相同arrival。先运行一次GPU254 output oracle，再各运行一次LRU与chain；
+不扫rate、seed、capacity、frontier或geometry。必须52/52、target与GPU oracle逐字一致、target真实完成160-block
+active CPU source、physical有效且fallback/event failure为0。主要策略指标为`cpu-recall+recall`连续物理prefix：
+chain必须严格高于LRU；综合guardrail为total-token throughput不低于LRU的95%，并如实报告request throughput、
+TTFT/E2E、active H2D、CPU/RSS/GPU/SSD。若chain在scored revisit前没有正式Ghost反馈后的residual动作，或prefix
+不增，立即停止该统一点；不调参。该结果只用于说明两个已验证模块在同一高压力长对话配置下能否同时兑现，
+不得把chain增量与active容量倍数相乘。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
