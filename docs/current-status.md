@@ -2062,6 +2062,15 @@ active target只验证156-block CPU source、1,152 layer-forward、`6,072,827,90
 candidate；失败立即移除只读hook接线，不调EWMA、Ghost阈值、64窗口、rate、capacity或geometry。该Fast只证明
 在线策略物理命中收益；既有`1.578616×/1.805031×`固定footprint仍属于数据层，不与策略增量相乘。
 
+该Fast已经严格No-Go并精确revert。云端`94b8a4af`候选为52/52，output/physical/active均有效，target继续
+完成156-block CPU source、1,152 layer-forward与`6,072,827,904` H2D；request/token throughput为
+`2.633908 RPS / 3,087.953 tok/s`，未产生性能退化。但因果主分A7/B7仍逐token等于baseline的
+`1,072/1,088 tokens`，合计2,160 tokens、67/68 blocks，未增加任何物理prefix。说明GPU只读观测虽能补齐
+cohort输入，却没有改变评分前发生的CPU residual victim结果；不得用0.33%吞吐波动替代命中目标。observer与
+专用状态已删除，不调EWMA、Ghost、64窗口、rate或geometry。production继续保留已复现的last-copy确定性放置、
+chain CPU residual `+336 tokens / +3.2967 pp`和exact active-KV固定footprint；下一策略结构候选必须直接扩大
+chain可控制的终态安全动作空间或改变跨层keep/demote/drop所有权，不能再只补观测信号。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
