@@ -325,8 +325,8 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         req_id: str,
         *,
         commit_allowed: bool,
-    ) -> tuple[tuple[int, int, tuple[float, int]], ...]:
-        return self._coordinator.finish_request(
+    ) -> None:
+        self._coordinator.finish_request(
             req_id,
             commit_allowed=commit_allowed,
         )
@@ -619,60 +619,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         return self._ssd_last_copy_admission_enabled
 
     @property
-    def policy_mode(self) -> str:
-        return self._coordinator.policy_mode
-
-    def stage_gpu_apc_access(
-        self,
-        request_id: str,
-        candidates: Collection[tuple[int, OffloadKey]],
-        *,
-        reused: bool,
-    ) -> None:
-        self._coordinator.stage_gpu_access(
-            candidates,
-            request_id,
-            reused=reused,
-        )
-
-    def complete_gpu_apc_access(
-        self, request_id: str, completed_blocks: int
-    ) -> None:
-        self._coordinator.complete_gpu_access(request_id, completed_blocks)
-
-    def close_gpu_apc_eviction(
-        self,
-        selected: Collection[OffloadKey],
-        applied: Collection[OffloadKey],
-    ) -> int:
-        selected_keys = tuple(selected)
-        applied_keys = tuple(applied)
-        committed = self._coordinator.close_eviction(
-            selected_keys, applied_keys, None
-        )
-        self._saver_metrics.record(
-            "gpu_apc_native_victim_applied",
-            success=selected_keys == applied_keys,
-            blocks=len(applied_keys),
-            selected_blocks=len(selected_keys),
-            applied_blocks=len(applied_keys),
-            committed_groups=committed,
-        )
-        return committed
-
-    def record_gpu_soft_retention(
-        self,
-        request_id: str,
-        blocks: int,
-    ) -> None:
-        self._saver_metrics.record(
-            "gpu_soft_retention_published",
-            success=True,
-            request_id=request_id,
-            blocks=blocks,
-        )
-
-    @property
     def active_kv_scratch_block_ids(self) -> tuple[int, ...]:
         return self._active_kv_scratch_block_ids
 
@@ -726,8 +672,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_id: str,
         *,
         commit_allowed: bool,
-    ) -> tuple[tuple[int, int, tuple[float, int]], ...]:
-        return self.primary_tier.finish_request_policy(
+    ) -> None:
+        self.primary_tier.finish_request_policy(
             req_id,
             commit_allowed=commit_allowed,
         )

@@ -59,11 +59,6 @@ class _DormantVictimHook(_FailVictimHook):
     victim_selection_enabled = False
 
 
-class _TrackingHook(_VictimHook):
-    victim_selection_enabled = False
-    access_tracking_enabled = True
-
-
 def test_native_residency_probe_tracks_duplicate_blocks_until_last_evict() -> None:
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     blocks = pool.get_new_blocks(2)
@@ -128,84 +123,6 @@ def test_disabled_victim_selection_stays_on_native_path() -> None:
 
     assert allocated == blocks[:2]
     assert all(block.block_hash is None for block in allocated)
-
-
-def test_soft_retention_evicts_ordinary_lru_before_priority_blocks() -> None:
-    pool = BlockPool(num_gpu_blocks=7, enable_caching=True, hash_block_size=16)
-    blocks = pool.get_new_blocks(6)
-    keys = tuple(_key(content) for content in range(80, 86))
-    for block, key in zip(blocks, keys):
-        block.block_hash = key
-        pool.cached_block_hash_to_block.insert(key, block)
-    pool.set_soft_retention(
-        [blocks[0].block_id, blocks[1].block_id, blocks[2].block_id],
-        [(9.0, 0), (1.0, 0), (5.0, 0)],
-    )
-    pool.free_blocks(blocks)
-
-    allocated = pool.get_new_blocks(5, "soft-owner")
-
-    assert allocated == [blocks[3], blocks[4], blocks[5], blocks[1], blocks[2]]
-    assert pool.soft_retention_priorities == {blocks[0].block_id: (9.0, 0)}
-    assert pool.get_num_free_blocks() == 1
-    assert all(block.block_hash is None for block in allocated)
-
-
-def test_soft_retention_equal_priority_uses_free_sequence() -> None:
-    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
-    blocks = pool.get_new_blocks(3)
-    pool.set_soft_retention(
-        [block.block_id for block in blocks],
-        [(3.0, -2)] * 3,
-    )
-    pool.free_blocks([blocks[2], blocks[0], blocks[1]])
-
-    assert pool.get_new_blocks(3) == [blocks[2], blocks[0], blocks[1]]
-    assert pool.soft_retention_priorities == {}
-
-
-def test_soft_retention_touch_leaves_allocator_and_refcount_owned_by_vllm() -> None:
-    pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
-    blocks = pool.get_new_blocks(2)
-    pool.set_soft_retention([blocks[0].block_id], [(4.0, -1)])
-    pool.free_blocks(blocks)
-
-    pool.touch([blocks[0]])
-
-    assert blocks[0].ref_cnt == 1
-    assert pool.get_num_free_blocks() == 1
-    pool.free_blocks([blocks[0]])
-    assert blocks[0].ref_cnt == 0
-    assert pool.get_num_free_blocks() == 2
-    assert pool.get_new_blocks(2) == [blocks[1], blocks[0]]
-
-
-def test_tracking_only_hook_closes_actual_native_eviction_without_ranking() -> None:
-    pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
-    blocks = pool.get_new_blocks(2)
-    keys = (_key(90), _key(91))
-    for block, key in zip(blocks, keys):
-        block.block_hash = key
-        pool.cached_block_hash_to_block.insert(key, block)
-    pool.free_blocks(blocks)
-    hook = _TrackingHook()
-    pool.set_gpu_apc_hook(hook)
-
-    allocated = pool.get_new_blocks(1, "tracking-owner")
-
-    candidate = (0, blocks[0].block_id, keys[0])
-    assert allocated == [blocks[0]]
-    assert hook.prepared == [
-        ("tracking-owner", (candidate,), (0,), "token-tracking-owner")
-    ]
-    assert hook.closed == [
-        (
-            "tracking-owner",
-            "token-tracking-owner",
-            (candidate,),
-            (candidate,),
-        )
-    ]
 
 
 def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() -> None:
