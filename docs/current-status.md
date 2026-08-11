@@ -1730,6 +1730,18 @@ middle/target分别取得完整100/192-block active source；target terminal为`
 keep/demote/drop与source-slot动作，chain只处理其后真实存在且反馈发生在后续压力/再访问之前的残余选择；先从现有raw和
 代码证明非零因果动作，不重跑本容量点，也不让chain改写已闭合的active执行数据面。
 
+只读结构审查确认该最小接回已经存在，无需新增dispatcher、策略或模型run。active-KV固定点强制
+`store-admission=all`，GPU hook为`None`，CPU active source由primary lease/ref保护，因此chain没有权限修改null/scratch/
+hot、逐层H2D或active source。SSD intentional skip与exact source-slot事务先终结确定动作；ordinary CPU路径随后才允许
+chain在oldest-64内对完整、ref0、非protected、direct-safe group排序，或在`adaptive + deferred + CPU full`时执行已有
+first-overflow admission veto。复杂度保持`O(本次store blocks + 64)`，actual selected→applied与clean finish反馈语义不变。
+
+在线学习因果证据继续只读继承`tier-growing-recall@cefe897`：A/B cpu-recall clean terminal之后出现E/F压力，再到A/B
+scored revisit；16次正式veto使计分prefix相对last-copy LRU增加720 tokens、全trace增加1,344 tokens，48/48与输出/
+物理来源闭合，request/token throughput仅-0.4894%。该收益不与`1.805031×`相乘或混写：前者证明chain residual适应性，
+后者证明active三级执行容量。当前组合因此保留且停止，不新增shadow、trace、状态、阈值或重复run；未来只有出现现成的
+`feedback → pressure → active revisit`场景并预证明非零residual时，才验证active+chain统一运行，否则直接No-Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
