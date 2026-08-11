@@ -1593,18 +1593,6 @@ lag几乎全是parent dependency wait，client queue仅约0.03 ms，主要新增
 GPU geometry、refcount、APC/physical-hit语义均不变。先只跑`1 cold + 31 warm`固定点，必须逐位一致、scratch仍64页、
 H2D与launch次数精确且copy+attention P50严格改善/P95不退化；任一失败停止，不扫描48/16、chunk、dtype或geometry。
 
-persistent-tail无模型Fast已通过：fixed160/scratch64的cold为48/48/64，后31个warm为48/48/48；CUDA prefill与
-31次decode全部与dense逐位一致，每层仍3 DMA/4 attention，H2D精确为`5,625,151,488` bytes，boundary80继续原
-64/16路径。同环境HND DMA warm P50/P95从`25.746/27.752 ms`降至`25.009/27.100 ms`；该WSL测量只作为相对Fast，
-不冒充云端收益。独立终审发现并修复同request ID换新lease时旧tail ready可能泄漏的问题：覆盖lease前只比较既有
-keys、CPU block IDs、scratch IDs和external count，来源变化即清ready，row/query动态变化不清；新回归证明新源
-cold160、warm144且无旧tail污染。最终聚焦32项、pycompile、diff-check与完整补丁apply-check通过。
-
-当前只允许把该候选同步云端并重跑一次相同long固定点，GPU254 oracle与`6ebb728` long baseline只读继承。继续要求
-3/3、target完整160-block active source、oracle输出一致和`253/159`容量不退；主要性能指标为target H2D必须精确降到
-`5,625,151,488` bytes，request/token throughput严格高于`0.602778/1,595.151`，TTFT/E2E P95均不得高于
-`286.853/2,509.465 ms`。任一性能条件失败即No-Go persistent-tail并精确撤回本候选，不调整48/16或追加run。
-
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

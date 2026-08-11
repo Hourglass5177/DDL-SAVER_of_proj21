@@ -847,171 +847,6 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
     assert worker.build_connector_worker_meta() is None
 
 
-def test_active_worker_persistent_tail_copies_160_once_then_144_for_31_forwards() -> None:
-    page_size = 33_792
-
-    class Handler:
-        def __init__(self) -> None:
-            self.calls = []
-
-        def copy_active_kv_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
-            self.calls.append((cpu_ids, gpu_ids, kwargs))
-            return len(cpu_ids) * page_size
-
-    worker = OffloadingConnectorWorker(SimpleNamespace())
-    handler = Handler()
-    layer_names = tuple(f"layer.{index}" for index in range(36))
-    worker._active_kv_layer_indices = {
-        layer_name: index for index, layer_name in enumerate(layer_names)
-    }
-    worker._active_kv_num_layers = 36
-    worker._active_kv_num_heads = 8
-    worker._active_kv_handler = handler
-    lease = ActiveKVLease(
-        req_id="target",
-        keys=tuple(range(160)),
-        cpu_block_ids=tuple(range(160)),
-        external_block_count=160,
-        scratch_block_ids=tuple(range(96, 160)),
-    )
-    metadata = OffloadingConnectorMetadata(
-        load_jobs={},
-        store_jobs={},
-        active_kv_leases={"target": lease},
-    )
-
-    for _ in range(32):
-        worker.start_kv_transfers(metadata)
-        for layer_name in layer_names:
-            worker.set_active_kv_layer(layer_name)
-            worker.load_active_kv_layer_chunk(0, 48)
-            worker.load_active_kv_layer_chunk(48, 48)
-            worker.load_active_kv_layer_chunk(96, 64)
-            worker.finish_active_kv_layer(layer_name)
-
-    cold_calls = handler.calls[: 36 * 3]
-    warm_calls = handler.calls[36 * 3 :]
-    assert [len(cpu_ids) for cpu_ids, _gpu_ids, _kwargs in cold_calls] == [
-        48,
-        48,
-        64,
-    ] * 36
-    assert all(len(cpu_ids) == 48 for cpu_ids, _gpu_ids, _kwargs in warm_calls)
-    assert cold_calls[2][0] == tuple(range(96, 160))
-    assert cold_calls[2][1] == tuple(range(96, 160))
-    assert warm_calls[2][0] == tuple(range(96, 144))
-    assert warm_calls[2][1] == tuple(range(96, 144))
-
-    worker_meta = worker.build_connector_worker_meta()
-    assert worker_meta is not None
-    assert worker_meta.active_kv_telemetry == {
-        "target": (36 * 32, 5_625_151_488)
-    }
-
-    worker.start_kv_transfers(
-        OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
-    )
-    worker.get_finished({"target"})
-    assert worker._active_kv_persistent_tail_ready == {}
-
-
-def test_active_worker_same_id_new_source_reloads_persistent_tail_cold() -> None:
-    page_size = 33_792
-
-    class Handler:
-        def __init__(self) -> None:
-            self.calls = []
-            self.values = {}
-            self.scratch = [None] * 64
-
-        def copy_active_kv_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
-            self.calls.append((cpu_ids, gpu_ids, kwargs))
-            for cpu_id, gpu_id in zip(cpu_ids, gpu_ids, strict=True):
-                self.scratch[gpu_id - 96] = self.values[cpu_id]
-            return len(cpu_ids) * page_size
-
-    worker = OffloadingConnectorWorker(SimpleNamespace())
-    handler = Handler()
-    worker._active_kv_layer_indices = {"layer.0": 0}
-    worker._active_kv_num_layers = 1
-    worker._active_kv_num_heads = 8
-    worker._active_kv_handler = handler
-    old_values = tuple(range(-160, 0))
-    new_values = tuple(range(1_000, 1_160))
-    handler.values.update(enumerate(old_values))
-    handler.values.update(zip(range(160, 320), new_values, strict=True))
-
-    def metadata(lease):
-        return OffloadingConnectorMetadata(
-            load_jobs={},
-            store_jobs={},
-            active_kv_leases={"target": lease},
-        )
-
-    def run_layer() -> tuple[int, ...]:
-        ordered = []
-        worker.set_active_kv_layer("layer.0")
-        worker.load_active_kv_layer_chunk(0, 48)
-        ordered.extend(handler.scratch[:48])
-        worker.load_active_kv_layer_chunk(48, 48)
-        ordered.extend(handler.scratch[:48])
-        worker.load_active_kv_layer_chunk(96, 64)
-        ordered.extend(handler.scratch[:48])
-        ordered.extend(handler.scratch[48:64])
-        worker.finish_active_kv_layer("layer.0")
-        return tuple(ordered)
-
-    old_lease = ActiveKVLease(
-        req_id="target",
-        keys=tuple(range(160)),
-        cpu_block_ids=tuple(range(160)),
-        external_block_count=160,
-        scratch_block_ids=tuple(range(96, 160)),
-    )
-    worker.start_kv_transfers(metadata(old_lease))
-    assert run_layer() == old_values
-
-    new_lease = ActiveKVLease(
-        req_id="target",
-        keys=tuple(range(1_000, 1_160)),
-        cpu_block_ids=tuple(range(160, 320)),
-        external_block_count=160,
-        scratch_block_ids=tuple(range(96, 160)),
-        row_index=2,
-        query_start=7,
-        query_len=16,
-        sequence_len=4_000,
-    )
-    worker.start_kv_transfers(metadata(new_lease))
-    new_call_start = len(handler.calls)
-    local_values = tuple(range(2_000, 2_093))
-    assert run_layer() + local_values == new_values + local_values
-    assert [
-        len(cpu_ids)
-        for cpu_ids, _gpu_ids, _kwargs in handler.calls[new_call_start:]
-    ] == [48, 48, 64]
-
-    worker.get_finished({"target"})
-    rebound_lease = ActiveKVLease(
-        req_id="target",
-        keys=new_lease.keys,
-        cpu_block_ids=new_lease.cpu_block_ids,
-        external_block_count=new_lease.external_block_count,
-        scratch_block_ids=new_lease.scratch_block_ids,
-        row_index=0,
-        query_start=0,
-        query_len=1,
-        sequence_len=4_001,
-    )
-    worker.start_kv_transfers(metadata(rebound_lease))
-    warm_call_start = len(handler.calls)
-    assert run_layer() + local_values == new_values + local_values
-    assert [
-        len(cpu_ids)
-        for cpu_ids, _gpu_ids, _kwargs in handler.calls[warm_call_start:]
-    ] == [48, 48, 48]
-
-
 def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1332,19 +1167,15 @@ def test_active_abort_drops_late_telemetry_without_success() -> None:
     assert scheduler._active_kv_telemetry == {}
 
 
-@pytest.mark.parametrize("persistent_tail", (False, True))
 @pytest.mark.parametrize("query_len", (1, 16))
-def test_active_attention_uses_ordered_state_contract(
-    monkeypatch: pytest.MonkeyPatch, query_len: int, persistent_tail: bool
+def test_active_attention_80_blocks_uses_ordered_state_contract(
+    monkeypatch: pytest.MonkeyPatch, query_len: int
 ) -> None:
-    external_blocks = 160 if persistent_tail else 80
-    local_seq_len = 93 * 16 if persistent_tail else query_len
-    block_table_width = external_blocks + (93 if persistent_tail else 20)
     plan = SimpleNamespace(
         query_start=2,
         query_len=query_len,
-        sequence_len=external_blocks * 16 + local_seq_len,
-        external_block_count=external_blocks,
+        sequence_len=80 * 16 + query_len,
+        external_block_count=80,
         scratch_block_ids=tuple(range(64)),
         block_size=16,
         row_index=2,
@@ -1352,31 +1183,13 @@ def test_active_attention_uses_ordered_state_contract(
     metadata = SimpleNamespace(
         active_kv_plan=plan,
         seq_threshold_3D=32,
-        block_table=torch.arange(
-            3 * block_table_width, dtype=torch.int32
-        ).view(3, block_table_width),
+        block_table=torch.arange(300, dtype=torch.int32).view(3, 100),
         softmax_segm_output=torch.empty((1, 32, 16, 128)),
     )
     workspace = triton_attn.TritonAttentionMetadata.create_active_kv_workspace(
         metadata, plan
     )
     metadata.active_kv_workspace = workspace
-    expected_local_table = metadata.block_table[
-        plan.row_index : plan.row_index + 1, external_blocks:
-    ]
-    if persistent_tail:
-        expected_local_table = torch.cat(
-            (
-                torch.tensor(
-                    [plan.scratch_block_ids[48:64]], dtype=torch.int32
-                ),
-                expected_local_table,
-            ),
-            dim=1,
-        )
-    torch.testing.assert_close(
-        workspace.local_block_table, expected_local_table, atol=0, rtol=0
-    )
     connector = SimpleNamespace(calls=[])
     connector.load_active_kv_layer_chunk = (
         lambda start, count: connector.calls.append((start, count))
@@ -1444,7 +1257,7 @@ def test_active_attention_uses_ordered_state_contract(
     impl.use_td = False
     query = torch.empty((query_len + 2, 32, 128), dtype=torch.bfloat16)
     output = torch.empty_like(query)
-    key = torch.empty((253, 16, 8, 128), dtype=torch.float8_e4m3fn)
+    key = torch.empty((100, 16, 8, 128), dtype=torch.float8_e4m3fn)
     value = torch.empty_like(key)
 
     workspace_ptrs = (
@@ -1473,12 +1286,7 @@ def test_active_attention_uses_ordered_state_contract(
             None,
         )
 
-    expected_loads = (
-        [(0, 48), (48, 48), (96, 64)]
-        if persistent_tail
-        else [(0, 64), (64, 16)]
-    )
-    assert connector.calls == expected_loads * 2
+    assert connector.calls == [(0, 64), (64, 16)] * 2
     state_ptrs = tuple(
         tensor.data_ptr()
         for tensor in (
@@ -1490,19 +1298,11 @@ def test_active_attention_uses_ordered_state_contract(
     ordered_state = None if query_len == 1 else state_ptrs
     num_segments = 16 if query_len == 1 else 1
     global_seq_len = plan.sequence_len if query_len == 1 else 0
-    if persistent_tail:
-        ordered_segments = (
-            (1, True, 48 * 16, 0),
-            (2, True, 48 * 16, 48 * 16),
-            (2, True, 48 * 16, 96 * 16),
-            (3, False, (16 + 93) * 16, 144 * 16),
-        )
-    else:
-        ordered_segments = (
-            (1, True, 64 * 16, 0),
-            (2, True, 16 * 16, 64 * 16),
-            (3, False, query_len, 80 * 16),
-        )
+    ordered_segments = (
+        (1, True, 64 * 16, 0),
+        (2, True, 16 * 16, 64 * 16),
+        (3, False, query_len, 80 * 16),
+    )
     assert attention_calls == [
         (
             stage,
