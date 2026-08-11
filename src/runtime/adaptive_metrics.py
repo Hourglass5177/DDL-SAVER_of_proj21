@@ -52,6 +52,7 @@ def build_native_physical_prefix_reuse(
     saver: dict[str, Any],
     *,
     active_kv_streaming: bool = False,
+    required_active_request_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Combine GPU-local APC with completed CPU/SSD loads."""
     cached = raw.get("cached_tokens")
@@ -70,6 +71,11 @@ def build_native_physical_prefix_reuse(
         return _unavailable("cached_tokens_detail_invalid")
 
     index = {str(row["request_id"]): offset for offset, row in enumerate(requests)}
+    required_active_offsets = {
+        index[request_id]
+        for request_id in required_active_request_ids or ()
+        if request_id in index
+    }
     attribution = saver.get("external_gpu_loads")
     if not isinstance(attribution, dict):
         return _unavailable("external_gpu_load_telemetry_missing")
@@ -140,7 +146,6 @@ def build_native_physical_prefix_reuse(
 
     completions = []
     external_tokens: dict[int, int] = {}
-    external_sources: dict[int, set[str]] = {}
     expected_groups_by_offset: dict[int, int] = {}
     for offset, grouped_signatures in signatures_by_offset.items():
         request = requests[offset]
@@ -186,11 +191,6 @@ def build_native_physical_prefix_reuse(
                     }
                 )
         external_tokens[offset] = total
-        external_sources[offset] = {
-            str(source["source"])
-            for signature in grouped_signatures
-            for source in signature["key_sources"]
-        }
         expected_groups_by_offset[offset] = groups
         completions.append(
             {
@@ -218,17 +218,13 @@ def build_native_physical_prefix_reuse(
         )
         if attributed_tokens > api_cached:
             return _unavailable("active_streamed_tokens_exceed_cached_tokens")
-        if active_kv_streaming and api_cached > 0:
+        if active_kv_streaming and offset in required_active_offsets:
             active_complete = (
-                active_tokens.get(offset, 0) == api_cached
+                api_cached > 0
+                and active_tokens.get(offset, 0) == api_cached
                 and external_tokens.get(offset, 0) == 0
             )
-            resident_complete = (
-                external_tokens.get(offset, 0) == api_cached
-                and active_tokens.get(offset, 0) == 0
-                and external_sources.get(offset) == {"cpu_primary"}
-            )
-            if not active_complete and not resident_complete:
+            if not active_complete:
                 return _unavailable("active_kv_physical_source_incomplete")
         metric_requests.append(
             {

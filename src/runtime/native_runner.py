@@ -1603,6 +1603,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         requests,
         measured_saver_metrics,
         active_kv_streaming=bool(args.active_kv_streaming),
+        required_active_request_ids={
+            str(manifest["output_probe"]["target_request_id"])
+        }
+        if args.active_kv_streaming
+        and manifest.get("output_probe", {}).get("expected_source")
+        == "active_cpu_stream"
+        else None,
     )
     first = min(row["started"] for row in results)
     last = max(row["finished"] for row in results)

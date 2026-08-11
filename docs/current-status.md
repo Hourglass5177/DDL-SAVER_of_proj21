@@ -1981,6 +1981,16 @@ GPU160 LRU/chain；必须52/52、target仍为156-block active source且逐字正
 压力后chain不再有剩余动作或收益，则如实退回“active容量 + last-copy”而不调参挽救；若仍有收益，新的两份工件
 替代旧baseline/candidate。之后才允许在新baseline上比较active PIECEWISE graph或连续descriptor合并，不能混跑。
 
+修复后LRU已完成52/52且target继续逐字正确、156-block active source与H2D完全不变；request/total-token
+throughput达到`2.622063 RPS / 3,074.066 tok/s`，相对旧LRU提高5.16%，TTFT mean/P95从
+`143.455/429.993`降至`67.427/171.455 ms`，E2E mean/P95从`479.343/791.367`降至
+`393.086/465.482 ms`。这确认GPU APC旁路就是实际性能瓶颈，而不是策略参数。
+
+该run最初只被physical reducer判为`active_kv_physical_source_incomplete`：旧reducer把全局active开关等同于每个
+cached请求都必须有active terminal，无法表达同一run中合法的GPU-resident请求。测量修复改为仅对manifest明确的
+`active_cpu_stream` target要求完整active signature；其余请求按既有GPU-local/CPU/SSD物理来源归因，不放宽target
+正确性。canonical bridge 53项已通过。该修复只重归约已完成LRU工件，不重跑模型；归约有效后才运行一次chain。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

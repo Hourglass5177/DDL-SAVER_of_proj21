@@ -1684,7 +1684,7 @@ def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     assert metric["per_request"][1]["first_gap_position"] == 0
 
 
-def test_gpu_only_prefix_remains_valid_without_external_events():
+def test_gpu_only_prefix_remains_valid_in_active_mode_without_external_events():
     metric = build_native_physical_prefix_reuse(
         {
             "cached_tokens": [32],
@@ -1703,6 +1703,7 @@ def test_gpu_only_prefix_remains_valid_without_external_events():
             }
         ],
         {"external_gpu_loads": {"valid": True, "completed_request_signatures": []}},
+        active_kv_streaming=True,
     )
 
     assert metric["valid"] is True
@@ -1749,6 +1750,7 @@ def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse():
         ],
         saver,
         active_kv_streaming=True,
+        required_active_request_ids={"target"},
     )
 
     assert metric["valid"] is True
@@ -1861,6 +1863,7 @@ def test_active_mode_rejects_non_resident_source_combinations(
             },
         },
         active_kv_streaming=True,
+        required_active_request_ids={"target"},
     )
 
     assert metric["valid"] is False
@@ -1912,6 +1915,7 @@ def test_active_cached_tokens_require_matching_successful_signature(active):
             "active_kv_streaming": active,
         },
         active_kv_streaming=True,
+        required_active_request_ids={"target"},
     )
 
     assert metric["valid"] is False
