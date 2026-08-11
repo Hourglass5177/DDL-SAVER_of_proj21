@@ -1,6 +1,6 @@
 # DDL-SAVER 当前状态
 
-> 2026-08-10。这里只保存恢复当前工作所需的事实；完整根因、历史候选与原生证据见
+> 2026-08-12。这里只保存恢复当前工作所需的事实；完整根因、历史候选与原生证据见
 > [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 已完成且不重做
@@ -2070,6 +2070,45 @@ cohort输入，却没有改变评分前发生的CPU residual victim结果；不�
 专用状态已删除，不调EWMA、Ghost、64窗口、rate或geometry。production继续保留已复现的last-copy确定性放置、
 chain CPU residual `+336 tokens / +3.2967 pp`和exact active-KV固定footprint；下一策略结构候选必须直接扩大
 chain可控制的终态安全动作空间或改变跨层keep/demote/drop所有权，不能再只补观测信号。
+
+## 当前唯一策略冲刺：chain驱动的GPU soft retention
+
+2026-08-12已归档并索引[在线学习策略现状与GPU接口结构改革备忘录](online-learning-gpu-interface-reform.md)。
+备忘录提出的最近访问、历史复用频率、请求链位置、连续前缀浅层和跨层代价等评价维度继续作为在线学习
+信号来源；它不是对当前实现状态的声明。
+
+静态审查否决了把完整incoming-aware keep/demote/drop planner直接塞进GPU allocation热路径。PagedAttention
+在发布新APC块之前已经必须取得物理slot，`bypass`不能避免本轮覆盖；仓库既有lower-tier alternate victim和
+pre-forward GPU→CPU demote原生Fast也分别出现prefix退化或零收益。继续扩散incoming签名只会重复已退役动作，
+不再实施。
+
+当前书面Go为`chain-gpu-soft-retention-at-free.v1`。它不新增第二套GPU学习器：clean request完成、vLLM把
+block归还free queue之前，现有chain用已提交的近期/频率/fast-slow heat/链位置和连续前缀边际值给完整GPU块
+设置soft priority；vLLM仍拥有allocator/ref count，只是在相同可逐出集合中先淘汰ordinary LRU，再淘汰低优先级
+retained块。last-copy、source-slot和三级迁移先处理确定动作，chain只扩大此前不可达的残余keep动作；abort、
+partial、null和active scratch不发布priority，真实native eviction仍通过现有selected→applied闭合Ghost。
+
+独立workload审计后，唯一Fast改为原生`tier-growing-recall`，不把active prelude的即时repeat误当GPU策略因果。
+该点保持48请求、42条parent edge与`gpu-fit A/B -> C/D pressure -> A/B cpu-recall -> E/F pressure -> A/B
+recall`，Qwen累计工作集为`137 -> 335 -> 352 -> 508 -> 557 blocks`，clean feedback发生在首次压力之前。
+继承并先核对`b782e3d` LRU与`cefe897` chain工件的完整argv、环境、FP8、3 RPS和GPU/CPU/SSD
+`160/192/224`相同；LRU hook关闭且语义不变时不重跑。当前chain的`cpu-recall/recall=1,920/6,992`、
+全trace 38,400 tokens；soft-retention候选必须使首次pressure后的`cpu-recall`严格增加且至少增加两个完整8-block
+group（256 tokens），两评分phase合计严格高于8,912 tokens。还必须48/48、same-producer output、physical/tier
+有效、fallback/event failure/resource skip为0，request和token throughput各不低于当前chain 95%。机制证据只要求
+clean A/B产生非零retention且C/D压力先消费ordinary块。失败立即退役，不加TTL、等级、scope、阈值或参数扫描；
+通过才重复一次candidate。`active-kv-tier-growing`只在Candidate阶段作为active数据层统一回归，既有oracle/LRU/
+chain工件继续只读继承，不从active prelude计GPU策略收益。
+
+Fast通过后才把明确评价维度加入同一candidate-local rank aggregation，不加新状态机或第二引擎：fast value使用
+近期、fast heat和prefix marginal，slow value使用clean distinct-request frequency、slow heat、prefix marginal及
+实测load/recompute loss，`action_priority = fast_value + slow_value / 4`。该阶段必须严格超过soft-retention Fast且
+吞吐仍保留95%，否则只保留第一阶段。
+
+最终只在`active-kv-tier-growing`、`hot-cold-scan`、`gradual-drift`和`agent-branching-recall`四个互补场景验证；
+先确认正式trace确有平衡warmup、feedback发生在pressure之前、首个评分revisit前有terminal barrier，再运行同trace
+LRU/candidate。至少三个场景物理prefix不退化、至少两个严格提升，所有场景输出正确且吞吐至少保留95%，才冻结
+策略层。有效上下文倍数继续单列数据层已闭合的`1.578616×/1.805031×`，不得与策略prefix增量相乘。
 
 ## 停止条件
 

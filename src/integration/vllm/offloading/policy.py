@@ -166,6 +166,8 @@ class SAVERPolicyCoordinator:
         self._ready_keys: dict[str, set[OffloadKey]] = {}
         self._ready_groups: dict[str, dict[bytes, set[int]]] = {}
         self._request_reused: dict[str, dict[bytes, bool]] = {}
+        self._gpu_staged_keys: dict[str, set[OffloadKey]] = {}
+        self._gpu_completed_keys: dict[str, set[OffloadKey]] = {}
         self._chain_generations: dict[str, int] = {}
         self._chain_generation_seq = 0
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
@@ -292,31 +294,53 @@ class SAVERPolicyCoordinator:
             state.latest_request_id = req_id
             request_keys.add(key)
 
-    def touch(self, keys: Iterable[OffloadKey], req_id: str | None = None) -> None:
-        key_list = list(keys)
-        self._step += 1
-        if req_id is not None:
-            self.begin_request(req_id)
-            self._observe_order(key_list, req_id, self.block_tokens)
-        for key in key_list:
+    def stage_gpu_access(
+        self,
+        candidates: Iterable[tuple[int, OffloadKey]],
+        req_id: str,
+        *,
+        reused: bool,
+    ) -> None:
+        positioned = tuple(candidates)
+        if not positioned:
+            return
+        self.begin_request(req_id)
+        positions = {
+            self.content_id(key): int(position) for position, key in positioned
+        }
+        keys = tuple(key for _position, key in positioned)
+        self._observe_order(
+            keys,
+            req_id,
+            self.block_tokens,
+            explicit_positions=positions,
+        )
+        request_reused = self._request_reused.setdefault(req_id, {})
+        self._gpu_staged_keys.setdefault(req_id, set()).update(keys)
+        for key in keys:
+            content = self.content_id(key)
+            request_reused[content] = request_reused.get(content, False) or reused
+
+    def _complete_ready_accesses(
+        self,
+        keys: Iterable[OffloadKey],
+        req_id: str,
+        *,
+        ghost_recall: bool,
+    ) -> None:
+        for key in keys:
             state = self._state(key)
-            if req_id is None:
-                state.reuse_count += int(state.access_count > 0)
-                state.access_count += 1
-                state.last_access_step = self._step
-                continue
             ready = self._ready_keys.setdefault(req_id, set())
             if key in ready:
                 continue
             ready.add(key)
             content = self.content_id(key)
-            reused = state.access_count > 0
+            reused = self._request_reused.setdefault(req_id, {}).get(
+                content, state.access_count > 0
+            )
             state.access_count += 1
             state.last_access_step = self._step
-            self._request_reused.setdefault(req_id, {})[content] = (
-                self._request_reused.setdefault(req_id, {}).get(content, False)
-                or reused
-            )
+            self._request_reused[req_id][content] = reused
             groups = self._ready_groups.setdefault(req_id, {}).setdefault(
                 content, set()
             )
@@ -329,16 +353,75 @@ class SAVERPolicyCoordinator:
                 ghost_recalled = self.eviction_engine.complete_access(
                     generation,
                     content,
-                    reused=self._request_reused[req_id][content],
+                    reused=reused,
+                    ghost_recall=ghost_recall,
                 )
             for group_key in self._keys_by_content.get(content, ()):
                 group_state = self._states.get(group_key)
                 if group_state is not None:
-                    group_state.reuse_count += int(
-                        self._request_reused[req_id][content] or ghost_recalled
-                    )
+                    group_state.reuse_count += int(reused or ghost_recalled)
 
-    def finish_request(self, req_id: str, *, commit_allowed: bool = True) -> None:
+    def complete_gpu_access(self, req_id: str, completed_blocks: int) -> None:
+        positions = self._request_positions.get(req_id, {})
+        staged = self._gpu_staged_keys.get(req_id, set())
+        keys = tuple(
+            key
+            for key in staged
+            if positions.get(self.content_id(key), completed_blocks)
+            < completed_blocks
+        )
+        staged.difference_update(keys)
+        self._gpu_completed_keys.setdefault(req_id, set()).update(keys)
+        self._step += 1
+        self._complete_ready_accesses(keys, req_id, ghost_recall=False)
+
+    def touch(self, keys: Iterable[OffloadKey], req_id: str | None = None) -> None:
+        key_list = list(keys)
+        self._step += 1
+        if req_id is not None:
+            self.begin_request(req_id)
+            self._observe_order(key_list, req_id, self.block_tokens)
+        if req_id is None:
+            for key in key_list:
+                state = self._state(key)
+                state.reuse_count += int(state.access_count > 0)
+                state.access_count += 1
+                state.last_access_step = self._step
+            return
+        self._complete_ready_accesses(key_list, req_id, ghost_recall=True)
+
+    def finish_request(
+        self,
+        req_id: str,
+        *,
+        commit_allowed: bool = True,
+    ) -> tuple[tuple[int, int, tuple[float, int]], ...]:
+        positions = self._request_positions.get(req_id, {})
+        completed_gpu_keys = self._gpu_completed_keys.get(req_id, set())
+        generation = self._chain_generations.pop(req_id, None)
+        if generation is not None and self.eviction_engine is not None:
+            self.eviction_engine.finish_chain(
+                generation,
+                commit_allowed=commit_allowed,
+            )
+        retention: list[tuple[int, int, tuple[float, int]]] = []
+        if commit_allowed and self.eviction_engine is not None:
+            gpu_groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+            for key in completed_gpu_keys:
+                gpu_groups.setdefault(self.content_id(key), []).append(key)
+            expected_groups = set(range(self.expected_kv_groups))
+            for content, keys in gpu_groups.items():
+                groups = {int(get_offload_group_idx(key)) for key in keys}
+                if len(keys) != self.expected_kv_groups or groups != expected_groups:
+                    continue
+                priority = self.eviction_engine.retention_priority(content)
+                if priority is None:
+                    continue
+                position = positions[content]
+                retention.extend(
+                    (int(get_offload_group_idx(key)), position, priority)
+                    for key in keys
+                )
         self._active_request_ids.discard(req_id)
         self._request_order.pop(req_id, None)
         for key in self._request_keys.pop(req_id, set()):
@@ -353,14 +436,11 @@ class SAVERPolicyCoordinator:
         self._ready_keys.pop(req_id, None)
         self._ready_groups.pop(req_id, None)
         self._request_reused.pop(req_id, None)
-        generation = self._chain_generations.pop(req_id, None)
-        if generation is not None and self.eviction_engine is not None:
-            self.eviction_engine.finish_chain(
-                generation,
-                commit_allowed=commit_allowed,
-            )
+        self._gpu_staged_keys.pop(req_id, None)
+        self._gpu_completed_keys.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
         self._trim_states()
+        return tuple(sorted(retention))
 
     def rollback_request_start(
         self,
@@ -384,6 +464,8 @@ class SAVERPolicyCoordinator:
             self._ready_keys.pop(req_id, None)
             self._ready_groups.pop(req_id, None)
             self._request_reused.pop(req_id, None)
+            self._gpu_staged_keys.pop(req_id, None)
+            self._gpu_completed_keys.pop(req_id, None)
         if not profile_existed:
             self._recompute_profiles.pop(req_id, None)
 
@@ -839,6 +921,8 @@ class SAVERPolicyCoordinator:
         self._ready_keys.clear()
         self._ready_groups.clear()
         self._request_reused.clear()
+        self._gpu_staged_keys.clear()
+        self._gpu_completed_keys.clear()
         self._chain_generations.clear()
         self._urgent_backing.clear()
         self._inflight_backing.clear()

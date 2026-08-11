@@ -32,6 +32,10 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 
 ## 策略
 
+在线学习策略与GPU接口的结构改革背景、评价维度和后续路线集中记录在
+[在线学习策略现状与GPU接口结构改革备忘录](online-learning-gpu-interface-reform.md)。该备忘录保留讨论原文；
+实际启用的候选、固定点和停止条件仍以[current-status](current-status.md)为准。
+
 - `lru`：按 vLLM 的可逐出顺序选择，作为公平基线。
 - `last-copy`：三级放置的确定性基础规则。SSD replacement 先保留唯一的下层副本，promotion需要换槽时
   先完成现有source-slot事务；这些已经有确定答案的位置不交给学习器改写。

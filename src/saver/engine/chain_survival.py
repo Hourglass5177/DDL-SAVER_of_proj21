@@ -254,6 +254,7 @@ class EvidenceGatedChainSurvivalEngine:
         logical_content_id: Hashable,
         *,
         reused: bool,
+        ghost_recall: bool = True,
     ) -> bool:
         chain = self._pending_chains.get(int(generation))
         if chain is None or logical_content_id not in chain.content_positions:
@@ -262,7 +263,7 @@ class EvidenceGatedChainSurvivalEngine:
             return False
         chain.completed_contents.add(logical_content_id)
         chain.completed_accesses += 1
-        ghost_recalled = logical_content_id in self._ghost
+        ghost_recalled = ghost_recall and logical_content_id in self._ghost
         if reused or ghost_recalled:
             chain.reused_accesses += 1
         if ghost_recalled:
@@ -272,6 +273,16 @@ class EvidenceGatedChainSurvivalEngine:
             ]
             self._ghost_recall_count += 1
         return ghost_recalled
+
+    def retention_priority(
+        self,
+        logical_content_id: Hashable,
+    ) -> tuple[float, int] | None:
+        """Return the committed chain rank for one soft-retained GPU block."""
+
+        if logical_content_id not in self._content_metadata:
+            return None
+        return self._rank_key(logical_content_id)
 
     def _record_eviction(self, logical_content_id: Hashable) -> None:
         if self._bounded_put(
