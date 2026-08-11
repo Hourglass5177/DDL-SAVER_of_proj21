@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.cpu import gpu_worker as cpu_gpu_worker
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.request import RequestStatus
 from vllm.v1.attention.backends import triton_attn
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.worker.gpu import model_runner as gpu_v2_model_runner
 
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
@@ -274,6 +275,77 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
     assert scratch_updates[-1] == tuple(
         block.block_id for block in pool.active_kv_scratch_blocks
     )
+
+
+@pytest.mark.parametrize(
+    ("active_kv_streaming", "allowed"),
+    ((True, True), (False, False)),
+    ids=("active-allows", "inactive-rejects"),
+)
+def test_startup_capacity_check_depends_on_active_mode(
+    monkeypatch, active_kv_streaming, allowed
+) -> None:
+    group = SimpleNamespace(layer_names=["layer"])
+    result = SimpleNamespace(
+        num_blocks=160,
+        kv_cache_tensors=[],
+        kv_cache_groups=[],
+    )
+    monkeypatch.setattr(
+        kv_cache_utils.KVCacheSpecRegistry,
+        "check_kv_cache_spec_registry",
+        lambda specs: None,
+    )
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "get_kv_cache_groups",
+        lambda config, specs: [group],
+    )
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "_project_kv_cache_groups_to_worker",
+        lambda groups, specs: groups,
+    )
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "_max_memory_usage_bytes_from_groups",
+        lambda config, groups: 4096,
+    )
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "_estimate_max_model_len_from_groups",
+        lambda config, groups, available: 2560,
+    )
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "get_kv_cache_config_from_groups",
+        lambda config, groups, available: result,
+    )
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=4096,
+            original_max_model_len=4096,
+        ),
+        cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={
+                "active_kv_streaming": active_kv_streaming
+            }
+        ),
+    )
+
+    if allowed:
+        assert kv_cache_utils.get_kv_cache_configs(
+            config, [{"layer": object()}], [2560]
+        ) == [result]
+    else:
+        with pytest.raises(
+            ValueError, match="estimated maximum model length is 2560"
+        ):
+            kv_cache_utils.get_kv_cache_configs(
+                config, [{"layer": object()}], [2560]
+            )
 
 
 def test_store_admission_all_root80_reaches_child1280_plan80() -> None:

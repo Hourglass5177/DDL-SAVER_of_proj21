@@ -1556,6 +1556,18 @@ GPU160+CPU192+SSD224、scratch64、ordered streaming的long candidate，要求ta
 `253/159 = 1.5912×`有效上下文扩展；GPU254只作输出正确性reference，不作性能baseline，吞吐与延迟如实报告。
 不得运行rate/容量扫描或把FP8页大小重复计为该倍率来源。
 
+GPU254 long oracle已在`3eb9ce1`闭合：3/3成功，target的2,560-token parent boundary全为GPU-local、external为0，
+输出与同服reference一致。其通用output qualification因manifest仍声明`active_cpu_stream`而报告source mismatch；
+candidate只继承已经闭合的target文本与GPU-local physical target，不把该标签当作oracle资格，也不重跑oracle。
+
+同commit首次GPU160 long candidate没有进入请求执行：vLLM启动期
+`_check_enough_kv_cache_memory`仍要求`max_model_len=4,096`全部驻GPU，并以160页只能支持2,560 tokens为由退出。
+这是active-KV已替代的旧静态假设，不是模型输出、allocator或streaming数据面失败。最小修复只复用现有connector extra
+config中的`active_kv_streaming`：GPU容量仍须严格大于0；active时跳过“完整max length全驻GPU”检查，inactive保留原
+ValueError；后续KV config仍按override生成160页，运行时由既有external-null allocation与scratch streaming承担。
+active/inactive两项启动聚焦与全active integration共23项通过。当前只允许重跑原GPU160 long命令一次；若进入运行后
+仍不能取得完整160-block active source或输出错误，再按实际运行路径定位，不修改dtype、容量或workload。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
