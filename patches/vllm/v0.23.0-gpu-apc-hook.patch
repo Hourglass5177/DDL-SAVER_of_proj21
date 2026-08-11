@@ -2230,7 +2230,7 @@ diff --git a/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/attention.ispc b/vll
 new file mode 100644
 --- /dev/null
 +++ b/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/attention.ispc
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,121 @@
 +#define Q_HEADS 32
 +#define KV_HEADS 8
 +#define HEAD_DIM 128
@@ -2250,6 +2250,12 @@ new file mode 100644
 +  return floatbits(sign | ((exponent + 120) << 23) | (mantissa << 20));
 +}
 +
++inline float round_bfloat16(float value) {
++  unsigned int bits = (unsigned int)intbits(value);
++  bits += 0x7fff + ((bits >> 16) & 1);
++  return floatbits(bits & 0xffff0000);
++}
++
 +export void attention_chunk(
 +    const uniform uint8 payload[],
 +    const uniform int block_table[],
@@ -2263,8 +2269,6 @@ new file mode 100644
 +    uniform float scores[],
 +    uniform float output[],
 +    uniform float lse[]) {
-+  uniform int token_count = block_count * BLOCK_SIZE;
-+
 +  for (uniform int b = 0; b < block_count; ++b) {
 +    uniform int physical_block = block_table[block_start + b];
 +    for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot) {
@@ -2280,38 +2284,46 @@ new file mode 100644
 +        float sums[Q_PER_KV];
 +        for (uniform int qh = 0; qh < Q_PER_KV; ++qh) sums[qh] = 0.0f;
 +        foreach (d = 0 ... HEAD_DIM) {
-+          float kval = decode_e4m3fn(entry[d]) * scale;
++          float kval = decode_e4m3fn(entry[d]);
 +          for (uniform int qh = 0; qh < Q_PER_KV; ++qh)
 +            sums[qh] += q[q_base + qh * HEAD_DIM + d] * kval;
 +        }
 +        for (uniform int qh = 0; qh < Q_PER_KV; ++qh)
 +          scores[token * Q_HEADS + kvh * Q_PER_KV + qh] =
-+              reduce_add(sums[qh]) * softmax_scale;
++              reduce_add(sums[qh]) * (softmax_scale * scale);
 +      }
 +    }
 +  }
 +
 +  uniform float max_score[Q_HEADS];
 +  uniform float exp_sum[Q_HEADS];
-+  foreach (h = 0 ... Q_HEADS) {
++  uniform float alphas[Q_HEADS];
++  for (uniform int h = 0; h < Q_HEADS; ++h) {
 +    max_score[h] = -1.0e30f;
-+    for (uniform int token = 0; token < token_count; ++token)
-+      max_score[h] = max(max_score[h], scores[token * Q_HEADS + h]);
-+  }
-+  foreach (h = 0 ... Q_HEADS) {
 +    exp_sum[h] = 0.0f;
-+    for (uniform int token = 0; token < token_count; ++token) {
-+      int off = token * Q_HEADS + h;
-+      scores[off] = exp(scores[off] - max_score[h]);
-+      exp_sum[h] += scores[off];
-+    }
-+    lse[h] = log(exp_sum[h]) + max_score[h];
 +  }
 +
 +  memset(output, 0, Q_HEADS * HEAD_DIM * sizeof(uniform float));
 +  uniform int value_plane_offset = BLOCK_SIZE * ENTRY_BYTES;
 +  for (uniform int b = 0; b < block_count; ++b) {
 +    uniform int physical_block = block_table[block_start + b];
++    for (uniform int h = 0; h < Q_HEADS; ++h) {
++      uniform float tile_max = max_score[h];
++      for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot)
++        tile_max = max(tile_max, scores[(b * BLOCK_SIZE + slot) * Q_HEADS + h]);
++      uniform float alpha = exp(max_score[h] - tile_max);
++      uniform float tile_sum = 0.0f;
++      for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot) {
++        uniform int off = (b * BLOCK_SIZE + slot) * Q_HEADS + h;
++        scores[off] = exp(scores[off] - tile_max);
++        tile_sum += scores[off];
++      }
++      max_score[h] = tile_max;
++      exp_sum[h] = exp_sum[h] * alpha + tile_sum;
++      alphas[h] = alpha;
++    }
++    foreach (h = 0 ... Q_HEADS, d = 0 ... HEAD_DIM)
++      output[h * HEAD_DIM + d] *= alphas[h];
 +    for (uniform int slot = 0; slot < BLOCK_SIZE; ++slot) {
 +      uniform int token = b * BLOCK_SIZE + slot;
 +      for (uniform int kvh = 0; kvh < KV_HEADS; ++kvh) {
@@ -2324,16 +2336,21 @@ new file mode 100644
 +        uniform float scale = *scale_ptr;
 +        uniform int head_base = kvh * Q_PER_KV;
 +        foreach (d = 0 ... HEAD_DIM) {
-+          float vval = decode_e4m3fn(entry[d]) * scale;
++          float vval = decode_e4m3fn(entry[d]);
 +          for (uniform int qh = 0; qh < Q_PER_KV; ++qh) {
 +            uniform int head = head_base + qh;
 +            output[head * HEAD_DIM + d] +=
-+                vval * (scores[token * Q_HEADS + head] / exp_sum[head]);
++                vval * round_bfloat16(
++                    scores[token * Q_HEADS + head] * scale);
 +          }
 +        }
 +      }
 +    }
 +  }
++  for (uniform int h = 0; h < Q_HEADS; ++h)
++    lse[h] = log(exp_sum[h]) + max_score[h];
++  foreach (h = 0 ... Q_HEADS, d = 0 ... HEAD_DIM)
++    output[h * HEAD_DIM + d] /= exp_sum[h];
 +}
 diff --git a/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/build.sh b/vllm/v1/kv_offload/cpu/active_kv_cpu_attention/build.sh
 new file mode 100755

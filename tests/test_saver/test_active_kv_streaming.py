@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -8,6 +9,7 @@ from vllm.v1.attention.ops.triton_unified_attention import (
     unified_attention,
 )
 from vllm.v1.kv_cache_interface import KVQuantMode
+from vllm.v1.kv_offload.cpu import gpu_worker as cpu_gpu_worker
 
 
 NUM_QUERY_HEADS = 32
@@ -18,6 +20,90 @@ NUM_PARTIALS = 4
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+
+def test_cpu_attention_matches_triton_per_token_head_semantics() -> None:
+    torch.manual_seed(17)
+    num_blocks = 192
+    num_layers = 3
+    layer_index = 1
+    query = torch.randn(
+        (1, NUM_QUERY_HEADS, HEAD_SIZE), device="cuda", dtype=torch.bfloat16
+    )
+    key, value, key_scales, value_scales = _make_qwen_cache(num_blocks)
+    entry_bytes = HEAD_SIZE + 4
+    layer_bytes = 2 * BLOCK_SIZE * entry_bytes
+    head_stride = num_layers * layer_bytes
+    block_stride = NUM_KV_HEADS * head_stride
+    payload = torch.zeros((num_blocks, block_stride), dtype=torch.int8)
+    payload_bytes = payload.view(torch.uint8)
+    for head in range(NUM_KV_HEADS):
+        layer_offset = head * head_stride + layer_index * layer_bytes
+        for plane, (data, scales) in enumerate(
+            ((key, key_scales), (value, value_scales))
+        ):
+            plane_offset = layer_offset + plane * BLOCK_SIZE * entry_bytes
+            payload_bytes.as_strided(
+                (num_blocks, BLOCK_SIZE, HEAD_SIZE),
+                (block_stride, entry_bytes, 1),
+                plane_offset,
+            ).copy_(data[:, :, head].cpu().view(torch.uint8))
+            payload_bytes.as_strided(
+                (num_blocks, BLOCK_SIZE, 4),
+                (block_stride, entry_bytes, 1),
+                plane_offset + HEAD_SIZE,
+            ).copy_(
+                scales[:, :, head]
+                .cpu()
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(num_blocks, BLOCK_SIZE, 4)
+            )
+
+    library = (
+        Path(cpu_gpu_worker.__file__).with_name("active_kv_cpu_attention")
+        / "build"
+        / "libactive_kv_cpu_attention.so"
+    )
+    torch.ops.load_library(str(library))
+    cpu_output = torch.empty((1, NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32)
+    cpu_lse = torch.empty((NUM_QUERY_HEADS, 1), dtype=torch.float32)
+    torch.ops.active_kv_cpu_attention.attention(
+        query.cpu(),
+        payload,
+        torch.arange(num_blocks, dtype=torch.int32),
+        num_blocks,
+        block_stride,
+        layer_index * layer_bytes,
+        head_stride,
+        cpu_output,
+        cpu_lse,
+        torch.empty((NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32),
+        torch.empty((12, 16 * BLOCK_SIZE, NUM_QUERY_HEADS), dtype=torch.float32),
+        torch.empty((12, NUM_QUERY_HEADS, HEAD_SIZE), dtype=torch.float32),
+        torch.empty((12, NUM_QUERY_HEADS), dtype=torch.float32),
+    )
+    gpu_output, _, gpu_max, gpu_expsum = _run_attention(
+        query,
+        key,
+        value,
+        key_scales,
+        value_scales,
+        num_blocks * BLOCK_SIZE,
+        past_only=True,
+        defer_segment_reduce=False,
+        num_segments=16,
+    )
+    global_max = gpu_max.max(dim=-1).values
+    gpu_lse = global_max + (
+        (gpu_max - global_max[..., None]).exp() * gpu_expsum
+    ).sum(dim=-1).log()
+
+    output_error = (cpu_output - gpu_output.cpu().float()).abs()
+    lse_error = (cpu_lse[:, 0] - gpu_lse[0].cpu()).abs()
+    assert output_error.max().item() <= 2e-3
+    assert output_error.mean().item() <= 2e-4
+    assert lse_error.max().item() <= 2e-5
 
 
 def _quantize_per_token_head(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
