@@ -1868,12 +1868,22 @@ cross-layer HND tensor计算offset/stride。真实单层page为33,792 bytes，�
 `head_stride=4,212`，且把V base从16,896误算为2,112；此前测试只覆盖手工HND payload和V2 DMA，恰好没有覆盖
 V2 CPU attention。两次数值修复后错误文本完全不变也与该布局错误压倒舍入差异一致。
 
-当前唯一修复只把CPU kernel输入统一为显式`block_stride/k_base/v_base/slot_stride/head_stride`：HND继续使用
-跨层偏移；V2按当前layer的`tensor_idx`选择source，使用`k_base=0`、`v_base=16,896`、`slot_stride=1,056`、
-`head_stride=132`。不新增模式、状态、线程或门禁，不改attention数学、merge、allocator/refcount、last-copy、
-chain或三级生命周期。聚焦测试必须用打乱tensor顺序的V2 canonical页覆盖layer 0/1/35和非顺序block table，
-并闭合CPU external partial、GPU external partial及local merge。通过后只重跑一次原`active-kv-long`命令；输出
-逐字一致且request或token throughput严格高于`6ebb728`才保留，否则再正式No-Go，不追加调参或误差容忍。
+第一项修复把CPU kernel输入统一为显式`block_stride/k_base/v_base/slot_stride/head_stride`：HND继续使用跨层
+偏移；V2按当前layer的`tensor_idx`选择source，使用`k_base=0`、`v_base=16,896`、`slot_stride=1,056`、
+`head_stride=132`。打乱tensor顺序与非顺序block table的V2聚焦测试已经闭合，31项通过；相对Triton的output
+max/mean仍为`1.32136e-4/2.10207e-5`，LSE max为`4.76837e-7`，证明页布局已修复但仍有第二个数值结构缺口。
+
+逐阶段差分已确认第二根因不是不可控的tensor-core舍入：CPU与Triton在同一16-block segment内的output误差仅
+`1.8626e-8`，但CPU固定12个normalized partition、GPU local先独立reduce、最后二元merge会把误差扩大到
+`2.4766e-5`；纯GPU按相同拆分也会产生该误差。相反，external与local复用同一global-16 `M/L/unnormalized acc`
+state并只reduce一次时，相对完整GPU路径的output与LSE逐位一致。当前唯一实现因此改为CPU按vLLM同一全局16-segment
+边界产出未归一state，GPU local续写跨界segment并统一调用一次`reduce_segments`；彻底删除旧12-way normalized
+O/LSE与`merge_attn_states`路径。不新增模式、门禁或状态机，不改allocator/refcount、last-copy、chain和三级生命周期。
+
+先在external80/global2721与external160/global4001两个无模型shape上要求最终BF16相对全GPU ordered逐位一致，并
+闭合middle跨界bridge、target整数segment边界、实际state H2D字节和HND/V2布局。通过后只重跑一次原
+`active-kv-long`命令；输出逐字一致且request或token throughput严格高于`6ebb728`才保留，否则再正式No-Go，
+不追加线程、segment、dtype、rate、geometry调参或误差容忍。
 
 ## 停止条件
 
