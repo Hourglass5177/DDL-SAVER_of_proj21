@@ -2150,6 +2150,24 @@ LRU的95%。TTFT/E2E、CPU/RSS、GPU与SSD I/O全部报告但不新增门槛。L
 结合已经两次复现的tier-growing收益即可冻结`last-copy deterministic base -> chain residual learning`策略层；
 active-KV有效上下文与pairwise容量继续独立归因，不与在线学习增量相乘。
 
+云端真实Qwen物化与唯一A/B已经完成，工件为`/root/autodl-tmp/agent-branching-heldout-c9a053a`。物化得到
+15请求、6条parent edge、最大prefix/prompt/footprint=`1,984/1,985 tokens/127 blocks`，各phase工作集与
+`152/344/360/552/568`完全一致。LRU和chain均15/15，same-boundary output、physical、tier有效；event
+failure、parse error为0，且未记录fallback或resource skip事件；search feedback和deploy recall都完成真实
+external load。
+
+LRU与chain的feedback/recall连续prefix都分别为`1,408/1,728 tokens`，全trace也同为`7,680/8,320`，所以
+chain没有达到deploy `+16 tokens`主门槛，该heldout严格No-Go且不重复、不改场景或策略。但它是有效的branch
+非退化guardrail：request/token throughput从`2.825190 RPS / 3,371.959 tok/s`升到`2.833319 /
+3,381.660`（`+0.288%`）；TTFT P95从144.709降到142.185 ms，E2E P95从442.467降到438.640 ms；GPU峰值
+相同，进程写字节从160,866,304降到136,495,104（`-15.15%`）。结果中的旧绝对goodput 2.85门槛让两侧
+`request_performance.passed=false`，这是五段barrier下共同的场景开销，不影响预写的相对95%guardrail。
+
+策略层到此冻结：保留两次复现的tier-growing在线物理收益、agent branching原生非退化guardrail、last-copy
+确定性放置和exact active-KV；退役的GPU soft-retention、GPU observation、局部rank融合与CPU probation不再
+复活或调参。当前证据支持“在recurrent growing高压流量上提高物理命中，在branch工具压力下不退化”，不声称
+所有场景均优于vLLM，也不把策略收益、pairwise容量和active-KV有效上下文倍数相乘。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

@@ -46,6 +46,19 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 
 策略不扫描 resident 全集，不修改 ref count，不读取未来、phase、tenant 或 request identity。
 
+### 冻结的生产组合
+
+策略层当前冻结为`last-copy deterministic base -> chain residual learning`：确定性规则先保护最后副本并完成
+source-slot事务，chain只在ordinary CPU的完整、安全候选中使用真实selected→applied与后续clean recall反馈。
+GPU APC继续使用vLLM原生LRU。该边界保留在线学习对增长、复访和热点迁移的适应性，又不允许学习器推翻已经
+验证有效的三级放置动作。
+
+原生证据分开解释：tier-growing两次复现证明chain在recurrent高压增长流量中增加物理连续prefix且吞吐基本
+不退化；agent branching验证独立工具噪声与sibling retry下不增加prefix但吞吐、延迟和资源不退化；pairwise
+容量与active-KV有效上下文属于数据层能力，不能与chain增量相乘。新的策略研究只有发现此前不可达的终态安全
+动作空间，且在独立场景预先证明反馈先于压力与评分访问时才重开；不再用新权重、阈值或同一victim集合排序公式
+继续微调。
+
 ## GPU hook（默认休眠）
 
 vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；研究 hook 收到
