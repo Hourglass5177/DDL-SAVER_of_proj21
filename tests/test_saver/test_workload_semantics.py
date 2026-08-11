@@ -617,18 +617,24 @@ def test_capacity_family_changes_only_blocks_per_root():
     assert sequences["learn"] == sequences["recall"] == sequences["rerecall"]
     assert sequences["shift"] == sequences["reshift"]
     native_points = build_native_workloads()
+    one_token_suffix_point_ids = {
+        "conversation-growing-recall",
+        "agent-branching-recall",
+        "low-stable-long-prefix",
+        "high-stable-hot-cold",
+        "rag-long-doc",
+        "multi-tenant-abrupt-recall",
+    }
     assert {
         request.suffix_blocks
         for point in native_points
-        if point.point_id
-        not in {"conversation-growing-recall", "agent-branching-recall"}
+        if point.point_id not in one_token_suffix_point_ids
         for request in point.requests
     } == {4}
     one_token_suffix_points = {
         point.point_id: point
         for point in native_points
-        if point.point_id
-        in {"conversation-growing-recall", "agent-branching-recall"}
+        if point.point_id in one_token_suffix_point_ids
     }
     assert all(
         {request.suffix_blocks for request in point.requests} == {0}
@@ -771,6 +777,63 @@ def test_restored_fixed_prefix_and_model_route_coverage():
         "model-b",
     }
     assert all(request.model_route == request.namespace for request in switch.requests)
+
+
+def test_fixed_guardrails_use_bounded_prompts_and_frozen_tier_pressure():
+    tokenizer = _CharacterTokenizer()
+    points = _points()
+    low = points["low-stable-long-prefix"]
+    assert [node.block_count for node in low.nodes] == [120]
+    assert len(low.requests) == 12
+    expected = {
+        "high-stable-hot-cold": {
+            "nodes": {80: 2, 24: 16},
+            "phases": {"learn": 8, "pressure": 16, "recall": 8},
+            "working_set": {"learn": 256, "pressure": 448, "recall": 544},
+            "zones": {"learn": "cpu", "pressure": "ssd", "recall": "ssd"},
+            "probe": "high-stable-hot-cold-0030",
+        },
+        "rag-long-doc": {
+            "nodes": {96: 2, 30: 12},
+            "phases": {"learn": 2, "shift": 12, "recall": 4},
+            "working_set": {"learn": 192, "shift": 552, "recall": 552},
+            "zones": {"learn": "cpu", "shift": "ssd", "recall": "ssd"},
+            "probe": "rag-long-doc-0017",
+        },
+        "multi-tenant-abrupt-recall": {
+            "nodes": {96: 4},
+            "phases": {"learn": 16, "shift": 16, "recall": 16},
+            "working_set": {"learn": 192, "shift": 384, "recall": 384},
+            "zones": {"learn": "cpu", "shift": "ssd", "recall": "ssd"},
+            "probe": "multi-tenant-abrupt-recall-0047",
+        },
+    }
+
+    for point_id in (low.point_id, *expected):
+        point = points[point_id]
+        rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+        assert point.resource_pool.capacity_bytes == 576
+        assert {(request.suffix_blocks, request.suffix_tokens) for request in point.requests} == {
+            (0, 1)
+        }
+        assert max(row["prompt_tokens"] for row in rows) < 2048
+        if point_id == low.point_id:
+            continue
+        contract = expected[point_id]
+        assert Counter(node.block_count for node in point.nodes) == contract["nodes"]
+        assert Counter(request.phase for request in point.requests) == contract["phases"]
+        manifest = build_canonical_manifest(point, rows, tokenizer, request_rate=3.0)
+        pressure = manifest["resource_pool"]["tier_pressure_contract"]
+        assert pressure["capacity_blocks"] == {
+            "gpu": 160,
+            "cpu": 192,
+            "ssd": 224,
+        }
+        assert pressure["working_set_blocks_by_phase"] == contract["working_set"]
+        assert pressure["expected_zone_by_phase"] == contract["zones"]
+        probe = manifest["output_probe"]
+        assert probe["target_request_id"] == contract["probe"]
+        assert probe["expected_source"] == "any_reused"
 
 
 def test_every_suite_point_has_an_explicit_same_server_output_probe():

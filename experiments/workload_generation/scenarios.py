@@ -407,10 +407,16 @@ def build_low_stable_point() -> WorkloadPointSpec:
         point_id,
         "guardrail",
         "low_stable",
-        _flat_nodes((leaf,), 192),
-        _flat_requests(point_id, "low_stable", (("stable", (leaf,) * 12),)),
+        _flat_nodes((leaf,), 120),
+        _flat_requests(
+            point_id,
+            "low_stable",
+            (("stable", (leaf,) * 12),),
+            suffix_blocks=0,
+            suffix_tokens=1,
+        ),
         "Low-pressure stable-prefix guardrail where chain should not regress LRU.",
-        capacity_blocks=1024,
+        capacity_blocks=576,
         score_phases=("stable",),
     )
 
@@ -545,11 +551,26 @@ def build_high_stable_hot_cold_point() -> WorkloadPointSpec:
     point_id = "high-stable-hot-cold"
     hot = ("stable-hot-a", "stable-hot-b")
     cold = tuple(f"stable-cold-{index:02d}" for index in range(16))
-    nodes = (*_flat_nodes(hot, 192), *_flat_nodes(cold, 96))
+    nodes = (*_flat_nodes(hot, 80), *_flat_nodes(cold, 24))
     leaves = tuple(
         leaf
         for index, cold_leaf in enumerate(cold)
         for leaf in (hot[index % 2], cold_leaf)
+    )
+    phases = (
+        ("learn", leaves[:8]),
+        ("pressure", leaves[8:24]),
+        ("recall", leaves[24:]),
+    )
+    tier_capacity = TierCapacitySpec(
+        gpu_blocks=160,
+        cpu_blocks=192,
+        ssd_blocks=224,
+        expected_zone_by_phase=(
+            ("learn", "cpu"),
+            ("pressure", "ssd"),
+            ("recall", "ssd"),
+        ),
     )
     return _point(
         point_id,
@@ -559,10 +580,16 @@ def build_high_stable_hot_cold_point() -> WorkloadPointSpec:
         _flat_requests(
             point_id,
             "high_stable_hot_cold",
-            (("stable", leaves),),
+            phases,
+            suffix_blocks=0,
+            suffix_tokens=1,
         ),
         "Two fixed long hot prefixes remain reusable through a one-shot cold scan.",
-        score_phases=("stable",),
+        capacity_blocks=576,
+        tier_capacity=tier_capacity,
+        score_phases=("recall",),
+        output_probe_request_id="high-stable-hot-cold-0030",
+        output_probe_expected_source="any_reused",
     )
 
 
@@ -575,14 +602,34 @@ def build_rag_long_doc_point() -> WorkloadPointSpec:
         ("shift", cold),
         ("recall", (hot[0], hot[1], hot[0], hot[1])),
     )
+    tier_capacity = TierCapacitySpec(
+        gpu_blocks=160,
+        cpu_blocks=192,
+        ssd_blocks=224,
+        expected_zone_by_phase=(
+            ("learn", "cpu"),
+            ("shift", "ssd"),
+            ("recall", "ssd"),
+        ),
+    )
     return _point(
         point_id,
         "adaptability",
         "rag_long_doc",
-        (*_flat_nodes(hot, 240), *_flat_nodes(cold, 96)),
-        _flat_requests(point_id, "rag_long_doc", phases),
+        (*_flat_nodes(hot, 96), *_flat_nodes(cold, 30)),
+        _flat_requests(
+            point_id,
+            "rag_long_doc",
+            phases,
+            suffix_blocks=0,
+            suffix_tokens=1,
+        ),
         "Stable long documents return after one-shot retrieval-document pressure.",
+        capacity_blocks=576,
+        tier_capacity=tier_capacity,
         score_phases=("recall",),
+        output_probe_request_id="rag-long-doc-0017",
+        output_probe_expected_source="any_reused",
     )
 
 
@@ -598,7 +645,7 @@ def build_multi_tenant_abrupt_recall_point() -> WorkloadPointSpec:
         point_id,
         "calibration",
         "multi_tenant_abrupt_recall",
-        _flat_nodes((*learn, *shift), CAPACITY_PREFIX_BLOCKS),
+        _flat_nodes((*learn, *shift), 96),
         _flat_requests(
             point_id,
             "multi_tenant_abrupt_recall",
@@ -607,9 +654,24 @@ def build_multi_tenant_abrupt_recall_point() -> WorkloadPointSpec:
                 ("shift", alternate(shift)),
                 ("recall", alternate(learn)),
             ),
+            suffix_blocks=0,
+            suffix_tokens=1,
         ),
-        "Equal-length A/B to C/D to A/B recall calibration under a 455-block pool.",
+        "Equal-length A/B to C/D to A/B recall calibration under fixed tier pressure.",
+        capacity_blocks=576,
+        tier_capacity=TierCapacitySpec(
+            gpu_blocks=160,
+            cpu_blocks=192,
+            ssd_blocks=224,
+            expected_zone_by_phase=(
+                ("learn", "cpu"),
+                ("shift", "ssd"),
+                ("recall", "ssd"),
+            ),
+        ),
         score_phases=("recall",),
+        output_probe_request_id="multi-tenant-abrupt-recall-0047",
+        output_probe_expected_source="any_reused",
     )
 
 
