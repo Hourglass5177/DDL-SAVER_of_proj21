@@ -1907,6 +1907,13 @@ CPU attention路线最后只允许一个不改production的V-only数值证伪：
 acc逐位一致；任一失败立即结束该路线。若通过，理论上只搬V平面与小state，每block为18,048 bytes，较完整页
 33,792 bytes减少46.59%，才允许另立production候选；当前不新增V-only代码或模型run。
 
+V-only前置证伪已在相同external160/global4001 payload上收口：CPU与Triton的`P_v`为
+`24,576/24,576`逐位一致，但跨tile `alpha`有`113/1,536`个FP32元素不同，max为`1.78814e-7`；
+累计M/L也分别有527/739个元素不同。GPU Tensor Core PV不是剩余阻断，CPU QK/max/exp产生的跨tile rescale
+才是13个BF16 1-ULP的来源。按预写条件V-only严格No-Go；要消除alpha差异必须把K/QK/softmax也迁回GPU，
+接近恢复完整K+V传输，不再有可预证明的结构收益。collaborative CPU attention路线至此正式结束，不实现V-only、
+top-k K correction、动态误差gate或容差放宽；production恢复`6ebb728` exact ordered active-KV。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
