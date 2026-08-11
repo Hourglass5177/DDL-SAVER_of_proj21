@@ -1616,6 +1616,14 @@ attention及层间compute重叠，下一层首次attention前只等待对应read
 35个跨层机会必须稳定正重叠，copy+attention critical P50至少改善5%、P95不退。任一失败立即No-Go，不写production、
 不跑模型；通过后才另立production/long Go。
 
+该无模型固定点已在本地RTX 4060 Laptop GPU完成并正式No-Go。serialized与lookahead均逐位等于dense，scratch仍64页，
+H2D仍`6,228,541,440` bytes，逻辑DMA/attention launches仍为`3,456/4,608`；5个样本中
+`5,600/5,600`个跨层机会均观测到正重叠，重叠P50/P95为`0.220/0.274 ms`。但critical path P50仅从
+`2,212.794 ms`降至`2,127.700 ms`（-3.846%），低于预写5%继续阈值；P95从`2,344.382 ms`降至
+`2,279.080 ms`（-2.785%）虽未退化，也不能挽救主门槛失败。按既定规则不接入production、不跑Qwen、不重复固定点，
+也不拆32/32或增加DMA/attention launch。当前best仍是`6ebb728` ordered streaming及其`1.5912×`有效完整请求
+KV-footprint容量；下一方向必须重新找到具有更高结构收益上限的加载/执行动作，再单独书面Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
