@@ -69,7 +69,7 @@ index c5a251a..a6b72bb 100644
 +            active_kv_telemetry=active_kv_telemetry,
 +        )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
-index 6ee827f..8ada789 100644
+index 6ee827f..8780e90 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -9,6 +9,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
@@ -215,8 +215,8 @@ index 6ee827f..8ada789 100644
 +                )
 +            if resident_blocks:
 +                resident_keys = keys[:resident_blocks]
-+                resident_src = self.manager.prepare_load(
-+                    resident_keys, req_status.req_context
++                resident_src = self.manager.prepare_layer_local_resident_load(
++                    resident_keys, req_status.req_context, start
 +                )
 +                resident_dst = GPULoadStoreSpec(
 +                    [
@@ -2257,10 +2257,10 @@ index 2f8048c..41d9f56 100644
      @property
      def has_mamba_layers(self) -> bool:
 diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_worker.py
-index 8154528..fccda6e 100644
+index 8154528..8ff4fff 100644
 --- a/vllm/v1/kv_offload/cpu/gpu_worker.py
 +++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
-@@ -241,6 +241,165 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -241,6 +241,180 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._event_pool: list[torch.Event] = []
          # list of pinned descriptor buffer sets available for re-use
          self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -2327,12 +2327,16 @@ index 8154528..fccda6e 100644
 +        all_sizes = sizes.numpy()
 +
 +        src_tensor = self.src_tensors[0]
-+        dst_tensor = self.dst_tensors[0]
++        auxiliary = getattr(self, "_active_kv_auxiliary", None)
++        dst_tensor = auxiliary if auxiliary is not None else self.dst_tensors[0]
 +        layer_bytes = src_tensor.shape[1] // (num_kv_heads * num_layers)
 +        src_blocks = np.asarray(cpu_block_ids, dtype=np.uint64)
 +        dst_blocks = np.asarray(gpu_block_ids, dtype=np.uint64)
-+        head_offsets = np.arange(num_kv_heads, dtype=np.uint64)
-+        head_offsets = (head_offsets * num_layers + layer_index) * layer_bytes
++        head_indices = np.arange(num_kv_heads, dtype=np.uint64)
++        head_offsets = (head_indices * num_layers + layer_index) * layer_bytes
++        dst_head_offsets = (
++            head_indices * layer_bytes if auxiliary is not None else head_offsets
++        )
 +        all_src[:] = (
 +            src_tensor.data_ptr()
 +            + src_blocks[:, np.newaxis] * src_tensor.stride(0)
@@ -2341,7 +2345,7 @@ index 8154528..fccda6e 100644
 +        all_dst[:] = (
 +            dst_tensor.data_ptr()
 +            + dst_blocks[:, np.newaxis] * dst_tensor.stride(0)
-+            + head_offsets[np.newaxis, :]
++            + dst_head_offsets[np.newaxis, :]
 +        ).ravel()
 +        all_sizes[:] = layer_bytes
 +        if num_copy_ops:
@@ -2358,6 +2362,17 @@ index 8154528..fccda6e 100644
 +        num_kv_heads: int,
 +    ) -> int:
 +        """Copy one active layer from either canonical KV layout."""
++        if (
++            getattr(self, "_active_kv_auxiliary", None) is not None
++            and len(self.src_tensors) == 1
++        ):
++            return self.copy_hnd_layer_to_gpu(
++                cpu_block_ids,
++                gpu_block_ids,
++                layer_index=layer_index,
++                num_layers=num_layers,
++                num_kv_heads=num_kv_heads,
++            )
 +        if getattr(self, "_active_kv_auxiliary", None) is not None:
 +            data_ref = self.kv_cache_groups_data_refs[0][layer_index]
 +            src_tensor = self.src_tensors[data_ref.tensor_idx]
@@ -2426,7 +2441,7 @@ index 8154528..fccda6e 100644
 
      @override
      def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
-@@ -467,6 +626,8 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -467,6 +641,8 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._stream_pool.clear()
          self._event_pool.clear()
          self._buffer_pool.clear()
