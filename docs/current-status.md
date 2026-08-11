@@ -1885,6 +1885,15 @@ O/LSE与`merge_attn_states`路径。不新增模式、门禁或状态机，不�
 `active-kv-long`命令；输出逐字一致且request或token throughput严格高于`6ebb728`才保留，否则再正式No-Go，
 不追加线程、segment、dtype、rate、geometry调参或误差容忍。
 
+最终无模型实现已闭合35项聚焦测试。middle external80/global2721相对全GPU ordered BF16逐位一致；target
+external160/global4001剩余13/4,096个元素相差1 ULP，max为`3.0517578125e-5`、mean为`2.41416e-8`。
+有限的sequential、pairwise、VDPBF16PS-like累加拓扑最多复现503/512个Tensor Core tile元素，没有唯一CPU
+同义顺序；继续仿真硬件内部MMA没有证据。该attention级1-ULP口径只用于结束无模型定位，不替代最终正确性：
+真正硬门槛仍是原Qwen同边界target 32-token输出逐字一致。鉴于两个确定性大错误已经修复、middle已bitwise、
+target仅13个BF16元素1-ULP，且`14abb03`曾证明+6.81%吞吐潜力，现在书面Go只重跑一次原
+`active-kv-long`命令。若最终文本仍错则立即No-Go；若文本正确且吞吐严格高于`6ebb728`则保留，不再追加
+V-only、P_v、线程或容差分支。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

@@ -629,6 +629,84 @@ def test_v2_per_layer_register_and_copy_selects_complete_layer_page(
     assert torch.all(gpu_layers["layer.2"] == -1)
 
 
+def test_v2_cpu_attention_selects_canonical_layer_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    num_layers = 3
+    num_kv_heads = 8
+    page_size = 2 * 16 * num_kv_heads * 132
+    handler = object.__new__(SingleDirectionOffloadingHandler)
+    handler.src_tensors = [
+        torch.full((5, page_size), tensor_index, dtype=torch.int8)
+        for tensor_index in range(num_layers)
+    ]
+    handler.kv_cache_groups_data_refs = [
+        [
+            SimpleNamespace(tensor_idx=tensor_index, page_size_bytes=page_size)
+            for tensor_index in (1, 2, 0)
+        ]
+    ]
+    handler._active_kv_cpu_block_table = torch.tensor(
+        [4, 1, 3], dtype=torch.int32
+    )
+    handler._active_kv_cpu_block_count = 3
+    handler._active_kv_cpu_buffers = (
+        torch.empty((1, 32, 128), dtype=torch.bfloat16),
+        torch.empty((1, 32, 16, 128), dtype=torch.float32),
+        torch.empty((1, 32, 16), dtype=torch.float32),
+        torch.empty((1, 32, 16), dtype=torch.float32),
+        torch.empty((32, 128), dtype=torch.float32),
+    )
+    handler._active_kv_cpu_q_ready = SimpleNamespace(synchronize=lambda: None)
+    _install_active_stream_harness(monkeypatch, handler)
+    handler._active_kv_stream = SimpleNamespace(name="active")
+    handler._active_kv_buffers = None
+    copied_sizes = []
+    handler._swap_blocks_batch = (
+        lambda src, dst, sizes, **kwargs: copied_sizes.append(sizes.clone())
+    )
+    calls = []
+
+    def attention(*args):
+        calls.append(args)
+        args[10].zero_()
+        args[11].zero_()
+        args[12].fill_(1)
+
+    monkeypatch.setattr(
+        torch.ops.active_kv_cpu_attention, "attention", attention, raising=False
+    )
+    acc = torch.empty((1, 32, 16, 128), dtype=torch.float32)
+    max_state = torch.empty((1, 32, 16), dtype=torch.float32)
+    expsum = torch.empty((1, 32, 16), dtype=torch.float32)
+    for layer_index in range(num_layers):
+        handler.finish_active_kv_cpu_attention(
+            acc,
+            max_state,
+            expsum,
+            global_sequence_len=256,
+            layer_index=layer_index,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+        )
+
+    expected_tensor_indices = (1, 2, 0)
+    for call, tensor_index in zip(calls, expected_tensor_indices, strict=True):
+        assert call[1] is handler.src_tensors[tensor_index]
+        assert call[2] is handler._active_kv_cpu_block_table
+        assert call[3:9] == (
+            3,
+            page_size,
+            0,
+            16 * num_kv_heads * 132,
+            num_kv_heads * 132,
+            132,
+        )
+        assert call[9] == 256
+    assert len(copied_sizes) == 3
+    assert copied_sizes[0].tolist() == [3 * 128 * 4] * 32 + [3 * 4] * 64
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_active_cuda_copy_uses_non_default_stream_for_33792_byte_page() -> None:
     page_size = 33792
@@ -852,7 +930,16 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
     assert worker.build_connector_worker_meta() is None
 
 
-def test_active_decode_cpu_attention_reports_compact_h2d() -> None:
+@pytest.mark.parametrize(
+    ("external_blocks", "global_sequence_len", "num_segments", "num_bytes"),
+    ((80, 2721, 8, 133_120), (160, 4001, 10, 166_400)),
+)
+def test_active_decode_cpu_attention_reports_segment_state_h2d(
+    external_blocks: int,
+    global_sequence_len: int,
+    num_segments: int,
+    num_bytes: int,
+) -> None:
     class Handler:
         def __init__(self) -> None:
             self.calls = []
@@ -860,9 +947,13 @@ def test_active_decode_cpu_attention_reports_compact_h2d() -> None:
         def start_active_kv_cpu_attention(self, query):
             self.calls.append(("start", query))
 
-        def finish_active_kv_cpu_attention(self, output, lse, **geometry):
-            self.calls.append(("finish", output, lse, geometry))
-            return 32 * 128 * 4 + 32 * 4
+        def finish_active_kv_cpu_attention(
+            self, acc, max_state, expsum, **geometry
+        ):
+            self.calls.append(
+                ("finish", acc, max_state, expsum, geometry)
+            )
+            return num_segments * 32 * (128 * 4 + 2 * 4)
 
     worker = OffloadingConnectorWorker(SimpleNamespace())
     handler = Handler()
@@ -873,32 +964,41 @@ def test_active_decode_cpu_attention_reports_compact_h2d() -> None:
     worker._active_kv_leases = {
         "target": ActiveKVLease(
             req_id="target",
-            keys=tuple(range(192)),
-            cpu_block_ids=tuple(range(192)),
-            external_block_count=192,
+            keys=tuple(range(external_blocks)),
+            cpu_block_ids=tuple(range(external_blocks)),
+            external_block_count=external_blocks,
             scratch_block_ids=tuple(range(64)),
         )
     }
     worker.set_active_kv_layer("layer.7")
     query = torch.empty((1, 32, 128), dtype=torch.bfloat16)
-    output = torch.empty((1, 32, 128), dtype=torch.float32)
-    lse = torch.empty((32, 1), dtype=torch.float32)
+    acc = torch.empty((1, 32, 16, 128), dtype=torch.float32)
+    max_state = torch.empty((1, 32, 16), dtype=torch.float32)
+    expsum = torch.empty((1, 32, 16), dtype=torch.float32)
 
     worker.start_active_kv_cpu_attention(query)
-    worker.finish_active_kv_cpu_attention(output, lse)
+    worker.finish_active_kv_cpu_attention(
+        acc, max_state, expsum, global_sequence_len=global_sequence_len
+    )
     worker.finish_active_kv_layer("layer.7")
 
     assert handler.calls == [
         ("start", query),
         (
             "finish",
-            output,
-            lse,
-            {"layer_index": 7, "num_layers": 36, "num_kv_heads": 8},
+            acc,
+            max_state,
+            expsum,
+            {
+                "global_sequence_len": global_sequence_len,
+                "layer_index": 7,
+                "num_layers": 36,
+                "num_kv_heads": 8,
+            },
         ),
     ]
     assert worker._connector_worker_meta.active_kv_telemetry == {
-        "target": (1, 16_512)
+        "target": (1, num_bytes)
     }
 
 
@@ -1222,15 +1322,21 @@ def test_active_abort_drops_late_telemetry_without_success() -> None:
     assert scheduler._active_kv_telemetry == {}
 
 
-@pytest.mark.parametrize("query_len", (1, 16))
-def test_active_attention_80_blocks_uses_ordered_state_contract(
-    monkeypatch: pytest.MonkeyPatch, query_len: int
+@pytest.mark.parametrize(
+    ("query_len", "external_blocks", "sequence_len"),
+    ((1, 80, 2721), (1, 160, 4001), (16, 80, 1296)),
+)
+def test_active_attention_uses_global_segment_state_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    query_len: int,
+    external_blocks: int,
+    sequence_len: int,
 ) -> None:
     plan = SimpleNamespace(
         query_start=2,
         query_len=query_len,
-        sequence_len=80 * 16 + query_len,
-        external_block_count=80,
+        sequence_len=sequence_len,
+        external_block_count=external_blocks,
         scratch_block_ids=tuple(range(64)),
         block_size=16,
         row_index=2,
@@ -1238,7 +1344,7 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
     metadata = SimpleNamespace(
         active_kv_plan=plan,
         seq_threshold_3D=32,
-        block_table=torch.arange(300, dtype=torch.int32).view(3, 100),
+        block_table=torch.arange(900, dtype=torch.int32).view(3, 300),
         softmax_segm_output=torch.empty((1, 32, 16, 128)),
     )
     workspace = triton_attn.TritonAttentionMetadata.create_active_kv_workspace(
@@ -1254,8 +1360,17 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
     connector.start_active_kv_cpu_attention = lambda query: (
         connector.cpu_starts.append(query.data_ptr())
     )
-    connector.finish_active_kv_cpu_attention = lambda output, lse: (
-        connector.cpu_finishes.append((output.data_ptr(), lse.data_ptr()))
+    connector.finish_active_kv_cpu_attention = (
+        lambda acc, max_state, expsum, global_sequence_len: (
+            connector.cpu_finishes.append(
+                (
+                    acc.data_ptr(),
+                    max_state.data_ptr(),
+                    expsum.data_ptr(),
+                    global_sequence_len,
+                )
+            )
+        )
     )
     monkeypatch.setattr(triton_attn, "get_kv_transfer_group", lambda: connector)
 
@@ -1309,20 +1424,6 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
             return launch
 
     monkeypatch.setattr(triton_attn, "reduce_segments", FakeReduce())
-    merge_calls = []
-    monkeypatch.setattr(
-        triton_attn,
-        "merge_attn_states",
-        lambda output, prefix, prefix_lse, suffix, suffix_lse, **kwargs: (
-            merge_calls.append(
-                tuple(
-                    tensor.data_ptr()
-                    for tensor in (output, prefix, prefix_lse, suffix, suffix_lse)
-                )
-            )
-        ),
-    )
-
     impl = object.__new__(triton_attn.TritonAttentionImpl)
     impl.num_heads = 32
     impl.num_kv_heads = 8
@@ -1338,7 +1439,7 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
     impl.use_td = False
     query = torch.empty((query_len + 2, 32, 128), dtype=torch.bfloat16)
     output = torch.empty_like(query)
-    key = torch.empty((100, 16, 8, 128), dtype=torch.float8_e4m3fn)
+    key = torch.empty((300, 16, 8, 128), dtype=torch.float8_e4m3fn)
     value = torch.empty_like(key)
 
     workspace_ptrs = (
@@ -1351,16 +1452,10 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
         workspace.local_block_table.data_ptr(),
         workspace.local_seq_lens.data_ptr(),
         workspace.reduce_seq_lens.data_ptr(),
-        *(
-            tensor.data_ptr()
-            for tensor in (
-                workspace.cpu_output,
-                workspace.cpu_lse,
-                workspace.local_output,
-                workspace.local_lse,
-            )
-            if tensor is not None
-        ),
+        workspace.bridge_block_table.data_ptr(),
+        workspace.bridge_seq_lens.data_ptr(),
+        workspace.tail_block_table.data_ptr(),
+        workspace.tail_seq_lens.data_ptr(),
     )
     for _ in range(2):
         impl._forward_active_kv_streaming(
@@ -1372,13 +1467,15 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
             None,
             None,
             None,
-            torch.empty((100, 16, 8), dtype=torch.float32),
-            torch.empty((100, 16, 8), dtype=torch.float32),
+            torch.empty((300, 16, 8), dtype=torch.float32),
+            torch.empty((300, 16, 8), dtype=torch.float32),
             None,
         )
 
     assert connector.calls == (
-        [] if query_len == 1 else [(0, 64), (64, 16)] * 2
+        []
+        if query_len == 1
+        else [(0, 64), (64, external_blocks - 64)] * 2
     )
     state_ptrs = tuple(
         tensor.data_ptr()
@@ -1389,44 +1486,63 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
         )
     )
     if query_len == 1:
-        assert attention_calls == [
-            (0, False, 1, 16, True, None, 0, 0),
-            (0, False, 1, 16, True, None, 0, 0),
-        ]
+        expected_attention = (
+            [
+                (0, False, 1313, 16, True, None, 2721, 1408),
+                (0, True, 128, 16, True, None, 2721, 1280),
+            ]
+            if external_blocks == 80
+            else [(0, False, 1441, 16, True, None, 4001, 2560)]
+        )
+        assert attention_calls == expected_attention * 2
+        assert workspace.bridge_block_count == (8 if external_blocks == 80 else 0)
         assert reduce_calls == [
             (
                 (1, 32),
                 workspace.ordered_acc.data_ptr(),
                 workspace.ordered_max.data_ptr(),
                 workspace.ordered_expsum.data_ptr(),
-                1,
+                sequence_len,
                 16,
-                workspace.local_lse.data_ptr(),
-            )
+                None,
+            ),
         ] * 2
         assert connector.cpu_starts == [query[2:3].data_ptr()] * 2
         assert connector.cpu_finishes == [
-            (workspace.cpu_output.data_ptr(), workspace.cpu_lse.data_ptr())
-        ] * 2
-        assert merge_calls == [
             (
-                output[2:3].data_ptr(),
-                workspace.cpu_output.data_ptr(),
-                workspace.cpu_lse.data_ptr(),
-                workspace.local_output.data_ptr(),
-                workspace.local_lse.data_ptr(),
+                workspace.ordered_acc.data_ptr(),
+                workspace.ordered_max.data_ptr(),
+                workspace.ordered_expsum.data_ptr(),
+                sequence_len,
             )
         ] * 2
     else:
         assert attention_calls == [
             (1, True, 64 * 16, 1, False, state_ptrs, 0, 0),
-            (2, True, 16 * 16, 1, False, state_ptrs, 0, 64 * 16),
-            (3, False, query_len, 1, False, state_ptrs, 0, 80 * 16),
+            (
+                2,
+                True,
+                (external_blocks - 64) * 16,
+                1,
+                False,
+                state_ptrs,
+                0,
+                64 * 16,
+            ),
+            (
+                3,
+                False,
+                query_len,
+                1,
+                False,
+                state_ptrs,
+                0,
+                external_blocks * 16,
+            ),
         ] * 2
         assert reduce_calls == []
         assert connector.cpu_starts == []
         assert connector.cpu_finishes == []
-        assert merge_calls == []
     assert workspace_ptrs == (
         workspace.ordered_acc.data_ptr(),
         workspace.ordered_max.data_ptr(),
@@ -1437,14 +1553,8 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
         workspace.local_block_table.data_ptr(),
         workspace.local_seq_lens.data_ptr(),
         workspace.reduce_seq_lens.data_ptr(),
-        *(
-            tensor.data_ptr()
-            for tensor in (
-                workspace.cpu_output,
-                workspace.cpu_lse,
-                workspace.local_output,
-                workspace.local_lse,
-            )
-            if tensor is not None
-        ),
+        workspace.bridge_block_table.data_ptr(),
+        workspace.bridge_seq_lens.data_ptr(),
+        workspace.tail_block_table.data_ptr(),
+        workspace.tail_seq_lens.data_ptr(),
     )
