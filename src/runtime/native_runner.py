@@ -1236,15 +1236,10 @@ def _build_inherited_output_qualification(
         invalid_reasons.append("target_output_mismatch")
 
     active_signature: dict[str, Any] | None = None
+    resident_signatures: list[dict[str, Any]] = []
     if probe.get("expected_source") == "active_cpu_stream":
         active = saver_metrics.get("active_kv_streaming", {})
-        if (
-            not isinstance(active, dict)
-            or active.get("available") is not True
-            or active.get("valid") is not True
-        ):
-            invalid_reasons.append("active_streaming_telemetry_invalid")
-        else:
+        if isinstance(active, dict) and active.get("valid") is True:
             active_signature = next(
                 (
                     signature
@@ -1274,7 +1269,42 @@ def _build_inherited_output_qualification(
                 or int(active_signature.get("completed_layers", 0) or 0) <= 0
                 or int(active_signature.get("h2d_bytes", 0) or 0) <= 0
             ):
-                invalid_reasons.append("active_streaming_target_not_completed")
+                active_signature = None
+
+        external = saver_metrics.get("external_gpu_loads", {})
+        if isinstance(external, dict) and external.get("valid") is True:
+            resident_signatures = [
+                signature
+                for signature in external.get("completed_request_signatures", [])
+                if resolve_canonical_request_id(
+                    str(signature.get("request_id") or ""), {target_id}
+                )
+                == target_id
+            ]
+        resident_sources = [
+            item
+            for signature in resident_signatures
+            for item in signature.get("key_sources", [])
+            if isinstance(item, dict)
+        ]
+        resident_positions = {
+            int(item["logical_position"])
+            for item in resident_sources
+            if isinstance(item.get("logical_position"), int)
+        }
+        block_tokens = int(measured.get("block_tokens", 0) or 0)
+        resident_complete = (
+            bool(resident_signatures)
+            and all(
+                signature.get("position_scope") == "full_prefix"
+                for signature in resident_signatures
+            )
+            and all(item.get("source") == "cpu_primary" for item in resident_sources)
+            and isinstance(measured_cached, int)
+            and len(resident_positions) * block_tokens == measured_cached
+        )
+        if active_signature is None and not resident_complete:
+            invalid_reasons.append("active_streaming_target_not_completed")
 
     return {
         "required": True,
@@ -1285,9 +1315,12 @@ def _build_inherited_output_qualification(
         "reference_cached_tokens": reference_cached,
         "target_matches_reference": target_matches_reference,
         "observed_target_sources": (
-            ["active_cpu_stream"] if active_signature is not None else []
+            ["active_cpu_stream"]
+            if active_signature is not None
+            else (["cpu_primary"] if resident_complete else [])
         ),
         "active_streaming_signature": active_signature,
+        "resident_external_signatures": resident_signatures,
         "reference_physical_target": physical,
     }
 

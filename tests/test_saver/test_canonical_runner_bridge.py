@@ -768,6 +768,52 @@ def test_inherited_gpu_oracle_uses_real_target_and_active_terminal(
     assert qualified["reference_cached_tokens"] == 2560
     assert qualified["observed_target_sources"] == ["active_cpu_stream"]
 
+    resident = build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "active_kv_streaming": {
+                "available": False,
+                "valid": True,
+                "completed_request_signatures": [],
+            },
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        f"cmpl-{target_id}-0-server",
+                        [(position, "cpu_primary") for position in range(160)],
+                    )
+                ],
+            },
+        },
+    )
+    assert resident["valid"] is True
+    assert resident["observed_target_sources"] == ["cpu_primary"]
+
+    resident_ssd = build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "active_kv_streaming": {
+                "available": False,
+                "valid": True,
+                "completed_request_signatures": [],
+            },
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        f"cmpl-{target_id}-0-server",
+                        [(position, "ssd_promotion") for position in range(160)],
+                    )
+                ],
+            },
+        },
+    )
+    assert resident_ssd["valid"] is False
+    assert resident_ssd["observed_target_sources"] == []
+
     probe_run["reference_physical_target"]["external_tokens"] = 16
     external_oracle = build_output_qualification(manifest, probe_run, saver)
     assert external_oracle["valid"] is False
@@ -1713,6 +1759,110 @@ def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse():
     ] == active_blocks
 
 
+def test_active_mode_accepts_complete_cpu_resident_load() -> None:
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [1280],
+            "errors": [""],
+            "input_lens": [2497],
+            "output_lens": [32],
+        },
+        [
+            {
+                "request_id": "target",
+                "prompt_tokens": 2497,
+                "eligible_reuse_tokens": 1280,
+                "output_tokens": 32,
+                "block_tokens": 16,
+                "phase": "active-context",
+            }
+        ],
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        "cmpl-target-0-server",
+                        [(position, "cpu_primary") for position in range(80)],
+                    )
+                ],
+            },
+            "active_kv_streaming": {
+                "available": False,
+                "valid": True,
+                "completed_request_signatures": [],
+            },
+        },
+        active_kv_streaming=True,
+    )
+
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 1280
+    assert metric["per_request"][0]["external_tokens"] == 1280
+
+
+@pytest.mark.parametrize(
+    ("external_source", "external_blocks", "active_blocks"),
+    (("ssd_promotion", 80, 0), ("cpu_primary", 40, 40)),
+)
+def test_active_mode_rejects_non_resident_source_combinations(
+    external_source, external_blocks, active_blocks
+) -> None:
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [1280],
+            "errors": [""],
+            "input_lens": [2497],
+            "output_lens": [32],
+        },
+        [
+            {
+                "request_id": "target",
+                "prompt_tokens": 2497,
+                "eligible_reuse_tokens": 1280,
+                "output_tokens": 32,
+                "block_tokens": 16,
+                "phase": "active-context",
+            }
+        ],
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        "cmpl-target-0-server",
+                        [
+                            (position, external_source)
+                            for position in range(external_blocks)
+                        ],
+                    )
+                ],
+            },
+            "active_kv_streaming": {
+                "available": bool(active_blocks),
+                "valid": True,
+                "completed_request_signatures": (
+                    [
+                        {
+                            "request_id": "cmpl-target-0-server",
+                            "source_blocks": active_blocks,
+                            "completed_layers": 36,
+                            "h2d_bytes": 1,
+                            "success": True,
+                        }
+                    ]
+                    if active_blocks
+                    else []
+                ),
+            },
+        },
+        active_kv_streaming=True,
+    )
+
+    assert metric["valid"] is False
+    assert metric["invalid_reasons"] == ["active_kv_physical_source_incomplete"]
+
+
 @pytest.mark.parametrize(
     "active",
     (
@@ -1761,11 +1911,7 @@ def test_active_cached_tokens_require_matching_successful_signature(active):
     )
 
     assert metric["valid"] is False
-    assert metric["invalid_reasons"] == [
-        "active_kv_streaming_signature_missing"
-        if active["available"] is False
-        else "active_kv_streaming_cached_tokens_mismatch"
-    ]
+    assert metric["invalid_reasons"] == ["active_kv_physical_source_incomplete"]
 
 
 def test_invalid_or_excess_active_streaming_invalidates_physical_reuse():

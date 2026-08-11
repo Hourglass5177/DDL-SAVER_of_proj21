@@ -140,6 +140,7 @@ def build_native_physical_prefix_reuse(
 
     completions = []
     external_tokens: dict[int, int] = {}
+    external_sources: dict[int, set[str]] = {}
     expected_groups_by_offset: dict[int, int] = {}
     for offset, grouped_signatures in signatures_by_offset.items():
         request = requests[offset]
@@ -185,6 +186,11 @@ def build_native_physical_prefix_reuse(
                     }
                 )
         external_tokens[offset] = total
+        external_sources[offset] = {
+            str(source["source"])
+            for signature in grouped_signatures
+            for source in signature["key_sources"]
+        }
         expected_groups_by_offset[offset] = groups
         completions.append(
             {
@@ -210,14 +216,20 @@ def build_native_physical_prefix_reuse(
         attributed_tokens = external_tokens.get(offset, 0) + active_tokens.get(
             offset, 0
         )
-        if active_kv_streaming and api_cached > 0:
-            streamed_tokens = active_tokens.get(offset)
-            if streamed_tokens is None:
-                return _unavailable("active_kv_streaming_signature_missing")
-            if streamed_tokens != api_cached:
-                return _unavailable("active_kv_streaming_cached_tokens_mismatch")
         if attributed_tokens > api_cached:
             return _unavailable("active_streamed_tokens_exceed_cached_tokens")
+        if active_kv_streaming and api_cached > 0:
+            active_complete = (
+                active_tokens.get(offset, 0) == api_cached
+                and external_tokens.get(offset, 0) == 0
+            )
+            resident_complete = (
+                external_tokens.get(offset, 0) == api_cached
+                and active_tokens.get(offset, 0) == 0
+                and external_sources.get(offset) == {"cpu_primary"}
+            )
+            if not active_complete and not resident_complete:
+                return _unavailable("active_kv_physical_source_incomplete")
         metric_requests.append(
             {
                 "request_id": str(request["request_id"]),

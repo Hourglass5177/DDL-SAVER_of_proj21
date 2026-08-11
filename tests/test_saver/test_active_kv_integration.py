@@ -31,6 +31,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.attention.backends import triton_attn
 from vllm.v1.worker.gpu import model_runner as gpu_v2_model_runner
 
+from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
 from src.integration.vllm.offloading.metrics import aggregate_metrics
 from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
@@ -120,6 +121,20 @@ def test_active_allocator_reserves_scratch_and_uses_null_prefix() -> None:
     assert pool.get_num_free_blocks() == 94
 
 
+def test_active_scratch_returns_to_allocator_and_can_be_reserved_again() -> None:
+    pool = BlockPool(num_gpu_blocks=160, enable_caching=True, hash_block_size=16)
+    original = pool.reserve_active_kv_scratch(64)
+
+    assert pool.get_num_active_kv_resident_blocks() == 159
+    assert pool.release_active_kv_scratch() == original
+    assert pool.get_num_free_blocks() == 159
+    assert all(pool.blocks[block_id].ref_cnt == 0 for block_id in original)
+
+    reserved = pool.reserve_active_kv_scratch(64)
+    assert reserved == original
+    assert pool.get_num_free_blocks() == 95
+
+
 def test_active_block_pool_usage_counts_only_95_hot_slots() -> None:
     pool = BlockPool(num_gpu_blocks=160, enable_caching=True, hash_block_size=16)
     pool.reserve_active_kv_scratch(64)
@@ -185,7 +200,7 @@ def test_active_scheduler_prepares_only_one_primary_lease() -> None:
     )
     scheduler._req_status = {"target": request_status}
     scheduler._current_batch_allocated_block_ids = set()
-    request = SimpleNamespace(request_id="target")
+    request = SimpleNamespace(request_id="target", active_kv_streaming=True)
     blocks = SimpleNamespace(
         blocks=([SimpleNamespace(block_id=0), SimpleNamespace(block_id=31)],)
     )
@@ -199,6 +214,66 @@ def test_active_scheduler_prepares_only_one_primary_lease() -> None:
     assert lease.cpu_block_ids == (7, 9)
     assert lease.scratch_block_ids == (21, 22)
     assert scheduler._current_batch_allocated_block_ids == {31}
+
+
+def test_active_connector_uses_resident_path_only_when_full_output_fits() -> None:
+    pool = BlockPool(num_gpu_blocks=160, enable_caching=True, hash_block_size=16)
+    pool.reserve_active_kv_scratch(64)
+    scratch_updates = []
+    manager = SimpleNamespace(
+        set_external_lookup_position_base=lambda *args: None,
+        set_active_kv_scratch_block_ids=lambda ids: scratch_updates.append(
+            tuple(ids)
+        ),
+    )
+    scratch_use = iter((True, False, False))
+    scheduler = SimpleNamespace(
+        active_kv_streaming=True,
+        active_kv_scratch_blocks=64,
+        manager=manager,
+        config=SimpleNamespace(
+            kv_group_configs=(
+                SimpleNamespace(offloaded_block_size=16, gpu_block_size=16),
+            )
+        ),
+        get_num_new_matched_tokens=lambda request, computed: (
+            1280,
+            not request.active_kv_streaming,
+        ),
+        active_kv_scratch_in_use=lambda: next(scratch_use),
+    )
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = scheduler
+    connector._gpu_block_pool = pool
+    boundary = SimpleNamespace(
+        request_id="boundary",
+        num_prompt_tokens=2497,
+        max_tokens=32,
+        active_kv_streaming=True,
+    )
+
+    assert connector.get_num_new_matched_tokens(boundary, 0) == (None, False)
+    assert len(pool.active_kv_scratch_blocks) == 64
+    assert connector.get_num_new_matched_tokens(boundary, 0) == (1280, True)
+    assert boundary.active_kv_streaming is False
+    assert pool.get_num_free_blocks() == 159
+    assert scratch_updates == [()]
+
+    larger_output = SimpleNamespace(
+        request_id="larger-output",
+        num_prompt_tokens=2497,
+        max_tokens=48,
+        active_kv_streaming=True,
+    )
+    assert connector.get_num_new_matched_tokens(larger_output, 0) == (
+        1280,
+        False,
+    )
+    assert larger_output.active_kv_streaming is True
+    assert len(pool.active_kv_scratch_blocks) == 64
+    assert scratch_updates[-1] == tuple(
+        block.block_id for block in pool.active_kv_scratch_blocks
+    )
 
 
 def test_store_admission_all_root80_reaches_child1280_plan80() -> None:
@@ -242,7 +317,7 @@ def test_store_admission_all_root80_reaches_child1280_plan80() -> None:
     scheduler._current_batch_allocated_block_ids = set()
 
     scheduler.update_state_after_alloc(
-        SimpleNamespace(request_id="child"),
+        SimpleNamespace(request_id="child", active_kv_streaming=True),
         SimpleNamespace(blocks=((),)),
         1280,
     )

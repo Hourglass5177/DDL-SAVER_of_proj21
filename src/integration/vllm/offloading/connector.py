@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
@@ -18,6 +19,7 @@ class SAVEROffloadingConnector(OffloadingConnector):
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         assert self.connector_scheduler is not None
+        self._gpu_block_pool = gpu_block_pool
         manager = self.connector_scheduler.manager
         manager.record_cache_geometry(gpu_block_pool.num_gpu_blocks)
         gpu_block_pool.set_gpu_apc_hook(None)
@@ -43,6 +45,32 @@ class SAVEROffloadingConnector(OffloadingConnector):
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         if self.connector_scheduler.active_kv_streaming:
+            group_config = self.connector_scheduler.config.kv_group_configs[0]
+            manager = self.connector_scheduler.manager
+            pool = self._gpu_block_pool
+            if request.active_kv_streaming:
+                required_blocks = cdiv(
+                    request.num_prompt_tokens + request.max_tokens,
+                    group_config.gpu_block_size,
+                )
+                if required_blocks <= pool.get_num_active_kv_resident_blocks():
+                    if self.connector_scheduler.active_kv_scratch_in_use():
+                        return None, False
+                    pool.release_active_kv_scratch()
+                    manager.set_active_kv_scratch_block_ids(())
+                    request.active_kv_streaming = False
+                elif not pool.active_kv_scratch_blocks:
+                    scratch_blocks = (
+                        self.connector_scheduler.active_kv_scratch_blocks
+                    )
+                    if pool.get_num_free_blocks() < scratch_blocks:
+                        return None, False
+                    scratch_ids = pool.reserve_active_kv_scratch(scratch_blocks)
+                    manager.set_active_kv_scratch_block_ids(scratch_ids)
+            manager.set_external_lookup_position_base(
+                request.request_id,
+                num_computed_tokens // group_config.offloaded_block_size,
+            )
             return self.connector_scheduler.get_num_new_matched_tokens(
                 request, num_computed_tokens
             )

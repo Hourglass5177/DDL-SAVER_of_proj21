@@ -1513,6 +1513,23 @@ q_len1440由91.406 MiB降至22.852 MiB；默认inactive通过constexpr保持旧�
 塞入请求block table。last-copy继续先处理确定性放置，chain随后只学习它没有确定答案的剩余动作，在线学习特色与
 已验证结构收益均保留。
 
+该强制streaming复验已在`6b2c3ca`闭合，工件为
+`/root/autodl-tmp/active-kv-streaming-6b2c3ca/boundary-active-all`：2/2成功，输出与继承GPU reference一致，
+source为80 blocks，terminal为`1,152=36×32` layer-forwards与`3,114,270,720` H2D bytes，physical有效且
+无event failure。这证明ordered attention、逐层DMA和terminal数据面正确；但它每个forward重传完整80块，最终仅
+`0.215678 RPS / 414.317 tok/s`，相对只读LRU `1.374856 / 2,641.099`明显退化，TTFT/E2E P95也从
+`728.068/1,022.733 ms`升到`4,378.546/8,195.426 ms`。因此强制streaming只保留给超过resident容量的请求，
+不再作为boundary性能候选。
+
+容量感知resident fast path现已本地实现：BlockPool经原生free queue释放/重建64个scratch，connector在external
+lookup后、allocator分配前按`prompt + max_output`与真实可分配页逐请求选择；boundary的`2,497+32`恰为159页，
+走普通async `cpu_primary` load与原生dense/graph，160页及以上重新预留scratch并走ordered streaming。offloading
+scheduler的lookup、lease与worker metadata均改为逐请求语义；physical reducer与继承oracle只接受完整80块
+`cpu_primary`或完整active terminal，不能把缺失、SSD或两种partial来源拼接归为resident/GPU-local。组合聚焦88项、补丁apply-check与diff-check
+通过。当前唯一Go是同步该实现并只跑一次resident boundary；继续阈值固定为输出一致、完整1,280-token
+`cpu_primary`物理来源、无failure，以及至少LRU 95%的`1.306114 RPS / 2,509.044 tok/s`。未通过即先按一次事件
+漏斗区分普通load/allocator与调度成本，不运行long或容量搜索。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
