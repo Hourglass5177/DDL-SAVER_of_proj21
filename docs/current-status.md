@@ -1672,6 +1672,16 @@ long专用main158+single-layer aux64、resident-prefix64普通load、streamed-su
 保留既有160-block模式、last-copy确定性规则与chain残余学习器。聚焦正确性闭合后只重跑一次既有long，输出不一致或吞吐不高于
 `6ebb728`的0.602778 RPS即停止，不追加geometry或chunk扫描。
 
+layer-local生产接线最终No-Go，专属实现已由`e6c61d2`、`098156f`、`617be0c`非改写历史撤回。真实long曾观测
+`0.666259 RPS / 1,763.144 tok/s`，相对`6ebb728`约+10.53%，但middle与target输出均不匹配GPU reference，
+所以该数字不构成性能收益。定位期间修复并验证了resident position归因与HND→aux逐head映射，但输出仍未闭合；实际
+boundary进一步确认resident CPU IDs为`0..63`、streamed为`64..79`，scheduler destination与attention resident table
+逐项同为`83..146`，local 77页不重叠。RTX4090上的真实handler组合复验覆盖GPU→CPU store、resident64、aux16、
+main158真实物理ID和middle的`q_len=1217/local77`，resident与aux均0 mismatch，ordered与dense逐位一致。因已无
+可观测的小实现漏洞且真实模型仍错，按停止条件不再追加日志、geometry、chunk或模型run；临时诊断代码已从本地与云端
+installed vLLM撤除。当前best恢复为`6ebb728`的ordered streaming与`1.5912×`完整请求KV-footprint容量；下一方向必须
+另立能减少真实H2D/改变active KV所有权的结构动作，或回到last-copy确定性基础上的chain残余在线学习，不复活本候选。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
