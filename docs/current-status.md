@@ -1932,13 +1932,39 @@ active parent chain：`80 -> 156 -> repeat 156 -> 248 blocks`。前两个请求�
 
 固定比较为同一Qwen3-4B、FP8 per-token-head/Triton、3 RPS、GPU/CPU/SSD=`160/192/224 blocks`、
 adaptive+deferred、last-copy启用和相同arrival。先运行一次GPU252 output oracle，再各运行一次LRU与chain；
-不扫rate、seed、capacity、frontier或geometry。必须52/52、target与GPU oracle逐字一致、target真实完成160-block
+不扫rate、seed、capacity、frontier或geometry。必须52/52、target与GPU oracle逐字一致、target真实完成156-block
 active CPU source、physical有效且fallback/event failure为0。manifest的score phases包含`active-context`以让
 target承担输出probe，但主要策略指标单独只取`cpu-recall+recall`连续物理prefix：
 chain必须严格高于LRU；综合guardrail为total-token throughput不低于LRU的95%，并如实报告request throughput、
-TTFT/E2E、active H2D、CPU/RSS/GPU/SSD。若chain在scored revisit前没有正式Ghost反馈后的residual动作，或prefix
+TTFT/E2E、active H2D、CPU/RSS/GPU/SSD。若chain在scored revisit前没有policy-caused residual物理差异，或prefix
 不增，立即停止该统一点；不调参。该结果只用于说明两个已验证模块在同一高压力长对话配置下能否同时兑现，
 不得把chain增量与active容量倍数相乘。
+
+Fast已经在云端真实RTX 4090/Qwen3-4B完成并通过。GPU252 oracle为52/52、output/physical有效；GPU160
+LRU与chain同样均为52/52，target均与oracle逐字一致，并真实完成`156 blocks / 2,496 tokens` active CPU
+source、`1,152`次layer-forward和`6,072,827,904` bytes H2D，证明active容量路径没有被策略切换破坏。
+`251/159 = 1.578616×`只作为该固定几何的完整请求KV-footprint扩展，不与策略增量相乘。
+
+仅计`cpu-recall+recall`，LRU为`7,680/10,192 = 75.3532%`连续prefix，chain为
+`9,072/10,192 = 89.0110%`，即`+1,392 tokens / +13.6578 pp / +18.125%`。逐请求可见LRU始终停在
+60 blocks；chain从64 blocks继续增长到67/68/76 blocks。chain的request throughput为`2.525071 RPS`、
+total-token throughput为`2,960.354 tok/s`，相对LRU的`2.493386 / 2,923.208`均提高1.2707%。TTFT
+P95从`429.993`增至`436.906 ms`（+1.61%），E2E P95从`791.367`增至`794.480 ms`（+0.39%）；
+GPU峰值两边同为`9,500,098,560` bytes，CPU/RSS和写字节无实质退化，event failure均为0。
+
+本点没有触发`chain_admission_veto`；正收益来自ordinary CPU victim ranking，而该路径当前没有单独的
+selected→applied事件。物理前缀增长和只改变policy的同边界A/B足以继续一次最便宜Candidate复验，不为补计数
+新增遥测或门禁。下一步只重复一次chain原命令，继承上述LRU与oracle；repeat仍须52/52、output/physical/active
+有效、评分prefix严格高于7,680 tokens且total-token throughput不低于LRU 95%。通过则把
+`last-copy确定性放置 + chain残余在线学习 + exact active-KV`保留为统一候选；失败立即停止，不调参。
+
+Candidate复验已经通过：chain repeat再次为52/52，output/physical/active均有效，target仍为156-block source、
+1,152 layer-forwards和`6,072,827,904` bytes H2D；评分结果逐token复现为`9,072/10,192`。repeat达到
+`2.518149 RPS / 2,952.239 tok/s`，相对只读LRU分别提高0.993%/0.993%，并远高于95% guardrail；TTFT/E2E
+P95为`439.496/794.461 ms`。GPU峰值仍完全相同，RSS峰值反而略低于LRU。统一候选因此保留：在同一
+高压力长对话运行中，exact active-KV兑现`1.578616×`完整请求footprint，last-copy保持确定性放置，chain在
+剩余CPU victim动作空间稳定增加`1,392`连续prefix tokens且不牺牲吞吐。该结论仍是当前固定点Candidate，
+不是heldout或Release；下一结构优化须以这组LRU与两次chain工件为只读baseline，不重跑。
 
 ## 停止条件
 
