@@ -795,10 +795,6 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
     class Handler:
         def __init__(self) -> None:
             self.calls = []
-            self.prepared = None
-
-        def prepare_active_kv_cpu_blocks(self, cpu_ids):
-            self.prepared = cpu_ids
 
         def copy_active_kv_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
             self.calls.append((cpu_ids, gpu_ids, kwargs))
@@ -844,62 +840,11 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
     assert bound.row_index == 1
     assert bound.external_block_count == 80
     assert len(handler.calls) == 72
-    assert handler.prepared == tuple(range(80))
     assert worker_meta is not None
     assert worker_meta.active_kv_telemetry == {
         "target": (36, 36 * 80 * 128)
     }
     assert worker.build_connector_worker_meta() is None
-
-
-def test_active_decode_cpu_attention_reports_compact_h2d() -> None:
-    class Handler:
-        def __init__(self) -> None:
-            self.calls = []
-
-        def start_active_kv_cpu_attention(self, query):
-            self.calls.append(("start", query))
-
-        def finish_active_kv_cpu_attention(self, output, lse, **geometry):
-            self.calls.append(("finish", output, lse, geometry))
-            return 32 * 128 * 4 + 32 * 4
-
-    worker = OffloadingConnectorWorker(SimpleNamespace())
-    handler = Handler()
-    worker._active_kv_handler = handler
-    worker._active_kv_layer_indices = {"layer.7": 7}
-    worker._active_kv_num_layers = 36
-    worker._active_kv_num_heads = 8
-    worker._active_kv_leases = {
-        "target": ActiveKVLease(
-            req_id="target",
-            keys=tuple(range(192)),
-            cpu_block_ids=tuple(range(192)),
-            external_block_count=192,
-            scratch_block_ids=tuple(range(64)),
-        )
-    }
-    worker.set_active_kv_layer("layer.7")
-    query = torch.empty((1, 32, 128), dtype=torch.bfloat16)
-    output = torch.empty((1, 32, 128), dtype=torch.float32)
-    lse = torch.empty((32, 1), dtype=torch.float32)
-
-    worker.start_active_kv_cpu_attention(query)
-    worker.finish_active_kv_cpu_attention(output, lse)
-    worker.finish_active_kv_layer("layer.7")
-
-    assert handler.calls == [
-        ("start", query),
-        (
-            "finish",
-            output,
-            lse,
-            {"layer_index": 7, "num_layers": 36, "num_kv_heads": 8},
-        ),
-    ]
-    assert worker._connector_worker_meta.active_kv_telemetry == {
-        "target": (1, 16_512)
-    }
 
 
 def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
@@ -1249,14 +1194,6 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
     connector.load_active_kv_layer_chunk = (
         lambda start, count: connector.calls.append((start, count))
     )
-    connector.cpu_starts = []
-    connector.cpu_finishes = []
-    connector.start_active_kv_cpu_attention = lambda query: (
-        connector.cpu_starts.append(query.data_ptr())
-    )
-    connector.finish_active_kv_cpu_attention = lambda output, lse: (
-        connector.cpu_finishes.append((output.data_ptr(), lse.data_ptr()))
-    )
     monkeypatch.setattr(triton_attn, "get_kv_transfer_group", lambda: connector)
 
     attention_calls = []
@@ -1298,30 +1235,12 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
                         kwargs["segm_expsum_ptr"].data_ptr(),
                         int(kwargs["seq_lens_ptr"][0]),
                         kwargs["NUM_SEGMENTS_PER_SEQ"],
-                        (
-                            None
-                            if kwargs.get("output_lse_ptr") is None
-                            else kwargs["output_lse_ptr"].data_ptr()
-                        ),
                     )
                 )
 
             return launch
 
     monkeypatch.setattr(triton_attn, "reduce_segments", FakeReduce())
-    merge_calls = []
-    monkeypatch.setattr(
-        triton_attn,
-        "merge_attn_states",
-        lambda output, prefix, prefix_lse, suffix, suffix_lse, **kwargs: (
-            merge_calls.append(
-                tuple(
-                    tensor.data_ptr()
-                    for tensor in (output, prefix, prefix_lse, suffix, suffix_lse)
-                )
-            )
-        ),
-    )
 
     impl = object.__new__(triton_attn.TritonAttentionImpl)
     impl.num_heads = 32
@@ -1351,16 +1270,6 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
         workspace.local_block_table.data_ptr(),
         workspace.local_seq_lens.data_ptr(),
         workspace.reduce_seq_lens.data_ptr(),
-        *(
-            tensor.data_ptr()
-            for tensor in (
-                workspace.cpu_output,
-                workspace.cpu_lse,
-                workspace.local_output,
-                workspace.local_lse,
-            )
-            if tensor is not None
-        ),
     )
     for _ in range(2):
         impl._forward_active_kv_streaming(
@@ -1377,9 +1286,7 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
             None,
         )
 
-    assert connector.calls == (
-        [] if query_len == 1 else [(0, 64), (64, 16)] * 2
-    )
+    assert connector.calls == [(0, 64), (64, 16)] * 2
     state_ptrs = tuple(
         tensor.data_ptr()
         for tensor in (
@@ -1388,45 +1295,42 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
             workspace.ordered_expsum,
         )
     )
-    if query_len == 1:
-        assert attention_calls == [
-            (0, False, 1, 16, True, None, 0, 0),
-            (0, False, 1, 16, True, None, 0, 0),
-        ]
-        assert reduce_calls == [
+    ordered_state = None if query_len == 1 else state_ptrs
+    num_segments = 16 if query_len == 1 else 1
+    global_seq_len = plan.sequence_len if query_len == 1 else 0
+    ordered_segments = (
+        (1, True, 64 * 16, 0),
+        (2, True, 16 * 16, 64 * 16),
+        (3, False, query_len, 80 * 16),
+    )
+    assert attention_calls == [
+        (
+            stage,
+            past_only,
+            seq_len,
+            num_segments,
+            query_len == 1,
+            ordered_state,
+            global_seq_len,
+            chunk_start,
+        )
+        for stage, past_only, seq_len, chunk_start in ordered_segments
+    ] * 2
+    assert reduce_calls == (
+        [
             (
-                (1, 32),
+                (query_len, 32),
                 workspace.ordered_acc.data_ptr(),
                 workspace.ordered_max.data_ptr(),
                 workspace.ordered_expsum.data_ptr(),
-                1,
+                plan.sequence_len,
                 16,
-                workspace.local_lse.data_ptr(),
             )
-        ] * 2
-        assert connector.cpu_starts == [query[2:3].data_ptr()] * 2
-        assert connector.cpu_finishes == [
-            (workspace.cpu_output.data_ptr(), workspace.cpu_lse.data_ptr())
-        ] * 2
-        assert merge_calls == [
-            (
-                output[2:3].data_ptr(),
-                workspace.cpu_output.data_ptr(),
-                workspace.cpu_lse.data_ptr(),
-                workspace.local_output.data_ptr(),
-                workspace.local_lse.data_ptr(),
-            )
-        ] * 2
-    else:
-        assert attention_calls == [
-            (1, True, 64 * 16, 1, False, state_ptrs, 0, 0),
-            (2, True, 16 * 16, 1, False, state_ptrs, 0, 64 * 16),
-            (3, False, query_len, 1, False, state_ptrs, 0, 80 * 16),
-        ] * 2
-        assert reduce_calls == []
-        assert connector.cpu_starts == []
-        assert connector.cpu_finishes == []
-        assert merge_calls == []
+        ]
+        * 2
+        if query_len == 1
+        else []
+    )
     assert workspace_ptrs == (
         workspace.ordered_acc.data_ptr(),
         workspace.ordered_max.data_ptr(),
@@ -1437,14 +1341,4 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
         workspace.local_block_table.data_ptr(),
         workspace.local_seq_lens.data_ptr(),
         workspace.reduce_seq_lens.data_ptr(),
-        *(
-            tensor.data_ptr()
-            for tensor in (
-                workspace.cpu_output,
-                workspace.cpu_lse,
-                workspace.local_output,
-                workspace.local_lse,
-            )
-            if tensor is not None
-        ),
     )
