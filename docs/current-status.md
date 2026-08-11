@@ -1806,6 +1806,15 @@ descriptor copy、未跑36-layer或Qwen；探针保留`/tmp/proj21_active_cuda_g
 相同H2D、共享query batch、额外staging或Graph隐藏active成本；production best保持1.805031×单计划容量、last-copy确定
 放置与chain残余在线学习，下一优化必须具有新的真实字节减少或新可行动放置空间。
 
+联网研究后的下一唯一Go为exact CPU/GPU collaborative attention的单层乐观上限探针，不先写Qwen/FP8 production。
+ScoutAttention的主要收益依赖Quest top-k且只报告相对精度差，不满足本项目全量attention；只借其near-data compute与partial/LSE
+merge思想。NEO公开PACPU是成熟的ISPC/OpenMP全量paged attention，但只支持FP16、固定32Q/8KV/128形状；该形状与
+Qwen3-4B head geometry相同，可先作为不含FP8解码成本的乐观上限。云端Xeon8352V虽有双路128逻辑CPU，但cgroup只有
+12核额度，因此只跑一次单层、3,072-token/192-block decode：将NEO PACPU限制12线程，与同页数现有H2D+Triton external
+attention比较。必须全量读取K/V、partial output/LSE数值与dense reference一致，且CPU P50至少快10%、P95不退；否则
+FP8 per-token-head适配必然更慢，立即No-Go，不安装production kernel、不改active scheduler。只有该乐观上限通过，才允许
+另写FP8 scale-aware ISPC microbench Go；不得使用top-k、丢token或以非逐字最终输出冒充Release正确性。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
