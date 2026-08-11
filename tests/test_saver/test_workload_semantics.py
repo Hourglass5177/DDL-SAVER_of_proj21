@@ -366,7 +366,7 @@ def test_active_kv_tier_growing_reuses_order_with_streaming_geometry():
     assert manifest["output_probe"] == {
         "required": True,
         "comparison_mode": "measured_target_vs_inherited_gpu_reference",
-        "score_phases": ["cpu-recall", "recall"],
+        "score_phases": ["active-context", "cpu-recall", "recall"],
         "target_request_id": "active-kv-tier-growing-active-target",
         "expected_source": "active_cpu_stream",
     }

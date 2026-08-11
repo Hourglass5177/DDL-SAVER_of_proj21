@@ -883,7 +883,7 @@ def _build_active_kv_tier_growing_point() -> WorkloadPointSpec:
         (*active_requests, *tier_requests),
         "Active owner prelude followed by the canonical tier-growing pressure trace.",
         capacity_blocks=576,
-        score_phases=("cpu-recall", "recall"),
+        score_phases=("active-context", "cpu-recall", "recall"),
         output_probe_request_id=active_target_request,
         output_probe_expected_source="active_cpu_stream",
     )

@@ -1932,7 +1932,8 @@ chain只处理ordinary backing-safe完整group和既有first-overflow residual�
 固定比较为同一Qwen3-4B、FP8 per-token-head/Triton、3 RPS、GPU/CPU/SSD=`160/192/224 blocks`、
 adaptive+deferred、last-copy启用和相同arrival。先运行一次GPU254 output oracle，再各运行一次LRU与chain；
 不扫rate、seed、capacity、frontier或geometry。必须52/52、target与GPU oracle逐字一致、target真实完成160-block
-active CPU source、physical有效且fallback/event failure为0。主要策略指标为`cpu-recall+recall`连续物理prefix：
+active CPU source、physical有效且fallback/event failure为0。manifest的score phases包含`active-context`以让
+target承担输出probe，但主要策略指标单独只取`cpu-recall+recall`连续物理prefix：
 chain必须严格高于LRU；综合guardrail为total-token throughput不低于LRU的95%，并如实报告request throughput、
 TTFT/E2E、active H2D、CPU/RSS/GPU/SSD。若chain在scored revisit前没有正式Ghost反馈后的residual动作，或prefix
 不增，立即停止该统一点；不调参。该结果只用于说明两个已验证模块在同一高压力长对话配置下能否同时兑现，
