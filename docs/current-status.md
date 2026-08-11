@@ -1441,11 +1441,18 @@ worker telemetry早于request finish时terminal永不发布的生命周期缺口
 late-meta和abort语义保持不变。真实V2 execute路径及early/late/abort聚焦测试已加入；active integration、
 Triton streaming、canonical runner和workload语义共78项通过，组合补丁可从官方vLLM 0.23.0 clean tree应用。
 
-当前唯一任务只重跑一次原`boundary-active-all`命令，继承且不重跑上述LRU。必须2/2、同边界输出、
-1,280-token source、精确36层terminal及真实H2D全部闭合，且request/token throughput均不低于LRU的95%；普通
-GPU/CPU/SSD hit不得冒充streamed tokens。任一条件失败即停止active-KV路线，不再修第三次、不扫rate、chunk、
-geometry或模型。只有它通过，才运行long GPU254 oracle、active160 candidate和LRU160 allocator失败证明，最终
-才可登记`253/159 = 1.5912x`；chain随后在保持last-copy确定性基础上接入有因果间隔的残余在线动作空间。
+最后一次修复复验为`cc34b51`的
+`/root/autodl-tmp/active-kv-streaming-cc34b51/boundary-active-all`。root成功，但child首个active forward使
+EngineCore退出，只有1/2请求成功；output probe、physical和terminal全部无效，long点因此取消。traceback已经证明
+V2 bridge和workload确实进入了`_forward_active_kv_streaming -> load_active_kv_layer_chunk`，随后在真实worker的
+`_active_kv_handler.copy_hnd_layer_to_gpu`处因handler仍为`None`失败。这排除了“场景无动作”和“仍走普通null
+attention”，同时暴露此前所谓cross-layer worker注册闭合并未覆盖默认V2生产注册路径。
+
+本active-KV路线按预写停止条件正式No-Go：不写第三轮补丁，不重跑模型，不扫rate、chunk、geometry或backend，
+也不把失败run的2.034280 RPS/2,671.010 tok/s解释为性能。`253/159`仍为未实现目标，不是有效上下文扩展证据。
+显式active模式保留为失败原型，默认inactive的`last-copy deterministic base -> chain residual learning`及其已闭合
+tier-growing物理收益不受影响；在线学习特色继续保留。若未来另立active-data-plane结构冲刺，起点必须是默认V2
+worker真实cache-registration调用链与handler所有权，而不是继续修runner、attention公式、telemetry或benchmark。
 
 ## 停止条件
 
