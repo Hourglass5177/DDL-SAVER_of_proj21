@@ -170,6 +170,8 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
+    assert parsed.store_admission_mode == "adaptive"
+    assert config["kv_connector_extra_config"]["store_admission_mode"] == "adaptive"
     assert parsed.ssd_last_copy_admission is False
     assert (
         config["kv_connector_extra_config"]["ssd_last_copy_admission"]
@@ -261,6 +263,7 @@ def test_active_kv_geometry_reaches_connector_without_reducing_gpu_tensor(tmp_pa
             "--workload-gpu-blocks", "160",
             "--active-kv-streaming",
             "--active-kv-scratch-blocks", "64",
+            "--store-admission-mode", "all",
             "--output-oracle-dir", str(tmp_path / "oracle"),
         ]
     )
@@ -277,6 +280,26 @@ def test_active_kv_geometry_reaches_connector_without_reducing_gpu_tensor(tmp_pa
     assert command[position + 1] == "160"
     assert extra["active_kv_streaming"] is True
     assert extra["active_kv_scratch_blocks"] == 64
+    assert parsed.store_admission_mode == "all"
+    assert extra["store_admission_mode"] == "all"
+
+
+def test_store_admission_all_is_available_for_inactive_fair_ab(tmp_path):
+    parsed = parse_args(
+        [
+            "--model-path", "model", "--trace", "requests.jsonl",
+            "--output-dir", str(tmp_path), "--policy", "lru",
+            "--store-admission-mode", "all",
+        ]
+    )
+    parsed.ssd_root = tmp_path / "ssd"
+    command = build_server_command(
+        parsed, metrics_dir=tmp_path / "events", run_id="run"
+    )
+    config = json.loads(command[command.index("--kv-transfer-config") + 1])
+
+    assert parsed.active_kv_streaming is False
+    assert config["kv_connector_extra_config"]["store_admission_mode"] == "all"
 
 
 def test_active_kv_mode_allows_context_larger_than_gpu_apc_geometry():
@@ -286,12 +309,18 @@ def test_active_kv_mode_allows_context_larger_than_gpu_apc_geometry():
         block_size=16,
         active_kv_streaming=True,
         active_kv_scratch_blocks=64,
+        store_admission_mode="all",
     )
     requests = [{"prompt_tokens": 4001, "output_tokens": 32}]
     validate_native_geometry(args, requests)
 
     args.active_kv_scratch_blocks = 32
     with pytest.raises(ValueError, match="exactly 64 scratch blocks"):
+        validate_native_geometry(args, requests)
+
+    args.active_kv_scratch_blocks = 64
+    args.store_admission_mode = "adaptive"
+    with pytest.raises(ValueError, match="store admission mode all"):
         validate_native_geometry(args, requests)
 
     args.active_kv_streaming = False

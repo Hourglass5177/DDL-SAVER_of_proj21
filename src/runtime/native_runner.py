@@ -89,7 +89,7 @@ def build_server_command(
         "ssd_persistence_mode": "run",
         "ssd_backing_mode": "deferred",
         "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
-        "store_admission_mode": "adaptive",
+        "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
@@ -142,8 +142,13 @@ def validate_native_geometry(
 ) -> None:
     active_kv_streaming = bool(getattr(args, "active_kv_streaming", False))
     active_kv_scratch_blocks = int(getattr(args, "active_kv_scratch_blocks", 0))
+    store_admission_mode = str(
+        getattr(args, "store_admission_mode", "adaptive")
+    )
     if active_kv_streaming and active_kv_scratch_blocks != 64:
         raise ValueError("active-KV streaming requires exactly 64 scratch blocks")
+    if active_kv_streaming and store_admission_mode != "all":
+        raise ValueError("active-KV streaming requires store admission mode all")
     if not active_kv_streaming and active_kv_scratch_blocks != 0:
         raise ValueError("active-KV scratch blocks require active streaming")
     required_tokens = max(
@@ -1068,6 +1073,7 @@ def build_run_contract(
         "served_model_name": str(args.served_model_name),
         "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
+        "store_admission_mode": str(args.store_admission_mode),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
         contract.update(
@@ -1681,6 +1687,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--active-kv-streaming", action="store_true")
     parser.add_argument("--active-kv-scratch-blocks", type=int, default=0)
+    parser.add_argument(
+        "--store-admission-mode",
+        choices=("adaptive", "all"),
+        default="adaptive",
+    )
     parser.add_argument("--allow-gpu-capacity-failure", action="store_true")
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)

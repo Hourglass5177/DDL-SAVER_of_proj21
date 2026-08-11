@@ -28,6 +28,7 @@ from vllm.v1.attention.backends import triton_attn
 
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
 from src.integration.vllm.offloading.metrics import aggregate_metrics
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
 
 
 def test_active_allocator_reserves_scratch_and_uses_null_prefix() -> None:
@@ -156,6 +157,58 @@ def test_active_scheduler_prepares_only_one_primary_lease() -> None:
     assert lease.cpu_block_ids == (7, 9)
     assert lease.scratch_block_ids == (21, 22)
     assert scheduler._current_batch_allocated_block_ids == {31}
+
+
+def test_store_admission_all_root80_reaches_child1280_plan80() -> None:
+    root_keys = tuple(
+        block_index.to_bytes(16, "big") + (0).to_bytes(4, "big")
+        for block_index in range(80)
+    )
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        store_admission_mode="all",
+        policy_mode="lru",
+    )
+    coordinator.observe_request(root_keys, "root", 16)
+    decisions = coordinator.decide_store_prefix(root_keys, req_id="root")
+    assert len(decisions) == 80
+    assert all(decision.admit for decision in decisions.values())
+
+    manager = SimpleNamespace(
+        active_kv_scratch_block_ids=tuple(range(96, 160)),
+        prepare_active_kv_load=lambda keys, context: CPULoadStoreSpec(range(80)),
+    )
+    group_state = SimpleNamespace(
+        offload_keys=list(root_keys),
+        next_stored_block_idx=0,
+    )
+    request_status = SimpleNamespace(
+        active_kv_lease=None,
+        num_locally_computed_tokens=0,
+        group_states=(group_state,),
+        req_context=SimpleNamespace(req_id="child"),
+    )
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler.active_kv_streaming = True
+    scheduler.manager = manager
+    scheduler.config = SimpleNamespace(
+        kv_group_configs=(
+            SimpleNamespace(offloaded_block_size=16, gpu_block_size=16),
+        )
+    )
+    scheduler._req_status = {"child": request_status}
+    scheduler._current_batch_allocated_block_ids = set()
+
+    scheduler.update_state_after_alloc(
+        SimpleNamespace(request_id="child"),
+        SimpleNamespace(blocks=((),)),
+        1280,
+    )
+
+    plan = request_status.active_kv_lease
+    assert plan.keys == root_keys
+    assert plan.external_block_count == 80
+    assert len(plan.cpu_block_ids) == 80
 
 
 def test_active_row_bridge_does_not_assume_row_zero() -> None:
@@ -295,6 +348,120 @@ def test_hnd_copy_descriptors_select_only_one_layer() -> None:
     assert captured["sizes"].tolist() == [5] * 8
     assert captured["any"] is True
     assert copied == 40
+
+
+def test_hnd_cross_layer_scale_views_preserve_layer_and_kv_half() -> None:
+    num_blocks = 2
+    num_heads = 4
+    num_layers = 3
+    block_size = 16
+    head_size = 8
+    padded_head_size = head_size + 4
+    physical = torch.zeros(
+        (
+            num_blocks,
+            num_heads,
+            num_layers,
+            2,
+            block_size,
+            padded_head_size,
+        ),
+        dtype=torch.uint8,
+    )
+
+    for layer_index in range(num_layers):
+        layer_cache = torch.as_strided(
+            physical,
+            size=(num_blocks, 2, block_size, num_heads, padded_head_size),
+            stride=(
+                physical.stride(0),
+                physical.stride(3),
+                physical.stride(4),
+                physical.stride(1),
+                physical.stride(5),
+            ),
+            storage_offset=layer_index * physical.stride(2),
+        )
+        impl = object.__new__(triton_attn.TritonAttentionImpl)
+        impl._k_scale_cache = None
+        impl._v_scale_cache = None
+        impl._ensure_scale_caches(layer_cache)
+        assert impl._k_scale_cache.stride() == tuple(
+            layer_cache.stride(dim) // 4 for dim in (0, 2, 3)
+        )
+        assert impl._v_scale_cache.stride() == impl._k_scale_cache.stride()
+        impl._k_scale_cache.fill_(10.0 + layer_index)
+        impl._v_scale_cache.fill_(20.0 + layer_index)
+
+    physical_f32 = torch.tensor([], dtype=torch.float32).set_(
+        physical.untyped_storage()
+    )
+    scale_values = torch.as_strided(
+        physical_f32,
+        size=(num_blocks, num_heads, num_layers, 2, block_size),
+        stride=tuple(physical.stride(dim) // 4 for dim in range(5)),
+        storage_offset=head_size // 4,
+    )
+    for layer_index in range(num_layers):
+        assert torch.all(scale_values[:, :, layer_index, 0] == 10.0 + layer_index)
+        assert torch.all(scale_values[:, :, layer_index, 1] == 20.0 + layer_index)
+    assert torch.count_nonzero(physical[..., :head_size]) == 0
+
+
+def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> None:
+    class Handler:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def copy_hnd_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
+            self.calls.append((cpu_ids, gpu_ids, kwargs))
+            return len(cpu_ids) * 128
+
+    worker = OffloadingConnectorWorker(SimpleNamespace())
+    handler = Handler()
+    layer_names = tuple(f"layer.{index}" for index in range(36))
+    worker._active_kv_layer_indices = {
+        layer_name: index for index, layer_name in enumerate(layer_names)
+    }
+    worker._active_kv_num_layers = 36
+    worker._active_kv_num_heads = 8
+    worker._active_kv_handler = handler
+    lease = ActiveKVLease(
+        req_id="target",
+        keys=tuple(range(80)),
+        cpu_block_ids=tuple(range(80)),
+        external_block_count=80,
+        scratch_block_ids=tuple(range(96, 160)),
+    )
+    metadata = OffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={},
+        active_kv_leases={"target": lease},
+    )
+
+    bound = worker.bind_active_kv_request_rows(
+        metadata,
+        {"other": 0, "target": 1},
+        {"other": 3, "target": 17},
+        np.array([8, 1280], dtype=np.int32),
+    )
+    worker.start_kv_transfers(metadata)
+    for layer_name in layer_names:
+        worker.set_active_kv_layer(layer_name)
+        worker.load_active_kv_layer_chunk(0, 64)
+        worker.load_active_kv_layer_chunk(64, 16)
+        worker.finish_active_kv_layer(layer_name)
+    worker_meta = worker.build_connector_worker_meta()
+
+    assert bound is not None
+    assert bound.row_index == 1
+    assert bound.external_block_count == 80
+    assert len(handler.calls) == 72
+    assert worker_meta is not None
+    assert worker_meta.active_kv_telemetry == {
+        "target": (36, 36 * 80 * 128)
+    }
+    assert worker.build_connector_worker_meta() is None
 
 
 def test_active_terminal_event_reduces_to_request_signature(tmp_path) -> None:

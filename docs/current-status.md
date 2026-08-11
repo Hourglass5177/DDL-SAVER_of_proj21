@@ -1404,9 +1404,31 @@ metadata直接丢弃。active integration、Triton streaming、canonical runner�
 输出oracle同时改为真实parent-boundary producer：inactive的LRU/GPU oracle先prime目标的parent request，再对完整
 target生成GPU-local reference，因此boundary/long的reference边界分别为1,280/2,560 tokens；active candidate
 必须从已完成oracle工件继承同一target，不能prime超出95页hot容量自我作证。active streamed tokens从API cached
-中扣除并只记入独立terminal摘要，不进入GPU-local、CPU/SSD external或continuous-prefix分子。下一步只允许在云端
-用Qwen tokenizer物化两条canonical chain并核对真实prompt长度、parent token LCP和3 RPS arrival；静态闭合后才运行
-共同boundary LRU/active A/B及long GPU254 oracle/active candidate，LRU160 long仅用于实际allocator失败证明。
+中扣除并只记入独立terminal摘要，不进入GPU-local、CPU/SSD external或continuous-prefix分子。云端Qwen物化已闭合：
+boundary的prompt长度为1,281/2,497、parent LCP为1,281，long为1,281/2,561/4,001、相邻parent LCP为
+1,281/2,561，arrival均为3 RPS。
+
+clean `77bf76b`上的首次boundary LRU工件为
+`/root/autodl-tmp/active-kv-streaming-77bf76b/boundary-lru`：2/2成功，输出与1,280-token parent-boundary
+GPU reference一致，physical为1,280/1,280，request/token throughput为1.364611 RPS/2,621.417 tok/s。
+同commit首次active工件`/root/autodl-tmp/active-kv-streaming-77bf76b/boundary-active`虽2/2完成，但只获得
+1,024/1,280 cached tokens，输出不一致且没有有效terminal摘要，因此严格无效；其1.341024 RPS/2,576.107 tok/s
+不得解释为性能结果。
+
+该失败已定位为两个相互独立的真实接线错误。runner原先把所有原生点硬编码为`adaptive` admission，deferred
+probation只发布root80的前64 blocks，确定地产生1,024-token child source；active固定点现显式要求`all`，公平LRU
+也使用同一值。锁定Triton的FP8 scale view又错误地把cross-layer HND layer slice当作连续NHD，丢失
+`storage_offset`及真实block/token/head/KV-half stride；现直接从layer view的真实offset和stride构造K/V scale，
+不改变dtype、payload或geometry。新增聚焦测试闭合三层HND的K/V scale隔离、root80全量admission与child plan80，及
+metadata bind后36层两chunk真实worker生命周期。active integration、Triton streaming与canonical runner共64项
+通过；组合补丁可从官方vLLM 0.23.0 clean tree应用。
+
+当前唯一任务是对修正后的同一个boundary点运行一次公平LRU/active A/B：两者固定Qwen3-4B、FP8/Triton、
+3 RPS、160/192/224和`store_admission_mode=all`，active只额外使用64个正式scratch页。必须2/2、同边界输出、
+1,280-token source、36层terminal及真实H2D全部闭合，且active request/token throughput均不低于LRU的95%。
+这是原失败命令的一次根因修复复验，不扫rate、chunk、geometry或模型；任一正确性条件失败即停止本路线。只有它
+通过，才运行long GPU254 oracle、active160 candidate和LRU160 allocator失败证明，最终才可登记
+`253/159 = 1.5912x`；chain随后在保持last-copy确定性基础上接入有因果间隔的残余在线动作空间。
 
 ## 停止条件
 
