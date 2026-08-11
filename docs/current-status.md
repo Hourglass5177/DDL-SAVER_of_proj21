@@ -1922,15 +1922,15 @@ top-k K correction、动态误差gate或容差放宽；production恢复`6ebb728`
 attention已因输出错误和吞吐退化完整退役，production保持exact GPU ordered attention，不再开启新attention方向。
 
 当前唯一任务是一次统一原生A/B，不新增策略或数据面。显式only `active-kv-tier-growing`先运行四请求
-active parent chain：`80 -> 160 -> repeat 160 -> 250 blocks`；repeat使adaptive admission在不改阈值的
-情况下发布完整160-block CPU source，target在GPU160下执行exact active streaming并继续证明
+active parent chain：`80 -> 160 -> repeat 160 -> 250 blocks`；active路径继续使用`store-admission=all`，
+从root起发布完整CPU source，target在GPU160下执行exact active streaming并继续证明
 `253/159 = 1.5912×`完整请求KV-footprint。随后原样复用`tier-growing-recall`的48请求、五phase、
 42条parent edge和`clean feedback -> E/F pressure -> A/B scored revisit`时序。active prelude放在学习阶段
-之前，避免takeover后的first-overflow选择污染其完整source；在线阶段仍由last-copy/source-slot先终结确定动作，
-chain只处理ordinary backing-safe完整group和既有first-overflow residual。
+之前；在线阶段仍由last-copy/source-slot先终结确定动作，chain只处理ordinary backing-safe完整group。
+`store-admission=all`关闭first-overflow veto，这是保证active source完整性的已验证数据面边界，不为本点另开准入分支。
 
 固定比较为同一Qwen3-4B、FP8 per-token-head/Triton、3 RPS、GPU/CPU/SSD=`160/192/224 blocks`、
-adaptive+deferred、last-copy启用和相同arrival。先运行一次GPU254 output oracle，再各运行一次LRU与chain；
+all+deferred、last-copy启用和相同arrival。先运行一次GPU254 output oracle，再各运行一次LRU与chain；
 不扫rate、seed、capacity、frontier或geometry。必须52/52、target与GPU oracle逐字一致、target真实完成160-block
 active CPU source、physical有效且fallback/event failure为0。manifest的score phases包含`active-context`以让
 target承担输出probe，但主要策略指标单独只取`cpu-recall+recall`连续物理prefix：
