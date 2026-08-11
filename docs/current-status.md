@@ -1644,6 +1644,25 @@ long prefill与dense全部逐位一致，scratch64、`6,228,541,440` H2D bytes�
 事件等待抵消了静态并发机会，因此不写production、不跑Qwen、不调整bank映射、stream或chunk。固定字节下的两种纯重叠
 shape均已证伪；下一方向必须真正减少重复H2D或改变active KV所有权，而不是继续编排相同160页传输。
 
+联网与源码审计确认了一个新的所有权缺陷：当前64个scratch logical block IDs在Qwen36层实际占
+`64×36×33,792=77,856,768` bytes，但任一时刻只消费当前层的64个page。vLLM layerwise-offload RFC明确建议多层复用
+同一个GPU KV tensor，LMCache与LayerKV也采用layer-local共享staging；因此下一结构候选改为全模型唯一64-page
+auxiliary scratch，而不是继续保留64个全层logical blocks。固定GPU160等价预算为`194,641,920` bytes；main pool降为
+158 blocks后占`192,208,896` bytes，auxiliary占`2,162,688` bytes，总计`194,371,584`，仍少于原预算270,336 bytes。
+
+long专用布局固定为158-block main pool中的null1、resident external prefix64和local93，以及auxiliary中流式external suffix96；
+vLLM继续拥有main allocator/refcount，前64块只做一次普通`cpu_primary` load，后96块保持request-scoped active lease。
+ordered attention仍为resident64→stream64→stream32→local，last-copy继续处理确定性跨层放置，chain仍只学习其没有确定答案的
+残余动作。target总H2D预计从`6,228,541,440`降至`3,814,981,632` bytes（-38.75%），active DMA从3,456降至2,304，
+attention仍4,608。该启动配置会失去159-page boundary resident fast path，因此只作为高压力long配置；现有160-block模式
+和已验证boundary fast path不删除，符合比赛中优先有效上下文、允许特定长上下文场景牺牲部分通用性能的目标。
+
+当前唯一Go是云端RTX4090无模型固定点，不先重复本地：同一脚本比较现有all-stream160与main158+layer-local scratch，
+覆盖q_len1和一次long prefill的逐位输出，正式计时36-layer×32-forward，并按实际tensor bytes证明candidate不超原GPU160
+预算。继续条件只保留三项：输出逐位一致；H2D/active DMA/attention分别闭合为`3,814,981,632`、`2,304`、`4,608`；
+critical P50至少改善10%且P95不退。失败立即No-Go；通过后才实现mixed allocator、普通resident load、auxiliary worker/attention
+接线及physical reducer，随后只跑一次既有long。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
