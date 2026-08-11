@@ -754,8 +754,6 @@ class SAVERPolicyCoordinator:
         candidates: list[tuple[OffloadKey, BlockStatus]],
         n: int,
         generation: int | None,
-        *,
-        candidate_local_rank_fusion: bool = True,
     ) -> list[OffloadKey]:
         if self.eviction_engine is None:
             return [key for key, _block in candidates[:n]]
@@ -765,7 +763,6 @@ class SAVERPolicyCoordinator:
             n,
             pressure=self._cpu_pressure,
             generation=generation,
-            candidate_local_rank_fusion=candidate_local_rank_fusion,
         )
         selected = list(decision.physical_keys)
         if decision.lru_fallback or len(selected) != n:
@@ -792,12 +789,6 @@ class SAVERPolicyCoordinator:
                 len(keys),
                 self.expected_kv_groups,
                 tuple(groups),
-                self._states[keys[0]].finished_owners,
-                (
-                    self._states[keys[0]].token_start // self.block_tokens
-                    if self._states[keys[0]].logical_position_known
-                    else None
-                ),
             )
             for content, (keys, groups) in grouped.items()
         )
@@ -1257,7 +1248,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         candidates,
                         n,
                         generation,
-                        candidate_local_rank_fusion=not promotion,
                     )
                     if chain_window
                     else [key for key, _block in candidates[:n]]

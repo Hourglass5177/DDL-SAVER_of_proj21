@@ -2093,34 +2093,6 @@ rate、capacity或workload挽救。备忘录继续保留为设计参考。produc
 放置、CPU chain residual在线学习与exact active-KV；当前正式策略收益仍是公平统一点两次复现的`+336 tokens /
 +3.2967 pp`且吞吐不退化，数据层有效footprint扩展仍单列`1.578616×/1.805031×`。
 
-## CPU residual对象级局部排序冲刺
-
-GPU pre-allocation与soft-retention都已证明不是当前在线策略的有效动作层，不再重做。当前唯一任务回到已有正收益
-且因果闭合的CPU residual：last-copy、完整KV group、ref/protected与backing legality先给出确定答案，chain只在
-物理LRU最老64个候选中的direct-safe完整group内排序。`tier-growing-recall`已有A/B cpu-recall clean finish→E/F
-pressure→A/B recall的学习因果窗口和`1,920/6,992`评分baseline，不改变workload、数据面或动作空间。
-
-现有`(cohort heat, -position)`是全局字典序：微小的cohort heat差会压倒recency、clean复用频率和连续前缀位置，
-此前GPU soft-retention的整root starvation已经直接暴露这种结构风险。下一唯一Fast为
-`candidate-local-chain-rank-fusion.v1`：只在当前最多64个合法候选中，把既有物理LRU次序、衰减chain heat、clean
-finished-owner count与逻辑prefix位置分别转成候选内序位并等权求和，LRU仅作最终平局。`reuse_count`在ready touch
-时更新且abort不回滚，因此不冒充clean信号；clean频率直接复用只在成功finish递增的`finished_owners`。它不增加新状态、权重、
-阈值、第二学习器或全resident扫描；Ghost evidence gate、真实selected→applied反馈、fast/slow在线学习和request
-clean commit全部保留。SSD/CPU副本与恢复成本继续作为last-copy/backing hard eligibility，排名不得反转。
-
-一手依据只用于约束结构而非移植复杂算法：LHD/RankCache说明局部候选与对象级rank可把统计和全局同步移出热路径；
-LeCaR说明credit应来自真实错误驱逐后的history recall；SIEVE说明命中路径应轻量、在淘汰时再局部判断；Merlin强调
-对象级特征与组件职责分离，避免多个base policy互相干扰。因此本轮不恢复LFU双队列、随机expert、全局raw score、
-后台模型、SIEVE hand或缓存级参数学习。
-
-唯一原生Fast继承且不重跑`cefe897`的LRU与现chain工件，保持Qwen3-4B、FP8/Triton、3 RPS、GPU/CPU/SSD
-`160/192/224`、trace、arrival和全部字节预算相同。主指标为后因果窗口`recall`连续prefix严格高于`6,992`
-tokens；同时`cpu-recall`不得低于`1,920`、两阶段总分至少`8,928`、48/48且output/physical/tier有效，fallback、
-event failure、parse error与resource skip为0，request throughput至少`2.85 RPS`，token throughput至少
-`2,968.456 tok/s`（继承LRU的95%）。单次Fast无严格prefix收益立即精确退役，
-不调权重、窗口、EWMA、Ghost阈值、rate、capacity、seed或workload。通过后才重复一次，并最小验证branch、drift、
-scan与active统一点；没有Fast正收益不得用heldout或benchmark改造挽救。
-
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

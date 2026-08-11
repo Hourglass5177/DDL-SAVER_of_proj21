@@ -34,8 +34,6 @@ class ChainSurvivalCandidate:
     release_units: int
     expected_group_count: int = 1
     group_indices: tuple[int, ...] = (0,)
-    finished_owners: int = 0
-    logical_position: int | None = None
 
     @property
     def complete(self) -> bool:
@@ -169,10 +167,6 @@ class EvidenceGatedChainSurvivalEngine:
                 "fast_alpha": self._FAST_ALPHA,
                 "slow_alpha": self._SLOW_ALPHA,
                 "heat": "fast_plus_slow_over_4",
-                "ordinary_victim_rank": (
-                    "candidate_local_midrank_sum_of_lru_heat_"
-                    "finished_owners_and_deep_position"
-                ),
                 "lru_bypass_pressure": CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE,
                 "takeover_evidence": (
                     "completed_ghost_recalled_physical_blocks_per_evicted_"
@@ -539,7 +533,6 @@ class EvidenceGatedChainSurvivalEngine:
         *,
         pressure: float | None,
         generation: int | None = None,
-        candidate_local_rank_fusion: bool = True,
     ) -> ChainSurvivalDecision:
         if required_free_units <= 0:
             return ChainSurvivalDecision((), (), "no_eviction_required", False)
@@ -555,21 +548,13 @@ class EvidenceGatedChainSurvivalEngine:
             return ChainSurvivalDecision(
                 (), (), "chain_survival_multi_victim_hard_lru", True
             )
-        if candidate_local_rank_fusion:
-            ranked = self._rank_candidate_window(
-                complete,
+        ranked = sorted(
+            complete,
+            key=lambda candidate: self._rank_key(
+                candidate.logical_content_id,
                 generation=generation,
-            )
-            reason = "candidate_local_midrank_fusion_then_lru"
-        else:
-            ranked = sorted(
-                complete,
-                key=lambda candidate: self._rank_key(
-                    candidate.logical_content_id,
-                    generation=generation,
-                ),
-            )
-            reason = "lowest_chain_heat_then_deepest_position_then_lru"
+            ),
+        )
         selected: list[ChainSurvivalCandidate] = []
         released = 0
         for candidate in ranked:
@@ -585,67 +570,9 @@ class EvidenceGatedChainSurvivalEngine:
                 for candidate in selected
                 for physical_key in candidate.physical_keys
             ),
-            reason,
+            "lowest_chain_heat_then_deepest_position_then_lru",
             False,
         )
-
-    @staticmethod
-    def _midranks(values: Sequence[float | int]) -> list[float]:
-        order = sorted(range(len(values)), key=values.__getitem__)
-        ranks = [0.0] * len(values)
-        start = 0
-        while start < len(order):
-            end = start + 1
-            while (
-                end < len(order)
-                and values[order[end]] == values[order[start]]
-            ):
-                end += 1
-            rank = (start + end - 1) / 2.0
-            for offset in range(start, end):
-                ranks[order[offset]] = rank
-            start = end
-        return ranks
-
-    def _rank_candidate_window(
-        self,
-        candidates: Sequence[ChainSurvivalCandidate],
-        *,
-        generation: int | None,
-    ) -> list[ChainSurvivalCandidate]:
-        heats: list[float] = []
-        finished_owners: list[int] = []
-        deep_positions: list[int] = []
-        for candidate in candidates:
-            heat, metadata_position = self._rank_key(
-                candidate.logical_content_id,
-                generation=generation,
-            )
-            heats.append(heat)
-            finished_owners.append(candidate.finished_owners)
-            deep_positions.append(
-                -candidate.logical_position
-                if candidate.logical_position is not None
-                else metadata_position
-            )
-        lru_ranks = list(range(len(candidates)))
-        heat_ranks = self._midranks(heats)
-        owner_ranks = self._midranks(finished_owners)
-        position_ranks = self._midranks(deep_positions)
-        scores = [
-            lru_ranks[index]
-            + heat_ranks[index]
-            + owner_ranks[index]
-            + position_ranks[index]
-            for index in range(len(candidates))
-        ]
-        return [
-            candidates[index]
-            for index in sorted(
-                range(len(candidates)),
-                key=lambda index: (scores[index], lru_ranks[index]),
-            )
-        ]
 
     def state_summary(self) -> dict[str, Any]:
         heats = [
