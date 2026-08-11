@@ -1966,6 +1966,21 @@ P95为`439.496/794.461 ms`。GPU峰值仍完全相同，RSS峰值反而略低于
 剩余CPU victim动作空间稳定增加`1,392`连续prefix tokens且不牺牲吞吐。该结论仍是当前固定点Candidate，
 不是heldout或Release；下一结构优化须以这组LRU与两次chain工件为只读baseline，不重跑。
 
+随后对比赛四项核心指标做结构复查，发现统一点仍有一个前置GPU APC公平性缺陷。全局active模式在
+`on_new_request`先把每个请求的`skip_reading_prefix_cache`置为true；scheduler又在connector判断请求是否需要
+streaming之前先查询GPU APC。旧resident分支虽然释放64 scratch并把`active_kv_streaming`改回false，却没有恢复
+该标志，也没有让本轮已经错过的APC查询重试。因此active target语义正确，但其余本可完整驻GPU的短/中请求被
+错误地绕过vLLM APC，压低吞吐/平均延迟，也可能放大CPU replacement动作密度。前述`+1,392 tokens`保留为发现
+该缺陷前的诊断证据，不再作为最终公平baseline。
+
+最小修复只在resident分类成立时恢复`skip_reading_prefix_cache=false`并返回一次pending，让下一scheduler轮重新
+执行原生APC查询；不新增状态、hook、门禁或策略分支，active target、CPU lease、last-copy、chain和三级所有权均
+不变。聚焦active integration 23项已通过。当前唯一Fast复用同一GPU252 oracle和workload，只各重跑一次修复后的
+GPU160 LRU/chain；必须52/52、target仍为156-block active source且逐字正确，普通请求GPU-local prefix必须实际
+出现，chain仍须严格高于LRU的`cpu-recall+recall`连续prefix，吞吐或TTFT/E2E mean至少一项改善。若公平APC吸收
+压力后chain不再有剩余动作或收益，则如实退回“active容量 + last-copy”而不调参挽救；若仍有收益，新的两份工件
+替代旧baseline/candidate。之后才允许在新baseline上比较active PIECEWISE graph或连续descriptor合并，不能混跑。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

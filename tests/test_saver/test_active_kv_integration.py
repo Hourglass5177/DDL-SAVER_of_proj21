@@ -251,20 +251,27 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         num_prompt_tokens=2497,
         max_tokens=32,
         active_kv_streaming=True,
+        skip_reading_prefix_cache=True,
     )
 
     assert connector.get_num_new_matched_tokens(boundary, 0) == (None, False)
     assert len(pool.active_kv_scratch_blocks) == 64
-    assert connector.get_num_new_matched_tokens(boundary, 0) == (1280, True)
+    assert connector.get_num_new_matched_tokens(boundary, 0) == (None, False)
     assert boundary.active_kv_streaming is False
+    assert boundary.skip_reading_prefix_cache is False
     assert pool.get_num_free_blocks() == 159
     assert scratch_updates == [()]
+    assert connector.get_num_new_matched_tokens(boundary, 1280) == (
+        1280,
+        True,
+    )
 
     larger_output = SimpleNamespace(
         request_id="larger-output",
         num_prompt_tokens=2497,
         max_tokens=48,
         active_kv_streaming=True,
+        skip_reading_prefix_cache=True,
     )
     assert connector.get_num_new_matched_tokens(larger_output, 0) == (
         1280,

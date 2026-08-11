@@ -59,6 +59,8 @@ class SAVEROffloadingConnector(OffloadingConnector):
                     pool.release_active_kv_scratch()
                     manager.set_active_kv_scratch_block_ids(())
                     request.active_kv_streaming = False
+                    request.skip_reading_prefix_cache = False
+                    return None, False
                 elif not pool.active_kv_scratch_blocks:
                     scratch_blocks = (
                         self.connector_scheduler.active_kv_scratch_blocks
