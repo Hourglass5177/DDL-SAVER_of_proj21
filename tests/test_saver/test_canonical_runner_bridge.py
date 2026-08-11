@@ -289,7 +289,7 @@ def test_layer_local_active_kv_fixed_geometry_reaches_connector(tmp_path):
         [
             "--model-path", "model", "--trace", "requests.jsonl",
             "--output-dir", str(tmp_path), "--policy", "lru",
-            "--workload-gpu-blocks", "158", "--active-kv-streaming",
+            "--workload-gpu-blocks", "160", "--active-kv-streaming",
             "--active-kv-layer-local", "--active-kv-scratch-blocks", "64",
             "--active-kv-resident-blocks", "64",
             "--active-kv-streamed-blocks", "96",
@@ -307,14 +307,14 @@ def test_layer_local_active_kv_fixed_geometry_reaches_connector(tmp_path):
         "kv_connector_extra_config"
     ]
 
-    assert command[command.index("--num-gpu-blocks-override") + 1] == "158"
+    assert command[command.index("--num-gpu-blocks-override") + 1] == "160"
     assert extra["active_kv_layer_local"] is True
     assert extra["active_kv_scratch_blocks"] == 64
     assert extra["active_kv_resident_blocks"] == 64
     assert extra["active_kv_streamed_blocks"] == 96
 
-    parsed.gpu_blocks = 160
-    with pytest.raises(ValueError, match="158/64/96/64"):
+    parsed.gpu_blocks = 158
+    with pytest.raises(ValueError, match="160/158/64/96/64"):
         validate_native_geometry(
             parsed, [{"prompt_tokens": 4001, "output_tokens": 32}]
         )

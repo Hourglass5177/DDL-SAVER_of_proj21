@@ -164,14 +164,14 @@ def validate_native_geometry(
     if active_kv_layer_local and not active_kv_streaming:
         raise ValueError("layer-local active-KV requires active streaming")
     if active_kv_layer_local and (
-        args.gpu_blocks != 158
+        args.gpu_blocks != 160
         or active_kv_scratch_blocks != 64
         or active_kv_resident_blocks != 64
         or active_kv_streamed_blocks != 96
     ):
         raise ValueError(
-            "layer-local active-KV requires main/resident/streamed/scratch "
-            "geometry 158/64/96/64"
+            "layer-local active-KV requires budget/main/resident/streamed/scratch "
+            "geometry 160/158/64/96/64"
         )
     if not active_kv_layer_local and (
         active_kv_resident_blocks != 0 or active_kv_streamed_blocks != 0
@@ -1116,6 +1116,7 @@ def build_run_contract(
                 "active_kv_streamed_blocks": int(args.active_kv_streamed_blocks),
                 "active_kv_auxiliary_scope": "single_layer",
                 "active_kv_budget_reference_gpu_blocks": 160,
+                "active_kv_main_blocks": 158,
             }
         )
     if getattr(args, "allow_gpu_capacity_failure", False):
