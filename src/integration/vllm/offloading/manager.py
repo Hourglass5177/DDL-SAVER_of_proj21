@@ -651,6 +651,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         source_blocks: int,
         completed_layers: int,
         h2d_bytes: int,
+        physical_h2d_bytes: int,
+        physical_loads: int,
     ) -> None:
         self._saver_metrics.record(
             "active_kv_streaming_completed",
@@ -658,6 +660,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             source_blocks=source_blocks,
             completed_layers=completed_layers,
             h2d_bytes=h2d_bytes,
+            physical_h2d_bytes=physical_h2d_bytes,
+            physical_loads=physical_loads,
             success=completed_layers > 0 and h2d_bytes > 0,
         )
 

@@ -8,28 +8,28 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-
 from vllm import _custom_ops as ops
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    ActiveKVCohort,
     ActiveKVLease,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
-    OffloadingConnectorWorker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
+from vllm.v1.attention.backends import triton_attn
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
 from vllm.v1.kv_offload.cpu import gpu_worker as cpu_gpu_worker
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
 from vllm.v1.request import RequestStatus
-from vllm.v1.attention.backends import triton_attn
-from vllm.v1.core import kv_cache_utils
 from vllm.v1.worker.gpu import model_runner as gpu_v2_model_runner
 
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
@@ -842,9 +842,122 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
     assert len(handler.calls) == 72
     assert worker_meta is not None
     assert worker_meta.active_kv_telemetry == {
-        "target": (36, 36 * 80 * 128)
+        "target": (36, 36 * 80 * 128, 36 * 80 * 128, 72)
     }
     assert worker.build_connector_worker_meta() is None
+
+
+def test_active_same_parent_cohort_binds_two_rows_and_counts_one_physical_load() -> None:
+    class Handler:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def copy_active_kv_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
+            self.calls.append((cpu_ids, gpu_ids, kwargs))
+            return len(cpu_ids) * 128
+
+    worker = OffloadingConnectorWorker(SimpleNamespace())
+    worker._active_kv_layer_indices = {"layer.0": 0}
+    worker._active_kv_num_layers = 1
+    worker._active_kv_num_heads = 8
+    worker._active_kv_handler = Handler()
+    keys = tuple(range(80))
+    leases = {
+        "child-a": ActiveKVLease(
+            req_id="child-a",
+            keys=keys,
+            cpu_block_ids=tuple(range(80)),
+            external_block_count=80,
+            scratch_block_ids=tuple(range(96, 160)),
+        ),
+        "child-b": ActiveKVLease(
+            req_id="child-b",
+            keys=keys,
+            cpu_block_ids=tuple(range(100, 180)),
+            external_block_count=80,
+            scratch_block_ids=tuple(range(96, 160)),
+        ),
+    }
+    metadata = OffloadingConnectorMetadata(
+        load_jobs={}, store_jobs={}, active_kv_leases=leases
+    )
+    cohort = worker.bind_active_kv_request_rows(
+        metadata,
+        {"child-a": 0, "child-b": 1},
+        {"child-a": 17, "child-b": 17},
+        np.array([1280, 1280], dtype=np.int32),
+    )
+    worker.start_kv_transfers(metadata)
+
+    assert isinstance(cohort, ActiveKVCohort)
+    assert worker.get_active_kv_plan() == cohort
+    assert [lease.row_index for lease in cohort.leases] == [0, 1]
+    assert [lease.query_start for lease in cohort.leases] == [0, 17]
+    assert cohort.leases[0].cpu_block_ids != cohort.leases[1].cpu_block_ids
+
+    worker.set_active_kv_layer("layer.0")
+    worker.load_active_kv_layer_chunk(0, 64)
+    worker.load_active_kv_layer_chunk(64, 16)
+    worker.finish_active_kv_layer("layer.0")
+    telemetry = worker.build_connector_worker_meta().active_kv_telemetry
+
+    assert [call[0] for call in worker._active_kv_handler.calls] == [
+        tuple(range(64)),
+        tuple(range(64, 80)),
+    ]
+    assert telemetry == {
+        "child-a": (1, 80 * 128, 80 * 128, 2),
+        "child-b": (1, 80 * 128, 0, 0),
+    }
+
+
+def test_active_cohort_releases_both_cpu_read_leases() -> None:
+    completed = []
+    manager = SimpleNamespace(
+        complete_active_kv_load=lambda keys, context: completed.append(
+            (keys, context.req_id)
+        ),
+        on_request_finished=lambda context: None,
+    )
+    keys = (b"parent-0", b"parent-1")
+    statuses = {}
+    requests = []
+    for req_id in ("child-a", "child-b"):
+        request = SimpleNamespace(
+            request_id=req_id,
+            status=RequestStatus.FINISHED_STOPPED,
+            is_finished=lambda: True,
+        )
+        requests.append(request)
+        statuses[req_id] = SimpleNamespace(
+            active_kv_lease=ActiveKVLease(
+                req_id=req_id,
+                keys=keys,
+                cpu_block_ids=(1, 2),
+                external_block_count=2,
+                scratch_block_ids=(10, 11),
+            ),
+            active_kv_terminal_fields=None,
+            req_context=SimpleNamespace(req_id=req_id),
+            req=request,
+            transfer_jobs=set(),
+        )
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler.manager = manager
+    scheduler._req_status = statuses
+    scheduler._active_kv_telemetry = {
+        "child-a": (36, 4096, 4096, 36),
+        "child-b": (36, 4096, 0, 0),
+    }
+
+    fields = [scheduler.request_finished(request)[1] for request in requests]
+
+    assert completed == [(keys, "child-a"), (keys, "child-b")]
+    assert [field["active_kv_h2d_bytes"] for field in fields] == [4096, 4096]
+    assert [field["active_kv_physical_h2d_bytes"] for field in fields] == [
+        4096,
+        0,
+    ]
 
 
 def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
@@ -982,6 +1095,8 @@ def test_active_terminal_event_reduces_to_request_signature(tmp_path) -> None:
         "source_blocks": 80,
         "completed_layers": 28,
         "h2d_bytes": 4096,
+        "physical_h2d_bytes": 2048,
+        "physical_loads": 14,
         "success": True,
     }
     (tmp_path / "active.scheduler.p1.jsonl").write_text(
@@ -1001,15 +1116,19 @@ def test_active_terminal_event_reduces_to_request_signature(tmp_path) -> None:
                 "source_blocks": 80,
                 "completed_layers": 28,
                 "h2d_bytes": 4096,
+                "physical_h2d_bytes": 2048,
+                "physical_loads": 14,
                 "success": True,
             }
         ],
+        "physical_h2d_bytes": 2048,
+        "physical_loads": 14,
     }
 
 
 def _terminal_scheduler(
     status: RequestStatus,
-    telemetry: tuple[int, int] | None = None,
+    telemetry: tuple[int, int, int, int] | None = None,
 ):
     events = []
     manager = SimpleNamespace(
@@ -1062,6 +1181,8 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
         "active_kv_source_blocks": 80,
         "active_kv_completed_layers": 0,
         "active_kv_h2d_bytes": 0,
+        "active_kv_physical_h2d_bytes": 0,
+        "active_kv_physical_loads": 0,
     }
     assert events == []
     assert "target" in scheduler._req_status
@@ -1069,7 +1190,7 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
     scheduler.update_connector_output(
         SimpleNamespace(
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                active_kv_telemetry={"target": (36, 360)}
+                active_kv_telemetry={"target": (36, 360, 360, 72)}
             )
         )
     )
@@ -1078,14 +1199,18 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
         "active_kv_source_blocks": 80,
         "active_kv_completed_layers": 36,
         "active_kv_h2d_bytes": 360,
+        "active_kv_physical_h2d_bytes": 360,
+        "active_kv_physical_loads": 72,
     }
     assert events == [
         (
             "target",
             {
-                "source_blocks": 80,
-                "completed_layers": 36,
-                "h2d_bytes": 360,
+                    "source_blocks": 80,
+                    "completed_layers": 36,
+                    "h2d_bytes": 360,
+                    "physical_h2d_bytes": 360,
+                    "physical_loads": 72,
             },
         )
     ]
@@ -1095,7 +1220,7 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
     scheduler.update_connector_output(
         SimpleNamespace(
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                active_kv_telemetry={"target": (36, 360)}
+                active_kv_telemetry={"target": (36, 360, 360, 72)}
             )
         )
     )
@@ -1106,7 +1231,7 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
 def test_active_terminal_merges_history_with_same_step_meta_once() -> None:
     scheduler, request, events = _terminal_scheduler(
         RequestStatus.FINISHED_STOPPED,
-        telemetry=(31 * 36, 31 * 360),
+        telemetry=(31 * 36, 31 * 360, 31 * 360, 31 * 72),
     )
 
     _delay, fields = scheduler.request_finished(request)
@@ -1115,6 +1240,8 @@ def test_active_terminal_merges_history_with_same_step_meta_once() -> None:
         "active_kv_source_blocks": 80,
         "active_kv_completed_layers": 31 * 36,
         "active_kv_h2d_bytes": 31 * 360,
+        "active_kv_physical_h2d_bytes": 31 * 360,
+        "active_kv_physical_loads": 31 * 72,
     }
     assert events == []
     assert "target" in scheduler._req_status
@@ -1122,7 +1249,7 @@ def test_active_terminal_merges_history_with_same_step_meta_once() -> None:
     scheduler.update_connector_output(
         SimpleNamespace(
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                active_kv_telemetry={"target": (36, 360)}
+                active_kv_telemetry={"target": (36, 360, 360, 72)}
             )
         )
     )
@@ -1130,14 +1257,18 @@ def test_active_terminal_merges_history_with_same_step_meta_once() -> None:
         "active_kv_source_blocks": 80,
         "active_kv_completed_layers": 32 * 36,
         "active_kv_h2d_bytes": 32 * 360,
+        "active_kv_physical_h2d_bytes": 32 * 360,
+        "active_kv_physical_loads": 32 * 72,
     }
     assert events == [
         (
             "target",
             {
-                "source_blocks": 80,
-                "completed_layers": 32 * 36,
-                "h2d_bytes": 32 * 360,
+                    "source_blocks": 80,
+                    "completed_layers": 32 * 36,
+                    "h2d_bytes": 32 * 360,
+                    "physical_h2d_bytes": 32 * 360,
+                    "physical_loads": 32 * 72,
             },
         )
     ]
@@ -1158,7 +1289,7 @@ def test_active_abort_drops_late_telemetry_without_success() -> None:
     scheduler.update_connector_output(
         SimpleNamespace(
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                active_kv_telemetry={"target": (1, 10)}
+                active_kv_telemetry={"target": (1, 10, 10, 1)}
             )
         )
     )
@@ -1341,4 +1472,144 @@ def test_active_attention_80_blocks_uses_ordered_state_contract(
         workspace.local_block_table.data_ptr(),
         workspace.local_seq_lens.data_ptr(),
         workspace.reduce_seq_lens.data_ptr(),
+    )
+
+
+@pytest.mark.parametrize("query_len", (1, 16))
+def test_active_cohort_uses_shared_scratch_and_two_local_rows(
+    monkeypatch: pytest.MonkeyPatch, query_len: int
+) -> None:
+    keys = tuple(range(80))
+    cohort = ActiveKVCohort(
+        (
+            ActiveKVLease(
+                req_id="child-a",
+                keys=keys,
+                cpu_block_ids=keys,
+                external_block_count=80,
+                scratch_block_ids=tuple(range(64)),
+                row_index=0,
+                query_start=0,
+                query_len=query_len,
+                sequence_len=80 * 16 + query_len,
+            ),
+            ActiveKVLease(
+                req_id="child-b",
+                keys=keys,
+                cpu_block_ids=tuple(range(100, 180)),
+                external_block_count=80,
+                scratch_block_ids=tuple(range(64)),
+                row_index=1,
+                query_start=query_len,
+                query_len=query_len,
+                sequence_len=80 * 16 + query_len,
+            ),
+        )
+    )
+    metadata = SimpleNamespace(
+        active_kv_plan=cohort,
+        seq_threshold_3D=32,
+        block_table=torch.arange(240, dtype=torch.int32).view(2, 120),
+        softmax_segm_output=torch.empty((1, 32, 16, 128)),
+    )
+    workspace = (
+        triton_attn.TritonAttentionMetadata.create_active_kv_cohort_workspace(
+            metadata, cohort
+        )
+    )
+    metadata.active_kv_workspace = workspace
+
+    assert workspace.query_start_loc.tolist() == [0, query_len, 2 * query_len]
+    assert all(table.shape[0] == 2 for table in workspace.scratch_block_tables)
+    assert all(torch.equal(table[0], table[1]) for table in workspace.scratch_block_tables)
+    assert torch.equal(workspace.local_block_table[0], metadata.block_table[0, 80:])
+    assert torch.equal(workspace.local_block_table[1], metadata.block_table[1, 80:])
+
+    connector = SimpleNamespace(calls=[])
+    connector.load_active_kv_layer_chunk = (
+        lambda start, count: connector.calls.append((start, count))
+    )
+    monkeypatch.setattr(triton_attn, "get_kv_transfer_group", lambda: connector)
+    attention_calls = []
+
+    def fake_unified_attention(**kwargs):
+        attention_calls.append(
+            (
+                kwargs["ordered_softmax_stage"],
+                kwargs["past_only"],
+                kwargs["seqused_k"].tolist(),
+                kwargs["block_table"].clone(),
+                kwargs["q"].shape[0],
+            )
+        )
+
+    monkeypatch.setattr(triton_attn, "unified_attention", fake_unified_attention)
+    reduce_calls = []
+
+    class FakeReduce:
+        def __getitem__(self, grid):
+            def launch(**kwargs):
+                reduce_calls.append(
+                    (
+                        grid,
+                        kwargs["num_seqs"],
+                        kwargs["query_start_len_ptr"].tolist(),
+                        kwargs["seq_lens_ptr"].tolist(),
+                    )
+                )
+
+            return launch
+
+    monkeypatch.setattr(triton_attn, "reduce_segments", FakeReduce())
+    impl = object.__new__(triton_attn.TritonAttentionImpl)
+    impl.num_heads = 32
+    impl.num_kv_heads = 8
+    impl.head_size = 128
+    impl.scale = 128**-0.5
+    impl.alibi_slopes = None
+    impl.use_alibi_sqrt = False
+    impl.sliding_window = (-1, -1)
+    impl.logits_soft_cap = 0.0
+    impl.sinks = None
+    impl._kv_quant_mode = triton_attn.KVQuantMode.FP8_PER_TOKEN_HEAD
+    impl.chunk_lookback = -1
+    impl.use_td = False
+    query = torch.empty((2 * query_len, 32, 128), dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    key = torch.empty((300, 16, 8, 128), dtype=torch.float8_e4m3fn)
+    value = torch.empty_like(key)
+
+    impl._forward_active_kv_streaming(
+        query,
+        output,
+        key,
+        value,
+        metadata,
+        None,
+        None,
+        None,
+        torch.empty((300, 16, 8), dtype=torch.float32),
+        torch.empty((300, 16, 8), dtype=torch.float32),
+        None,
+    )
+
+    assert connector.calls == [(0, 64), (64, 16)]
+    assert [(stage, past, seqs, tokens) for stage, past, seqs, _, tokens in attention_calls] == [
+        (1, True, [1024, 1024], 2 * query_len),
+        (2, True, [256, 256], 2 * query_len),
+        (3, False, [query_len, query_len], 2 * query_len),
+    ]
+    assert torch.equal(attention_calls[0][3][0], attention_calls[0][3][1])
+    assert torch.equal(attention_calls[-1][3], workspace.local_block_table)
+    assert reduce_calls == (
+        [
+            (
+                (2 * query_len, 32),
+                2,
+                [0, query_len, 2 * query_len],
+                [80 * 16 + query_len] * 2,
+            )
+        ]
+        if query_len == 1
+        else []
     )
