@@ -1568,6 +1568,31 @@ ValueError；后续KV config仍按override生成160页，运行时由既有exter
 active/inactive两项启动聚焦与全active integration共23项通过。当前只允许重跑原GPU160 long命令一次；若进入运行后
 仍不能取得完整160-block active source或输出错误，再按实际运行路径定位，不修改dtype、容量或workload。
 
+修复复验已在`6ebb728`成功，工件为
+`/root/autodl-tmp/active-kv-streaming-6ebb728/long-active-candidate`：3/3成功，commit/dirty与event failure闭合；
+middle/target分别取得完整80/160-block active source，target输出与GPU254 oracle逐字一致，terminal为
+`1,152=36×32` layer-forwards和`6,228,541,440` H2D bytes。GPU160的159个数据页由此完成253页完整request，
+当前几何倍率为`253/159 = 1.5912×`，来自external-null allocation、CPU staging与逐层加载，不包含dtype/codec变化。
+实测`0.602778 RPS / 1,595.151 tok/s`，TTFT/E2E P95为`286.853/2,509.465 ms`；正确性与上下文目标通过，
+但32次forward重复传输160块仍是明确性能代价。
+
+下一步暂不运行模型或参数扫描，只允许只读量化H2D/attention/调度漏斗并预证明一个结构加载动作；候选必须保持同FP8、
+160/192/224 geometry、workload和ordered输出语义。last-copy继续作为确定性放置基础，chain只在其没有确定答案的残余
+动作空间学习；本次active数据面闭合不删除或替代在线学习模块。
+
+独立口径审计确认，`253/159 = 1.5912×`只称为固定16-token-block parent-chain下的
+**effective complete-request KV-footprint capacity**：分母是`ceil((2,497+32)/16)=159`个vanilla可驻留数据页，
+分子是`ceil((4,001+32)/16)=253`个已完成且oracle-matched的数据页。它不是冷启动任意单请求最大context或吞吐提升；
+target依赖root→middle先把2,560-token parent boundary物化到CPU primary。GPU160 LRU long只会重复已知的159页上限，
+不新增证据，故不运行。
+
+只读漏斗进一步证明target的32次forward逐层搬运160页，精确产生`6,228,541,440` bytes；target的1.801 s dispatch
+lag几乎全是parent dependency wait，client queue仅约0.03 ms，主要新增服务成本仍是串行重复H2D。当前唯一书面Go为
+`request-scoped persistent-tail scratch`无模型Fast：64 scratch固定分为48页流式区+16页请求内常驻尾段；首个forward
+搬160页，后31个只搬144页，预期H2D精确降至`5,625,151,488` bytes（-9.6875%），每层仍3次DMA/4次attention，
+GPU geometry、refcount、APC/physical-hit语义均不变。先只跑`1 cold + 31 warm`固定点，必须逐位一致、scratch仍64页、
+H2D与launch次数精确且copy+attention P50严格改善/P95不退化；任一失败停止，不扫描48/16、chunk、dtype或geometry。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
