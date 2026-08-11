@@ -1448,11 +1448,20 @@ V2 bridge和workload确实进入了`_forward_active_kv_streaming -> load_active_
 `_active_kv_handler.copy_hnd_layer_to_gpu`处因handler仍为`None`失败。这排除了“场景无动作”和“仍走普通null
 attention”，同时暴露此前所谓cross-layer worker注册闭合并未覆盖默认V2生产注册路径。
 
-本active-KV路线按预写停止条件正式No-Go：不写第三轮补丁，不重跑模型，不扫rate、chunk、geometry或backend，
-也不把失败run的2.034280 RPS/2,671.010 tok/s解释为性能。`253/159`仍为未实现目标，不是有效上下文扩展证据。
-显式active模式保留为失败原型，默认inactive的`last-copy deterministic base -> chain residual learning`及其已闭合
-tier-growing物理收益不受影响；在线学习特色继续保留。若未来另立active-data-plane结构冲刺，起点必须是默认V2
-worker真实cache-registration调用链与handler所有权，而不是继续修runner、attention公式、telemetry或benchmark。
+本run的性能资格仍为No-Go，失败数字2.034280 RPS/2,671.010 tok/s不得解释为收益，`253/159`也仍是未实现目标。
+但用户已明确要求先修完可观测、可修复的实现漏洞，再判断策略；因此不能用固定重试次数把明确数据面bug误判成
+架构No-Go。独立审计进一步证明只初始化handler同样错误：默认V2不是单一cross-layer HND tensor，而是36个
+per-layer canonical tensors；旧HND公式会把每层33,792-byte页面误算为每块936 bytes，静默丢失约35/36数据。
+
+当前书面Go只允许一次有界的V2 per-layer DMA修复：V1 cross-layer路径不动；V2在实际`register_kv_caches`后绑定
+既有CPU->GPU handler和layer map；active layer copy按canonical ref的真实tensor index选择该层src/dst，每block
+一个descriptor并复制完整page，保留inline FP8 data/scale。不改runner、attention数学、workload、geometry、rate、
+chunk或策略。3-layer独立tensor测试必须逐字节证明只改目标layer/blocks，现有V1 HND测试必须继续通过。通过后仅
+重跑原`boundary-active-all`一次并继承LRU；若仍有输出错误、crash、非36层terminal或无真实H2D，才正式终止
+active-KV路线。默认inactive的`last-copy deterministic base -> chain residual learning`及在线学习收益始终不受影响。
+该双布局实现现已本地闭合：故意打乱3个tensor顺序后仍按canonical ref选中目标layer，两个block精确复制
+`2 × 1,536 = 3,072` bytes，其他layer/row逐字节不变；V1 HND、V2 integration、Triton streaming、canonical
+runner和workload语义共79项通过，组合补丁可从官方vLLM 0.23.0 clean tree应用。
 
 ## 停止条件
 

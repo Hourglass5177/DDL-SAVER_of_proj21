@@ -319,7 +319,7 @@ index 6ee827f..3b1bc83 100644
          self.manager.reset_cache()
 
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
-index 8957ce3..ecdc806 100644
+index 8957ce3..387ddfb 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 @@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -355,10 +355,24 @@ index 8957ce3..ecdc806 100644
                      )
 
                  elif isinstance(layer_kv_cache_spec, MambaSpec):
-@@ -182,6 +192,74 @@ class OffloadingConnectorWorker:
+@@ -181,6 +191,87 @@ class OffloadingConnectorWorker:
+         )
 
          self._register_handlers(canonical_kv_caches)
-
++        if getattr(self.spec, "active_kv_streaming", False):
++            kv_cache_group = self.spec.kv_cache_config.kv_cache_groups[0]
++            layer_names = kv_cache_group.layer_names
++            layer_spec = kv_cache_group.kv_cache_spec
++            if isinstance(layer_spec, UniformTypeKVCacheSpecs):
++                layer_spec = layer_spec.kv_cache_specs[layer_names[0]]
++            assert isinstance(layer_spec, AttentionSpec)
++            self._active_kv_layer_indices = {
++                name: index for index, name in enumerate(layer_names)
++            }
++            self._active_kv_num_layers = len(layer_names)
++            self._active_kv_num_heads = layer_spec.num_kv_heads
++            self._active_kv_handler = self.spec._worker_handlers.cpu_to_gpu_handler
++
 +    def bind_active_kv_request_rows(
 +        self,
 +        metadata: OffloadingConnectorMetadata,
@@ -401,7 +415,7 @@ index 8957ce3..ecdc806 100644
 +        layer_name = self._active_kv_current_layer
 +        assert layer_name is not None
 +        end_block = start_block + num_blocks
-+        num_bytes = self._active_kv_handler.copy_hnd_layer_to_gpu(
++        num_bytes = self._active_kv_handler.copy_active_kv_layer_to_gpu(
 +            lease.cpu_block_ids[start_block:end_block],
 +            lease.scratch_block_ids[:num_blocks],
 +            layer_index=self._active_kv_layer_indices[layer_name],
@@ -426,11 +440,10 @@ index 8957ce3..ecdc806 100644
 +            old_bytes + num_bytes,
 +        )
 +        self._active_kv_current_layer = None
-+
+
      def register_cross_layers_kv_cache(
          self, kv_cache: torch.Tensor, attn_backend: type[AttentionBackend]
-     ):
-@@ -228,6 +306,14 @@ class OffloadingConnectorWorker:
+@@ -228,6 +319,14 @@ class OffloadingConnectorWorker:
          )
 
          self._register_handlers(canonical_kv_caches)
@@ -445,7 +458,7 @@ index 8957ce3..ecdc806 100644
 
      def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
-@@ -239,6 +325,7 @@ class OffloadingConnectorWorker:
+@@ -239,6 +338,7 @@ class OffloadingConnectorWorker:
              self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
      def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
@@ -453,7 +466,7 @@ index 8957ce3..ecdc806 100644
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
              success = self.worker.transfer_async(job_id, transfer_spec)
              assert success
-@@ -291,7 +378,10 @@ class OffloadingConnectorWorker:
+@@ -291,7 +391,10 @@ class OffloadingConnectorWorker:
 
      def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
          """Return completed transfer job IDs since the last call."""
@@ -465,7 +478,7 @@ index 8957ce3..ecdc806 100644
              return None
          meta = self._connector_worker_meta
          self._connector_worker_meta = OffloadingWorkerMetadata()
-@@ -312,5 +402,7 @@ class OffloadingConnectorWorker:
+@@ -312,5 +415,7 @@ class OffloadingConnectorWorker:
      def shutdown(self) -> None:
          self._unsubmitted_store_jobs.clear()
          self._load_jobs.clear()
@@ -1649,10 +1662,10 @@ index 478effc..68fe4ca 100644
                  self._allocated_block_reqs.add(request_id)
                  return req_blocks[prev_block_len:]
 diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_worker.py
-index 8154528..76161b9 100644
+index 8154528..ad1d341 100644
 --- a/vllm/v1/kv_offload/cpu/gpu_worker.py
 +++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
-@@ -241,6 +241,63 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -241,6 +241,115 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._event_pool: list[torch.Event] = []
          # list of pinned descriptor buffer sets available for re-use
          self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -1713,10 +1726,62 @@ index 8154528..76161b9 100644
 +                is_src_access_order_any=True,
 +            )
 +        return num_copy_ops * layer_bytes
++
++    def copy_active_kv_layer_to_gpu(
++        self,
++        cpu_block_ids: tuple[int, ...],
++        gpu_block_ids: tuple[int, ...],
++        *,
++        layer_index: int,
++        num_layers: int,
++        num_kv_heads: int,
++    ) -> int:
++        """Copy one active layer from either canonical KV layout."""
++        if len(self.src_tensors) == 1:
++            return self.copy_hnd_layer_to_gpu(
++                cpu_block_ids,
++                gpu_block_ids,
++                layer_index=layer_index,
++                num_layers=num_layers,
++                num_kv_heads=num_kv_heads,
++            )
++
++        data_ref = self.kv_cache_groups_data_refs[0][layer_index]
++        src_tensor = self.src_tensors[data_ref.tensor_idx]
++        dst_tensor = self.dst_tensors[data_ref.tensor_idx]
++        num_copy_ops = len(cpu_block_ids)
++        assert num_copy_ops == len(gpu_block_ids)
++        if (
++            self._active_kv_buffers is None
++            or self._active_kv_buffers[0].numel() < num_copy_ops
++        ):
++            self._active_kv_buffers = _new_descriptor_buffers(num_copy_ops)
++
++        batch_src, batch_dst, batch_sizes = self._active_kv_buffers
++        src = batch_src[:num_copy_ops]
++        dst = batch_dst[:num_copy_ops]
++        sizes = batch_sizes[:num_copy_ops]
++        src.numpy()[:] = (
++            src_tensor.data_ptr()
++            + np.asarray(cpu_block_ids, dtype=np.uint64) * src_tensor.stride(0)
++        )
++        dst.numpy()[:] = (
++            dst_tensor.data_ptr()
++            + np.asarray(gpu_block_ids, dtype=np.uint64) * dst_tensor.stride(0)
++        )
++        sizes.fill_(data_ref.page_size_bytes)
++        if num_copy_ops:
++            self._swap_blocks_batch(
++                src,
++                dst,
++                sizes,
++                is_src_access_order_any=True,
++            )
++        return num_copy_ops * data_ref.page_size_bytes
 
      @override
      def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
-@@ -467,6 +524,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -467,6 +576,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._stream_pool.clear()
          self._event_pool.clear()
          self._buffer_pool.clear()

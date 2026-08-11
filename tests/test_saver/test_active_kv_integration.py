@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -247,7 +248,7 @@ def test_cross_layer_register_initializes_hnd_copy_path() -> None:
     copied = []
 
     class Handler:
-        def copy_hnd_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
+        def copy_active_kv_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
             copied.append((cpu_ids, gpu_ids, kwargs))
             return 123
 
@@ -312,6 +313,124 @@ def test_cross_layer_register_initializes_hnd_copy_path() -> None:
     ]
 
 
+def test_v2_per_layer_register_and_copy_selects_complete_layer_page() -> None:
+    num_blocks = 6
+    num_heads = 4
+    block_size = 16
+    padded_head_size = 12
+    page_size = 2 * block_size * num_heads * padded_head_size
+    layer_names = ["layer.0", "layer.1", "layer.2"]
+    tensor_order = ["layer.2", "layer.0", "layer.1"]
+    cpu_layers = {
+        name: torch.empty(
+            (num_blocks, 2, block_size, num_heads, padded_head_size),
+            dtype=torch.int8,
+        )
+        for name in layer_names
+    }
+    gpu_layers = {
+        name: torch.full(
+            (num_blocks, 2, block_size, num_heads, padded_head_size),
+            -1,
+            dtype=torch.int8,
+        )
+        for name in layer_names
+    }
+    for layer_index, name in enumerate(layer_names):
+        for block_index in range(num_blocks):
+            cpu_layers[name][block_index].fill_(layer_index * 10 + block_index)
+
+    handler = object.__new__(SingleDirectionOffloadingHandler)
+    handler.src_tensors = [
+        cpu_layers[name].view(num_blocks, page_size) for name in tensor_order
+    ]
+    handler._active_kv_buffers = None
+    copied = {}
+
+    def copy(src, dst, sizes, *, is_src_access_order_any):
+        copied["src"] = src.clone()
+        copied["dst"] = dst.clone()
+        copied["sizes"] = sizes.clone()
+        copied["any"] = is_src_access_order_any
+        for src_ptr, dst_ptr, size in zip(
+            src.tolist(), dst.tolist(), sizes.tolist()
+        ):
+            ctypes.memmove(dst_ptr, src_ptr, size)
+
+    handler._swap_blocks_batch = copy
+    attention_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_heads,
+        head_size=padded_head_size,
+        dtype=torch.int8,
+    )
+    group = SimpleNamespace(
+        layer_names=layer_names,
+        kv_cache_spec=attention_spec,
+    )
+    canonical_seen = []
+
+    def get_handlers(canonical):
+        canonical_seen.append(canonical)
+        handler.dst_tensors = [tensor.tensor for tensor in canonical.tensors]
+        handler.kv_cache_groups_data_refs = canonical.group_data_refs
+        return ()
+
+    spec = SimpleNamespace(
+        active_kv_streaming=True,
+        kv_cache_config=SimpleNamespace(
+            num_blocks=num_blocks,
+            kv_cache_groups=[group],
+            kv_cache_tensors=[
+                SimpleNamespace(shared_by=[name]) for name in tensor_order
+            ],
+        ),
+        _worker_handlers=SimpleNamespace(cpu_to_gpu_handler=handler),
+        get_handlers=get_handlers,
+    )
+    worker = OffloadingConnectorWorker(spec)
+    worker.register_kv_caches(gpu_layers)
+
+    assert worker._active_kv_layer_indices == {
+        "layer.0": 0,
+        "layer.1": 1,
+        "layer.2": 2,
+    }
+    assert worker._active_kv_num_layers == 3
+    assert worker._active_kv_num_heads == 4
+    assert worker._active_kv_handler is handler
+    assert [ref.tensor_idx for ref in canonical_seen[0].group_data_refs[0]] == [1, 2, 0]
+
+    worker._active_kv_leases = {
+        "target": ActiveKVLease(
+            req_id="target",
+            keys=(b"a", b"b"),
+            cpu_block_ids=(1, 3),
+            external_block_count=2,
+            scratch_block_ids=(2, 4),
+        )
+    }
+    worker.set_active_kv_layer("layer.1")
+    assert worker.load_active_kv_layer_chunk(0, 2) == 3072
+
+    layer_tensor_index = 2
+    expected_src = handler.src_tensors[layer_tensor_index].data_ptr() + np.array(
+        [1, 3]
+    ) * handler.src_tensors[layer_tensor_index].stride(0)
+    expected_dst = handler.dst_tensors[layer_tensor_index].data_ptr() + np.array(
+        [2, 4]
+    ) * handler.dst_tensors[layer_tensor_index].stride(0)
+    np.testing.assert_array_equal(copied["src"].numpy(), expected_src)
+    np.testing.assert_array_equal(copied["dst"].numpy(), expected_dst)
+    assert copied["sizes"].tolist() == [page_size, page_size]
+    assert copied["any"] is True
+    assert torch.equal(gpu_layers["layer.1"][2], cpu_layers["layer.1"][1])
+    assert torch.equal(gpu_layers["layer.1"][4], cpu_layers["layer.1"][3])
+    assert torch.all(gpu_layers["layer.1"][[0, 1, 3, 5]] == -1)
+    assert torch.all(gpu_layers["layer.0"] == -1)
+    assert torch.all(gpu_layers["layer.2"] == -1)
+
+
 def test_hnd_copy_descriptors_select_only_one_layer() -> None:
     handler = object.__new__(SingleDirectionOffloadingHandler)
     handler.src_tensors = [torch.empty((6, 60), dtype=torch.int8)]
@@ -326,7 +445,7 @@ def test_hnd_copy_descriptors_select_only_one_layer() -> None:
         captured["any"] = is_src_access_order_any
 
     handler._swap_blocks_batch = copy
-    copied = handler.copy_hnd_layer_to_gpu(
+    copied = handler.copy_active_kv_layer_to_gpu(
         (1, 3),
         (2, 4),
         layer_index=1,
@@ -415,7 +534,7 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
         def __init__(self) -> None:
             self.calls = []
 
-        def copy_hnd_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
+        def copy_active_kv_layer_to_gpu(self, cpu_ids, gpu_ids, **kwargs):
             self.calls.append((cpu_ids, gpu_ids, kwargs))
             return len(cpu_ids) * 128
 
