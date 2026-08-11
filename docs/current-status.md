@@ -1682,6 +1682,18 @@ main158真实物理ID和middle的`q_len=1217/local77`，resident与aux均0 misma
 installed vLLM撤除。当前best恢复为`6ebb728`的ordered streaming与`1.5912×`完整请求KV-footprint容量；下一方向必须
 另立能减少真实H2D/改变active KV所有权的结构动作，或回到last-copy确定性基础上的chain残余在线学习，不复活本候选。
 
+下一唯一Go为`request-scoped layer-resident active-KV bank.v1`的无模型固定点。保持现有GPU160中的64个跨36层scratch
+logical IDs，不分配aux、不改main allocator；其`64×36=2,304`个page-layer重新静态打包为一个64页流式bank和14个
+完整model layer的160页request内执行副本，恰好`64+14×160=2,304`。首forward仍加载全部36层；后31个forward只为
+其余22层搬160页，预期H2D从`6,228,541,440`降至`3,882,024,960` bytes（-37.6736%），DMA从3,456降至
+2,154，attention仍4,608。CPU primary继续是权威副本；last-copy确定性放置、source-slot事务与chain残余学习均不改。
+该shape不复活single-layer aux、persistent token tail或纯copy/compute overlap。
+
+只运行一次RTX4090 true-inline-FP8 `36 layers×32 forwards`无模型fixed point，覆盖decode和一次long prefill；必须相对
+all-stream与dense逐位一致，实际GPU KV字节不超过现有main160预算，H2D/DMA/attention精确闭合为上述数值，新lease首轮
+不得读取旧resident layer，且critical P50至少改善10%、P95不退。任一失败立即No-Go，不扫描resident层数、bank、chunk、
+dtype、rate或geometry；通过后才允许最小production接线并只运行一次既有long。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
