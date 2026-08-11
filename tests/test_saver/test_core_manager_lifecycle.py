@@ -497,6 +497,7 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
     manager = Manager()
 
     class Scheduler:
+        active_kv_streaming = False
         config = SimpleNamespace(
             kv_group_configs=(SimpleNamespace(offloaded_block_size=32),)
         )
@@ -548,6 +549,7 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
     calls = []
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
+        active_kv_streaming=False,
         manager=SimpleNamespace(
             ssd_last_copy_admission_enabled=False,
             record_cache_geometry=lambda blocks: calls.append(
@@ -571,6 +573,7 @@ def test_connector_registers_last_copy_residency_probe_without_gpu_hook():
     residency_probe = lambda _key: True
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
+        active_kv_streaming=False,
         manager=SimpleNamespace(
             ssd_last_copy_admission_enabled=True,
             record_cache_geometry=lambda _blocks: None,
