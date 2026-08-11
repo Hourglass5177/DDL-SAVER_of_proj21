@@ -636,6 +636,68 @@ def test_v2_per_layer_register_and_copy_selects_complete_layer_page(
     assert torch.all(gpu_layers["layer.2"] == -1)
 
 
+def test_v2_contiguous_rows_coalesce_64_pages_into_one_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    num_blocks = 160
+    page_size = 37
+    handler = object.__new__(SingleDirectionOffloadingHandler)
+    source = (
+        torch.arange(num_blocks * page_size, dtype=torch.int32)
+        .remainder_(127)
+        .to(torch.int8)
+        .view(num_blocks, page_size)
+    )
+    handler.src_tensors = [source, torch.empty_like(source)]
+    handler.dst_tensors = [
+        torch.full((num_blocks, page_size), -1, dtype=torch.int8),
+        torch.full((num_blocks, page_size), -1, dtype=torch.int8),
+    ]
+    handler.kv_cache_groups_data_refs = [
+        [SimpleNamespace(tensor_idx=0, page_size_bytes=page_size)]
+    ]
+    handler._active_kv_buffers = None
+    stream_events, current = _install_active_stream_harness(monkeypatch, handler)
+    copied = {}
+
+    def copy(src, dst, sizes, *, is_src_access_order_any):
+        stream_events.append(("copy", current["stream"].name))
+        copied["src"] = src.clone()
+        copied["dst"] = dst.clone()
+        copied["sizes"] = sizes.clone()
+        copied["any"] = is_src_access_order_any
+        for src_ptr, dst_ptr, size in zip(
+            src.tolist(), dst.tolist(), sizes.tolist()
+        ):
+            ctypes.memmove(dst_ptr, src_ptr, size)
+
+    handler._swap_blocks_batch = copy
+    cpu_ids = tuple(range(8, 72))
+    gpu_ids = tuple(range(80, 144))
+    num_bytes = handler.copy_active_kv_layer_to_gpu(
+        cpu_ids,
+        gpu_ids,
+        layer_index=0,
+        num_layers=1,
+        num_kv_heads=4,
+    )
+
+    assert num_bytes == 64 * page_size
+    assert copied["src"].tolist() == [
+        handler.src_tensors[0].data_ptr() + 8 * page_size
+    ]
+    assert copied["dst"].tolist() == [
+        handler.dst_tensors[0].data_ptr() + 80 * page_size
+    ]
+    assert copied["sizes"].tolist() == [64 * page_size]
+    assert copied["any"] is True
+    assert torch.equal(
+        handler.dst_tensors[0][80:144], handler.src_tensors[0][8:72]
+    )
+    assert torch.all(handler.dst_tensors[0][:80] == -1)
+    assert torch.all(handler.dst_tensors[0][144:] == -1)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_active_cuda_copy_uses_non_default_stream_for_33792_byte_page() -> None:
     page_size = 33792
