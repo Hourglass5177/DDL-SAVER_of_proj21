@@ -497,7 +497,6 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
     manager = Manager()
 
     class Scheduler:
-        active_kv_streaming = False
         config = SimpleNamespace(
             kv_group_configs=(SimpleNamespace(offloaded_block_size=32),)
         )
@@ -549,7 +548,6 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
     calls = []
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
-        active_kv_streaming=False,
         manager=SimpleNamespace(
             ssd_last_copy_admission_enabled=False,
             record_cache_geometry=lambda blocks: calls.append(
@@ -573,7 +571,6 @@ def test_connector_registers_last_copy_residency_probe_without_gpu_hook():
     residency_probe = lambda _key: True
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
-        active_kv_streaming=False,
         manager=SimpleNamespace(
             ssd_last_copy_admission_enabled=True,
             record_cache_geometry=lambda _blocks: None,
@@ -1300,48 +1297,6 @@ def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):
     assert manager._promotion_scans == {}
     manager._finalize_promotion_scans()
     assert manager._direct_ready_prefix_positions == {}
-
-
-def test_layer_local_resident_load_records_absolute_prefix_positions(monkeypatch):
-    keys = [
-        _key(seed, group)
-        for seed in (47, 48)
-        for group in (0, 1)
-    ]
-    primary, tier = _Primary(4), _Secondary([])
-    primary.state.update({key: True for key in keys})
-    manager = _manager(primary, tier)
-    context = ReqContext("layer-local-resident")
-
-    monkeypatch.setattr(
-        offloading_manager.TieringOffloadingManager,
-        "prepare_load",
-        lambda *_args: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        offloading_manager.TieringOffloadingManager,
-        "complete_load",
-        lambda *_args: None,
-    )
-    manager.prepare_layer_local_resident_load(keys, context, 6)
-    manager.complete_load(keys, context)
-
-    event = next(
-        {"event": name, **fields}
-        for name, fields in manager._saver_metrics.events
-        if name == "external_gpu_load_completed"
-    )
-    assert event["position_basis"] == "direct_ready_lookup_prefix"
-    assert [row["logical_position"] for row in event["key_position_pairs"]] == [
-        6,
-        6,
-        7,
-        7,
-    ]
-    signature = _completed_external_loads([event])[
-        "completed_request_signatures"
-    ][0]
-    assert signature["position_scope"] == "full_prefix"
 
 
 def test_scan_external_key_remains_batch_local(monkeypatch):

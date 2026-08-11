@@ -639,18 +639,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         """Pin a CPU-primary prefix without creating a GPU load job."""
         return self.primary_tier.prepare_load(keys, req_context)
 
-    def prepare_layer_local_resident_load(
-        self,
-        keys: Collection[OffloadKey],
-        req_context: ReqContext,
-        start_position: int,
-    ) -> LoadStoreSpec:
-        key_list = list(keys)
-        self._direct_ready_prefix_positions[req_context.req_id] = (
-            self._logical_position_by_key(key_list, start_position)
-        )
-        return self.prepare_load(key_list, req_context)
-
     def complete_active_kv_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:

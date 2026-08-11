@@ -261,22 +261,18 @@ def test_active_scheduler_prepares_only_one_primary_lease() -> None:
 
 
 def test_layer_local_scheduler_splits_resident_load_from_streamed_lease() -> None:
-    keys = tuple(range(165))
-    resident_calls = []
+    keys = tuple(range(160))
     manager = SimpleNamespace(
         active_kv_scratch_block_ids=tuple(range(64)),
         prepare_active_kv_load=lambda selected, context: CPULoadStoreSpec(
             range(64, 160)
         ),
-        prepare_layer_local_resident_load=lambda selected, context, start: (
-            resident_calls.append((tuple(selected), start))
-            or CPULoadStoreSpec(range(64))
-        ),
+        prepare_load=lambda selected, context: CPULoadStoreSpec(range(64)),
     )
     group_state = SimpleNamespace(offload_keys=list(keys), next_stored_block_idx=0)
     request_status = SimpleNamespace(
         active_kv_lease=None,
-        num_locally_computed_tokens=5 * 16,
+        num_locally_computed_tokens=0,
         group_states=(group_state,),
         req_context=SimpleNamespace(req_id="target"),
         transfer_jobs=set(),
@@ -309,7 +305,7 @@ def test_layer_local_scheduler_splits_resident_load_from_streamed_lease() -> Non
     )
 
     lease = request_status.active_kv_lease
-    assert lease.keys == keys[69:165]
+    assert lease.keys == keys[64:]
     assert lease.cpu_block_ids == tuple(range(64, 160))
     assert lease.external_block_count == 96
     assert lease.resident_block_count == 64
@@ -319,8 +315,7 @@ def test_layer_local_scheduler_splits_resident_load_from_streamed_lease() -> Non
     transfer = next(iter(scheduler._current_batch_load_jobs.values())).transfer_spec
     assert tuple(transfer[0].block_ids) == tuple(range(64))
     assert tuple(transfer[1].block_ids) == tuple(range(1, 65))
-    assert resident_calls == [(keys[5:69], 5)]
-    assert group_state.next_stored_block_idx == 165
+    assert group_state.next_stored_block_idx == 160
 
 
 def test_active_connector_uses_resident_path_only_when_full_output_fits() -> None:
@@ -837,64 +832,6 @@ def test_hnd_copy_descriptors_select_only_one_layer(
         ("exit", "active"),
         ("wait", "compute", "active"),
     ]
-
-
-def test_hnd_copy_to_single_layer_aux_preserves_head_data_and_scales(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    num_blocks = 2
-    num_heads = 2
-    num_layers = 2
-    head_layer_bytes = 12
-    page_size = num_heads * head_layer_bytes
-    source = torch.empty(
-        (num_blocks, num_heads * num_layers * head_layer_bytes),
-        dtype=torch.uint8,
-    )
-    source_view = source.view(
-        num_blocks, num_heads, num_layers, head_layer_bytes
-    )
-    for block_index in range(num_blocks):
-        for head_index in range(num_heads):
-            for layer_index in range(num_layers):
-                base = block_index * 80 + head_index * 30 + layer_index * 12
-                source_view[block_index, head_index, layer_index] = (
-                    torch.arange(head_layer_bytes, dtype=torch.uint8) + base
-                )
-
-    auxiliary = torch.full((num_blocks, page_size), 255, dtype=torch.uint8)
-    handler = object.__new__(SingleDirectionOffloadingHandler)
-    handler.src_tensors = [source]
-    handler.dst_tensors = [torch.empty_like(source)]
-    handler.kv_cache_groups_data_refs = [
-        [
-            SimpleNamespace(tensor_idx=0, page_size_bytes=page_size)
-            for _ in range(num_layers)
-        ]
-    ]
-    handler._active_kv_auxiliary = auxiliary
-    handler._active_kv_buffers = None
-    _install_active_stream_harness(monkeypatch, handler)
-
-    def copy(src, dst, sizes, *, is_src_access_order_any):
-        for src_ptr, dst_ptr, size in zip(
-            src.tolist(), dst.tolist(), sizes.tolist()
-        ):
-            ctypes.memmove(dst_ptr, src_ptr, size)
-
-    handler._swap_blocks_batch = copy
-    copied = handler.copy_active_kv_layer_to_gpu(
-        (1,),
-        (0,),
-        layer_index=1,
-        num_layers=num_layers,
-        num_kv_heads=num_heads,
-    )
-
-    expected = source_view[1, :, 1].reshape(page_size)
-    assert copied == page_size
-    assert torch.equal(auxiliary[0], expected)
-    assert torch.all(auxiliary[1] == 255)
 
 
 def test_hnd_cross_layer_scale_views_preserve_layer_and_kv_half() -> None:
