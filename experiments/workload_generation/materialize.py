@@ -170,6 +170,11 @@ def materialize_canonical_rows(
         if suffix_tokens == 0:
             suffix = ""
             prompt_tokens = prefix_tokens
+        elif suffix_tokens == 1:
+            suffix = "\n"
+            prompt_tokens = len(
+                tokenizer.encode(prefix + suffix, add_special_tokens=False)
+            )
         elif request.request_id == point.output_probe_request_id:
             anchor = (
                 " A"

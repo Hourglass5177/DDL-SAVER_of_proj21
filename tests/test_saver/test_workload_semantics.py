@@ -117,10 +117,7 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
         parent_id = row["parent_request_id"]
         if parent_id:
             assert row["prompt"].startswith(by_id[parent_id]["prompt"])
-            assert row["eligible_reuse_tokens"] >= (
-                by_id[parent_id]["prompt_tokens"] // point.block_tokens
-                * point.block_tokens
-            )
+            assert row["eligible_reuse_tokens"] == by_id[parent_id]["prefix_tokens"]
             assert row["depends_on_request_id"] == parent_id
     for lengths in lengths_by_session.values():
         assert lengths == sorted(lengths)
@@ -131,6 +128,7 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
     assert len(rows) == 24
     assert Counter(phases) == {"learn": 14, "shift": 8, "recall": 2}
     assert {row["suffix_tokens"] for row in rows} == {1}
+    assert all(row["prompt"].endswith("\n") for row in rows)
     assert max(row["prompt_tokens"] for row in rows) == 1985
 
     manifest = build_canonical_manifest(
