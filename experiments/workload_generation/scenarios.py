@@ -804,8 +804,8 @@ def _build_active_kv_tier_growing_point() -> WorkloadPointSpec:
         return request_id.replace(baseline.point_id, point_id, 1)
 
     active_root = f"{point_id}-active-root-80"
-    active_middle = f"{point_id}-active-middle-160"
-    active_target = f"{point_id}-active-target-250"
+    active_middle = f"{point_id}-active-middle-156"
+    active_target = f"{point_id}-active-target-248"
     active_root_request = f"{point_id}-active-root"
     active_middle_request = f"{point_id}-active-middle"
     active_repeat_request = f"{point_id}-active-middle-repeat"
@@ -877,8 +877,8 @@ def _build_active_kv_tier_growing_point() -> WorkloadPointSpec:
         (
             *baseline.nodes,
             ContentNode(active_root, None, 80),
-            ContentNode(active_middle, active_root, 80),
-            ContentNode(active_target, active_middle, 90),
+            ContentNode(active_middle, active_root, 76),
+            ContentNode(active_target, active_middle, 92),
         ),
         (*active_requests, *tier_requests),
         "Active owner prelude followed by the canonical tier-growing pressure trace.",

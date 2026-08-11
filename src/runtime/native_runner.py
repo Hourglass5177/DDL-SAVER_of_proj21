@@ -142,13 +142,8 @@ def validate_native_geometry(
 ) -> None:
     active_kv_streaming = bool(getattr(args, "active_kv_streaming", False))
     active_kv_scratch_blocks = int(getattr(args, "active_kv_scratch_blocks", 0))
-    store_admission_mode = str(
-        getattr(args, "store_admission_mode", "adaptive")
-    )
     if active_kv_streaming and active_kv_scratch_blocks != 64:
         raise ValueError("active-KV streaming requires exactly 64 scratch blocks")
-    if active_kv_streaming and store_admission_mode != "all":
-        raise ValueError("active-KV streaming requires store admission mode all")
     if not active_kv_streaming and active_kv_scratch_blocks != 0:
         raise ValueError("active-KV scratch blocks require active streaming")
     required_tokens = max(

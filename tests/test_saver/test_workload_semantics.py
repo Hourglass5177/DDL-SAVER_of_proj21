@@ -324,7 +324,7 @@ def test_active_kv_tier_growing_reuses_order_with_streaming_geometry():
     assert [
         sum(node.block_count for node in point.content_path(active_node.content_id))
         for active_node in active_nodes
-    ] == [80, 160, 250]
+    ] == [80, 156, 248]
     assert point.resource_pool.capacity_bytes == 576
     assert point.tier_capacity is None
 
@@ -337,16 +337,20 @@ def test_active_kv_tier_growing_reuses_order_with_streaming_geometry():
     ]
     assert [row["prefix_tokens"] for row in active_rows] == [
         1280,
-        2560,
-        2560,
-        4000,
+        2496,
+        2496,
+        3968,
     ]
     assert [row["prompt_tokens"] for row in active_rows] == [
         1281,
-        2561,
-        2561,
-        4001,
+        2497,
+        2497,
+        3969,
     ]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in active_rows
+    ] == [83, 159, 159, 251]
     assert [row["depends_on_request_id"] for row in active_rows] == [
         "",
         "active-kv-tier-growing-active-root",
@@ -354,7 +358,7 @@ def test_active_kv_tier_growing_reuses_order_with_streaming_geometry():
         "active-kv-tier-growing-active-middle-repeat",
     ]
     target = active_rows[-1]
-    assert target["eligible_reuse_tokens"] == 2560
+    assert target["eligible_reuse_tokens"] == 2496
     assert target["scenario"] == "active_kv_tier_growing"
     assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
         [index * 1000.0 / 3.0 for index in range(52)]
