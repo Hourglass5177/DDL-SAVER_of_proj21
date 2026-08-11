@@ -96,6 +96,30 @@ def test_completed_gpu_groups_publish_committed_chain_priorities() -> None:
     assert engine._content_metadata[coordinator.content_id(new[0])].position == 1
 
 
+def test_gpu_retention_priority_is_position_major_across_roots() -> None:
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="chain")
+
+    def complete_root(request_id: str, base: int):
+        keys = (_key(base), _key(base + 1))
+        coordinator.stage_gpu_access(
+            ((0, keys[0]), (1, keys[1])), request_id, reused=True
+        )
+        coordinator.complete_gpu_access(request_id, 2)
+        return coordinator.finish_request(request_id, commit_allowed=True)
+
+    first = complete_root("first-root", 90)
+    second = complete_root("second-root", 92)
+
+    assert [priority for _group, _position, priority in first] == [
+        (0.0, 1),
+        (-1.0, 1),
+    ]
+    assert [priority for _group, _position, priority in second] == [
+        (0.0, 1),
+        (-1.0, 1),
+    ]
+
+
 def test_gpu_abort_and_partial_group_publish_no_retention() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,

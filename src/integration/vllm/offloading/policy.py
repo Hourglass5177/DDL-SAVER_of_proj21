@@ -414,10 +414,9 @@ class SAVERPolicyCoordinator:
                 groups = {int(get_offload_group_idx(key)) for key in keys}
                 if len(keys) != self.expected_kv_groups or groups != expected_groups:
                     continue
-                priority = self.eviction_engine.retention_priority(content)
-                if priority is None:
-                    continue
                 position = positions[content]
+                reuse_count = min(self._states[key].reuse_count for key in keys)
+                priority = (-float(position), reuse_count)
                 retention.extend(
                     (int(get_offload_group_idx(key)), position, priority)
                     for key in keys

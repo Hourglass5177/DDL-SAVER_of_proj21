@@ -2110,6 +2110,20 @@ Fast通过后才把明确评价维度加入同一candidate-local rank aggregatio
 LRU/candidate。至少三个场景物理prefix不退化、至少两个严格提升，所有场景输出正确且吞吐至少保留95%，才冻结
 策略层。有效上下文倍数继续单列数据层已闭合的`1.578616×/1.805031×`，不得与策略prefix增量相乘。
 
+`5fbb031`首次Fast已在云端真实RTX 4090完成。48/48、same-boundary output、physical/tier有效，event failure为0；
+request/token throughput为`2.907079 RPS / 3,064.061 tok/s`，但`cpu-recall`从现有chain的1,920降至1,040，
+`recall`从6,992降至3,504，全trace从38,400降至31,984，明确不通过。逐请求不是随机抖动，而是A/B被固定偏置
+为`80/960 tokens`，后续A7--A9始终只有80。根因是GPU retention直接把cohort级`(heat,-position)`作为全局
+priority：微小fast decay差异会把整条root链排在另一条之前，free sequence又稳定惩罚先完成的A，形成跨root
+starvation。独立调用链审计同时否证external load漏发布；真实H2D完成后已有`cache_blocks -> stage_new_blocks ->
+complete_gpu_access`闭环，禁止把可能含scatter的CPU `_ready_keys`粗暴并入GPU resident集合。
+
+按“只修一次明确结构错误”的既定条件，唯一修复把GPU priority改为现有在线状态的position-major
+`(-position, reuse_count)`：先逐出深层，同一位置再由已观测复用频率决定，避免微小cohort差异清空整条root；不加
+参数、TTL、scope、第二学习器或新动作。CPU chain仍保留fast/slow heat、Ghost和64窗口。聚焦80项通过；现在只允许
+重跑原Fast命令一次。若`cpu-recall`不严格高于1,920或两phase合计不高于8,912，整条GPU soft-retention路线立即
+精确退役，不再改分数或workload。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

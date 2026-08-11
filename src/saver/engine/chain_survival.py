@@ -274,16 +274,6 @@ class EvidenceGatedChainSurvivalEngine:
             self._ghost_recall_count += 1
         return ghost_recalled
 
-    def retention_priority(
-        self,
-        logical_content_id: Hashable,
-    ) -> tuple[float, int] | None:
-        """Return the committed chain rank for one soft-retained GPU block."""
-
-        if logical_content_id not in self._content_metadata:
-            return None
-        return self._rank_key(logical_content_id)
-
     def _record_eviction(self, logical_content_id: Hashable) -> None:
         if self._bounded_put(
             self._ghost,
