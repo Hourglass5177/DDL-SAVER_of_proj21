@@ -1663,6 +1663,15 @@ attention仍4,608。该启动配置会失去159-page boundary resident fast path
 critical P50至少改善10%且P95不退。失败立即No-Go；通过后才实现mixed allocator、普通resident load、auxiliary worker/attention
 接线及physical reducer，随后只跑一次既有long。
 
+该固定点已由`1839207`在RTX4090一次完成，工件为
+`/root/autodl-tmp/active-kv-layer-local-scratch-1839207.json`。decode与long prefill相对all-stream和dense均逐位一致；
+candidate占`194,371,584` bytes，低于GPU160预算270,336 bytes；H2D为`3,814,981,632` bytes（-38.75%），
+active DMA为2,304，attention为4,608。all-stream与candidate的critical P50分别为51.001/44.017 ms（+13.69%），
+P95为54.592/47.635 ms（+12.74%），首个candidate样本已包含resident64的一次加载。当前Go升级为生产接线：只实现
+long专用main158+single-layer aux64、resident-prefix64普通load、streamed-suffix96 active lease及其ordered attention/物理归因；
+保留既有160-block模式、last-copy确定性规则与chain残余学习器。聚焦正确性闭合后只重跑一次既有long，输出不一致或吞吐不高于
+`6ebb728`的0.602778 RPS即停止，不追加geometry或chunk扫描。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
