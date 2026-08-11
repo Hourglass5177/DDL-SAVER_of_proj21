@@ -165,7 +165,9 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
 
 def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
     tokenizer = _CharacterTokenizer()
-    long_point, boundary_point, capacity_point = build_active_kv_workloads()
+    long_point, boundary_point, capacity_point, branch_point = (
+        build_active_kv_workloads()
+    )
 
     long_rows = materialize_canonical_rows(
         long_point, tokenizer, request_rate=3.0
@@ -232,9 +234,41 @@ def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
         for point in (long_point, boundary_point, capacity_point)
     ] == [254, 160, 288]
 
-    for rows in (long_rows, boundary_rows, capacity_rows):
+    branch_rows = materialize_canonical_rows(
+        branch_point, tokenizer, request_rate=3.0
+    )
+    assert [node.block_count for node in branch_point.nodes] == [156, 36, 36]
+    assert [row["prefix_tokens"] for row in branch_rows] == [2496, 3072, 3072]
+    assert [row["prompt_tokens"] for row in branch_rows] == [2497, 3073, 3073]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in branch_rows
+    ] == [159, 195, 195]
+    assert [row["eligible_reuse_tokens"] for row in branch_rows] == [
+        0,
+        2496,
+        2496,
+    ]
+    assert [row["arrival_offset_ms"] for row in branch_rows] == pytest.approx(
+        [0.0, 1000.0 / 3.0, 1000.0 / 3.0]
+    )
+    assert [row["parent_request_id"] for row in branch_rows] == [
+        "",
+        "active-kv-shared-branch-root",
+        "active-kv-shared-branch-root",
+    ]
+    assert [row["depends_on_request_id"] for row in branch_rows] == [
+        "",
+        "active-kv-shared-branch-root",
+        "active-kv-shared-branch-root",
+    ]
+    assert branch_point.resource_pool.capacity_bytes == 238
+
+    for rows in (long_rows, boundary_rows, capacity_rows, branch_rows):
         assert {row["suffix_tokens"] for row in rows} == {1}
         assert {row["output_tokens"] for row in rows} == {32}
+
+    for rows in (long_rows, boundary_rows, capacity_rows):
         assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
             [index * 1000.0 / 3.0 for index in range(len(rows))]
         )

@@ -741,6 +741,57 @@ def _build_active_kv_parent_chain_point(
     )
 
 
+def _build_active_kv_shared_branch_point() -> WorkloadPointSpec:
+    point_id = "active-kv-shared-branch"
+    root_node = f"{point_id}-root-156"
+    root_request = f"{point_id}-root"
+    branch_nodes = tuple(f"{point_id}-branch-{name}-36" for name in ("a", "b"))
+    nodes = (
+        ContentNode(root_node, None, 156),
+        *(ContentNode(node_id, root_node, 36) for node_id in branch_nodes),
+    )
+    requests = (
+        RequestSpec(
+            request_id=root_request,
+            timestamp=0.0,
+            leaf_id=root_node,
+            suffix_blocks=0,
+            suffix_tokens=1,
+            output_tokens=OUTPUT_TOKENS,
+            phase="active-context",
+            scenario="active_kv_shared_branch",
+            tenant_id=f"{point_id}-root",
+        ),
+        *(
+            RequestSpec(
+                request_id=f"{point_id}-branch-{name}",
+                timestamp=1.0,
+                leaf_id=node_id,
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase="active-context",
+                scenario="active_kv_shared_branch",
+                tenant_id=f"{point_id}-{name}",
+                parent_request_id=root_request,
+            )
+            for name, node_id in zip(("a", "b"), branch_nodes, strict=True)
+        ),
+    )
+    return _point(
+        point_id,
+        "adaptability",
+        "active_kv_shared_branch",
+        nodes,
+        requests,
+        "Two active siblings consume one shared CPU-resident parent prefix.",
+        capacity_blocks=238,
+        score_phases=("active-context",),
+        output_probe_request_id=requests[-1].request_id,
+        output_probe_expected_source="active_cpu_stream",
+    )
+
+
 def build_active_kv_workloads() -> tuple[WorkloadPointSpec, ...]:
     return (
         _build_active_kv_parent_chain_point(
@@ -755,6 +806,7 @@ def build_active_kv_workloads() -> tuple[WorkloadPointSpec, ...]:
             "active-kv-capacity",
             (100, 192, 284),
         ),
+        _build_active_kv_shared_branch_point(),
     )
 
 

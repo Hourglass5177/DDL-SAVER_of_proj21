@@ -241,7 +241,7 @@ def materialize_canonical_rows(
                 "schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
                 "request_id": request.request_id,
                 "arrival_offset_ms": (
-                    request_index * 1000.0 / request_rate
+                    request.timestamp * 1000.0 / request_rate
                     if request_rate is not None
                     else request.timestamp
                 ),
