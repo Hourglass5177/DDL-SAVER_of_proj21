@@ -445,15 +445,6 @@ class SAVERPolicyCoordinator:
             ssd_resident=state.ssd_resident,
         )
 
-    def is_first_owner_cold(self, key: OffloadKey) -> bool:
-        state = self._states.get(key)
-        return bool(
-            state is not None
-            and state.finished_owners + len(state.active_requests) <= 1
-            and state.access_count == 0
-            and state.reuse_count == 0
-        )
-
     def _store_frontier(self, owners: int) -> int:
         return self.store_probation_tokens * (
             self.store_frontier_growth_factor ** max(0, owners - 1)
@@ -1036,44 +1027,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         for key in reversed(tuple(keys)):
             if key in self.blocks:
                 self.blocks.move_to_end(key)
-
-    def probation_completed_store(self, keys: Iterable[OffloadKey]) -> None:
-        if self.coordinator.policy_mode != "chain":
-            return
-        grouped: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
-        for key in keys:
-            grouped.setdefault(self.coordinator.content_id(key), []).append(key)
-
-        expected = self.coordinator.expected_kv_groups
-        cold_groups: list[tuple[int, tuple[OffloadKey, ...]]] = []
-        for group_keys in grouped.values():
-            ordered = tuple(sorted(group_keys, key=get_offload_group_idx))
-            if (
-                len(ordered) != expected
-                or tuple(int(get_offload_group_idx(key)) for key in ordered)
-                != tuple(range(expected))
-            ):
-                continue
-            blocks = tuple(self.blocks.get(key) for key in ordered)
-            if not all(
-                block is not None and block.is_ready and block.ref_cnt == 0
-                for block in blocks
-            ):
-                continue
-            if not all(
-                self.coordinator.is_first_owner_cold(key) for key in ordered
-            ):
-                continue
-            cold_groups.append(
-                (self.coordinator.snapshot(ordered[0]).token_start, ordered)
-            )
-
-        cold_groups.sort(key=lambda item: item[0], reverse=True)
-        probation = tuple(
-            key for _position, group_keys in cold_groups for key in group_keys
-        )
-        for key in reversed(probation):
-            self.blocks.move_to_end(key, last=False)
 
     def first_admission_reference(
         self,

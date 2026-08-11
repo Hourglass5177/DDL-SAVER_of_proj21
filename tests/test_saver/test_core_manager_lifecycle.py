@@ -235,7 +235,6 @@ class _Primary:
         self.next_promotion_source_slot_offer = None
         self.promotion_source_slot_offer = None
         self.pop_promotion_source_slot_offer_calls = 0
-        self.probation_calls = []
 
     def lookup(self, key, _context):
         return self.state.get(key, False)
@@ -298,9 +297,6 @@ class _Primary:
         return offer
 
     complete_store = complete_write
-
-    def probation_completed_store(self, keys):
-        self.probation_calls.append(list(keys))
 
     @property
     def capacity_blocks(self):
@@ -458,7 +454,6 @@ def test_cache_geometry_and_cpu_store_completion_are_exact():
     assert geometry["logical_block_bytes"] == 20
     assert completion["completed_blocks"] == 2
     assert completion["expected_kv_groups"] == 2
-    assert primary.probation_calls == [keys]
 
 
 def test_preliminary_touch_updates_primary_only():
@@ -679,7 +674,6 @@ def test_complete_prefix_reserves_loads_pins_and_releases():
     manager._process_finished_jobs()
 
     assert all(primary.state[key] is True for key in keys)
-    assert primary.probation_calls == []
     assert all(primary.pins[key] == 1 for key in keys)
     manager._release_promotion_plan("owner", "gpu_load_prepared")
     _assert_empty(manager)
