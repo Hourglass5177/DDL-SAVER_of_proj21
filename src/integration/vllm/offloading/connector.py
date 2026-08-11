@@ -2,113 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_offload.base import OffloadKey
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId
-
-    from .manager import SAVERTieringOffloadingManager
-
-
-class SAVERGPUChainObserver:
-    """Feed completed GPU APC accesses into the existing chain cohort."""
-
-    admission_enabled = False
-    victim_selection_enabled = False
-    access_tracking_enabled = True
-
-    def __init__(self, manager: SAVERTieringOffloadingManager) -> None:
-        self._manager = manager
-
-    def admit(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
-    ) -> Sequence[bool]:
-        del request_id
-        return (True,) * len(candidates)
-
-    def close_admission(
-        self,
-        request_id: str,
-        admitted_keys: Sequence[BlockHashWithGroupId],
-        bypassed_keys: Sequence[BlockHashWithGroupId],
-    ) -> None:
-        del request_id, admitted_keys, bypassed_keys
-
-    def _stage(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
-        *,
-        reused: bool,
-    ) -> None:
-        self._manager.stage_gpu_apc_access(
-            request_id,
-            tuple((position, OffloadKey(key)) for position, key in candidates),
-            reused=reused,
-        )
-
-    def stage_hits(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
-    ) -> None:
-        self._stage(request_id, candidates, reused=True)
-
-    def stage_new_blocks(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
-    ) -> None:
-        self._stage(request_id, candidates, reused=False)
-
-    def complete_access(self, request_id: str, completed_blocks: int) -> None:
-        self._manager.complete_gpu_apc_access(request_id, completed_blocks)
-
-    def prepare_native_victims(
-        self,
-        request_id: str,
-        candidates: Sequence[
-            tuple[int, int, BlockHashWithGroupId | None]
-        ],
-        native_handles: Sequence[int],
-    ) -> tuple[Any, Sequence[int] | None]:
-        del request_id, candidates, native_handles
-        return None, None
-
-    def close_native_victims(
-        self,
-        request_id: str,
-        token: Any,
-        selected: Sequence[tuple[int, int, BlockHashWithGroupId]],
-        applied: Sequence[tuple[int, int, BlockHashWithGroupId]],
-    ) -> None:
-        del request_id, token, selected, applied
 
 
 class SAVEROffloadingConnector(OffloadingConnector):
     """Bind SAVER's scheduler policy to vLLM's optional GPU APC hook."""
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         assert self.connector_scheduler is not None
         self._gpu_block_pool = gpu_block_pool
         manager = self.connector_scheduler.manager
         manager.record_cache_geometry(gpu_block_pool.num_gpu_blocks)
-        gpu_block_pool.set_gpu_apc_hook(
-            SAVERGPUChainObserver(manager)
-            if manager.policy_mode == "chain"
-            else None
-        )
+        gpu_block_pool.set_gpu_apc_hook(None)
         if self.connector_scheduler.active_kv_streaming:
             scratch_ids = gpu_block_pool.reserve_active_kv_scratch(
                 self.connector_scheduler.active_kv_scratch_blocks
@@ -200,4 +114,4 @@ class SAVEROffloadingConnector(OffloadingConnector):
         return super().request_finished_all_groups(request, block_ids)
 
 
-__all__ = ["SAVERGPUChainObserver", "SAVEROffloadingConnector"]
+__all__ = ["SAVEROffloadingConnector"]

@@ -619,28 +619,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         return self._ssd_last_copy_admission_enabled
 
     @property
-    def policy_mode(self) -> str:
-        return self._coordinator.policy_mode
-
-    def stage_gpu_apc_access(
-        self,
-        request_id: str,
-        candidates: Collection[tuple[int, OffloadKey]],
-        *,
-        reused: bool,
-    ) -> None:
-        self._coordinator.stage_gpu_access(
-            candidates,
-            request_id,
-            reused=reused,
-        )
-
-    def complete_gpu_apc_access(
-        self, request_id: str, completed_blocks: int
-    ) -> None:
-        self._coordinator.complete_gpu_access(request_id, completed_blocks)
-
-    @property
     def active_kv_scratch_block_ids(self) -> tuple[int, ...]:
         return self._active_kv_scratch_block_ids
 
