@@ -530,7 +530,7 @@ index 20888c7..8afd9c7 100644
      def wait_for_save(self):
          # Store deferral is handled in get_finished(), which always runs even
 diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
-index 716d56e..bf03ca8 100644
+index 716d56e..30cf021 100644
 --- a/vllm/v1/attention/backends/triton_attn.py
 +++ b/vllm/v1/attention/backends/triton_attn.py
 @@ -3,7 +3,7 @@
@@ -568,9 +568,9 @@ index 716d56e..bf03ca8 100644
 
 +@dataclass
 +class ActiveKVWorkspace:
-+    partial_output: torch.Tensor
-+    partial_max: torch.Tensor
-+    partial_expsum: torch.Tensor
++    ordered_acc: torch.Tensor
++    ordered_max: torch.Tensor
++    ordered_expsum: torch.Tensor
 +    query_start_loc: torch.Tensor
 +    scratch_block_tables: tuple[torch.Tensor, ...]
 +    external_seq_lens: tuple[torch.Tensor, ...]
@@ -582,7 +582,7 @@ index 716d56e..bf03ca8 100644
  @dataclass
  class TritonAttentionMetadata:
      # NOTE(sang): Definition of context_len, query_len, and seq_len.
-@@ -88,6 +105,69 @@ class TritonAttentionMetadata:
+@@ -88,6 +105,85 @@ class TritonAttentionMetadata:
      prefix_scheduler_metadata: torch.Tensor | None = None
      mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
      mm_prefix_range_tensor: torch.Tensor | None = None
@@ -594,26 +594,42 @@ index 716d56e..bf03ca8 100644
 +        query_len = plan.query_len
 +        num_heads = self.softmax_segm_output.shape[1]
 +        head_size_padded = self.softmax_segm_output.shape[3]
-+        num_reduce_segments = 4
++        num_state_segments = 1 if query_len > 1 else NUM_PAR_SOFTMAX_SEGMENTS
 +        external_chunks = (plan.external_block_count + 63) // 64
 +        chunk_sizes = tuple(
 +            min(64, plan.external_block_count - chunk_index * 64)
 +            for chunk_index in range(external_chunks)
 +        )
 +        return ActiveKVWorkspace(
-+            partial_output=torch.zeros(
-+                (query_len, num_heads, num_reduce_segments, head_size_padded),
++            ordered_acc=torch.empty(
++                (
++                    (query_len, num_heads, head_size_padded)
++                    if num_state_segments == 1
++                    else (
++                        query_len,
++                        num_heads,
++                        num_state_segments,
++                        head_size_padded,
++                    )
++                ),
 +                dtype=torch.float32,
 +                device=device,
 +            ),
-+            partial_max=torch.full(
-+                (query_len, num_heads, num_reduce_segments),
-+                float("-inf"),
++            ordered_max=torch.empty(
++                (
++                    (query_len, num_heads)
++                    if num_state_segments == 1
++                    else (query_len, num_heads, num_state_segments)
++                ),
 +                dtype=torch.float32,
 +                device=device,
 +            ),
-+            partial_expsum=torch.zeros(
-+                (query_len, num_heads, num_reduce_segments),
++            ordered_expsum=torch.empty(
++                (
++                    (query_len, num_heads)
++                    if num_state_segments == 1
++                    else (query_len, num_heads, num_state_segments)
++                ),
 +                dtype=torch.float32,
 +                device=device,
 +            ),
@@ -646,13 +662,13 @@ index 716d56e..bf03ca8 100644
 +                device=device,
 +            ),
 +            reduce_seq_lens=torch.tensor(
-+                [num_reduce_segments * 16], dtype=torch.int32, device=device
++                [plan.sequence_len], dtype=torch.int32, device=device
 +            ),
 +        )
 
      @staticmethod
      def compute_mm_prefix_range_tensor(
-@@ -418,31 +498,32 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -418,31 +514,32 @@ class TritonAttentionImpl(AttentionImpl):
              raw
          )
 
@@ -699,7 +715,7 @@ index 716d56e..bf03ca8 100644
          )
          self._v_scale_cache.fill_(1.0)
 
-@@ -631,6 +712,22 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -631,6 +728,22 @@ class TritonAttentionImpl(AttentionImpl):
 
          mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
@@ -722,7 +738,7 @@ index 716d56e..bf03ca8 100644
          unified_attention(
              q=query[:num_actual_tokens],
              k=key_cache,
-@@ -667,6 +764,134 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -667,6 +780,161 @@ class TritonAttentionImpl(AttentionImpl):
 
          return output
 
@@ -748,14 +764,14 @@ index 716d56e..bf03ca8 100644
 +        output_slice = output[query_start:query_end]
 +        external_blocks = plan.external_block_count
 +        external_chunks = (external_blocks + 63) // 64
-+        num_reduce_segments = 4
 +        head_size_padded = next_power_of_2(self.head_size)
 +        workspace = attn_metadata.active_kv_workspace
 +        assert workspace is not None
 +        connector = get_kv_transfer_group()
 +
-+        def partial(
-+            segment_index: int,
++        def attend_chunk(
++            chunk_index: int,
++            chunk_start: int,
 +            seq_len: int,
 +            seq_lens: torch.Tensor,
 +            block_table: torch.Tensor,
@@ -782,10 +798,12 @@ index 716d56e..bf03ca8 100644
 +                k_descale=k_descale,
 +                v_descale=v_descale,
 +                seq_threshold_3D=attn_metadata.seq_threshold_3D,
-+                num_par_softmax_segments=1,
-+                softmax_segm_output=workspace.partial_output,
-+                softmax_segm_max=workspace.partial_max,
-+                softmax_segm_expsum=workspace.partial_expsum,
++                num_par_softmax_segments=(
++                    1 if query_len > 1 else NUM_PAR_SOFTMAX_SEGMENTS
++                ),
++                softmax_segm_output=workspace.ordered_acc,
++                softmax_segm_max=workspace.ordered_max,
++                softmax_segm_expsum=workspace.ordered_expsum,
 +                sinks=self.sinks,
 +                output_scale=output_scale,
 +                kv_quant_mode=self._kv_quant_mode,
@@ -794,11 +812,30 @@ index 716d56e..bf03ca8 100644
 +                chunk_lookback=self.chunk_lookback,
 +                use_td=self.use_td,
 +                past_only=past_only,
-+                defer_segment_reduce=True,
-+                deferred_segment_index=segment_index,
-+                deferred_num_segments=num_reduce_segments,
++                defer_segment_reduce=query_len == 1,
++                ordered_softmax_state=(
++                    (
++                        workspace.ordered_acc,
++                        workspace.ordered_max,
++                        workspace.ordered_expsum,
++                    )
++                    if query_len > 1
++                    else None
++                ),
++                ordered_softmax_stage=(
++                    1
++                    if chunk_index == 0
++                    else 3
++                    if chunk_index == external_chunks
++                    else 2
++                ),
++                ordered_segment_global_seq_len=(
++                    plan.sequence_len if query_len == 1 else 0
++                ),
++                ordered_segment_chunk_start=chunk_start,
 +            )
 +
++        chunk_start = 0
 +        for chunk_index, (scratch_table, seq_lens) in enumerate(
 +            zip(
 +                workspace.scratch_block_tables,
@@ -809,22 +846,28 @@ index 716d56e..bf03ca8 100644
 +            start_block = chunk_index * 64
 +            chunk_blocks = min(64, external_blocks - start_block)
 +            connector.load_active_kv_layer_chunk(start_block, chunk_blocks)
-+            partial(
++            attend_chunk(
 +                chunk_index,
++                chunk_start,
 +                chunk_blocks * plan.block_size,
 +                seq_lens,
 +                scratch_table,
 +                past_only=True,
 +            )
++            chunk_start += chunk_blocks * plan.block_size
 +
 +        local_seq_len = plan.sequence_len - external_blocks * plan.block_size
-+        partial(
++        attend_chunk(
 +            external_chunks,
++            chunk_start,
 +            local_seq_len,
 +            workspace.local_seq_lens,
 +            workspace.local_block_table,
 +            past_only=False,
 +        )
++
++        if query_len > 1:
++            return
 +
 +        tile_size = 16
 +        num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -835,9 +878,9 @@ index 716d56e..bf03ca8 100644
 +        )
 +        reduce_segments[(query_len, self.num_heads)](
 +            output_ptr=output_slice,
-+            segm_output_ptr=workspace.partial_output,
-+            segm_max_ptr=workspace.partial_max,
-+            segm_expsum_ptr=workspace.partial_expsum,
++            segm_output_ptr=workspace.ordered_acc,
++            segm_max_ptr=workspace.ordered_max,
++            segm_expsum_ptr=workspace.ordered_expsum,
 +            seq_lens_ptr=workspace.reduce_seq_lens,
 +            num_seqs=1,
 +            num_query_heads=self.num_heads,
@@ -850,7 +893,7 @@ index 716d56e..bf03ca8 100644
 +            HEAD_SIZE_PADDED=head_size_padded,
 +            query_start_len_ptr=workspace.query_start_loc,
 +            BLOCK_Q=block_m // num_queries_per_kv,
-+            NUM_SEGMENTS_PER_SEQ=num_reduce_segments,
++            NUM_SEGMENTS_PER_SEQ=NUM_PAR_SOFTMAX_SEGMENTS,
 +            USE_FP8=output_scale is not None,
 +        )
 +
@@ -858,10 +901,10 @@ index 716d56e..bf03ca8 100644
          self,
          query: torch.Tensor,
 diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
-index 56f1d1c..93c4045 100644
+index 56f1d1c..8d90041 100644
 --- a/vllm/v1/attention/ops/triton_unified_attention.py
 +++ b/vllm/v1/attention/ops/triton_unified_attention.py
-@@ -237,6 +237,11 @@ def kernel_unified_attention(
+@@ -237,6 +237,20 @@ def kernel_unified_attention(
      # to ``[segm_idx, segm_idx+1) × tiles_per_segment`` and writes
      # per-segment partials, finalized by ``reduce_segments``.
      IS_3D: tl.constexpr,
@@ -870,10 +913,113 @@ index 56f1d1c..93c4045 100644
 +    PAST_ONLY: tl.constexpr,
 +    DEFERRED_SEGMENT_INDEX: tl.constexpr,
 +    DEFERRED_NUM_SEGMENTS: tl.constexpr,
++    # Active prefill carries one ordered online-softmax state across shard
++    # launches. Active decode carries the native global segment states.
++    ORDERED_STATE_STAGE: tl.constexpr,
++    ORDERED_SEGMENT_STATE: tl.constexpr,
++    ordered_chunk_start,
++    ordered_global_seq_len,
++    ordered_acc_ptr,
++    ordered_max_ptr,
++    ordered_expsum_ptr,
      # Parameters below default to None so Triton can skip materialising them
      # on call sites where the corresponding constexpr branch is dead.
      # Credit: @quinnlp identified this as a perf regression source in
-@@ -365,7 +370,7 @@ def kernel_unified_attention(
+@@ -299,8 +313,11 @@ def kernel_unified_attention(
+         return
+
+     if IS_3D:
+-        tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+-        if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
++        segment_seq_len = ordered_global_seq_len if ORDERED_SEGMENT_STATE else seq_len
++        tiles_per_segment = cdiv_fn(
++            segment_seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE
++        )
++        if segm_idx * tiles_per_segment * TILE_SIZE >= segment_seq_len:
+             return
+     else:
+         tiles_per_segment = 0
+@@ -353,19 +370,81 @@ def kernel_unified_attention(
+
+     block_table_offset = seq_idx * block_table_stride
+
+-    M = init_softmax_M(
+-        sink_ptr, query_offset_1, query_mask_1, segm_idx, BLOCK_M, USE_SINKS, IS_3D
+-    )
+-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+-    # acc : (BLOCK_M, HEAD_SIZE_PADDED)
+-    acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
++    state_row = query_offset_0 * num_query_heads + query_offset_1
++    state_mask = query_mask_0 & query_mask_1
++    if ORDERED_SEGMENT_STATE:
++        segment_state_row = (
++            state_row * NUM_SEGMENTS_PER_SEQ + segm_idx
++        )
++        segment_state_acc_offset = (
++            segment_state_row[:, None].to(tl.int64) * HEAD_SIZE_PADDED
++            + offs_d[None, :]
++        )
++        stored_M = tl.load(
++            ordered_max_ptr + segment_state_row, mask=state_mask
++        )
++        stored_L = tl.load(
++            ordered_expsum_ptr + segment_state_row, mask=state_mask
++        )
++        stored_acc = tl.load(
++            ordered_acc_ptr + segment_state_acc_offset,
++            mask=state_mask[:, None] & dim_mask[None, :],
++            other=0.0,
++        )
++        segment_tile_lo = segm_idx * tiles_per_segment
++        chunk_tile_lo = ordered_chunk_start // TILE_SIZE
++        continues_segment = chunk_tile_lo > segment_tile_lo
++        initial_M = init_softmax_M(
++            sink_ptr,
++            query_offset_1,
++            query_mask_1,
++            segm_idx,
++            BLOCK_M,
++            USE_SINKS,
++            IS_3D,
++        )
++        M = tl.where(continues_segment, stored_M, initial_M)
++        L = tl.where(
++            continues_segment,
++            stored_L,
++            tl.full([BLOCK_M], 1.0, dtype=tl.float32),
++        )
++        acc = tl.where(
++            continues_segment,
++            stored_acc,
++            tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32),
++        )
++    elif ORDERED_STATE_STAGE >= 2:
++        M = tl.load(ordered_max_ptr + state_row, mask=state_mask)
++        L = tl.load(ordered_expsum_ptr + state_row, mask=state_mask)
++        state_acc_offset = (
++            state_row[:, None].to(tl.int64) * HEAD_SIZE_PADDED + offs_d[None, :]
++        )
++        acc = tl.load(
++            ordered_acc_ptr + state_acc_offset,
++            mask=state_mask[:, None] & dim_mask[None, :],
++            other=0.0,
++        )
++    else:
++        M = init_softmax_M(
++            sink_ptr,
++            query_offset_1,
++            query_mask_1,
++            segm_idx,
++            BLOCK_M,
++            USE_SINKS,
++            IS_3D,
++        )
++        L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
++        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
++        acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
+     score_scale = scale
+     value_scale = 1.0
+     if USE_FP8_Q_DESCALE:
          score_scale = scale * tl.load(q_scale) * tl.load(k_scale)
          value_scale = tl.load(v_scale)
 
@@ -882,32 +1028,62 @@ index 56f1d1c..93c4045 100644
 
      if USE_ALIBI_SLOPES:
          alibi_slope = tl.load(
-@@ -375,6 +380,9 @@ def kernel_unified_attention(
+@@ -375,23 +454,37 @@ def kernel_unified_attention(
      if USE_QQ_BIAS:
          qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
 
+-    loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
+-        context_len,
+-        seq_len,
+-        cur_batch_query_len,
+-        q_block_local_idx,
+-        segm_idx,
+-        tiles_per_segment,
+-        TILE_SIZE,
+-        BLOCK_M,
+-        BLOCK_Q,
+-        num_queries_per_kv,
+-        SLIDING_WINDOW,
+-        USE_MM_PREFIX,
+-        IS_3D,
+-        CHUNK_LOOKBACK,
+-        CHUNK_SIZE,
+-    )
 +    active_sliding_window: tl.constexpr = 0 if PAST_ONLY else SLIDING_WINDOW
 +    active_chunk_lookback: tl.constexpr = -1 if PAST_ONLY else CHUNK_LOOKBACK
 +    active_chunk_size: tl.constexpr = -1 if PAST_ONLY else CHUNK_SIZE
-     loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
-         context_len,
-         seq_len,
-@@ -386,11 +394,11 @@ def kernel_unified_attention(
-         BLOCK_M,
-         BLOCK_Q,
-         num_queries_per_kv,
--        SLIDING_WINDOW,
-+        active_sliding_window,
-         USE_MM_PREFIX,
-         IS_3D,
--        CHUNK_LOOKBACK,
--        CHUNK_SIZE,
-+        active_chunk_lookback,
-+        active_chunk_size,
-     )
++    if ORDERED_SEGMENT_STATE:
++        chunk_tile_lo = ordered_chunk_start // TILE_SIZE
++        chunk_tiles = cdiv_fn(seq_len, TILE_SIZE)
++        segment_tile_lo = segm_idx * tiles_per_segment
++        segment_tile_hi = (segm_idx + 1) * tiles_per_segment
++        loop_lo = tl.maximum(segment_tile_lo - chunk_tile_lo, 0)
++        loop_hi = tl.minimum(segment_tile_hi - chunk_tile_lo, chunk_tiles)
++        if loop_lo >= loop_hi:
++            return
++        max_seq_prefix_len = seq_len
++    else:
++        loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
++            context_len,
++            seq_len,
++            cur_batch_query_len,
++            q_block_local_idx,
++            segm_idx,
++            tiles_per_segment,
++            TILE_SIZE,
++            BLOCK_M,
++            BLOCK_Q,
++            num_queries_per_kv,
++            active_sliding_window,
++            USE_MM_PREFIX,
++            IS_3D,
++            active_chunk_lookback,
++            active_chunk_size,
++        )
 
      # iterate through tiles (now limited to the sliding window range)
-@@ -489,17 +497,20 @@ def kernel_unified_attention(
+     for j in range(loop_lo, loop_hi):
+@@ -489,17 +582,20 @@ def kernel_unified_attention(
              )
 
          query_abs_pos = context_len + query_pos[:, None]
@@ -939,7 +1115,7 @@ index 56f1d1c..93c4045 100644
 
          # S : (BLOCK_M, TILE_SIZE)
          S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-@@ -530,7 +541,7 @@ def kernel_unified_attention(
+@@ -530,7 +626,7 @@ def kernel_unified_attention(
          M, L, P, alpha = softmax_step(S, M, L)
          acc = acc * alpha[:, None]
 
@@ -948,10 +1124,36 @@ index 56f1d1c..93c4045 100644
              qpos_lo = q_block_local_idx * BLOCK_Q
              V = tl.where(
                  (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW,
-@@ -546,6 +557,12 @@ def kernel_unified_attention(
+@@ -545,7 +641,37 @@ def kernel_unified_attention(
+             acc += tl.dot(P.to(V.dtype), V)
 
      # ---- Epilogue ---------------------------------------------------------
-     if IS_3D:
+-    if IS_3D:
++    if ORDERED_SEGMENT_STATE:
++        segment_state_row = state_row * NUM_SEGMENTS_PER_SEQ + segm_idx
++        segment_state_acc_offset = (
++            segment_state_row[:, None].to(tl.int64) * HEAD_SIZE_PADDED
++            + offs_d[None, :]
++        )
++        tl.store(
++            ordered_acc_ptr + segment_state_acc_offset,
++            acc,
++            mask=state_mask[:, None] & dim_mask[None, :],
++        )
++        tl.store(ordered_max_ptr + segment_state_row, M, mask=state_mask)
++        tl.store(ordered_expsum_ptr + segment_state_row, L, mask=state_mask)
++    elif ORDERED_STATE_STAGE == 1 or ORDERED_STATE_STAGE == 2:
++        state_acc_offset = (
++            state_row[:, None].to(tl.int64) * HEAD_SIZE_PADDED + offs_d[None, :]
++        )
++        tl.store(
++            ordered_acc_ptr + state_acc_offset,
++            acc,
++            mask=state_mask[:, None] & dim_mask[None, :],
++        )
++        tl.store(ordered_max_ptr + state_row, M, mask=state_mask)
++        tl.store(ordered_expsum_ptr + state_row, L, mask=state_mask)
++    elif IS_3D:
 +        store_segment_idx = (
 +            DEFERRED_SEGMENT_INDEX if DEFERRED_NUM_SEGMENTS else segm_idx
 +        )
@@ -961,7 +1163,7 @@ index 56f1d1c..93c4045 100644
          if USE_FP8_Q_DESCALE:
              acc *= value_scale
          # Store per-segment partials; finalized by ``reduce_segments``.
-@@ -559,17 +576,17 @@ def kernel_unified_attention(
+@@ -559,17 +685,17 @@ def kernel_unified_attention(
                  + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q).to(
                      tl.int64
                  )
@@ -984,7 +1186,7 @@ index 56f1d1c..93c4045 100644
                  num_queries_per_kv,
                  BLOCK_Q,
                  HEAD_SIZE,
-@@ -578,9 +595,9 @@ def kernel_unified_attention(
+@@ -578,9 +704,9 @@ def kernel_unified_attention(
          else:
              segm_output_offset = (
                  query_offset_0[:, None].to(tl.int64)
@@ -997,7 +1199,7 @@ index 56f1d1c..93c4045 100644
                  + tl.arange(0, HEAD_SIZE_PADDED)[None, :]
              )
              tl.store(
-@@ -593,13 +610,13 @@ def kernel_unified_attention(
+@@ -593,13 +719,13 @@ def kernel_unified_attention(
              segm_expsum_ptr,
              query_offset_0,
              query_offset_1,
@@ -1013,49 +1215,96 @@ index 56f1d1c..93c4045 100644
          )
      else:
          acc = acc / L[:, None]
-@@ -801,6 +818,13 @@ def unified_attention(
+@@ -801,6 +927,18 @@ def unified_attention(
      # The non-TD branch is dead-code-eliminated at Triton compile time so
      # disabling this flag costs nothing.
      use_td: bool = False,
 +    # ``past_only`` is used for external historical shards which do not
 +    # include the current query's KV rows. ``defer_segment_reduce`` leaves
 +    # the 3D accumulator/max/expsum tensors for a later cross-shard reduce.
++    # Ordered state retains dense tile order across sequential shard launches.
 +    past_only: bool = False,
 +    defer_segment_reduce: bool = False,
 +    deferred_segment_index: int = 0,
 +    deferred_num_segments: int = 0,
++    ordered_softmax_state=None,
++    ordered_softmax_stage: int = 0,
++    ordered_segment_global_seq_len: int = 0,
++    ordered_segment_chunk_start: int = 0,
  ):
      assert causal, "Only causal attention is supported"
      if sinks is not None:
-@@ -926,9 +950,14 @@ def unified_attention(
-         or softmax_segm_output is None
-         or softmax_segm_max is None
-         or softmax_segm_expsum is None
+@@ -920,16 +1058,27 @@ def unified_attention(
+     # 2. The batch includes at least one prefill request, or
+     # 3. The number of sequences exceeds the configured threshold, or
+     # 4. Batch invariance is enabled
+-    use_3d = not (
+-        seq_threshold_3D is None
+-        or num_par_softmax_segments is None
+-        or softmax_segm_output is None
+-        or softmax_segm_max is None
+-        or softmax_segm_expsum is None
 -        or max_seqlen_q > 1
 -        or num_seqs > seq_threshold_3D
 -        or is_batch_invariant
-+        or (
-+            not defer_segment_reduce
-+            and (
-+                max_seqlen_q > 1
-+                or num_seqs > seq_threshold_3D
-+                or is_batch_invariant
+-    )
++    use_ordered_state = ordered_softmax_state is not None
++    use_ordered_segment_state = ordered_segment_global_seq_len > 0
++    if use_ordered_segment_state:
++        use_3d = True
++    else:
++        use_3d = not (
++            seq_threshold_3D is None
++            or num_par_softmax_segments is None
++            or softmax_segm_output is None
++            or softmax_segm_max is None
++            or softmax_segm_expsum is None
++            or use_ordered_state
++            or (
++                not defer_segment_reduce
++                and (
++                    max_seqlen_q > 1
++                    or num_seqs > seq_threshold_3D
++                    or is_batch_invariant
++                )
 +            )
 +        )
-     )
 
      # The kernel signature is the same for 2D and 3D — only the launch
-@@ -1027,6 +1056,9 @@ def unified_attention(
+     # grid + a handful of constexpr toggles differ.  Per-token-head scale
+@@ -955,6 +1104,14 @@ def unified_attention(
+     segm_max_ptr = softmax_segm_max if use_3d else out
+     segm_expsum_ptr = softmax_segm_expsum if use_3d else out
+     num_segments = num_par_softmax_segments if use_3d else 1
++    if use_ordered_segment_state:
++        ordered_acc_ptr = softmax_segm_output
++        ordered_max_ptr = softmax_segm_max
++        ordered_expsum_ptr = softmax_segm_expsum
++    elif use_ordered_state:
++        ordered_acc_ptr, ordered_max_ptr, ordered_expsum_ptr = ordered_softmax_state
++    else:
++        ordered_acc_ptr = ordered_max_ptr = ordered_expsum_ptr = out
+
+     grid: tuple[Any, ...]
+     if not use_3d:
+@@ -1027,6 +1184,16 @@ def unified_attention(
          NUM_SEGMENTS_PER_SEQ=num_segments,
          USE_FP8=output_scale is not None,
          IS_3D=use_3d,
 +        PAST_ONLY=past_only,
 +        DEFERRED_SEGMENT_INDEX=deferred_segment_index,
 +        DEFERRED_NUM_SEGMENTS=deferred_num_segments,
++        ORDERED_STATE_STAGE=ordered_softmax_stage,
++        ORDERED_SEGMENT_STATE=use_ordered_segment_state,
++        ordered_chunk_start=ordered_segment_chunk_start,
++        ordered_global_seq_len=ordered_segment_global_seq_len,
++        ordered_acc_ptr=ordered_acc_ptr,
++        ordered_max_ptr=ordered_max_ptr,
++        ordered_expsum_ptr=ordered_expsum_ptr,
          KV_QUANT_MODE=kv_quant_mode,
          Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
          CHUNK_LOOKBACK=chunk_lookback,
-@@ -1035,7 +1067,7 @@ def unified_attention(
+@@ -1035,7 +1202,7 @@ def unified_attention(
          USE_TD_QO=use_td_qo,
      )
 

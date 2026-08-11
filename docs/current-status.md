@@ -1497,14 +1497,21 @@ inactive与本次80-block有效分解均不变。
 `1.2207e-4 / 6.67e-6`，但约38.09%的BF16元素不逐位相等。当前最高概率根因是三个独立softmax partial再归约
 改变了原生dense的累积顺序，36层后翻转首个token；生产CPU source页或逻辑顺序仍是次选且尚未直接对账。
 
-当前唯一实现任务为`ordered-active-attention-state`，先做无模型GPU证伪再动production：用一个跨chunk持续的
-FP32 `M/L/acc`状态按全局key顺序处理external 64、external16和local，最后只归一化一次，替换四槽独立partial
-与额外reduce；prefill保持原生2D tile顺序，decode保持原生全局segment边界。正式inline FP8 geometry的q_len1217
-和q_len1必须与对应dense路径逐位一致或至少完整Qwen首步top-1一致，workspace内存与kernel调用数必须下降；否则
-不写production补丁。通过后才重跑同一个boundary一次；若仍输出错误，只做一次同生命周期root GPU→CPU→scratch
-原始页逐字节/顺序对账，不使用hash。正确性闭合后优先做容量感知resident fast path：boundary的80 external +79
-local恰好等于159个可用数据页，应只加载一次而非每token重复；真正超过159页的long点才进入流式路径。last-copy
-继续先处理确定性放置，chain随后只学习它没有确定答案的剩余动作，在线学习特色与已验证结构收益均保留。
+`ordered-active-attention-state`现已通过无模型GPU证伪并接入production。Prefill用一份跨chunk持续的FP32
+`M/L/acc`按全局key顺序处理external64、external16和local，最后只归一化一次；正式inline FP8 geometry的
+q_len1217与dense逐位一致，kernel由`3 attention + 1 reduce`减为`3 attention`。Decode保留原生16个全局segment，
+只对跨chunk边界的segment续写状态，q_len1/full_seq2498的4,096个元素也与dense逐位一致。简单强制decode 2D会
+留下1,997/4,096个差异，已明确舍弃。boundary prefill workspace由77.251 MiB降至19.313 MiB（-75%），long
+q_len1440由91.406 MiB降至22.852 MiB；默认inactive通过constexpr保持旧路径。
+
+当前只允许先把该组合补丁同步云端并重跑同一个强制streaming boundary一次，确认完整输出、80 source blocks、
+`1,152=36×32` layer-forwards和真实H2D；它仍会每forward重复传80 blocks，所以本轮吞吐只用于量化剩余成本，不能
+作为最终候选收益。若输出仍错，只做一次同生命周期root GPU→CPU→scratch原始页逐字节/顺序对账，不使用hash。
+若正确性闭合，下一唯一结构动作是容量感知resident fast path：boundary的80 external+79 local恰好等于159个可用
+数据页，先由BlockPool公开释放64 scratch，再让vLLM普通allocator/load路径持有完整159页，恢复原生dense/graph并
+只加载一次；真正超过159页的long点才重新预留scratch进入ordered streaming。不得直接改refcount或把scratch物理ID
+塞入请求block table。last-copy继续先处理确定性放置，chain随后只学习它没有确定答案的剩余动作，在线学习特色与
+已验证结构收益均保留。
 
 ## 停止条件
 

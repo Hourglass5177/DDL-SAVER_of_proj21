@@ -1021,7 +1021,7 @@ def test_active_abort_drops_late_telemetry_without_success() -> None:
 
 
 @pytest.mark.parametrize("query_len", (1, 16))
-def test_active_attention_80_blocks_uses_three_real_and_one_neutral_partial(
+def test_active_attention_80_blocks_uses_ordered_state_contract(
     monkeypatch: pytest.MonkeyPatch, query_len: int
 ) -> None:
     plan = SimpleNamespace(
@@ -1049,34 +1049,47 @@ def test_active_attention_80_blocks_uses_three_real_and_one_neutral_partial(
     )
     monkeypatch.setattr(triton_attn, "get_kv_transfer_group", lambda: connector)
 
-    partial_calls = []
+    attention_calls = []
 
     def fake_unified_attention(**kwargs):
-        index = kwargs["deferred_segment_index"]
-        partial_calls.append(
+        ordered_state = kwargs["ordered_softmax_state"]
+        attention_calls.append(
             (
-                index,
+                kwargs["ordered_softmax_stage"],
                 kwargs["past_only"],
                 int(kwargs["seqused_k"][0]),
-                kwargs["deferred_num_segments"],
+                kwargs["num_par_softmax_segments"],
+                kwargs["defer_segment_reduce"],
+                (
+                    None
+                    if ordered_state is None
+                    else tuple(tensor.data_ptr() for tensor in ordered_state)
+                ),
+                kwargs["ordered_segment_global_seq_len"],
+                kwargs["ordered_segment_chunk_start"],
             )
         )
-        kwargs["softmax_segm_output"][:, :, index].fill_(index + 1)
-        kwargs["softmax_segm_max"][:, :, index].fill_(index + 1)
-        kwargs["softmax_segm_expsum"][:, :, index].fill_(index + 1)
+        assert kwargs["softmax_segm_output"] is workspace.ordered_acc
+        assert kwargs["softmax_segm_max"] is workspace.ordered_max
+        assert kwargs["softmax_segm_expsum"] is workspace.ordered_expsum
 
     monkeypatch.setattr(triton_attn, "unified_attention", fake_unified_attention)
 
-    reduced = {}
+    reduce_calls = []
 
     class FakeReduce:
         def __getitem__(self, grid):
-            reduced["grid"] = grid
-
             def launch(**kwargs):
-                reduced["output"] = kwargs["segm_output_ptr"].clone()
-                reduced["max"] = kwargs["segm_max_ptr"].clone()
-                reduced["expsum"] = kwargs["segm_expsum_ptr"].clone()
+                reduce_calls.append(
+                    (
+                        grid,
+                        kwargs["segm_output_ptr"].data_ptr(),
+                        kwargs["segm_max_ptr"].data_ptr(),
+                        kwargs["segm_expsum_ptr"].data_ptr(),
+                        int(kwargs["seq_lens_ptr"][0]),
+                        kwargs["NUM_SEGMENTS_PER_SEQ"],
+                    )
+                )
 
             return launch
 
@@ -1101,12 +1114,15 @@ def test_active_attention_80_blocks_uses_three_real_and_one_neutral_partial(
     value = torch.empty_like(key)
 
     workspace_ptrs = (
-        workspace.partial_output.data_ptr(),
-        workspace.partial_max.data_ptr(),
-        workspace.partial_expsum.data_ptr(),
+        workspace.ordered_acc.data_ptr(),
+        workspace.ordered_max.data_ptr(),
+        workspace.ordered_expsum.data_ptr(),
         workspace.query_start_loc.data_ptr(),
         *(table.data_ptr() for table in workspace.scratch_block_tables),
         *(seq.data_ptr() for seq in workspace.external_seq_lens),
+        workspace.local_block_table.data_ptr(),
+        workspace.local_seq_lens.data_ptr(),
+        workspace.reduce_seq_lens.data_ptr(),
     )
     for _ in range(2):
         impl._forward_active_kv_streaming(
@@ -1124,20 +1140,58 @@ def test_active_attention_80_blocks_uses_three_real_and_one_neutral_partial(
         )
 
     assert connector.calls == [(0, 64), (64, 16)] * 2
-    assert partial_calls == [
-        (0, True, 64 * 16, 4),
-        (1, True, 16 * 16, 4),
-        (2, False, query_len, 4),
+    state_ptrs = tuple(
+        tensor.data_ptr()
+        for tensor in (
+            workspace.ordered_acc,
+            workspace.ordered_max,
+            workspace.ordered_expsum,
+        )
+    )
+    ordered_state = None if query_len == 1 else state_ptrs
+    num_segments = 16 if query_len == 1 else 1
+    global_seq_len = plan.sequence_len if query_len == 1 else 0
+    ordered_segments = (
+        (1, True, 64 * 16, 0),
+        (2, True, 16 * 16, 64 * 16),
+        (3, False, query_len, 80 * 16),
+    )
+    assert attention_calls == [
+        (
+            stage,
+            past_only,
+            seq_len,
+            num_segments,
+            query_len == 1,
+            ordered_state,
+            global_seq_len,
+            chunk_start,
+        )
+        for stage, past_only, seq_len, chunk_start in ordered_segments
     ] * 2
-    assert reduced["grid"] == (query_len, 32)
-    assert torch.count_nonzero(reduced["output"][:, :, 3]) == 0
-    assert torch.isneginf(reduced["max"][:, :, 3]).all()
-    assert torch.count_nonzero(reduced["expsum"][:, :, 3]) == 0
+    assert reduce_calls == (
+        [
+            (
+                (query_len, 32),
+                workspace.ordered_acc.data_ptr(),
+                workspace.ordered_max.data_ptr(),
+                workspace.ordered_expsum.data_ptr(),
+                plan.sequence_len,
+                16,
+            )
+        ]
+        * 2
+        if query_len == 1
+        else []
+    )
     assert workspace_ptrs == (
-        workspace.partial_output.data_ptr(),
-        workspace.partial_max.data_ptr(),
-        workspace.partial_expsum.data_ptr(),
+        workspace.ordered_acc.data_ptr(),
+        workspace.ordered_max.data_ptr(),
+        workspace.ordered_expsum.data_ptr(),
         workspace.query_start_loc.data_ptr(),
         *(table.data_ptr() for table in workspace.scratch_block_tables),
         *(seq.data_ptr() for seq in workspace.external_seq_lens),
+        workspace.local_block_table.data_ptr(),
+        workspace.local_seq_lens.data_ptr(),
+        workspace.reduce_seq_lens.data_ptr(),
     )

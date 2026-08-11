@@ -48,21 +48,35 @@ def _run_attention(
     *,
     past_only: bool,
     defer_segment_reduce: bool,
+    num_segments: int = 1,
+    ordered_softmax_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | None = None,
+    ordered_softmax_stage: int = 0,
+    segment_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ordered_segment_global_seq_len: int = 0,
+    ordered_segment_chunk_start: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     query_len = query.shape[0]
     output = torch.empty_like(query)
-    segment_output = torch.empty(
-        query_len,
-        NUM_QUERY_HEADS,
-        1,
-        HEAD_SIZE,
-        dtype=torch.float32,
-        device="cuda",
-    )
-    segment_max = torch.empty(
-        query_len, NUM_QUERY_HEADS, 1, dtype=torch.float32, device="cuda"
-    )
-    segment_expsum = torch.empty_like(segment_max)
+    if segment_state is None:
+        segment_output = torch.empty(
+            query_len,
+            NUM_QUERY_HEADS,
+            num_segments,
+            HEAD_SIZE,
+            dtype=torch.float32,
+            device="cuda",
+        )
+        segment_max = torch.empty(
+            query_len,
+            NUM_QUERY_HEADS,
+            num_segments,
+            dtype=torch.float32,
+            device="cuda",
+        )
+        segment_expsum = torch.empty_like(segment_max)
+    else:
+        segment_output, segment_max, segment_expsum = segment_state
     cu_seqlens_q = torch.tensor([0, query_len], dtype=torch.int32, device="cuda")
     seqused_k = torch.tensor([seq_len], dtype=torch.int32, device="cuda")
     block_table = torch.arange(
@@ -88,7 +102,7 @@ def _run_attention(
         k_descale=one,
         v_descale=one,
         seq_threshold_3D=32,
-        num_par_softmax_segments=1,
+        num_par_softmax_segments=num_segments,
         softmax_segm_output=segment_output,
         softmax_segm_max=segment_max,
         softmax_segm_expsum=segment_expsum,
@@ -97,6 +111,10 @@ def _run_attention(
         v_scale_cache=value_scales,
         past_only=past_only,
         defer_segment_reduce=defer_segment_reduce,
+        ordered_softmax_state=ordered_softmax_state,
+        ordered_softmax_stage=ordered_softmax_stage,
+        ordered_segment_global_seq_len=ordered_segment_global_seq_len,
+        ordered_segment_chunk_start=ordered_segment_chunk_start,
     )
     return output, segment_output, segment_max, segment_expsum
 
@@ -193,6 +211,8 @@ def _run_dense(
     key_scales: torch.Tensor,
     value_scales: torch.Tensor,
     seq_len: int,
+    *,
+    num_segments: int = 1,
 ) -> torch.Tensor:
     output, _, _, _ = _run_attention(
         query,
@@ -203,6 +223,113 @@ def _run_dense(
         seq_len,
         past_only=False,
         defer_segment_reduce=False,
+        num_segments=num_segments,
+    )
+    return output
+
+
+def _run_ordered(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    key_scales: torch.Tensor,
+    value_scales: torch.Tensor,
+    external_blocks: tuple[int, ...],
+    local_blocks: int,
+    local_seq_len: int,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    query_len = query.shape[0]
+    num_segments = 1 if query_len > 1 else 16
+    accumulator_shape = (
+        (query_len, NUM_QUERY_HEADS, HEAD_SIZE)
+        if num_segments == 1
+        else (query_len, NUM_QUERY_HEADS, num_segments, HEAD_SIZE)
+    )
+    scalar_shape = (
+        (query_len, NUM_QUERY_HEADS)
+        if num_segments == 1
+        else (query_len, NUM_QUERY_HEADS, num_segments)
+    )
+    state = (
+        torch.empty(accumulator_shape, dtype=torch.float32, device="cuda"),
+        torch.empty(scalar_shape, dtype=torch.float32, device="cuda"),
+        torch.empty(scalar_shape, dtype=torch.float32, device="cuda"),
+    )
+    block_starts = tuple(
+        sum(external_blocks[:index]) for index in range(len(external_blocks))
+    ) + (sum(external_blocks),)
+    block_counts = (*external_blocks, local_blocks)
+    seq_lens = tuple(count * BLOCK_SIZE for count in external_blocks) + (
+        local_seq_len,
+    )
+    full_seq_len = sum(seq_lens)
+    output = torch.empty_like(query)
+    chunk_start = 0
+    for index, (start, count, seq_len) in enumerate(
+        zip(block_starts, block_counts, seq_lens, strict=True)
+    ):
+        output, _, _, _ = _run_attention(
+            query,
+            key_cache[start : start + count],
+            value_cache[start : start + count],
+            key_scales[start : start + count],
+            value_scales[start : start + count],
+            seq_len,
+            past_only=index < len(external_blocks),
+            defer_segment_reduce=query_len == 1,
+            num_segments=num_segments,
+            segment_state=state if query_len == 1 else None,
+            ordered_softmax_state=state if query_len > 1 else None,
+            ordered_softmax_stage=(
+                1 if index == 0 else 3 if index == len(block_counts) - 1 else 2
+            ),
+            ordered_segment_global_seq_len=(
+                full_seq_len if query_len == 1 else 0
+            ),
+            ordered_segment_chunk_start=chunk_start,
+        )
+        chunk_start += seq_len
+    if query_len == 1:
+        output = _reduce_segment_state(state, full_seq_len)
+    return output, state
+
+
+def _reduce_segment_state(
+    state: tuple[torch.Tensor, torch.Tensor, torch.Tensor], full_seq_len: int
+) -> torch.Tensor:
+    segment_output, segment_max, segment_expsum = state
+    num_segments = segment_output.shape[2]
+    output = torch.empty(
+        segment_output.shape[0],
+        NUM_QUERY_HEADS,
+        HEAD_SIZE,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    query_start = torch.tensor(
+        [0, segment_output.shape[0]], dtype=torch.int32, device="cuda"
+    )
+    seq_len = torch.tensor([full_seq_len], dtype=torch.int32, device="cuda")
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    reduce_segments[(segment_output.shape[0], NUM_QUERY_HEADS)](
+        output_ptr=output,
+        segm_output_ptr=segment_output,
+        segm_max_ptr=segment_max,
+        segm_expsum_ptr=segment_expsum,
+        seq_lens_ptr=seq_len,
+        num_seqs=1,
+        num_query_heads=NUM_QUERY_HEADS,
+        out_scale_inv=one,
+        output_stride_0=output.stride(0),
+        output_stride_1=output.stride(1),
+        block_table_stride=math.ceil(full_seq_len / BLOCK_SIZE),
+        TILE_SIZE=16,
+        HEAD_SIZE=HEAD_SIZE,
+        HEAD_SIZE_PADDED=HEAD_SIZE,
+        query_start_len_ptr=query_start,
+        BLOCK_Q=4,
+        NUM_SEGMENTS_PER_SEQ=num_segments,
+        USE_FP8=False,
     )
     return output
 
@@ -307,3 +434,89 @@ def test_decode_external_partials_match_dense():
         full_seq_len,
     )
     _assert_streaming_error(streamed, dense)
+
+
+def test_ordered_state_matches_dense_at_boundary_prefill_geometry():
+    torch.manual_seed(23)
+    query_len = 1217
+    external_blocks = (64, 16)
+    local_blocks = 77
+    local_seq_len = query_len
+    full_seq_len = sum(external_blocks) * BLOCK_SIZE + local_seq_len
+    query = torch.randn(
+        query_len,
+        NUM_QUERY_HEADS,
+        HEAD_SIZE,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    key_cache, value_cache, key_scales, value_scales = _make_qwen_cache(
+        sum(external_blocks) + local_blocks
+    )
+
+    ordered, state = _run_ordered(
+        query,
+        key_cache,
+        value_cache,
+        key_scales,
+        value_scales,
+        external_blocks,
+        local_blocks,
+        local_seq_len,
+    )
+    dense = _run_dense(
+        query,
+        key_cache,
+        value_cache,
+        key_scales,
+        value_scales,
+        full_seq_len,
+    )
+
+    torch.testing.assert_close(ordered, dense, atol=0, rtol=0)
+    old_workspace_bytes = query_len * NUM_QUERY_HEADS * 4 * (HEAD_SIZE + 2) * 4
+    ordered_workspace_bytes = sum(
+        tensor.numel() * tensor.element_size() for tensor in state
+    )
+    assert ordered_workspace_bytes * 4 == old_workspace_bytes
+
+
+def test_ordered_state_preserves_dense_decode_segments():
+    torch.manual_seed(29)
+    query_len = 1
+    external_blocks = (64, 16)
+    local_blocks = 77
+    local_seq_len = 1218
+    full_seq_len = sum(external_blocks) * BLOCK_SIZE + local_seq_len
+    query = torch.randn(
+        query_len,
+        NUM_QUERY_HEADS,
+        HEAD_SIZE,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    key_cache, value_cache, key_scales, value_scales = _make_qwen_cache(
+        sum(external_blocks) + local_blocks
+    )
+
+    ordered, _ = _run_ordered(
+        query,
+        key_cache,
+        value_cache,
+        key_scales,
+        value_scales,
+        external_blocks,
+        local_blocks,
+        local_seq_len,
+    )
+    dense = _run_dense(
+        query,
+        key_cache,
+        value_cache,
+        key_scales,
+        value_scales,
+        full_seq_len,
+        num_segments=16,
+    )
+
+    torch.testing.assert_close(ordered, dense, atol=0, rtol=0)
