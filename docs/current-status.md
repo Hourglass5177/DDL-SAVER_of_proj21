@@ -2023,6 +2023,20 @@ source，target H2D为`6,228,541,440` bytes；性能为`0.688903 RPS / 1,823.068
 不得退化超过5%。通过后只重复一次candidate；失败则精确revert并转连续descriptor探针，不调capture size或全局
 compilation配置。
 
+PIECEWISE Fast已经严格No-Go并精确退役。云端`05ac8568`候选仍为3/3，output/physical/active全部有效，
+middle/target source与target `6,228,541,440` bytes H2D逐项不变；但total-token throughput只有
+`1,802.409 tok/s`，较eager baseline的`1,823.068 tok/s`下降1.13%，未达到`1,877.760 tok/s`门槛。
+request throughput同样从`0.688903`降至`0.681097 RPS`，E2E mean从`1.451475`增至`1.468103 s`
+（+1.15%）。因此不重复、不调整capture size或graph模式，production恢复active eager路径。
+
+下一唯一Fast转为V2 canonical连续row的DMA descriptor合并，不与PIECEWISE叠加。统一target的156-block
+active source在36层、32次forward中保持`6,072,827,904` bytes H2D、3,456次batch copy调用和4,608次
+attention；当前逐block路径构造179,712个descriptor。若CPU source IDs、GPU scratch IDs与两侧row stride
+均连续，则每个64/64/28 chunk直接提交一个连续descriptor，否则沿用原batch，不新增staging、stream、
+allocator状态或策略分支。无模型固定点必须逐位一致、H2D/copy/attention计数不变，descriptor降至3,456，
+copy+ordered-attention critical P50至少改善5%且P95不退；否则立即No-Go，不运行Qwen。通过后才允许在现有
+`active-kv-long`命令上做一次模型Fast，输出/source/H2D必须不变且token throughput严格高于eager baseline。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
