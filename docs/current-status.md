@@ -2111,6 +2111,18 @@ seed或workload，也不运行heldout挽救。production继续保留已经两次
 放置、原始CPU chain residual和exact active-KV。后续策略改革必须先找到新的终态安全动作或所有权边界；仅重排
 当前oldest-64 safe集合、补观测或把同类特征换成另一种公式，均不再作为新路线。
 
+下一唯一结构Fast为`pre-evidence-cold-tail-probation.v1`，改变incoming CPU recency所有权而非victim分数。不能在
+`insert()`时前插：新块仍是not-ready，且同批store随后会touch整条请求回到MRU。只在普通GPU→CPU store成功
+complete、块已ready后，把现有信号确认的first-owner cold完整group按深位置优先移到LRU前端；后续真实CPU hit仍由
+原touch自然晋升MRU。判定只复用`finished_owners + active_requests`、`access_count`和`reuse_count`，不新增队列、
+学习状态、阈值或公开模式；LRU、promotion、source-slot、exact reserve、last-copy、payload和store spec均不改。
+
+该动作不作用于E/F：现有first-overflow veto已在prepare_store前拒绝其新tail。真实窗口是gate前C/D growing pressure；
+C/D浅prefix后续命中晋升，新出现的单次深tail在ready后quick-demote，从而让后续CPU压力优先淘汰cold tail并保护A/B
+浅连续prefix。唯一Fast仍继承`cefe897`与同一LRU；必须`cpu-recall>=1,936`且`cpu-recall+recall>=8,928`，48/48、
+output/physical/tier有效、零fallback/event failure，request throughput至少2.85 RPS且token throughput至少
+2,968.456 tok/s。单次无严格物理prefix收益立即退役，不调整owner判定、位置、窗口、rate、capacity或workload。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

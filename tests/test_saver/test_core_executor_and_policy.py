@@ -869,6 +869,83 @@ def test_adaptive_store_frontier_expands_on_second_request() -> None:
     assert second[keys[1]].admit is True
 
 
+@pytest.mark.parametrize("finish_before_completion", (False, True))
+def test_chain_probation_places_completed_cold_tail_at_lru_front(
+    finish_before_completion: bool,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=2,
+    )
+    policy = SAVERAdvisoryCachePolicy(8, coordinator)
+    anchor = _key(90)
+    shallow = (_key(91, 0), _key(91, 1))
+    deep = (_key(92, 0), _key(92, 1))
+    keys = (*shallow, *deep)
+    coordinator.observe_request(keys, "owner")
+    policy.insert(anchor, _block(0))
+    for index, key in enumerate(keys, start=1):
+        policy.insert(key, _block(index))
+    if finish_before_completion:
+        coordinator.finish_request("owner")
+
+    policy.probation_completed_store(keys)
+
+    assert tuple(policy.blocks) == (*deep, *shallow, anchor)
+
+
+def test_chain_probation_keeps_second_owner_and_cpu_hit_at_mru() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=2,
+    )
+    policy = SAVERAdvisoryCachePolicy(8, coordinator)
+    anchor = _key(93)
+    second_owner = (_key(94, 0), _key(94, 1))
+    cpu_hit = (_key(95, 0), _key(95, 1))
+    coordinator.observe_request(second_owner, "first")
+    coordinator.finish_request("first")
+    coordinator.observe_request(second_owner, "second")
+    coordinator.observe_request(cpu_hit, "hit")
+    coordinator.touch(cpu_hit, "hit")
+    policy.insert(anchor, _block(0))
+    for index, key in enumerate((*second_owner, *cpu_hit), start=1):
+        policy.insert(key, _block(index))
+    before = tuple(policy.blocks)
+
+    policy.probation_completed_store((*second_owner, *cpu_hit))
+
+    assert tuple(policy.blocks) == before
+
+
+def test_chain_probation_ignores_incomplete_and_unready_groups() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=2,
+    )
+    policy = SAVERAdvisoryCachePolicy(8, coordinator)
+    anchor = _key(96)
+    incomplete = (_key(97, 0),)
+    unready = (_key(98, 0), _key(98, 1))
+    referenced = (_key(99, 0), _key(99, 1))
+    keys = (*incomplete, *unready, *referenced)
+    coordinator.observe_request(keys, "owner")
+    policy.insert(anchor, _block(0))
+    policy.insert(incomplete[0], _block(1))
+    for index, key in enumerate(unready, start=2):
+        policy.insert(key, BlockStatus(index))
+    policy.insert(referenced[0], _block(4, refs=1))
+    policy.insert(referenced[1], _block(5))
+    before = tuple(policy.blocks)
+
+    policy.probation_completed_store(keys)
+
+    assert tuple(policy.blocks) == before
+
+
 def test_backing_reserve_counts_backed_and_inflight_cpu_blocks() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16, policy_mode="lru", ssd_enabled=True

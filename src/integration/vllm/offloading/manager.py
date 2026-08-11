@@ -316,6 +316,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             req_context.req_id,
         )
 
+    def probation_completed_store(self, keys: Collection[OffloadKey]) -> None:
+        self._policy.probation_completed_store(keys)
+
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._coordinator.finish_request(req_context.req_id)
         super().on_request_finished(req_context)
@@ -1847,6 +1850,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             super().complete_store(key_list, req_context, success)
         else:
             self.primary_tier.complete_store(key_list, req_context, success)
+        if success:
+            self.primary_tier.probation_completed_store(key_list)
         if self.secondary_tiers:
             key_ids = [_key_id(key) for key in key_list]
             self._saver_metrics.record(
