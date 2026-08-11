@@ -611,6 +611,8 @@ async def run_output_isolation(
         args.model_path, str(root_child["prompt"])
     )
     root_length = len(root_token_ids)
+    block_tokens = int(root.get("block_tokens") or args.block_size)
+    root_cache_boundary = root_length // block_tokens * block_tokens
     assert child_token_ids[:root_length] == root_token_ids
     probe_token_ids = child_token_ids[: root_length + 1]
     assert len(probe_token_ids) == root_length + 1
@@ -664,7 +666,7 @@ async def run_output_isolation(
         "comparison_mode": "cold_root_external_vs_same_boundary_gpu_reference",
         "target_request_id": target_id,
         "root_request_id": root_id,
-        "expected_cached_tokens": root_length,
+        "expected_cached_tokens": root_cache_boundary,
         "external_row": rows[0] if rows else {},
         "prime_row": rows[1] if len(rows) > 1 else {},
         "gpu_reference": rows[2] if len(rows) > 2 else {},

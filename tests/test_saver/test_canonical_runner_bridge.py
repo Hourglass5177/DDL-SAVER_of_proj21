@@ -696,7 +696,7 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     monkeypatch.setattr(
         "src.runtime.native_runner._prompt_token_ids",
         lambda _model_path, prompt: list(
-            range(32 if prompt == "root" else 48)
+            range(33 if prompt == "root" else 49)
         ),
     )
     monkeypatch.setattr(
@@ -724,7 +724,8 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
             "request_id": "B01",
             "phase": "learn",
             "prompt": "root",
-            "prompt_tokens": 32,
+            "prompt_tokens": 33,
+            "block_tokens": 16,
             "output_tokens": 32,
         },
         {
@@ -732,7 +733,8 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
             "parent_request_id": "B01",
             "phase": "pressure",
             "prompt": "middle",
-            "prompt_tokens": 48,
+            "prompt_tokens": 49,
+            "block_tokens": 16,
             "output_tokens": 2,
         },
         {
@@ -741,6 +743,7 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
             "phase": "recall",
             "prompt": "target",
             "prompt_tokens": 64,
+            "block_tokens": 16,
             "output_tokens": 2,
         },
     ]
@@ -772,11 +775,11 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     assert resets == [True]
     assert len(calls) == 3
     assert [call["prompt"] for call in calls] == [
+        list(range(34)),
         list(range(33)),
-        list(range(32)),
-        list(range(33)),
+        list(range(34)),
     ]
-    assert [call["prompt_tokens"] for call in calls] == [33, 32, 33]
+    assert [call["prompt_tokens"] for call in calls] == [34, 33, 34]
     assert [call["output_tokens"] for call in calls] == [32, 1, 32]
     assert "cache_salt" not in calls[0]
     assert calls[1]["cache_salt"] == calls[2]["cache_salt"]

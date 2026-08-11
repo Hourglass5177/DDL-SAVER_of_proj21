@@ -1214,6 +1214,24 @@ selected->applied eviction；随后A/B完整group Ghost recall并clean commit；
 以及C1 oldest-64内存在完整direct-safe reference并实际产生first-overflow comparison/veto。任一项缺失立即退役
 该diagnostic，不重跑、不改root、extension、turn、suffix、rate、capacity、threshold或geometry。
 
+`7de7881`的唯一chain diagnostic工件为`/root/autodl-tmp/conversation-causal-7de7881/chain-diagnostic`。
+24/24，physical与tier有效，recall两请求都完成真实CPU+SSD到GPU恢复；输出资格仍保留invalid，因为runner把
+1537-token cold-root prompt总长误当作APC边界。原始external与GPU reference实际都命中1536 tokens且prompt、
+output和text一致，正确完整块边界应为`floor(1537/16)*16=1536`。源码现按root的block size向下取整该期望，
+不追溯改写旧工件，也不为测量修复重跑本diagnostic；四项在线因果事件仍以原raw独立审计为准。
+
+Luna独立raw终审将该diagnostic严格判为No-Go，不进入prospective A/B。C1在
+`1786407250183446651 ns`确实记录一次`chain_admission_veto`，拒绝64 blocks/64 groups；按生产路径语义，
+这证明C1 request-snapshot takeover active，且oldest-64内存在完整direct-safe reference，故四项中的第3、4项
+通过。C1前另有7次A/B veto、7次CPU store complete/204 blocks和10次SSD store terminal，event failure、
+parse error及resource skip均为0。
+
+但工件没有导出exact CPU selected->applied eviction closure、Ghost recall或clean-finish policy summary；32次
+`promotion_exchange_shadow`又全部是`backing_shortage`且`exchangeable_complete_blocks=0`。A8/B8随后分别完成
+104/100 blocks真实external load也不能替代Ghost证据。因此预写第1、2项只能为N/A，不能从C1 veto反推为完整
+因果工件。该点到此退役：不补遥测、不重跑、不改整数，也不运行LRU/chain性能A/B。tier-growing上已重复的
+`+1,344`物理prefix在线收益仍是当前chain特色证据，last-copy容量与chain适应性继续分开陈述。
+
 只有上述四项全部闭合，才能另写同bundle的prospective cross-scenario A/B Go；即使A/B通过也只能称冻结代码后
 的一次独立场景验证，不能隐瞒其几何是候选产生后设计的，不能替代真正预存heldout或容量倍数。性能A/B仍须
 同commit的`lru + last-copy`对`chain + last-copy`，以recall连续物理prefix为主指标，输出、物理source、tier、
