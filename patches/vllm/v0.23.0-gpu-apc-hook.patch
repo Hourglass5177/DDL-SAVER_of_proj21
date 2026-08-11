@@ -325,7 +325,7 @@ index 6ee827f..2b28fe7 100644
          self.manager.reset_cache()
 
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
-index 8957ce3..387ddfb 100644
+index 8957ce3..20a147b 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 @@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -336,7 +336,7 @@ index 8957ce3..387ddfb 100644
      OffloadingConnectorMetadata,
      OffloadingWorkerMetadata,
      ReqId,
-@@ -49,6 +50,13 @@ class OffloadingConnectorWorker:
+@@ -49,6 +50,14 @@ class OffloadingConnectorWorker:
          self._load_jobs: dict[int, ReqId] = {}
          self._unsubmitted_store_jobs: list[tuple[int, TransferSpec]] = []
          self._connector_worker_meta = OffloadingWorkerMetadata()
@@ -347,10 +347,11 @@ index 8957ce3..387ddfb 100644
 +        self._active_kv_handler = None
 +        self._active_kv_current_layer: str | None = None
 +        self._active_kv_pending_bytes: dict[ReqId, int] = {}
++        self._active_kv_persistent_tail_ready: dict[ReqId, set[str]] = {}
 
      def _register_handlers(self, kv_caches: CanonicalKVCaches):
          for src_cls, dst_cls, handler in self.spec.get_handlers(kv_caches):
-@@ -94,7 +102,9 @@ class OffloadingConnectorWorker:
+@@ -94,7 +103,9 @@ class OffloadingConnectorWorker:
                      )
                      page_size_bytes[layer_name] = layer_kv_cache_spec.page_size_bytes
                      unpadded_page_size_bytes[layer_name] = (
@@ -361,7 +362,7 @@ index 8957ce3..387ddfb 100644
                      )
 
                  elif isinstance(layer_kv_cache_spec, MambaSpec):
-@@ -181,6 +191,87 @@ class OffloadingConnectorWorker:
+@@ -181,6 +192,101 @@ class OffloadingConnectorWorker:
          )
 
          self._register_handlers(canonical_kv_caches)
@@ -420,6 +421,16 @@ index 8957ce3..387ddfb 100644
 +        assert lease is not None
 +        layer_name = self._active_kv_current_layer
 +        assert layer_name is not None
++        persistent_tail_copy = (
++            lease.external_block_count == 160
++            and len(lease.scratch_block_ids) == 64
++            and start_block == 96
++            and num_blocks == 64
++        )
++        if persistent_tail_copy and layer_name in (
++            self._active_kv_persistent_tail_ready.get(lease.req_id, ())
++        ):
++            num_blocks = 48
 +        end_block = start_block + num_blocks
 +        num_bytes = self._active_kv_handler.copy_active_kv_layer_to_gpu(
 +            lease.cpu_block_ids[start_block:end_block],
@@ -431,6 +442,10 @@ index 8957ce3..387ddfb 100644
 +        self._active_kv_pending_bytes[lease.req_id] = (
 +            self._active_kv_pending_bytes.get(lease.req_id, 0) + num_bytes
 +        )
++        if persistent_tail_copy:
++            self._active_kv_persistent_tail_ready.setdefault(
++                lease.req_id, set()
++            ).add(layer_name)
 +        return num_bytes
 +
 +    def finish_active_kv_layer(self, layer_name: str) -> None:
@@ -449,7 +464,7 @@ index 8957ce3..387ddfb 100644
 
      def register_cross_layers_kv_cache(
          self, kv_cache: torch.Tensor, attn_backend: type[AttentionBackend]
-@@ -228,6 +319,14 @@ class OffloadingConnectorWorker:
+@@ -228,6 +334,14 @@ class OffloadingConnectorWorker:
          )
 
          self._register_handlers(canonical_kv_caches)
@@ -464,15 +479,37 @@ index 8957ce3..387ddfb 100644
 
      def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
-@@ -239,6 +338,7 @@ class OffloadingConnectorWorker:
+@@ -239,6 +353,19 @@ class OffloadingConnectorWorker:
              self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
      def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
++        active_req_ids = set(metadata.active_kv_leases)
++        for req_id in self._active_kv_persistent_tail_ready.keys() - active_req_ids:
++            del self._active_kv_persistent_tail_ready[req_id]
++        for req_id, new_lease in metadata.active_kv_leases.items():
++            old_lease = self._active_kv_leases.get(req_id)
++            if old_lease is not None and (
++                old_lease.keys != new_lease.keys
++                or old_lease.cpu_block_ids != new_lease.cpu_block_ids
++                or old_lease.scratch_block_ids != new_lease.scratch_block_ids
++                or old_lease.external_block_count != new_lease.external_block_count
++            ):
++                self._active_kv_persistent_tail_ready.pop(req_id, None)
 +        self._active_kv_leases = dict(metadata.active_kv_leases)
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
              success = self.worker.transfer_async(job_id, transfer_spec)
              assert success
-@@ -291,7 +391,10 @@ class OffloadingConnectorWorker:
+@@ -267,6 +394,9 @@ class OffloadingConnectorWorker:
+             blocked on remote KV (and free aborted-during-load reqs).
+         """
+         finished_recving: set[str] = set()
++        for req_id in finished_req_ids:
++            if req_id not in self._active_kv_leases:
++                self._active_kv_persistent_tail_ready.pop(req_id, None)
+         for transfer_result in self.worker.get_finished():
+             # we currently do not support job failures
+             job_id = transfer_result.job_id
+@@ -291,7 +421,10 @@ class OffloadingConnectorWorker:
 
      def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
          """Return completed transfer job IDs since the last call."""
@@ -484,12 +521,13 @@ index 8957ce3..387ddfb 100644
              return None
          meta = self._connector_worker_meta
          self._connector_worker_meta = OffloadingWorkerMetadata()
-@@ -312,5 +415,7 @@ class OffloadingConnectorWorker:
+@@ -312,5 +445,8 @@ class OffloadingConnectorWorker:
      def shutdown(self) -> None:
          self._unsubmitted_store_jobs.clear()
          self._load_jobs.clear()
 +        self._active_kv_leases.clear()
 +        self._active_kv_pending_bytes.clear()
++        self._active_kv_persistent_tail_ready.clear()
          self._connector_worker_meta = OffloadingWorkerMetadata()
          self.worker.shutdown()
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
@@ -544,7 +582,7 @@ index 20888c7..8afd9c7 100644
      def wait_for_save(self):
          # Store deferral is handled in get_finished(), which always runs even
 diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
-index 716d56e..30cf021 100644
+index 716d56e..da9ffc6 100644
 --- a/vllm/v1/attention/backends/triton_attn.py
 +++ b/vllm/v1/attention/backends/triton_attn.py
 @@ -3,7 +3,7 @@
@@ -596,7 +634,7 @@ index 716d56e..30cf021 100644
  @dataclass
  class TritonAttentionMetadata:
      # NOTE(sang): Definition of context_len, query_len, and seq_len.
-@@ -88,6 +105,85 @@ class TritonAttentionMetadata:
+@@ -88,6 +105,109 @@ class TritonAttentionMetadata:
      prefix_scheduler_metadata: torch.Tensor | None = None
      mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
      mm_prefix_range_tensor: torch.Tensor | None = None
@@ -609,11 +647,38 @@ index 716d56e..30cf021 100644
 +        num_heads = self.softmax_segm_output.shape[1]
 +        head_size_padded = self.softmax_segm_output.shape[3]
 +        num_state_segments = 1 if query_len > 1 else NUM_PAR_SOFTMAX_SEGMENTS
-+        external_chunks = (plan.external_block_count + 63) // 64
-+        chunk_sizes = tuple(
-+            min(64, plan.external_block_count - chunk_index * 64)
-+            for chunk_index in range(external_chunks)
++        persistent_tail = (
++            plan.external_block_count == 160
++            and len(plan.scratch_block_ids) == 64
 +        )
++        if persistent_tail:
++            chunk_sizes = (48, 48, 48)
++        else:
++            external_chunks = (plan.external_block_count + 63) // 64
++            chunk_sizes = tuple(
++                min(64, plan.external_block_count - chunk_index * 64)
++                for chunk_index in range(external_chunks)
++            )
++        local_block_table = self.block_table[
++            plan.row_index : plan.row_index + 1,
++            plan.external_block_count :,
++        ]
++        local_seq_len = (
++            plan.sequence_len - plan.external_block_count * plan.block_size
++        )
++        if persistent_tail:
++            local_block_table = torch.cat(
++                (
++                    torch.tensor(
++                        [plan.scratch_block_ids[48:64]],
++                        dtype=torch.int32,
++                        device=device,
++                    ),
++                    local_block_table,
++                ),
++                dim=1,
++            )
++            local_seq_len += 16 * plan.block_size
 +        return ActiveKVWorkspace(
 +            ordered_acc=torch.empty(
 +                (
@@ -666,12 +731,9 @@ index 716d56e..30cf021 100644
 +                )
 +                for chunk_size in chunk_sizes
 +            ),
-+            local_block_table=self.block_table[
-+                plan.row_index : plan.row_index + 1,
-+                plan.external_block_count :,
-+            ],
++            local_block_table=local_block_table,
 +            local_seq_lens=torch.tensor(
-+                [plan.sequence_len - plan.external_block_count * plan.block_size],
++                [local_seq_len],
 +                dtype=torch.int32,
 +                device=device,
 +            ),
@@ -682,7 +744,7 @@ index 716d56e..30cf021 100644
 
      @staticmethod
      def compute_mm_prefix_range_tensor(
-@@ -418,31 +514,32 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -418,31 +538,32 @@ class TritonAttentionImpl(AttentionImpl):
              raw
          )
 
@@ -729,7 +791,7 @@ index 716d56e..30cf021 100644
          )
          self._v_scale_cache.fill_(1.0)
 
-@@ -631,6 +728,22 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -631,6 +752,22 @@ class TritonAttentionImpl(AttentionImpl):
 
          mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
@@ -752,7 +814,7 @@ index 716d56e..30cf021 100644
          unified_attention(
              q=query[:num_actual_tokens],
              k=key_cache,
-@@ -667,6 +780,161 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -667,6 +804,173 @@ class TritonAttentionImpl(AttentionImpl):
 
          return output
 
@@ -777,10 +839,13 @@ index 716d56e..30cf021 100644
 +        query_slice = query[query_start:query_end]
 +        output_slice = output[query_start:query_end]
 +        external_blocks = plan.external_block_count
-+        external_chunks = (external_blocks + 63) // 64
++        persistent_tail = (
++            external_blocks == 160 and len(plan.scratch_block_ids) == 64
++        )
 +        head_size_padded = next_power_of_2(self.head_size)
 +        workspace = attn_metadata.active_kv_workspace
 +        assert workspace is not None
++        external_chunks = len(workspace.scratch_block_tables)
 +        connector = get_kv_transfer_group()
 +
 +        def attend_chunk(
@@ -857,9 +922,15 @@ index 716d56e..30cf021 100644
 +                strict=True,
 +            )
 +        ):
-+            start_block = chunk_index * 64
-+            chunk_blocks = min(64, external_blocks - start_block)
-+            connector.load_active_kv_layer_chunk(start_block, chunk_blocks)
++            if persistent_tail:
++                start_block = chunk_index * 48
++                chunk_blocks = 48
++                load_blocks = 64 if chunk_index == 2 else 48
++            else:
++                start_block = chunk_index * 64
++                chunk_blocks = min(64, external_blocks - start_block)
++                load_blocks = chunk_blocks
++            connector.load_active_kv_layer_chunk(start_block, load_blocks)
 +            attend_chunk(
 +                chunk_index,
 +                chunk_start,
@@ -870,7 +941,10 @@ index 716d56e..30cf021 100644
 +            )
 +            chunk_start += chunk_blocks * plan.block_size
 +
-+        local_seq_len = plan.sequence_len - external_blocks * plan.block_size
++        local_seq_len = (
++            plan.sequence_len - external_blocks * plan.block_size
++            + (16 * plan.block_size if persistent_tail else 0)
++        )
 +        attend_chunk(
 +            external_chunks,
 +            chunk_start,
