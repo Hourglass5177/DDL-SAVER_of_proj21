@@ -1624,6 +1624,19 @@ H2D仍`6,228,541,440` bytes，逻辑DMA/attention launches仍为`3,456/4,608`；
 也不拆32/32或增加DMA/attention launch。当前best仍是`6ebb728` ordered streaming及其`1.5912×`有效完整请求
 KV-footprint容量；下一方向必须重新找到具有更高结构收益上限的加载/执行动作，再单独书面Go。
 
+联网核对后，CUDA官方要求pinned host memory、非默认stream与事件依赖才能让H2D和kernel重叠，并建议先提交独立动作、
+尽量延后同步；vLLM layerwise-offload RFC与LMCache也都采用当前层计算时预取另一层KV的流水线。现有锁定路径没有
+host-mapped KV attention入口，因此不新造UVA kernel。下一唯一Go改为`same-layer adjacent-slice double-bank overlap`：
+同一64个scratch block IDs在36个layer tensor/slice中本来就有互不别名的物理页，layer L用自身slice作bank A、相邻
+slice作bank B；先串行copy64→A，attention A时copy64→B，attention B时copy32→A，最后仍按external64/64/32/local
+的ordered顺序合并。它不降低每decode 160页H2D，也不冒充驻留收益，只把其中96/160页变为可重叠动作；总H2D仍
+`6,228,541,440` bytes，DMA/attention launches仍`3,456/4,608`，可重叠字节上限为`3,737,124,864`。
+
+只运行一个无模型CUDA固定点：真实Qwen FP8页布局同时检查decode与一次long prefill逐位等于serialized/dense，正式
+36-layer×32-forward只计时decode；必须保持scratch64及上述字节/launch精确，两个bank的copy/attention重叠机会全部为正，
+critical P50至少改善5%、P95不退。任一失败立即No-Go，不改bank比例、stream数或chunk；通过后才实现production并另写
+一次long Go。该流程不增加独立CPU布局审计或额外资格矩阵。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
