@@ -603,9 +603,17 @@ def test_active_chain_promotion_ranks_only_safe_candidates(
         candidates: list[tuple[bytes, BlockStatus]],
         n: int,
         generation: int | None,
+        *,
+        candidate_local_rank_fusion: bool = True,
     ) -> list[bytes]:
         ranked.extend(key for key, _block_status in candidates)
-        return original_rank(candidates, n, generation)
+        assert candidate_local_rank_fusion is False
+        return original_rank(
+            candidates,
+            n,
+            generation,
+            candidate_local_rank_fusion=candidate_local_rank_fusion,
+        )
 
     monkeypatch.setattr(
         coordinator,
@@ -807,6 +815,23 @@ def test_chain_request_commit_and_abort_are_transactional() -> None:
     assert summary["committed_chain_count"] == 1
     assert summary["aborted_chain_count"] == 2
     assert coordinator.snapshot(keys[0]).request_seen_count == 1
+
+
+def test_chain_candidates_project_clean_owners_and_logical_positions() -> None:
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="chain")
+    keys = (_key(20), _key(21), _key(22))
+
+    coordinator.observe_request(keys, "clean")
+    coordinator.finish_request("clean")
+    coordinator.observe_request(keys, "abort")
+    coordinator.finish_request("abort", commit_allowed=False)
+
+    candidates = coordinator._chain_candidates(
+        (key, _block(index)) for index, key in enumerate(keys)
+    )
+
+    assert [candidate.finished_owners for candidate in candidates] == [1, 1, 1]
+    assert [candidate.logical_position for candidate in candidates] == [0, 1, 2]
 
 
 def test_chain_feedback_waits_for_complete_kv_group() -> None:

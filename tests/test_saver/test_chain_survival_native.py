@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.saver.engine.chain_survival import (
     ChainSurvivalCandidate,
     ChainSurvivalEvictionGroup,
@@ -36,25 +38,144 @@ def _commit_content(
     assert engine.finish_chain(generation, commit_allowed=True)
 
 
-def test_victim_selection_uses_chain_heat_and_position() -> None:
+def _candidate(
+    content: bytes,
+    *,
+    owners: int = 0,
+    position: int = 0,
+) -> ChainSurvivalCandidate:
+    return ChainSurvivalCandidate(
+        content,
+        (content + b"-key",),
+        1,
+        finished_owners=owners,
+        logical_position=position,
+    )
+
+
+def test_candidate_local_rank_fusion_uses_lru_ordinal() -> None:
     engine = EvidenceGatedChainSurvivalEngine()
     _activate(engine)
-    cold = b"cold"
-    hot = b"hot"
-    _commit_content(engine, 1, cold, reused=False)
-    _commit_content(engine, 2, hot, reused=True)
 
     decision = engine.select_victims(
         (
-            ChainSurvivalCandidate(hot, (b"hot-key",), 1),
-            ChainSurvivalCandidate(cold, (b"cold-key",), 1),
+            _candidate(b"oldest"),
+            _candidate(b"middle"),
+            _candidate(b"youngest"),
         ),
         1,
         pressure=1.0,
     )
     assert decision.lru_fallback is False
-    assert decision.logical_content_ids == (cold,)
-    assert decision.physical_keys == (b"cold-key",)
+    assert decision.logical_content_ids == (b"oldest",)
+
+
+def test_candidate_local_rank_fusion_uses_decayed_heat() -> None:
+    engine = EvidenceGatedChainSurvivalEngine()
+    _activate(engine)
+    cold, warm, hot = b"cold", b"warm", b"hot"
+    _commit_content(engine, 1, cold, reused=False)
+    _commit_content(engine, 2, warm, reused=True)
+    _commit_content(engine, 3, hot, reused=True)
+    _commit_content(engine, 4, hot, reused=True)
+
+    cold_oldest = engine.select_victims(
+        (
+            _candidate(cold, owners=1, position=1),
+            _candidate(hot, owners=0, position=2),
+            _candidate(warm, owners=2, position=0),
+        ),
+        1,
+        pressure=1.0,
+    )
+    hot_oldest = engine.select_victims(
+        (
+            _candidate(hot, owners=1, position=1),
+            _candidate(cold, owners=0, position=2),
+            _candidate(warm, owners=2, position=0),
+        ),
+        1,
+        pressure=1.0,
+    )
+
+    assert cold_oldest.logical_content_ids == (cold,)
+    assert hot_oldest.logical_content_ids == (cold,)
+
+
+@pytest.mark.parametrize("signal", ("heat", "owners"))
+def test_candidate_local_rank_fusion_scales_ties_like_lru(signal: str) -> None:
+    engine = EvidenceGatedChainSurvivalEngine()
+    _activate(engine)
+    contents = tuple(f"content-{index}".encode() for index in range(8))
+    if signal == "heat":
+        _commit_content(engine, 1, contents[0], reused=True)
+    candidates = tuple(
+        _candidate(
+            content,
+            owners=1 if signal == "owners" and index == 0 else 0,
+        )
+        for index, content in enumerate(contents)
+    )
+
+    decision = engine.select_victims(candidates, 1, pressure=1.0)
+
+    assert decision.logical_content_ids == (contents[1],)
+
+
+def test_candidate_local_rank_fusion_uses_clean_finished_owners() -> None:
+    engine = EvidenceGatedChainSurvivalEngine()
+    _activate(engine)
+    contents = (b"a", b"b", b"c")
+
+    low_owner_oldest = engine.select_victims(
+        (
+            _candidate(contents[0], owners=0, position=1),
+            _candidate(contents[1], owners=2, position=2),
+            _candidate(contents[2], owners=1, position=0),
+        ),
+        1,
+        pressure=1.0,
+    )
+    low_owner_middle = engine.select_victims(
+        (
+            _candidate(contents[0], owners=2, position=1),
+            _candidate(contents[1], owners=0, position=2),
+            _candidate(contents[2], owners=1, position=0),
+        ),
+        1,
+        pressure=1.0,
+    )
+
+    assert low_owner_oldest.logical_content_ids == (contents[0],)
+    assert low_owner_middle.logical_content_ids == (contents[1],)
+
+
+def test_candidate_local_rank_fusion_uses_deep_logical_position() -> None:
+    engine = EvidenceGatedChainSurvivalEngine()
+    _activate(engine)
+    contents = (b"a", b"b", b"c")
+
+    deep_oldest = engine.select_victims(
+        (
+            _candidate(contents[0], owners=1, position=2),
+            _candidate(contents[1], owners=0, position=0),
+            _candidate(contents[2], owners=2, position=1),
+        ),
+        1,
+        pressure=1.0,
+    )
+    deep_middle = engine.select_victims(
+        (
+            _candidate(contents[0], owners=1, position=0),
+            _candidate(contents[1], owners=0, position=2),
+            _candidate(contents[2], owners=2, position=1),
+        ),
+        1,
+        pressure=1.0,
+    )
+
+    assert deep_oldest.logical_content_ids == (contents[0],)
+    assert deep_middle.logical_content_ids == (contents[1],)
 
 
 def test_request_generation_freezes_takeover_evidence_at_begin() -> None:
