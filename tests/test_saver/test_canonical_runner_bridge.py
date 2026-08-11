@@ -284,6 +284,42 @@ def test_active_kv_geometry_reaches_connector_without_reducing_gpu_tensor(tmp_pa
     assert extra["store_admission_mode"] == "all"
 
 
+def test_layer_local_active_kv_fixed_geometry_reaches_connector(tmp_path):
+    parsed = parse_args(
+        [
+            "--model-path", "model", "--trace", "requests.jsonl",
+            "--output-dir", str(tmp_path), "--policy", "lru",
+            "--workload-gpu-blocks", "158", "--active-kv-streaming",
+            "--active-kv-layer-local", "--active-kv-scratch-blocks", "64",
+            "--active-kv-resident-blocks", "64",
+            "--active-kv-streamed-blocks", "96",
+            "--store-admission-mode", "all",
+        ]
+    )
+    parsed.ssd_root = tmp_path / "ssd"
+    validate_native_geometry(
+        parsed, [{"prompt_tokens": 4001, "output_tokens": 32}]
+    )
+    command = build_server_command(
+        parsed, metrics_dir=tmp_path / "events", run_id="run"
+    )
+    extra = json.loads(command[command.index("--kv-transfer-config") + 1])[
+        "kv_connector_extra_config"
+    ]
+
+    assert command[command.index("--num-gpu-blocks-override") + 1] == "158"
+    assert extra["active_kv_layer_local"] is True
+    assert extra["active_kv_scratch_blocks"] == 64
+    assert extra["active_kv_resident_blocks"] == 64
+    assert extra["active_kv_streamed_blocks"] == 96
+
+    parsed.gpu_blocks = 160
+    with pytest.raises(ValueError, match="158/64/96/64"):
+        validate_native_geometry(
+            parsed, [{"prompt_tokens": 4001, "output_tokens": 32}]
+        )
+
+
 def test_store_admission_all_is_available_for_inactive_fair_ab(tmp_path):
     parsed = parse_args(
         [
@@ -767,6 +803,42 @@ def test_inherited_gpu_oracle_uses_real_target_and_active_terminal(
     assert qualified["valid"] is True
     assert qualified["reference_cached_tokens"] == 2560
     assert qualified["observed_target_sources"] == ["active_cpu_stream"]
+
+    layer_local = build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "active_kv_streaming": {
+                "available": True,
+                "valid": True,
+                "completed_request_signatures": [
+                    {
+                        "request_id": f"cmpl-{target_id}-0-server",
+                        "source_blocks": 96,
+                        "resident_blocks": 64,
+                        "layer_local": True,
+                        "completed_layers": 36,
+                        "h2d_bytes": 1,
+                        "success": True,
+                    }
+                ],
+            },
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        f"cmpl-{target_id}-0-server",
+                        [(position, "cpu_primary") for position in range(64)],
+                    )
+                ],
+            },
+        },
+    )
+    assert layer_local["valid"] is True
+    assert layer_local["observed_target_sources"] == [
+        "active_cpu_stream",
+        "cpu_primary",
+    ]
 
     resident = build_output_qualification(
         manifest,
@@ -1757,6 +1829,79 @@ def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse():
     assert saver["active_kv_streaming"]["completed_request_signatures"][0][
         "source_blocks"
     ] == active_blocks
+
+
+def test_layer_local_active_kv_combines_resident_prefix_and_streamed_suffix():
+    external = _signature(
+        "cmpl-target-0-server",
+        [(position, "cpu_primary") for position in range(64)],
+    )
+    active = {
+        "request_id": "cmpl-target-0-server",
+        "source_blocks": 96,
+        "resident_blocks": 64,
+        "layer_local": True,
+        "completed_layers": 36,
+        "h2d_bytes": 1,
+        "success": True,
+    }
+    raw = {
+        "cached_tokens": [2560],
+        "errors": [""],
+        "input_lens": [4001],
+        "output_lens": [32],
+    }
+    requests = [
+        {
+            "request_id": "target",
+            "prompt_tokens": 4001,
+            "eligible_reuse_tokens": 2560,
+            "output_tokens": 32,
+            "block_tokens": 16,
+            "phase": "active-context",
+        }
+    ]
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [external],
+        },
+        "active_kv_streaming": {
+            "available": True,
+            "valid": True,
+            "completed_request_signatures": [active],
+        },
+    }
+
+    metric = build_native_physical_prefix_reuse(
+        raw,
+        requests,
+        saver,
+        active_kv_streaming=True,
+        active_kv_layer_local=True,
+    )
+
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 2560
+    assert metric["ordinary_reused_tokens"] == 1024
+    assert metric["active_streamed_tokens"] == 1536
+    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 0
+    assert metric["per_request"][0]["external_tokens"] == 1024
+    assert metric["per_request"][0]["resident_external_tokens"] == 1024
+    assert metric["per_request"][0]["active_streamed_tokens"] == 1536
+
+    saver["active_kv_streaming"]["completed_request_signatures"] = []
+    missing_terminal = build_native_physical_prefix_reuse(
+        raw,
+        requests,
+        saver,
+        active_kv_streaming=True,
+        active_kv_layer_local=True,
+    )
+    assert missing_terminal["valid"] is False
+    assert missing_terminal["invalid_reasons"] == [
+        "layer_local_physical_source_incomplete"
+    ]
 
 
 def test_active_mode_accepts_complete_cpu_resident_load() -> None:

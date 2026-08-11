@@ -23,11 +23,20 @@ class SAVEROffloadingConnector(OffloadingConnector):
         manager = self.connector_scheduler.manager
         manager.record_cache_geometry(gpu_block_pool.num_gpu_blocks)
         gpu_block_pool.set_gpu_apc_hook(None)
-        if self.connector_scheduler.active_kv_streaming:
+        if (
+            self.connector_scheduler.active_kv_streaming
+            and not getattr(
+                self.connector_scheduler, "active_kv_layer_local", False
+            )
+        ):
             scratch_ids = gpu_block_pool.reserve_active_kv_scratch(
                 self.connector_scheduler.active_kv_scratch_blocks
             )
             manager.set_active_kv_scratch_block_ids(scratch_ids)
+        elif getattr(self.connector_scheduler, "active_kv_layer_local", False):
+            manager.set_active_kv_scratch_block_ids(
+                range(self.connector_scheduler.active_kv_scratch_blocks)
+            )
         if manager.ssd_last_copy_admission_enabled:
             manager.set_gpu_residency_probe(
                 gpu_block_pool.is_gpu_apc_resident
@@ -37,6 +46,15 @@ class SAVEROffloadingConnector(OffloadingConnector):
         assert self.connector_scheduler is not None
         if self.connector_scheduler.active_kv_streaming:
             request.active_kv_streaming = True
+            request.active_kv_layer_local = getattr(
+                self.connector_scheduler, "active_kv_layer_local", False
+            )
+            request.active_kv_resident_blocks = (
+                self.connector_scheduler.active_kv_resident_blocks
+            )
+            request.active_kv_streamed_blocks = (
+                self.connector_scheduler.active_kv_streamed_blocks
+            )
             request.skip_reading_prefix_cache = True
         self.connector_scheduler.on_new_request(request)
 
@@ -53,13 +71,33 @@ class SAVEROffloadingConnector(OffloadingConnector):
                     request.num_prompt_tokens + request.max_tokens,
                     group_config.gpu_block_size,
                 )
-                if required_blocks <= pool.get_num_active_kv_resident_blocks():
+                resident_capacity = (
+                    pool.num_gpu_blocks - 1
+                    if getattr(
+                        self.connector_scheduler, "active_kv_layer_local", False
+                    )
+                    else pool.get_num_active_kv_resident_blocks()
+                )
+                if required_blocks <= resident_capacity:
+                    if getattr(
+                        self.connector_scheduler, "active_kv_layer_local", False
+                    ):
+                        request.active_kv_streaming = False
+                        request.active_kv_layer_local = False
+                        return self.connector_scheduler.get_num_new_matched_tokens(
+                            request, num_computed_tokens
+                        )
                     if self.connector_scheduler.active_kv_scratch_in_use():
                         return None, False
                     pool.release_active_kv_scratch()
                     manager.set_active_kv_scratch_block_ids(())
                     request.active_kv_streaming = False
-                elif not pool.active_kv_scratch_blocks:
+                elif (
+                    not getattr(
+                        self.connector_scheduler, "active_kv_layer_local", False
+                    )
+                    and not pool.active_kv_scratch_blocks
+                ):
                     scratch_blocks = (
                         self.connector_scheduler.active_kv_scratch_blocks
                     )
