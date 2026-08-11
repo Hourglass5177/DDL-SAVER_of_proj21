@@ -511,12 +511,18 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     @staticmethod
     def _combine_futures(
         futures: list[Future[Any]],
-        finalize: Callable[[list[Any]], _Outcome],
+        finalize: Callable[[list[Any]], _Outcome | Future[_Outcome]],
     ) -> Future[_Outcome]:
         combined: Future[_Outcome] = Future()
         results: list[Any] = [None] * len(futures)
         remaining = len(futures)
         lock = threading.Lock()
+
+        def complete(future: Future[_Outcome]) -> None:
+            try:
+                combined.set_result(future.result())
+            except BaseException as exc:
+                combined.set_exception(exc)
 
         def done(index: int, future: Future[Any]) -> None:
             nonlocal remaining
@@ -530,7 +536,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 finished = remaining == 0
             if finished:
                 try:
-                    combined.set_result(finalize(results))
+                    finalized = finalize(results)
+                    if isinstance(finalized, Future):
+                        finalized.add_done_callback(complete)
+                    else:
+                        combined.set_result(finalized)
                 except BaseException as exc:
                     combined.set_exception(exc)
 
@@ -1029,12 +1039,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             restored.update(outcome.completed_keys)
         return restored
 
-    def _finish_source_slot_exchange(
+    def _continue_source_slot_exchange(
         self,
         results: list[Any],
         exchange: _SourceSlotExchange,
         cancel_event: threading.Event,
-    ) -> _Outcome:
+    ) -> _Outcome | Future[_Outcome]:
         failure = next(
             (
                 result
@@ -1064,13 +1074,68 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 worker_us=worker_us,
             )
 
-        rewrite_failure: _Outcome | None = None
-        for stripe in self._stripe_assignments(exchange.victim_assignments):
+        rewrite_stripes = self._stripe_assignments(exchange.victim_assignments)
+        if len(rewrite_stripes) > 1 and self._executor.can_submit(
+            len(rewrite_stripes)
+        ):
+            try:
+                rewrite_futures = self._executor.submit_batch(
+                    "store",
+                    [
+                        (self._store_stripe, (stripe,))
+                        for stripe in rewrite_stripes
+                    ],
+                )
+            except RuntimeError:
+                pass
+            else:
+                return self._combine_futures(
+                    rewrite_futures,
+                    lambda rewrite_results: self._finish_source_slot_rewrites(
+                        rewrite_results,
+                        exchange,
+                        worker_us,
+                    ),
+                )
+
+        rewrite_results = []
+        for stripe in rewrite_stripes:
             result = self._store_stripe(stripe)
-            worker_us = max(worker_us, result.worker_us)
+            rewrite_results.append(result)
             if not result.success:
-                rewrite_failure = result
                 break
+        return self._finish_source_slot_rewrites(
+            rewrite_results,
+            exchange,
+            worker_us,
+        )
+
+    def _finish_source_slot_rewrites(
+        self,
+        rewrite_results: list[Any],
+        exchange: _SourceSlotExchange,
+        worker_us: float,
+    ) -> _Outcome:
+        rewrite_failure = next(
+            (
+                result
+                for result in rewrite_results
+                if not isinstance(result, _Outcome) or not result.success
+            ),
+            None,
+        )
+
+        worker_us = max(
+            worker_us,
+            max(
+                (
+                    result.worker_us
+                    for result in rewrite_results
+                    if isinstance(result, _Outcome)
+                ),
+                default=0.0,
+            ),
+        )
         if rewrite_failure is not None:
             restored = self._restore_source_items(exchange)
             with self._lock:
@@ -1088,6 +1153,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 len(exchange.incoming_items),
                 failure_code=(
                     f"rewrite_{rewrite_failure.failure_code}"
+                    if isinstance(rewrite_failure, _Outcome)
+                    and len(restored) == len(exchange.source_items)
+                    else f"rewrite_{type(rewrite_failure).__name__.lower()}"
                     if len(restored) == len(exchange.source_items)
                     else "restore_failed"
                 ),
@@ -1269,7 +1337,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     )
                     future = self._combine_futures(
                         stripe_futures,
-                        lambda results: self._finish_source_slot_exchange(
+                        lambda results: self._continue_source_slot_exchange(
                             results,
                             exchange,
                             cancel_event,

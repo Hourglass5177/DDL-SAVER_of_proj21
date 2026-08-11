@@ -733,6 +733,92 @@ def test_partial_source_slot_rewrite_restores_all_incoming(tmp_path, monkeypatch
         tier.shutdown()
 
 
+def test_concurrent_source_slot_rewrites_finish_without_pool_deadlock(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(12 * 96, dtype=np.uint8).reshape(12, 96)
+    incoming = [_key(seed) for seed in (112, 113, 114, 115)]
+    victims = [_key(seed) for seed in (116, 117, 118, 119)]
+    tier = _tier(
+        tmp_path,
+        rows,
+        io_stripe_bytes=1,
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    both_continued = threading.Event()
+    continue_lock = threading.Lock()
+    continue_count = 0
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1, 2, 3]))
+        assert _finished(tier, 1).success
+
+        def catalog_slots(keys):
+            return [
+                tier._catalog[ssd_module._key_text(key)].slot for key in keys
+            ]
+
+        source_slots = catalog_slots(incoming)
+        real_continue = tier._continue_source_slot_exchange
+
+        def synchronized_continue(results, exchange, cancel_event):
+            nonlocal continue_count
+            with continue_lock:
+                continue_count += 1
+                if continue_count == 2:
+                    both_continued.set()
+            assert both_continued.wait(2)
+            return real_continue(results, exchange, cancel_event)
+
+        monkeypatch.setattr(
+            tier,
+            "_continue_source_slot_exchange",
+            synchronized_continue,
+        )
+        tier.submit_source_slot_exchange(
+            _job(2, incoming[:2], [], load=True),
+            victims[:2],
+            [2, 3],
+        )
+        tier.submit_source_slot_exchange(
+            _job(3, incoming[2:], [], load=True),
+            victims[2:],
+            [4, 5],
+        )
+
+        finished: list[tuple[int, bool]] = []
+        deadline = time.monotonic() + 3
+        while len(finished) < 2 and time.monotonic() < deadline:
+            finished.extend(
+                (result.job_id, result.success)
+                for result in tier.get_finished_jobs()
+                if result.job_id in (2, 3)
+            )
+            time.sleep(0.005)
+        assert sorted(finished) == [(2, True), (3, True)]
+        assert continue_count == 2
+        assert all(
+            ssd_module._key_text(key) not in tier._catalog for key in incoming
+        )
+        assert catalog_slots(victims) == source_slots
+
+        tier.complete_source_slot_exchange(2, [8, 9])
+        tier.rollback_source_slot_exchange(3)
+        retained = victims[:2] + incoming[2:]
+        removed = incoming[:2] + victims[2:]
+        assert catalog_slots(retained) == source_slots
+        assert all(
+            ssd_module._key_text(key) not in tier._catalog for key in removed
+        )
+        stats = tier.stats()
+        assert stats["pending_read_bytes"] == 0
+        assert stats["pending_write_bytes"] == 0
+        assert stats["active_key_ref_count"] == 0
+    finally:
+        both_continued.set()
+        tier.shutdown()
+
+
 def test_failed_source_restoration_retires_incoming_catalog(tmp_path, monkeypatch):
     rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
     incoming, victim = _key(98), _key(99)

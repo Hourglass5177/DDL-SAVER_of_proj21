@@ -1232,10 +1232,30 @@ parse error及resource skip均为0。
 因果工件。该点到此退役：不补遥测、不重跑、不改整数，也不运行LRU/chain性能A/B。tier-growing上已重复的
 `+1,344`物理prefix在线收益仍是当前chain特色证据，last-copy容量与chain适应性继续分开陈述。
 
-只有上述四项全部闭合，才能另写同bundle的prospective cross-scenario A/B Go；即使A/B通过也只能称冻结代码后
-的一次独立场景验证，不能隐瞒其几何是候选产生后设计的，不能替代真正预存heldout或容量倍数。性能A/B仍须
-同commit的`lru + last-copy`对`chain + last-copy`，以recall连续物理prefix为主指标，输出、物理source、tier、
-fallback和吞吐guardrail沿用现有硬底线。
+比赛对齐与C576工件审计把当前最高价值缺口固定为576-block工作集的服务吞吐：pairwise为2.42943 RPS，
+同点LRU也只有2.47033 RPS，分别距2.85约14.76%/13.32%。pairwise相对LRU少计算18,384 prompt tokens、
+多完成18,384 external tokens，但SSD load从7 jobs/387 blocks/470.8 MB增加到16/1,536/1.869 GB，累计load
+latency从1.115 s增至4.589 s；dispatch lag反而更低。因此绝对缺口主要是共享冷计算/模型饱和，策略特有
+1.66%损失才来自promotion，不能靠chain排序、GPU hook或placement微调补成2.85。
+
+当前唯一便宜profiling Go为source-slot victim rewrite microbench，不改源码、不跑模型。固定FP8物理页
+1,216,512 bytes、96 blocks、8 MiB stripe形成16个不重叠writes，对比production同shape的单线程串行与4路
+并行pwritev；同一云端NVMe交替运行7次，bytes与stripe形状相同。96-block median必须至少降低3 ms
+且10%才允许实现并行rewrite，否则该结构方向立即No-Go。即使microbench通过，也只能先证明平均迁移延迟
+动作，不得宣称能补足C576约17%的端到端服务差距；实现后仍须保持source-slot placement与物理prefix不变。
+
+该profiling在同一云端NVMe通过：串行7次median为85.602 ms，4路并行为36.370 ms，减少49.233 ms/
+57.51%。因此只允许把source-slot incoming read成功后的victim stripes批量提交给现有有界SSD executor；整批
+队列空间不足时保持现有串行rewrite。实现不新增pool、参数、状态、I/O或遥测，failure后仍完整恢复source，
+全部rewrite成功后才提交catalog。该动作是SSD victim rewrite，不是`4766c4c`已经退役的terminal
+staging-to-CPU并行publication copy。初版同池同步等待已在模型run前被双exchange审计复现并删除；当前实现
+用异步二阶段continuation释放read worker，2-worker/2-exchange回归及SSD/manager聚焦测试65项通过。
+
+唯一模型Fast继承并且只读使用C576旧pairwise baseline及其原trace，不重跑LRU或serial pairwise。candidate
+必须同Qwen3-4B、FP8/Triton、3 RPS、160/192/224、相同CPU/SSD字节预算与完整argv；60/60、output、physical、
+tier有效，fallback/event failure/resource skip为0，16次source-slot exchange及recall/rerecall各6,144/9,216
+必须完全保持。主要指标为source-slot terminal wall或request/token throughput至少一项严格改善，另一项不得
+退化超过1%；任一placement/prefix变化或无正收益即退役，不增加worker、stripe、rate、capacity或重复run。
 
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
