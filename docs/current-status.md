@@ -62,43 +62,37 @@ persistent tail/layer-local bank/shared-parent cohort/CPU-GPU collaborative atte
 
 上述三类数字禁止相乘或相加。TTFT/E2E只作为服务延迟代理，不冒充平均KV访问延迟。
 
-## 当前唯一任务：六场景冻结矩阵
+## 六场景冻结矩阵：完成
 
-目标不是继续改策略，而是在相同正式profile下补齐不同场景的原生证据，确认多数场景有收益或不退化后冻结策略层。
+正式profile固定为Qwen3-4B、`fp8_per_token_head`、Triton attention、3 RPS、32 output tokens、
+`max_model_len=2048`、GPU/CPU/SSD=`160/192/224` blocks；LRU和chain两侧都显式启用last-copy并使用
+相同trace、phase barrier、arrival、模型和geometry。新四点均使用1-token非完整suffix。当前commit
+`6c9c1b088909a6b71681b96802b1325b9d3fe586`的原生工件统一位于
+`/root/autodl-tmp/strategy-matrix-6c9c1b0`。
 
-共同profile：Qwen3-4B、`fp8_per_token_head`、Triton attention、3 RPS、32 output tokens、
-`max_model_len=2048`、GPU/CPU/SSD=`160/192/224` blocks，LRU和chain两侧都显式
-`--ssd-last-copy-admission`。同一场景两侧必须使用相同trace、phase barrier、arrival、模型和geometry。
+| 场景 | chain/LRU评分phase物理prefix | request/token吞吐变化 | mean TTFT/E2E（LRU -> chain） | 结论 |
+|---|---:|---:|---:|---|
+| `tier-growing-recall` | `6,992/6,272` | 两次约`-0.24%/-0.40%` | 见既有工件 | 正收益、已复现 |
+| `agent-branching-recall` | `1,728/1,728` recall | `+0.288%/+0.288%` | `85.721/397.009 -> 84.290/391.894 ms` | branch非退化 |
+| `low-stable-long-prefix` | `21,120/21,120` | `+0.009%/+0.009%` | `51.128/350.462 -> 51.437/350.319 ms` | 无压力回退通过 |
+| `rag-long-doc` | `3,072/3,072` | `+0.669%/+0.669%` | `94.351/384.305 -> 89.735/380.263 ms` | RAG扫描非退化 |
+| `high-stable-hot-cold` | `5,120/5,120` | `+0.172%/+0.172%` | `63.576/365.471 -> 55.239/350.470 ms` | 热冷压力非退化 |
+| `multi-tenant-abrupt-recall` | LRU `24,576/24,576` | 不比较 | 不比较 | output oracle失败，N/A |
 
-已闭合且不重跑：
+前三个新A/B分别为12/12、18/18、32/32；代表性输出、physical以及适用的tier均有效，event failure和
+parse error为空。GPU峰值均约9.37--9.40GB，RSS峰值约4.02--4.04GB；各自A/B的写字节相同或chain略低。
+没有点触发`+16 tokens`，按预写规则不追加repeat。
 
-- `tier-growing-recall`：在线prefix正收益；
-- `agent-branching-recall`：branch非退化。
+abrupt点的LRU虽然48/48、physical/tier有效，但target的1536-token `cpu_primary`输出与同边界GPU reference
+不一致；chain在发现后按登记PID安全停止。该点不得计入性能收益，也不通过改score、phase或probe掩盖。
 
-只新增四点，均使用1-token非完整suffix，消除每请求4-block瞬态噪声：
+最终是五个有正确性资格的场景全部正收益或非退化，其中tier-growing保留可复现的在线prefix正收益；六个计划点中
+五个达到冻结目标，一个因输出正确性判为N/A。策略层到此冻结，不再用新权重、阈值或同一victim集合排序公式微调。
 
-| 场景 | 内容与阶段 | 角色 |
-|---|---|---|
-| `low-stable-long-prefix` | 单120-block root，stable重复12次 | 无压力回退guardrail |
-| `rag-long-doc` | hot `96x2`，cold `30x12`；learn/shift/recall=`2/12/4` | 长文档扫描后恢复 |
-| `high-stable-hot-cold` | hot `80x2`，cold `24x16`；learn/pressure/recall=`8/16/8` | 热对象与冷扫描 |
-| `multi-tenant-abrupt-recall` | A/B/C/D各96 blocks；learn/shift/recall=`16/16/16` | 高频学习、突变与恢复 |
+## 当前任务：无，策略层已冻结
 
-执行顺序按成本递增：low-stable -> RAG -> hot/cold -> abrupt。每点只运行一次LRU和一次chain；只有出现
-至少`+16 physical prefix tokens`的点才允许一次chain-only repeat。不得修改block、rate、phase、capacity或
-策略参数挽救结果。
-
-## 继续与停止条件
-
-每个新点必须全部请求成功、代表性输出正确、physical有效；声明tier的点还必须tier有效。chain相对LRU：
-
-- low-stable physical prefix不得减少一个block；相等即通过；
-- 其余点增加至少16 tokens记为正收益，相等记为非退化；减少一个完整block记为该点No-Go；
-- request和token throughput均须达到LRU的95%；mean/P95 TTFT与E2E、RSS、GPU与SSD I/O如实报告；
-- 不把fallback设成独立新门禁，但event failure或resource skip不能制造命中/吞吐收益。
-
-六点中至少四点满足正确性、物理prefix和吞吐guardrail，且至少一个独立在线场景保持已闭合的prefix正收益，才可宣布
-“多数场景有收益或不退化”。未达到则策略层不冻结，但也不调参；下一步只能从新的终态安全动作空间重新开始结构审计。
+Release检查为`263 passed`；compileall与`git diff --check`通过。云端最终矩阵工件和abrupt失败工件保留，
+runner与vLLM进程已经清空。此后仅当发现新的终态安全动作空间及可辨识固定点时才重开策略研究。
 
 ## 比赛对齐与范围
 

@@ -112,7 +112,7 @@ python -m src.runtime.native_runner \
 ```
 
 合格结果必须是3/3、target输出与oracle逐字一致、active source为192 blocks且physical有效。该点证明固定
-parent-chain完整请求footprint从vanilla 159页扩展到287页（1.805031×）；oracle的额外GPU页不计为候选资源或
+parent-chain完整请求footprint从vanilla 159页扩展到287页（`>=1.805031×` fixed-footprint lower bound）；oracle的额外GPU页不计为候选资源或
 吞吐对照，策略命中收益也不与该倍率相乘。
 
 `model-a`默认路由到基础模型。`agent-model-switch`的`model-b`必须是真实 LoRA，不能用两个别名
