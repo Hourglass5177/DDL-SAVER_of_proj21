@@ -1784,6 +1784,20 @@ store，没有等待或状态阻塞，GPU→CPU store总耗时仅23ms，不是�
 `1,267.486/1,317.264 ms`，分别差41.67%/40.81%，因此不写row-serial、不用startup warm隐藏请求成本，也不追加rate、
 cohort大小或geometry。当前production恢复为单plan ordered active-KV，1.805031×容量、last-copy与chain均未改变。
 
+SSD绕过CPU resident slot的direct promotion已静态No-Go，不实现、不跑模型。该方案与退役Stage P的第二pinned
+`SharedOffloadRegion`完全同义；Stage P真实执行6 jobs/472 blocks后仅增加576 prefix tokens，却使吞吐下降0.7812%、
+fallback从0增至1、SSD读从167增至472 blocks并增加约1.00 GiB RSS。当前ordinary promotion已由`preadv`直接写入
+reserved pinned CPU rows再走vLLM handler，58-block load已从87.835 ms降到20.729 ms；active 1.805×点没有SSD动作，
+C576的16次/1,536-block loads又全部属于不可绕过last-copy事务的exact source-slot exchange。RTX4090不在NVIDIA GDS
+支持的Quadro/Data Center范围，现有SSD slab也不满足`O_DIRECT`对齐。故不恢复direct staging、不新增pinned pool、GDS、
+GPU CRC或CPU-admission状态机。
+
+下一唯一Go改为active ordered路径的CUDA Graph兼容性探针，只处理已确认的eager/launch开销，不改变H2D、attention数学、
+dtype、geometry或三级所有权。先在本地单层固定地址下捕获现有非默认active stream上的batch H2D，再加入q_len=1的ordered
+Triton attention与stream event依赖；要求replay逐位一致、H2D与launch计数不变，warm P50至少改善5%且P95不退。若
+`cuMemcpyBatchAsync`不能被stream capture，或必须按动态shape建立多套graph，立即No-Go，不改C++ op、不改成逐descriptor
+copy，也不跑Qwen。只有单层探针通过，才允许写一次36-layer×32-forward无模型Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
