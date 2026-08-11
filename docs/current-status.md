@@ -1991,6 +1991,38 @@ cached请求都必须有active terminal，无法表达同一run中合法的GPU-r
 `active_cpu_stream` target要求完整active signature；其余请求按既有GPU-local/CPU/SSD物理来源归因，不放宽target
 正确性。canonical bridge 53项已通过。该修复只重归约已完成LRU工件，不重跑模型；归约有效后才运行一次chain。
 
+最终公平A/B已经闭合。`4853020b`下LRU、chain与chain repeat均为52/52，output/physical/active有效；target
+继续精确完成156-block source、1,152 layer-forwards和`6,072,827,904` bytes H2D。普通请求重新出现真实
+GPU-local APC，且GPU/CPU/SSD来源可在同一连续prefix中正确合并。只计`cpu-recall+recall`：LRU为
+`8,192/10,192 = 80.3768%`，两次chain均逐token复现为`8,528/10,192 = 83.6735%`，即
+`+336 tokens / +3.2967 pp / +4.1016%`。逐请求上LRU八个评分请求均为64 blocks；chain在turn07--09按
+A/B稳定达到67/68 blocks，证明vLLM APC公平启用后仍存在并已利用ordinary CPU victim residual。
+
+性能出现与policy无关的约5%双峰：同一数据路径两次LRU为`2.622063`与`2.493553 RPS`，两次chain为
+`2.623503/2.625249 RPS`；因此只结论为chain吞吐不退化，不把快慢档差异宣传成策略吞吐提升。chain两次
+TTFT mean为`68.054/69.945 ms`、E2E mean为`393.081/394.164 ms`，与快档LRU的`67.427/393.086 ms`
+等价；GPU峰值同为`9,439,281,152` bytes，chain CPU time、RSS峰值和写字节均未增加。当前可信统一候选是：
+exact active-KV提供`1.578616×`固定完整请求footprint，last-copy保持确定性放置，chain在剩余动作空间稳定增加
+3.2967 pp连续prefix且综合性能不退化。旧绕过APC的`+13.6578 pp`只作缺陷诊断历史，不再引用为正式收益。
+
+下一性能冲刺不能再减少active H2D而破坏exact或恢复已退役方案。两个尚未重复的最小候选是：active request
+runtime强制使用vLLM PIECEWISE CUDA Graph（attention与`cuMemcpyBatchAsync`仍在graph外，只图化其前后模型片段），
+以及V2连续CPU/GPU rows合并为单descriptor。前者直接对应吞吐/平均延迟且潜在收益更大，优先做一次Fast；后者
+只在PIECEWISE无收益后再考虑，不能叠加。两者都不得改变H2D字节、迁移语义、last-copy、chain或三级所有权。
+
+PIECEWISE Fast已书面Go。vLLM v0.23默认把`vllm::unified_attention_with_output`作为splitting op；active
+`cuMemcpyBatchAsync`与ordered attention位于该opaque op内部，因此PIECEWISE只图化其前后QKV/MLP模型片段，
+DMA仍在graph外。这与已退役`1605c96`直接capture batch memcpy并触发CUDA error900不是同一路径。实现只允许
+active runtime选择已在startup捕获的PIECEWISE descriptor；不能简单取消eager后命中FULL，不能修改全局graph模式、
+attention、DMA、workspace或三级状态。
+
+APC修复后的`active-kv-long` eager baseline为3/3、output/physical/active有效：middle/target分别完成80/160-block
+source，target H2D为`6,228,541,440` bytes；性能为`0.688903 RPS / 1,823.068 tok/s`，TTFT mean/P95为
+`208.814/261.215 ms`，E2E mean/P95为`1.451475/2.154281 s`。唯一Candidate必须保持逐字输出、source、H2D和
+容量完全相同，实际runtime mode为PIECEWISE，total-token throughput至少提高3%至`1,877.760 tok/s`，且E2E mean
+不得退化超过5%。通过后只重复一次candidate；失败则精确revert并转连续descriptor探针，不调capture size或全局
+compilation配置。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
