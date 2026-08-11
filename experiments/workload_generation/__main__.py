@@ -28,8 +28,9 @@ def main() -> int:
         "--point",
         default="all",
         help=(
-            "workload point ID; active-kv-long and active-kv-boundary are "
-            "explicit-only, while all preserves the default native suite"
+            "workload point ID; active-kv-long, active-kv-boundary, and "
+            "active-kv-capacity are explicit-only, while all preserves the "
+            "default native suite"
         ),
     )
     parser.add_argument("--format", choices=("canonical",), default="canonical")

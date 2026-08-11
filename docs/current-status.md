@@ -1702,6 +1702,20 @@ H2D/DMA/attention精确为`3,882,024,960 / 2,154 / 4,608`，candidate P50从51.5
 也不扫描resident层数、bank、chunk或geometry。当前active-KV best仍为`6ebb728`；last-copy基础上的chain residual已由
 `tier-growing-recall@cefe897`保留`+720`计分tokens、`+1,344`全trace tokens与16次正式veto证据，无需重跑。
 
+下一唯一Go转为有效完整请求KV-footprint容量单点，不继续编排相同H2D。新增显式-only
+`active-kv-capacity` parent chain，三个请求的完整prompt prefix固定为`100/192/284` blocks，每请求仍为1-token
+tail、32 output和3 RPS。GPU160 candidate保留null1+scratch64+hot95、CPU192、SSD224、FP8/Triton和
+`store-admission=all`；middle只向CPU发布192个完整prompt块，target从CPU active stream恢复完整192-block parent，
+其92-block增长加tail/output恰占95个hot数据页。完整target为`ceil((4,544+1+32)/16)=287`页，vanilla GPU160
+仍只能容纳159个数据页，因此预写主指标为`287/159 = 1.805031×`，不重复计算FP8压缩收益。
+
+固定执行顺序只有两次模型run：先运行GPU288-only oracle，要求target 4,544-token boundary全部GPU-local、external为0且
+3/3成功；随后只运行一次GPU160 candidate，要求3/3、target active source精确192 blocks、输出与oracle逐字一致、
+terminal/H2D有效且无fallback或event failure。GPU288只作同边界正确性reference，不作吞吐baseline；candidate吞吐、
+TTFT/E2E与资源如实报告，不以已知的streaming代价否决更高优先级容量收益。任一正确性或来源条件失败立即停止，只针对
+原失败路径修一次，不扫描rate、capacity、scratch、dtype或geometry。通过后再把last-copy确定性基础与chain残余在线学习
+接回新的有因果反馈场景，不能让学习器推翻已验证的放置规则。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

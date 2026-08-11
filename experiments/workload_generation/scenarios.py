@@ -734,7 +734,7 @@ def _build_active_kv_parent_chain_point(
         tuple(nodes),
         tuple(requests),
         "Canonical parent chain for active-KV context streaming.",
-        capacity_blocks=254,
+        capacity_blocks=prefix_blocks[-1] + 4,
         score_phases=("active-context",),
         output_probe_request_id=requests[-1].request_id,
         output_probe_expected_source="active_cpu_stream",
@@ -750,6 +750,10 @@ def build_active_kv_workloads() -> tuple[WorkloadPointSpec, ...]:
         _build_active_kv_parent_chain_point(
             "active-kv-boundary",
             (80, 156),
+        ),
+        _build_active_kv_parent_chain_point(
+            "active-kv-capacity",
+            (100, 192, 284),
         ),
     )
 

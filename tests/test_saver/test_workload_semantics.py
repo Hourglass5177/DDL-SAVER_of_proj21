@@ -165,7 +165,7 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
 
 def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
     tokenizer = _CharacterTokenizer()
-    long_point, boundary_point = build_active_kv_workloads()
+    long_point, boundary_point, capacity_point = build_active_kv_workloads()
 
     long_rows = materialize_canonical_rows(
         long_point, tokenizer, request_rate=3.0
@@ -206,7 +206,33 @@ def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
     assert [row["eligible_reuse_tokens"] for row in boundary_rows] == [0, 1280]
     assert boundary_rows[1]["parent_request_id"] == "active-kv-boundary-root"
 
-    for rows in (long_rows, boundary_rows):
+    capacity_rows = materialize_canonical_rows(
+        capacity_point, tokenizer, request_rate=3.0
+    )
+    assert [node.block_count for node in capacity_point.nodes] == [100, 92, 92]
+    assert [row["prefix_tokens"] for row in capacity_rows] == [1600, 3072, 4544]
+    assert [row["prompt_tokens"] for row in capacity_rows] == [1601, 3073, 4545]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in capacity_rows
+    ] == [103, 195, 287]
+    assert [row["eligible_reuse_tokens"] for row in capacity_rows] == [
+        0,
+        1600,
+        3072,
+    ]
+    assert [row["parent_request_id"] for row in capacity_rows] == [
+        "",
+        "active-kv-capacity-root",
+        "active-kv-capacity-middle",
+    ]
+
+    assert [
+        point.resource_pool.capacity_bytes
+        for point in (long_point, boundary_point, capacity_point)
+    ] == [254, 160, 288]
+
+    for rows in (long_rows, boundary_rows, capacity_rows):
         assert {row["suffix_tokens"] for row in rows} == {1}
         assert {row["output_tokens"] for row in rows} == {32}
         assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
@@ -249,7 +275,7 @@ def test_active_kv_point_is_explicitly_selectable_without_changing_default_suite
         [
             "workload-generation",
             "--point",
-            "active-kv-long",
+            "active-kv-capacity",
             "--model-path",
             str(tmp_path / "model"),
             "--request-rate",
@@ -261,7 +287,9 @@ def test_active_kv_point_is_explicitly_selectable_without_changing_default_suite
 
     assert workload_main() == 0
     suite = json.loads((tmp_path / "workloads" / "suite.json").read_text())
-    assert [point["point_id"] for point in suite["points"]] == ["active-kv-long"]
+    assert [point["point_id"] for point in suite["points"]] == [
+        "active-kv-capacity"
+    ]
 
 
 def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
