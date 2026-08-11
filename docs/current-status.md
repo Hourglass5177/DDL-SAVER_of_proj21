@@ -1637,6 +1637,13 @@ slice作bank B；先串行copy64→A，attention A时copy64→B，attention B时
 critical P50至少改善5%、P95不退。任一失败立即No-Go，不改bank比例、stream数或chunk；通过后才实现production并另写
 一次long Go。该流程不增加独立CPU布局审计或额外资格矩阵。
 
+该唯一CUDA固定点已完成并正式No-Go。修正一次仅影响prefill探针buffer形状的脚本错误后，原命令成功闭合：decode、
+long prefill与dense全部逐位一致，scratch64、`6,228,541,440` H2D bytes和`3,456/4,608` launches均未改变；但只有
+`2,105/2,304`个copy/attention机会出现正重叠。serialized P50/P95为`2,757.824/3,069.071 ms`，double-bank为
+`2,706.422/3,194.422 ms`，即P50仅改善1.864%、P95反而退化4.084%，同时违反收益和guardrail。该硬件上资源竞争与
+事件等待抵消了静态并发机会，因此不写production、不跑Qwen、不调整bank映射、stream或chunk。固定字节下的两种纯重叠
+shape均已证伪；下一方向必须真正减少重复H2D或改变active KV所有权，而不是继续编排相同160页传输。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
