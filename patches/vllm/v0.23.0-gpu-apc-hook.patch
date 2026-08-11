@@ -2125,76 +2125,8 @@ index 44246e7..53f11ab 100644
 
          if pooling_params is not None:
              # Pooling models.
-diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index dff6047..fca39ca 100644
---- a/vllm/v1/worker/gpu/cudagraph_utils.py
-+++ b/vllm/v1/worker/gpu/cudagraph_utils.py
-@@ -289,10 +289,13 @@ class CudaGraphManager:
-         num_reqs: int,
-         num_tokens: int,
-         uniform_token_count: int | None,
-+        required_mode: CUDAGraphMode | None = None,
-     ) -> BatchExecutionDescriptor:
-         """Find matching cudagraph descriptor from priority-ordered candidates."""
-         if self._graphs_captured and 0 < num_tokens < len(self._candidates):
-             for desc in self._candidates[num_tokens]:
-+                if required_mode is not None and desc.cg_mode != required_mode:
-+                    continue
-                 if _is_compatible(desc, num_reqs, num_tokens, uniform_token_count):
-                     return desc
-         return BatchExecutionDescriptor(
-diff --git a/vllm/v1/worker/gpu/dp_utils.py b/vllm/v1/worker/gpu/dp_utils.py
-index b3c1727..cea5ba7 100644
---- a/vllm/v1/worker/gpu/dp_utils.py
-+++ b/vllm/v1/worker/gpu/dp_utils.py
-@@ -21,6 +21,7 @@ def sync_cudagraph_and_dp_padding(
-     uniform_token_count: int | None,
-     dp_size: int,
-     dp_rank: int,
-+    required_mode: CUDAGraphMode | None = None,
- ) -> tuple[BatchExecutionDescriptor, torch.Tensor | None]:
-     """
-     Coordinates the batch descriptor and DP padding across all ranks.
-@@ -70,7 +71,10 @@ def sync_cudagraph_and_dp_padding(
-     # Dispatch for the final synced values, use num_reqs instead of synced_num_reqs
-     # so we don't perform request padding for PIECEWISE graphs
-     synced_desc = cudagraph_manager.dispatch(
--        num_reqs, synced_num_tokens, synced_uniform_token_count
-+        num_reqs,
-+        synced_num_tokens,
-+        synced_uniform_token_count,
-+        required_mode=required_mode,
-     )
-
-     # Update num_tokens_across_dp to reflect padded size.
-@@ -87,6 +91,7 @@ def dispatch_cg_and_sync_dp(
-     dp_size: int,
-     dp_rank: int,
-     need_eager: bool = False,
-+    required_mode: CUDAGraphMode | None = None,
- ) -> tuple[BatchExecutionDescriptor, torch.Tensor | None]:
-     if need_eager:
-         batch_desc = BatchExecutionDescriptor(
-@@ -100,7 +105,10 @@ def dispatch_cg_and_sync_dp(
-             "where need_eager must be True"
-         )
-         batch_desc = cudagraph_manager.dispatch(
--            num_reqs, num_tokens, uniform_token_count
-+            num_reqs,
-+            num_tokens,
-+            uniform_token_count,
-+            required_mode=required_mode,
-         )
-
-     if dp_size == 1:
-@@ -114,4 +122,5 @@ def dispatch_cg_and_sync_dp(
-         uniform_token_count,
-         dp_size,
-         dp_rank,
-+        required_mode,
-     )
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 367147b..ac35f3a 100644
+index 367147b..a9c69f6 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -30,6 +30,7 @@ import torch.nn as nn
@@ -2224,19 +2156,18 @@ index 367147b..ac35f3a 100644
 
          # Get batch descriptor and sync across DP ranks.
          num_reqs = len(scheduler_output.num_scheduled_tokens)
-@@ -1121,6 +1127,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1120,7 +1126,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             uniform_tok_count,
              self.dp_size,
              self.dp_rank,
-             need_eager=is_profile or skip_compiled,
-+            required_mode=(
-+                CUDAGraphMode.PIECEWISE
-+                if active_kv_metadata is not None
-+                else None
+-            need_eager=is_profile or skip_compiled,
++            need_eager=(
++                is_profile or skip_compiled or active_kv_metadata is not None
 +            ),
          )
 
          if batch_desc.num_tokens == 0:
-@@ -1133,6 +1144,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1133,6 +1141,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              # Prepare all the inputs and copy to the input buffers.
              input_batch = self.prepare_inputs(scheduler_output, batch_desc)
              block_tables, slot_mappings = self.prepare_attn(input_batch)
@@ -2253,7 +2184,7 @@ index 367147b..ac35f3a 100644
 
              if self.lora_config:
                  # Activate LoRA adapters.
-@@ -1200,6 +1221,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1200,6 +1218,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                  self.attn_groups,
                  self.kv_cache_config,
              )
@@ -2270,36 +2201,10 @@ index 367147b..ac35f3a 100644
          inputs_embeds = None
          if self.supports_mm_inputs and self.is_first_pp_rank:
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index 801a857..1bbce0e 100644
+index 801a857..73fa9bb 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
-@@ -3777,6 +3777,7 @@ class GPUModelRunner(
-         use_cascade_attn: bool,
-         allow_microbatching: bool = True,
-         force_eager: bool = False,
-+        required_cudagraph_mode: CUDAGraphMode | None = None,
-         # For cudagraph capture TODO(lucas): Refactor how we capture cudagraphs (will
-         # be improved in model runner v2)
-         force_uniform_decode: bool | None = None,
-@@ -3814,12 +3815,16 @@ class GPUModelRunner(
-         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
-
-         def dispatch_cudagraph(num_tokens, disable_full=False, valid_modes=None):
-+            if force_eager:
-+                valid_modes = {CUDAGraphMode.NONE}
-+            elif valid_modes is None and required_cudagraph_mode is not None:
-+                valid_modes = {required_cudagraph_mode}
-             return self.cudagraph_dispatcher.dispatch(
-                 num_tokens=num_tokens,
-                 has_lora=has_lora,
-                 uniform_decode=uniform_decode,
-                 num_active_loras=num_active_loras,
--                valid_modes={CUDAGraphMode.NONE} if force_eager else valid_modes,
-+                valid_modes=valid_modes,
-                 invalid_modes={CUDAGraphMode.FULL} if disable_full else None,
-             )
-
-@@ -4007,6 +4012,7 @@ class GPUModelRunner(
+@@ -4007,6 +4007,7 @@ class GPUModelRunner(
          scheduler_output: "SchedulerOutput",
          intermediate_tensors: IntermediateTensors | None = None,
      ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
@@ -2307,7 +2212,7 @@ index 801a857..1bbce0e 100644
          if self.execute_model_state is not None:
              raise RuntimeError(
                  "State error: sample_tokens() must be called "
-@@ -4090,6 +4096,17 @@ class GPUModelRunner(
+@@ -4090,6 +4091,17 @@ class GPUModelRunner(
                  scheduler_output,
                  num_scheduled_tokens_np,
              )
@@ -2325,20 +2230,16 @@ index 801a857..1bbce0e 100644
 
              cascade_attn_prefix_lens = None
              # Disable cascade attention when using microbatching (DBO)
-@@ -4113,6 +4130,12 @@ class GPUModelRunner(
+@@ -4113,6 +4125,8 @@ class GPUModelRunner(
                  num_scheduled_tokens_np=num_scheduled_tokens_np,
                  max_num_scheduled_tokens=max_num_scheduled_tokens,
                  use_cascade_attn=cascade_attn_prefix_lens is not None,
 +                allow_microbatching=active_kv_plan is None,
-+                required_cudagraph_mode=(
-+                    CUDAGraphMode.PIECEWISE
-+                    if active_kv_plan is not None
-+                    else None
-+                ),
++                force_eager=active_kv_plan is not None,
                  num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
              )
 
-@@ -4228,6 +4251,18 @@ class GPUModelRunner(
+@@ -4228,6 +4242,18 @@ class GPUModelRunner(
                      slot_mappings=slot_mappings_by_group,
                  )
              )
