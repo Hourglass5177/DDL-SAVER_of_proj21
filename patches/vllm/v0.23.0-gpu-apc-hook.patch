@@ -1975,7 +1975,7 @@ diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_w
 index 8154528..ba0e914 100644
 --- a/vllm/v1/kv_offload/cpu/gpu_worker.py
 +++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
-@@ -241,6 +241,149 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
+@@ -241,6 +241,127 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
          self._event_pool: list[torch.Event] = []
          # list of pinned descriptor buffer sets available for re-use
          self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -2078,50 +2078,28 @@ index 8154528..ba0e914 100644
 +        dst_tensor = self.dst_tensors[data_ref.tensor_idx]
 +        num_copy_ops = len(cpu_block_ids)
 +        assert num_copy_ops == len(gpu_block_ids)
-+        page_size = data_ref.page_size_bytes
-+        contiguous_rows = (
-+            num_copy_ops > 0
-+            and src_tensor.stride(0) == page_size
-+            and dst_tensor.stride(0) == page_size
-+            and all(
-+                right == left + 1
-+                for left, right in zip(cpu_block_ids, cpu_block_ids[1:])
-+            )
-+            and all(
-+                right == left + 1
-+                for left, right in zip(gpu_block_ids, gpu_block_ids[1:])
-+            )
-+        )
-+        num_descriptors = 1 if contiguous_rows else num_copy_ops
 +        if (
 +            self._active_kv_buffers is None
-+            or self._active_kv_buffers[0].numel() < num_descriptors
++            or self._active_kv_buffers[0].numel() < num_copy_ops
 +        ):
-+            self._active_kv_buffers = _new_descriptor_buffers(num_descriptors)
++            self._active_kv_buffers = _new_descriptor_buffers(num_copy_ops)
 +
 +        batch_src, batch_dst, batch_sizes = self._active_kv_buffers
-+        src = batch_src[:num_descriptors]
-+        dst = batch_dst[:num_descriptors]
-+        sizes = batch_sizes[:num_descriptors]
-+        if contiguous_rows:
-+            src[0] = src_tensor.data_ptr() + cpu_block_ids[0] * page_size
-+            dst[0] = dst_tensor.data_ptr() + gpu_block_ids[0] * page_size
-+            sizes[0] = num_copy_ops * page_size
-+        else:
-+            src.numpy()[:] = (
-+                src_tensor.data_ptr()
-+                + np.asarray(cpu_block_ids, dtype=np.uint64)
-+                * src_tensor.stride(0)
-+            )
-+            dst.numpy()[:] = (
-+                dst_tensor.data_ptr()
-+                + np.asarray(gpu_block_ids, dtype=np.uint64)
-+                * dst_tensor.stride(0)
-+            )
-+            sizes.fill_(page_size)
-+        if num_descriptors:
++        src = batch_src[:num_copy_ops]
++        dst = batch_dst[:num_copy_ops]
++        sizes = batch_sizes[:num_copy_ops]
++        src.numpy()[:] = (
++            src_tensor.data_ptr()
++            + np.asarray(cpu_block_ids, dtype=np.uint64) * src_tensor.stride(0)
++        )
++        dst.numpy()[:] = (
++            dst_tensor.data_ptr()
++            + np.asarray(gpu_block_ids, dtype=np.uint64) * dst_tensor.stride(0)
++        )
++        sizes.fill_(data_ref.page_size_bytes)
++        if num_copy_ops:
 +            self._submit_active_kv_copy(src, dst, sizes)
-+        return num_copy_ops * page_size
++        return num_copy_ops * data_ref.page_size_bytes
 
      @override
      def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
