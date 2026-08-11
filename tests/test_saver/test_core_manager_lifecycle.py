@@ -14,7 +14,10 @@ from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
-from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
+from src.integration.vllm.offloading.connector import (
+    SAVERGPUChainObserver,
+    SAVEROffloadingConnector,
+)
 from src.integration.vllm.offloading.manager import (
     SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
@@ -497,6 +500,7 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
     manager = Manager()
 
     class Scheduler:
+        active_kv_streaming = False
         config = SimpleNamespace(
             kv_group_configs=(SimpleNamespace(offloaded_block_size=32),)
         )
@@ -544,11 +548,13 @@ def test_connector_passes_terminal_disposition_to_cpu_policy():
     ]
 
 
-def test_connector_records_geometry_and_disables_production_gpu_hook():
+def test_lru_connector_records_geometry_without_gpu_hook():
     calls = []
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
+        active_kv_streaming=False,
         manager=SimpleNamespace(
+            policy_mode="lru",
             ssd_last_copy_admission_enabled=False,
             record_cache_geometry=lambda blocks: calls.append(
                 ("geometry", blocks)
@@ -571,7 +577,9 @@ def test_connector_registers_last_copy_residency_probe_without_gpu_hook():
     residency_probe = lambda _key: True
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
+        active_kv_streaming=False,
         manager=SimpleNamespace(
+            policy_mode="lru",
             ssd_last_copy_admission_enabled=True,
             record_cache_geometry=lambda _blocks: None,
             set_gpu_residency_probe=probes.append,
@@ -587,6 +595,49 @@ def test_connector_registers_last_copy_residency_probe_without_gpu_hook():
 
     assert hooks == [None]
     assert probes == [residency_probe]
+
+
+def test_connector_registers_read_only_chain_gpu_observer():
+    hooks = []
+    staged = []
+    completed = []
+    manager = SimpleNamespace(
+        policy_mode="chain",
+        ssd_last_copy_admission_enabled=False,
+        record_cache_geometry=lambda _blocks: None,
+        stage_gpu_apc_access=lambda request_id, candidates, *, reused: staged.append(
+            (request_id, tuple(candidates), reused)
+        ),
+        complete_gpu_apc_access=lambda request_id, blocks: completed.append(
+            (request_id, blocks)
+        ),
+    )
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(
+        manager=manager,
+        active_kv_streaming=False,
+    )
+    pool = SimpleNamespace(
+        num_gpu_blocks=160,
+        set_gpu_apc_hook=hooks.append,
+    )
+
+    connector.bind_gpu_block_pool(pool)
+
+    assert len(hooks) == 1
+    hook = hooks[0]
+    assert isinstance(hook, SAVERGPUChainObserver)
+    assert hook.admission_enabled is False
+    assert hook.victim_selection_enabled is False
+    assert hook.access_tracking_enabled is True
+    hook.stage_hits("gpu-owner", ((3, _key(90)),))
+    hook.stage_new_blocks("gpu-owner", ((4, _key(91)),))
+    hook.complete_access("gpu-owner", 5)
+    assert staged == [
+        ("gpu-owner", ((3, _key(90)),), True),
+        ("gpu-owner", ((4, _key(91)),), False),
+    ]
+    assert completed == [("gpu-owner", 5)]
 
 
 @pytest.mark.parametrize(

@@ -61,6 +61,97 @@ def _make_chain_content_hot(
     assert engine.finish_chain(generation, commit_allowed=True)
 
 
+def test_gpu_hit_and_new_blocks_share_absolute_chain_positions() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="chain",
+    )
+    hit = (_key(80, 0), _key(80, 1))
+    new = (_key(81, 0), _key(81, 1))
+
+    coordinator.stage_gpu_access(
+        ((3, hit[0]), (3, hit[1])), "gpu-chain", reused=True
+    )
+    coordinator.stage_gpu_access(
+        ((4, new[0]), (4, new[1])), "gpu-chain", reused=False
+    )
+    generation = coordinator._chain_generations["gpu-chain"]
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    pending = engine._pending_chains[generation]
+    assert pending.content_positions == {
+        coordinator.content_id(hit[0]): 3,
+        coordinator.content_id(new[0]): 4,
+    }
+
+    coordinator.complete_gpu_access("gpu-chain", 5)
+    coordinator.finish_request("gpu-chain", commit_allowed=True)
+
+    hit_metadata = engine._content_metadata[coordinator.content_id(hit[0])]
+    new_metadata = engine._content_metadata[coordinator.content_id(new[0])]
+    assert (hit_metadata.position, new_metadata.position) == (3, 4)
+    assert hit_metadata.cohort_id == new_metadata.cohort_id
+
+
+def test_gpu_partial_completion_and_abort_publish_only_terminal_work() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+    )
+    complete = _key(82)
+    pending = _key(83)
+    coordinator.stage_gpu_access(
+        ((0, complete), (1, pending)), "partial", reused=True
+    )
+    coordinator.complete_gpu_access("partial", 1)
+    coordinator.finish_request("partial", commit_allowed=True)
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    assert coordinator.content_id(complete) in engine._content_metadata
+    assert coordinator.content_id(pending) not in engine._content_metadata
+
+    aborted = _key(84)
+    coordinator.stage_gpu_access(((0, aborted),), "abort", reused=True)
+    coordinator.complete_gpu_access("abort", 1)
+    coordinator.finish_request("abort", commit_allowed=False)
+    assert coordinator.content_id(aborted) not in engine._content_metadata
+
+
+def test_gpu_reuse_neither_closes_cpu_ghost_nor_duplicates_cpu_completion() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+    )
+    key = _key(85)
+    content = coordinator.content_id(key)
+    cpu_only = _key(86)
+    cpu_only_content = coordinator.content_id(cpu_only)
+    engine = coordinator.eviction_engine
+    assert engine is not None
+    engine._record_eviction(content)
+    engine._record_eviction(cpu_only_content)
+    before = engine.state_summary()
+
+    coordinator.observe_request((cpu_only,), "gpu-reuse")
+    coordinator.stage_gpu_access(((1, key),), "gpu-reuse", reused=True)
+    coordinator.complete_gpu_access("gpu-reuse", 2)
+    generation = coordinator._chain_generations["gpu-reuse"]
+    pending = engine._pending_chains[generation]
+    coordinator.touch((key,), "gpu-reuse")
+
+    assert pending.completed_accesses == 1
+    assert content in engine._ghost
+    assert cpu_only_content in engine._ghost
+    assert engine.state_summary()["ghost"]["successful_recall_count"] == (
+        before["ghost"]["successful_recall_count"]
+    )
+    coordinator.finish_request("gpu-reuse", commit_allowed=True)
+    assert engine.state_summary()["takeover"]["evidence"] == (
+        before["takeover"]["evidence"]
+    )
+
+
 def test_executor_serves_load_before_queued_store() -> None:
     release = [threading.Event(), threading.Event()]
     started = [threading.Event(), threading.Event()]
