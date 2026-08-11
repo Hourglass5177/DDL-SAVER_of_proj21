@@ -1742,6 +1742,32 @@ scored revisit；16次正式veto使计分prefix相对last-copy LRU增加720 toke
 后者证明active三级执行容量。当前组合因此保留且停止，不新增shadow、trace、状态、阈值或重复run；未来只有出现现成的
 `feedback → pressure → active revisit`场景并预证明非零residual时，才验证active+chain统一运行，否则直接No-Go。
 
+比赛吞吐缺口的下一唯一Go为`shared-parent active cohort.v1`，不继续压单链或改变attention语义。现有1.805×点的
+target已占满95个hot/local页，两个同类target需要`1+64+2×95=255`个GPU blocks，解除单请求限制在GPU160下物理不可行。
+新显式branch固定点改为一个156-block root和两个各增长36 blocks的siblings；每个child完整request为195页、超过vanilla
+159页，但live local仅39页，两child并发只占`1 null + 64 scratch + 2×39 local = 143`页。两child的156-block parent
+opaque key tuple完全相同，因此每层只搬一次64/64/28 parent chunks，并让两行query分别维护ordered softmax状态、消费同一
+scratch和各自local block table；vLLM继续拥有allocator/refcount，CPU primary对同一parent作两个read lease，last-copy与
+chain路径不改。
+
+主指标固定为两个child阶段的total-token throughput，baseline为同workload、同GPU160/CPU192/SSD224、FP8/Triton、3 RPS
+和`store-admission=all`下的现有串行active实现；guardrail为两个child均与GPU-resident oracle逐字一致。理论H2D从
+`12,145,655,808`降至`6,072,827,904` bytes，DMA/attention launch从`6,912/9,216`降至`3,456/4,608`，不增加GPU
+KV字节。先只做云端RTX4090无模型36-layer×32-forward固定点，必须逐位等于两次串行dense、H2D不超过baseline 55%、
+child critical P50至少改善10%且P95不退；失败即No-Go，不写production、不扫cohort大小/rate/chunk/geometry。通过后才
+实现最小cohort lease与显式-only workload，再跑一次GPU-resident oracle、一次串行baseline和一次candidate；模型Fast仍要求
+总token throughput至少+10%、child阶段至少+15%、E2E P95不退超过5%、无fallback/event failure。最后只回归一次既有
+1.805× candidate确认单plan路径不退化。
+
+该唯一无模型Fast已在RTX4090完成，工件为`/root/autodl-tmp/shared-parent-active-cohort-fast.json`。decode与577-token
+long prefill的serial siblings、B2 cohort及dense输出全部逐位一致；GPU KV为143 blocks/173,961,216 bytes，低于
+GPU160预算20,680,704 bytes。H2D精确从`12,145,655,808`降至`6,072,827,904` bytes，logical DMA、attention和
+segment reduce分别从`6,912/9,216/2,304`减至`3,456/4,608/1,152`。5个样本的critical P50从
+`1,492.985`降至`731.220 ms`（-51.02%），P95从`1,991.726`降至`999.973 ms`（-49.79%），远超预写门槛。
+当前Go升级为production：只增加shared-parent cohort plan、双row ordered状态和同arrival的显式branch workload；单plan
+active、1.805×容量、allocator/refcount、last-copy与chain均保持原路径。实现聚焦闭合后严格按oracle→串行baseline→candidate
+各一次执行，不先跑其它模型或矩阵。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
