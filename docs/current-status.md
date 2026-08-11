@@ -1146,13 +1146,11 @@ repeat request/token throughput为2.952772 RPS/3,112.222 tok/s，较LRU均下降
 一个具备`clean feedback -> pressure -> scored revisit`的独立适应性heldout；动作密度与时序未预证明前不跑
 模型，capacity对称trace继续只作为pairwise确定性placement证据。
 
-独立静态筛选已确认现有其它canonical点不能作为该组合的同geometry heldout，本轮不启动模型。`conversation-
-growing-recall`与`gradual-drift`虽有正确增长/漂移时序，但最大prompt分别约3,648/3,008 tokens，无法进入当前
-GPU160 blocks对应的2,560-token上限；`agent-branching-recall`最大请求约2,080 tokens，越过本Fast固定的
-2,048，且两条scored retry之间没有terminal barrier，request-begin冻结的证据无法预证明在第二条评分前行动。
-`hot-cold-scan`没有feedback-pressure-revisit窗口，其余点也不同时具备强制160/192/224 geometry和独立适应性
-因果。旧heldout bundle使用727 GPU blocks、1/2 GiB CPU/SSD及4,096 max length，不能继承为本候选baseline。
-不得为了产出heldout数字而改geometry、放宽barrier或把IR描述当作运行语义。
+独立静态筛选确认当时的其它canonical实例不能直接继承为该组合的同geometry heldout。旧版`conversation-
+growing-recall`与`gradual-drift`最大prompt约3,648/3,008 tokens；`agent-branching-recall`约2,080 tokens且scored
+retry间没有terminal barrier；`hot-cold-scan`没有feedback-pressure-revisit窗口。旧heldout bundle还使用727
+GPU blocks、1/2 GiB CPU/SSD及4,096 max length，均不能继承baseline。后文冻结的conversation实例属于候选产生后
+明确披露的prospective diagnostic，不追溯冒充这一轮缺失的预存heldout。
 
 当前只读任务转回尚未产生动作的GPU APC residual：审查在同一已闭合tier-growing窗口中，能否在A/B clean
 feedback后对E/F冷pressure做GPU admission bypass或victim选择，使chain只处理last-copy没有确定答案且已有
@@ -1191,6 +1189,29 @@ SSD-store blocks都位于A06/B06 `cpu-recall` backing区间，而新增1,344 ext
 
 当前组合Candidate与可复核收益已闭合，下一有效扩展必须先解决独立heldout的geometry与terminal barrier
 缺口，或出现新的可观测三级动作空间；在此之前不继续微调策略、不重复tier-growing、不运行无效heldout。
+
+组合架构继续固定为`last-copy -> chain residual`：last-copy先执行已经闭合的最后副本保护和exact
+source-slot迁移，chain只在这些确定动作之外处理仍有歧义的完整KV group。学习器不得反转intentional skip、
+allocator/ref约束或未完成事务；但在线Ghost反馈与跨workload自适应仍是组合策略的核心特色，不能因确定性
+placement已经取得容量收益而删除。pairwise容量与chain在线收益继续分别归因，不重复计分。
+
+现有`conversation-growing-recall`已冻结为一次prospective因果diagnostic，而非预先有效的heldout性能点：
+同一A/B交错增长、C独立干扰、A/B暂停后续接语义使用96-block root、4-block增长、A/B learn各7轮、C shift
+8轮、A/B recall各1轮和1-token非完整块suffix，共24请求；固定Qwen3-4B、FP8/Triton、3 RPS、GPU/CPU/SSD
+160/192/224、`max-model-len=2048`和32 output。完整块工作集必须为learn/shift/recall `240/364/372`，
+最长prompt必须1,985 tokens，独立root不能共享完整块LCP。该设计不依赖suffix制造tier crossing。
+
+独立终审确认容量算术不能单独证明在线动作：deferred backing允许A3--A7的CPU overflow因没有direct-safe
+victim而不产生actual eviction，phase barrier也不保证后台backing已闭合。因此当前唯一原生Go只是同一新commit
+的一次chain diagnostic，不运行LRU、不作性能结论。C1 begin之前必须按真实事件同时闭合：至少一次CPU
+selected->applied eviction；随后A/B完整group Ghost recall并clean commit；C1 request snapshot takeover active；
+以及C1 oldest-64内存在完整direct-safe reference并实际产生first-overflow comparison/veto。任一项缺失立即退役
+该diagnostic，不重跑、不改root、extension、turn、suffix、rate、capacity、threshold或geometry。
+
+只有上述四项全部闭合，才能另写同bundle的prospective cross-scenario A/B Go；即使A/B通过也只能称冻结代码后
+的一次独立场景验证，不能隐瞒其几何是候选产生后设计的，不能替代真正预存heldout或容量倍数。性能A/B仍须
+同commit的`lru + last-copy`对`chain + last-copy`，以recall连续物理prefix为主指标，输出、物理source、tier、
+fallback和吞吐guardrail沿用现有硬底线。
 
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及

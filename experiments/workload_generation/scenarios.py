@@ -251,9 +251,15 @@ def build_tier_growing_point() -> WorkloadPointSpec:
 def build_conversation_growing_point() -> WorkloadPointSpec:
     point_id = "conversation-growing-recall"
     nodes = (
-        *_conversation_chain("session-a", 12),
-        *_conversation_chain("session-b", 12),
-        *_conversation_chain("session-c", 10),
+        *_conversation_chain(
+            "session-a", 8, root_blocks=96, extension_blocks=4
+        ),
+        *_conversation_chain(
+            "session-b", 8, root_blocks=96, extension_blocks=4
+        ),
+        *_conversation_chain(
+            "session-c", 8, root_blocks=96, extension_blocks=4
+        ),
     )
     rows: list[RequestSpec] = []
 
@@ -264,7 +270,8 @@ def build_conversation_growing_point() -> WorkloadPointSpec:
                 request_id=request_id,
                 timestamp=float(len(rows)),
                 leaf_id=f"{session}-turn-{turn:02d}",
-                suffix_blocks=4,
+                suffix_blocks=0,
+                suffix_tokens=1,
                 output_tokens=OUTPUT_TOKENS,
                 phase=phase,
                 scenario="conversation_growing",
@@ -275,22 +282,38 @@ def build_conversation_growing_point() -> WorkloadPointSpec:
             )
         )
 
-    for turn in range(1, 7):
+    for turn in range(1, 8):
         append("session-a", turn, "learn")
         append("session-b", turn, "learn")
-    for turn in range(1, 11):
+    for turn in range(1, 9):
         append("session-c", turn, "shift")
-    for turn in range(7, 13):
-        append("session-a", turn, "recall")
-        append("session-b", turn, "recall")
+    append("session-a", 8, "recall")
+    append("session-b", 8, "recall")
+    tier_capacity = TierCapacitySpec(
+        gpu_blocks=160,
+        cpu_blocks=192,
+        ssd_blocks=224,
+        expected_zone_by_phase=(
+            ("learn", "cpu"),
+            ("shift", "ssd"),
+            ("recall", "ssd"),
+        ),
+    )
     return _point(
         point_id,
         "adaptability",
         "conversation_growing",
         tuple(nodes),
         tuple(rows),
-        "Interleaved growing sessions, interfering session, then paused-session continuation.",
+        "Interleaved growing sessions cross CPU pressure before an independent "
+        "shift and paused-session continuation.",
+        capacity_blocks=576,
+        tier_capacity=tier_capacity,
         score_phases=("recall",),
+        output_probe_request_id=(
+            "conversation-growing-recall-session-b-turn-08"
+        ),
+        output_probe_expected_source="any_reused",
     )
 
 

@@ -33,9 +33,12 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 ## 策略
 
 - `lru`：按 vLLM 的可逐出顺序选择，作为公平基线。
-- `chain`：Evidence-Gated Chain Survival 与 CPU second-touch exchange。CPU候选只看最旧 64 个物理项，
-  按完整 KV group 合并后对逻辑内容评分；真实 selected→applied 后才登记逐出，真实 recall 后才
-  形成反馈；request clean finish 提交，abort 丢弃。
+- `last-copy`：三级放置的确定性基础规则。SSD replacement 先保留唯一的下层副本，promotion需要换槽时
+  先完成现有source-slot事务；这些已经有确定答案的位置不交给学习器改写。
+- `chain`：只处理last-copy没有确定答案的剩余admission/victim/keep-demote-drop空间。CPU候选只看最旧
+  64个物理项，按完整KV group合并后对逻辑内容评分；真实selected→applied后才登记逐出，真实recall
+  后才形成反馈；request clean finish提交，abort丢弃。学习器不能反转last-copy intentional skip或未完成
+  的迁移事务。
 
 策略不扫描 resident 全集，不修改 ref count，不读取未来、phase、tenant 或 request identity。
 

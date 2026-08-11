@@ -49,7 +49,7 @@ def test_suite_restores_growth_branch_stable_scan_and_drift_semantics():
     assert len(tier.requests) == 48
     assert sum(request.parent_request_id is not None for request in tier.requests) == 42
     assert sum(node.parent_id is not None for node in tier.nodes) == 42
-    assert sum(node.parent_id is not None for node in conversation.nodes) == 31
+    assert sum(node.parent_id is not None for node in conversation.nodes) == 21
     assert sum(node.parent_id is not None for node in agent.nodes) == 6
     assert sum(node.parent_id is not None for node in scan.nodes) == 22
     assert sum(node.parent_id is not None for node in drift.nodes) == 36
@@ -117,7 +117,10 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
         parent_id = row["parent_request_id"]
         if parent_id:
             assert row["prompt"].startswith(by_id[parent_id]["prompt"])
-            assert row["eligible_reuse_tokens"] >= by_id[parent_id]["prompt_tokens"]
+            assert row["eligible_reuse_tokens"] >= (
+                by_id[parent_id]["prompt_tokens"] // point.block_tokens
+                * point.block_tokens
+            )
             assert row["depends_on_request_id"] == parent_id
     for lengths in lengths_by_session.values():
         assert lengths == sorted(lengths)
@@ -125,6 +128,36 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
     phases = [row["phase"] for row in rows]
     assert phases.index("shift") < phases.index("recall")
     assert rows[phases.index("recall")]["session_id"] == "session-a"
+    assert len(rows) == 24
+    assert Counter(phases) == {"learn": 14, "shift": 8, "recall": 2}
+    assert {row["suffix_tokens"] for row in rows} == {1}
+    assert max(row["prompt_tokens"] for row in rows) == 1985
+
+    manifest = build_canonical_manifest(
+        point,
+        rows,
+        _CharacterTokenizer(),
+        request_rate=3.0,
+    )
+    pressure = manifest["resource_pool"]["tier_pressure_contract"]
+    assert pressure["capacity_blocks"] == {"gpu": 160, "cpu": 192, "ssd": 224}
+    assert pressure["working_set_blocks_by_phase"] == {
+        "learn": 240,
+        "shift": 364,
+        "recall": 372,
+    }
+    assert pressure["expected_zone_by_phase"] == {
+        "learn": "cpu",
+        "shift": "ssd",
+        "recall": "ssd",
+    }
+    assert manifest["output_probe"] == {
+        "required": True,
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
+        "score_phases": ["recall"],
+        "target_request_id": "conversation-growing-recall-session-b-turn-08",
+        "expected_source": "any_reused",
+    }
 
 
 def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
@@ -243,16 +276,26 @@ def test_capacity_family_changes_only_blocks_per_root():
     )
     assert sequences["learn"] == sequences["recall"] == sequences["rerecall"]
     assert sequences["shift"] == sequences["reshift"]
+    native_points = build_native_workloads()
     assert {
         request.suffix_blocks
-        for point in build_native_workloads()
+        for point in native_points
+        if point.point_id != "conversation-growing-recall"
         for request in point.requests
     } == {4}
+    conversation = next(
+        point
+        for point in native_points
+        if point.point_id == "conversation-growing-recall"
+    )
+    assert {request.suffix_blocks for request in conversation.requests} == {0}
     assert {
         request.suffix_tokens
-        for point in build_native_workloads()
+        for point in native_points
+        if point.point_id != "conversation-growing-recall"
         for request in point.requests
     } == {None}
+    assert {request.suffix_tokens for request in conversation.requests} == {1}
 
     rows = materialize_canonical_rows(smaller, _CharacterTokenizer(), request_rate=3.0)
     manifest = build_canonical_manifest(
