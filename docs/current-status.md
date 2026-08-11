@@ -1423,12 +1423,29 @@ probation只发布root80的前64 blocks，确定地产生1,024-token child sourc
 metadata bind后36层两chunk真实worker生命周期。active integration、Triton streaming与canonical runner共64项
 通过；组合补丁可从官方vLLM 0.23.0 clean tree应用。
 
-当前唯一任务是对修正后的同一个boundary点运行一次公平LRU/active A/B：两者固定Qwen3-4B、FP8/Triton、
-3 RPS、160/192/224和`store_admission_mode=all`，active只额外使用64个正式scratch页。必须2/2、同边界输出、
-1,280-token source、36层terminal及真实H2D全部闭合，且active request/token throughput均不低于LRU的95%。
-这是原失败命令的一次根因修复复验，不扫rate、chunk、geometry或模型；任一正确性条件失败即停止本路线。只有它
-通过，才运行long GPU254 oracle、active160 candidate和LRU160 allocator失败证明，最终才可登记
-`253/159 = 1.5912x`；chain随后在保持last-copy确定性基础上接入有因果间隔的残余在线动作空间。
+`c8fa508`修正后的公平LRU工件为
+`/root/autodl-tmp/active-kv-streaming-c8fa508/boundary-lru-all`：2/2、同边界输出和GPU-local
+1,280/1,280均有效，request/token throughput为1.374856 RPS/2,641.099 tok/s。它固定显式`all`并替代旧
+adaptive LRU，后续active接线修复不改变inactive LRU路径，故该baseline只读继承、不重复。
+
+同commit的`boundary-active-all`实际从CPU匹配了1,280 external tokens，但输出仍不一致，且无
+`active_kv_streaming_completed`/H2D摘要，因此严格无效；其2.262562 RPS/4,346.382 tok/s受前轮Triton编译缓存
+和错误null attention共同影响，不得计为收益。根因不是workload无动作：connector已经设置active request并绕过
+GPU APC，allocator也创建null external prefix及80-block lease；真正运行Qwen的默认V2
+`vllm/v1/worker/gpu/model_runner.py`没有任何active bridge，先前实现误写在未执行的旧runner。于是普通attention
+直接读取null prefix，精确解释了`cached_tokens=1,280`、输出错误和H2D/terminal为0的组合。
+
+该production同义遗漏现已最小修复：V2 runner在真实InputBatch绑定lease row、active step强制eager，并在36层
+attention metadata挂同一个plan/shared workspace；不改attention数学、workload、allocator或geometry。另修复
+worker telemetry早于request finish时terminal永不发布的生命周期缺口：已有36层/bytes当场只发布一次并清状态，
+late-meta和abort语义保持不变。真实V2 execute路径及early/late/abort聚焦测试已加入；active integration、
+Triton streaming、canonical runner和workload语义共78项通过，组合补丁可从官方vLLM 0.23.0 clean tree应用。
+
+当前唯一任务只重跑一次原`boundary-active-all`命令，继承且不重跑上述LRU。必须2/2、同边界输出、
+1,280-token source、精确36层terminal及真实H2D全部闭合，且request/token throughput均不低于LRU的95%；普通
+GPU/CPU/SSD hit不得冒充streamed tokens。任一条件失败即停止active-KV路线，不再修第三次、不扫rate、chunk、
+geometry或模型。只有它通过，才运行long GPU254 oracle、active160 candidate和LRU160 allocator失败证明，最终
+才可登记`253/159 = 1.5912x`；chain随后在保持last-copy确定性基础上接入有因果间隔的残余在线动作空间。
 
 ## 停止条件
 

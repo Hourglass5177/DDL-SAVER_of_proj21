@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -25,6 +26,7 @@ from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.request import RequestStatus
 from vllm.v1.attention.backends import triton_attn
+from vllm.v1.worker.gpu import model_runner as gpu_v2_model_runner
 
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
 from src.integration.vllm.offloading.metrics import aggregate_metrics
@@ -464,6 +466,131 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
     assert worker.build_connector_worker_meta() is None
 
 
+def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lease = ActiveKVLease(
+        req_id="target",
+        keys=tuple(range(80)),
+        cpu_block_ids=tuple(range(80)),
+        external_block_count=80,
+        scratch_block_ids=tuple(range(96, 160)),
+    )
+    connector_metadata = OffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={},
+        active_kv_leases={"target": lease},
+    )
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=20,
+        num_scheduled_tokens={"other": 3, "target": 17},
+        scheduled_encoder_inputs={},
+        kv_connector_metadata=connector_metadata,
+        finished_req_ids=set(),
+    )
+    input_batch = SimpleNamespace(
+        req_ids=["other", "target"],
+        num_scheduled_tokens=np.array([3, 17], dtype=np.int32),
+        num_computed_tokens_np=np.array([8, 1280], dtype=np.int32),
+        num_tokens_after_padding=20,
+        input_ids=torch.zeros(20, dtype=torch.int32),
+        positions=torch.zeros(20, dtype=torch.int64),
+    )
+
+    class LayerMetadata:
+        def __init__(self) -> None:
+            self.active_kv_plan = None
+            self.active_kv_workspace = None
+
+        def create_active_kv_workspace(self, plan):
+            workspace_creations.append(plan)
+            return workspace
+
+    workspace = object()
+    workspace_creations = []
+    layer_metadata = {
+        f"layer.{layer_index}": LayerMetadata() for layer_index in range(36)
+    }
+    worker = OffloadingConnectorWorker(SimpleNamespace())
+    dispatch_calls = []
+    monkeypatch.setattr(
+        gpu_v2_model_runner,
+        "get_kv_transfer_group",
+        lambda: worker,
+    )
+
+    def dispatch(*args, **kwargs):
+        dispatch_calls.append(kwargs)
+        return (
+            gpu_v2_model_runner.BatchExecutionDescriptor(
+                cg_mode=gpu_v2_model_runner.CUDAGraphMode.NONE,
+                num_tokens=20,
+                num_reqs=2,
+            ),
+            None,
+        )
+
+    monkeypatch.setattr(gpu_v2_model_runner, "dispatch_cg_and_sync_dp", dispatch)
+    monkeypatch.setattr(
+        gpu_v2_model_runner,
+        "build_slot_mappings_by_layer",
+        lambda slot_mappings, kv_cache_config: {},
+    )
+    monkeypatch.setattr(
+        gpu_v2_model_runner,
+        "set_forward_context",
+        lambda *args, **kwargs: nullcontext(),
+    )
+
+    runner = object.__new__(gpu_v2_model_runner.GPUModelRunner)
+    runner.update_pp_decode_requests = lambda: None
+    runner.finish_requests = lambda output: None
+    runner.free_states = lambda output: None
+    runner.add_requests = lambda output: None
+    runner.update_requests = lambda output: None
+    runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: None)
+    runner.kv_connector = SimpleNamespace(
+        no_forward=lambda output: None,
+        pre_forward=lambda output: None,
+    )
+    runner.is_encoder_decoder = False
+    runner.cudagraph_manager = object()
+    runner.dp_size = 1
+    runner.dp_rank = 0
+    runner.prepare_inputs = lambda output, batch_desc: input_batch
+    runner.prepare_attn = lambda batch: ((torch.empty(1),), torch.empty(1))
+    runner.lora_config = None
+    runner.model_state = SimpleNamespace(
+        prepare_attn=lambda *args: layer_metadata,
+        prepare_inputs=lambda *args: {},
+    )
+    runner.kv_cache_config = SimpleNamespace()
+    runner.attn_groups = []
+    runner.supports_mm_inputs = False
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = True
+    runner.use_aux_hidden_state_outputs = False
+    runner.req_states = SimpleNamespace()
+    runner.vllm_config = SimpleNamespace()
+    runner.model = lambda **kwargs: torch.zeros((20, 4))
+    runner.execute_model_state = None
+
+    assert runner.execute_model(scheduler_output) is None
+
+    bound = connector_metadata.active_kv_leases["target"]
+    assert bound.row_index == 1
+    assert bound.query_start == 3
+    assert bound.query_len == 17
+    assert bound.sequence_len == 1297
+    assert dispatch_calls == [{"need_eager": True}]
+    assert workspace_creations == [bound]
+    assert all(
+        metadata.active_kv_plan == bound
+        and metadata.active_kv_workspace is workspace
+        for metadata in layer_metadata.values()
+    )
+
+
 def test_active_terminal_event_reduces_to_request_signature(tmp_path) -> None:
     event = {
         "run_id": "active",
@@ -499,7 +626,10 @@ def test_active_terminal_event_reduces_to_request_signature(tmp_path) -> None:
     }
 
 
-def _terminal_scheduler(status: RequestStatus):
+def _terminal_scheduler(
+    status: RequestStatus,
+    telemetry: tuple[int, int] | None = None,
+):
     events = []
     manager = SimpleNamespace(
         complete_active_kv_load=lambda keys, context: None,
@@ -531,7 +661,9 @@ def _terminal_scheduler(status: RequestStatus):
     scheduler = object.__new__(OffloadingConnectorScheduler)
     scheduler.manager = manager
     scheduler._req_status = {"target": req_status}
-    scheduler._active_kv_telemetry = {"target": (35, 350)}
+    scheduler._active_kv_telemetry = (
+        {} if telemetry is None else {"target": telemetry}
+    )
     scheduler._stale_job_threshold = 0
     scheduler._jobs = {}
     scheduler._block_id_to_pending_jobs = {}
@@ -547,8 +679,8 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
     _delay, fields = scheduler.request_finished(request)
     assert fields == {
         "active_kv_source_blocks": 80,
-        "active_kv_completed_layers": 35,
-        "active_kv_h2d_bytes": 350,
+        "active_kv_completed_layers": 0,
+        "active_kv_h2d_bytes": 0,
     }
     assert events == []
     assert "target" in scheduler._req_status
@@ -556,7 +688,7 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
     scheduler.update_connector_output(
         SimpleNamespace(
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                active_kv_telemetry={"target": (1, 10)}
+                active_kv_telemetry={"target": (36, 360)}
             )
         )
     )
@@ -578,6 +710,43 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
     ]
     assert scheduler._active_kv_telemetry == {}
     assert scheduler._req_status == {}
+
+
+def test_active_early_worker_meta_finishes_once_and_clears_state() -> None:
+    scheduler, request, events = _terminal_scheduler(
+        RequestStatus.FINISHED_STOPPED,
+        telemetry=(36, 360),
+    )
+
+    _delay, fields = scheduler.request_finished(request)
+
+    assert fields == {
+        "active_kv_source_blocks": 80,
+        "active_kv_completed_layers": 36,
+        "active_kv_h2d_bytes": 360,
+    }
+    assert events == [
+        (
+            "target",
+            {
+                "source_blocks": 80,
+                "completed_layers": 36,
+                "h2d_bytes": 360,
+            },
+        )
+    ]
+    assert scheduler._active_kv_telemetry == {}
+    assert scheduler._req_status == {}
+
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                active_kv_telemetry={"target": (36, 360)}
+            )
+        )
+    )
+    assert len(events) == 1
+    assert scheduler._active_kv_telemetry == {}
 
 
 def test_active_abort_drops_late_telemetry_without_success() -> None:

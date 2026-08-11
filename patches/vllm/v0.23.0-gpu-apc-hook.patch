@@ -67,7 +67,7 @@ index c5a251a..0421423 100644
 +            active_kv_telemetry=active_kv_telemetry,
 +        )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
-index 6ee827f..fe20cb2 100644
+index 6ee827f..3b1bc83 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -9,6 +9,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
@@ -240,7 +240,7 @@ index 6ee827f..fe20cb2 100644
                  del self._req_status[job_status.req_id]
 
      def request_finished(
-@@ -1008,23 +1110,50 @@ class OffloadingConnectorScheduler:
+@@ -1008,23 +1110,59 @@ class OffloadingConnectorScheduler:
          # which may have been deferred due to async scheduling
          req_status = self._req_status.get(request.request_id)
 
@@ -255,15 +255,24 @@ index 6ee827f..fe20cb2 100644
 +                RequestStatus.FINISHED_LENGTH_CAPPED,
 +                RequestStatus.FINISHED_REPETITION,
 +            }:
-+                layers, num_bytes = self._active_kv_telemetry.get(
-+                    request.request_id, (0, 0)
++                telemetry = self._active_kv_telemetry.pop(
++                    request.request_id, None
 +                )
++                layers, num_bytes = telemetry or (0, 0)
 +                terminal_fields = {
 +                    "active_kv_source_blocks": lease.external_block_count,
 +                    "active_kv_completed_layers": layers,
 +                    "active_kv_h2d_bytes": num_bytes,
 +                }
-+                req_status.active_kv_terminal_fields = terminal_fields
++                if telemetry is None:
++                    req_status.active_kv_terminal_fields = terminal_fields
++                else:
++                    self.manager.record_active_kv_completed(
++                        request.request_id,
++                        source_blocks=lease.external_block_count,
++                        completed_layers=layers,
++                        h2d_bytes=num_bytes,
++                    )
 +            else:
 +                self._active_kv_telemetry.pop(request.request_id, None)
 +            req_status.active_kv_lease = None
@@ -295,7 +304,7 @@ index 6ee827f..fe20cb2 100644
 
      def take_events(self) -> Iterable[KVCacheEvent]:
          """Take the KV cache events from the connector.
-@@ -1058,6 +1187,13 @@ class OffloadingConnectorScheduler:
+@@ -1058,6 +1196,13 @@ class OffloadingConnectorScheduler:
          # Flush all in-flight jobs
          self._current_batch_jobs_to_flush.update(self._jobs.keys())
 
@@ -1728,6 +1737,81 @@ index 44246e7..53f11ab 100644
 
          if pooling_params is not None:
              # Pooling models.
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 367147b..a9c69f6 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -30,6 +30,7 @@ import torch.nn as nn
+ from vllm.compilation.counter import compilation_counter
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.distributed.kv_transfer import get_kv_transfer_group
+ from vllm.distributed.parallel_state import (
+     get_dcp_group,
+     get_pp_group,
+@@ -1087,6 +1088,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         skip_attn_for_dummy_run: bool = False,
+         is_profile: bool = False,
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
++        active_kv_plan = None
++        active_kv_metadata = None
+         if not dummy_run:
+             # Update the request states.
+             self.update_pp_decode_requests()
+@@ -1099,6 +1102,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 # No need to run the model.
+                 empty_output = self.kv_connector.no_forward(scheduler_output)
+                 return empty_output
++            kv_connector_metadata = scheduler_output.kv_connector_metadata
++            if getattr(kv_connector_metadata, "active_kv_leases", None):
++                active_kv_metadata = kv_connector_metadata
+
+         # Get batch descriptor and sync across DP ranks.
+         num_reqs = len(scheduler_output.num_scheduled_tokens)
+@@ -1120,7 +1126,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             uniform_tok_count,
+             self.dp_size,
+             self.dp_rank,
+-            need_eager=is_profile or skip_compiled,
++            need_eager=(
++                is_profile or skip_compiled or active_kv_metadata is not None
++            ),
+         )
+
+         if batch_desc.num_tokens == 0:
+@@ -1133,6 +1141,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             # Prepare all the inputs and copy to the input buffers.
+             input_batch = self.prepare_inputs(scheduler_output, batch_desc)
+             block_tables, slot_mappings = self.prepare_attn(input_batch)
++            if active_kv_metadata is not None:
++                active_kv_plan = get_kv_transfer_group().bind_active_kv_request_rows(
++                    active_kv_metadata,
++                    {
++                        req_id: row_index
++                        for row_index, req_id in enumerate(input_batch.req_ids)
++                    },
++                    scheduler_output.num_scheduled_tokens,
++                    input_batch.num_computed_tokens_np,
++                )
+
+             if self.lora_config:
+                 # Activate LoRA adapters.
+@@ -1200,6 +1218,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.attn_groups,
+                 self.kv_cache_config,
+             )
++            if active_kv_plan is not None:
++                active_kv_workspace = None
++                for layer_metadata in attn_metadata.values():
++                    layer_metadata.active_kv_plan = active_kv_plan
++                    if active_kv_workspace is None:
++                        active_kv_workspace = (
++                            layer_metadata.create_active_kv_workspace(active_kv_plan)
++                        )
++                    layer_metadata.active_kv_workspace = active_kv_workspace
+
+         inputs_embeds = None
+         if self.supports_mm_inputs and self.is_first_pp_rank:
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
 index 801a857..73fa9bb 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
