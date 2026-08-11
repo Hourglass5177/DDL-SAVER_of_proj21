@@ -1543,6 +1543,19 @@ Fast通过后按Candidate规则只允许重复一次同一resident命令，LRU�
 正确且达到95% LRU门槛。重复通过后才另立long有效上下文Go，并为long使用对应2,560-token GPU254-only oracle；不得
 把boundary的1,280-token工件或强制streaming结果当作有效上下文扩展倍数。
 
+Candidate repeat已在`6bd519f`完成，工件为
+`/root/autodl-tmp/active-kv-streaming-6bd519f/boundary-resident-repeat`：完整80-block `cpu_primary`来源、输出、
+physical与空event failure再次闭合，active terminal仍为N/A；`2.281136 RPS / 4,382.062 tok/s`较Fast仅-0.75%，
+TTFT/E2E P95为`145.087/445.447 ms`，继续远高于95% LRU门槛。resident fast path因此成为当前best candidate，
+不再重复该点。
+
+当前书面Go转为有效上下文long单点：先用相同Qwen/FP8/Triton与long trace运行GPU254-only输出oracle，要求target的
+2,560-token parent boundary全部GPU-local、external为0且3/3输出成功；oracle失败立即停止。oracle通过后只运行一次
+GPU160+CPU192+SSD224、scratch64、ordered streaming的long candidate，要求target从CPU primary取得完整160 blocks、
+输出与oracle逐字一致、active terminal与H2D闭合且3/3成功。成功后按可运行的完整request geometry报告
+`253/159 = 1.5912×`有效上下文扩展；GPU254只作输出正确性reference，不作性能baseline，吞吐与延迟如实报告。
+不得运行rate/容量扫描或把FP8页大小重复计为该倍率来源。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
