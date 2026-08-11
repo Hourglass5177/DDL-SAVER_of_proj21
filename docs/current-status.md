@@ -1894,6 +1894,19 @@ target仅13个BF16元素1-ULP，且`14abb03`曾证明+6.81%吞吐潜力，现在
 `active-kv-long`命令。若最终文本仍错则立即No-Go；若文本正确且吞吐严格高于`6ebb728`则保留，不再追加
 V-only、P_v、线程或容差分支。
 
+`14d655c`的唯一原生Fast工件为`/root/autodl-tmp/active-kv-cpu-gpu-14d655c/long-fast`，结论仍为
+严格No-Go。3/3请求、active physical与source均有效；middle/target state H2D为`245,882,880 / 380,344,320`
+bytes，相对ordered external KV分别降低92.10%/93.89%。但middle输出从oracle的`7555...`变为`7777...`，
+target从`9eb679...`变为`945555...`；total-token/request throughput只有`913.969 tok/s / 0.345372 RPS`，
+较`6ebb728`下降42.70%。V2错址与归约拓扑已修后，剩余1-ULP Tensor Core PV差异仍足以翻转敏感token；
+global-state每层96个小descriptor及128个CPU segment×head任务又把真实控制成本放大。不得把旧错址版本的
++6.81%吞吐当作可恢复收益，也不继续优化该global-state实现。
+
+CPU attention路线最后只允许一个不改production的V-only数值证伪：CPU保留QK/softmax并产出每16-token tile的
+`P_v/alpha`，GPU使用原生`tl.dot`重做PV。先要求CPU与Triton的`P_v/alpha`逐位一致，再要求GPU replay的segment
+acc逐位一致；任一失败立即结束该路线。若通过，理论上只搬V平面与小state，每block为18,048 bytes，较完整页
+33,792 bytes减少46.59%，才允许另立production候选；当前不新增V-only代码或模型run。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
