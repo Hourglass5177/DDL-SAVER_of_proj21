@@ -854,7 +854,42 @@ def test_active_worker_real_layer_lifecycle_reports_36_layers_and_bytes() -> Non
     assert worker.build_connector_worker_meta() is None
 
 
-def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
+def test_v2_cudagraph_required_mode_selects_piecewise_without_changing_default(
+) -> None:
+    manager = object.__new__(gpu_v2_model_runner.ModelCudaGraphManager)
+    manager._graphs_captured = True
+    manager._candidates = [[] for _ in range(21)]
+    full = gpu_v2_model_runner.BatchExecutionDescriptor(
+        cg_mode=gpu_v2_model_runner.CUDAGraphMode.FULL,
+        num_tokens=20,
+        num_reqs=2,
+    )
+    piecewise = gpu_v2_model_runner.BatchExecutionDescriptor(
+        cg_mode=gpu_v2_model_runner.CUDAGraphMode.PIECEWISE,
+        num_tokens=20,
+        num_reqs=None,
+    )
+    manager._candidates[20] = [full, piecewise]
+
+    inactive, _ = gpu_v2_model_runner.dispatch_cg_and_sync_dp(
+        manager, 2, 20, None, 1, 0
+    )
+    active, _ = gpu_v2_model_runner.dispatch_cg_and_sync_dp(
+        manager,
+        2,
+        20,
+        None,
+        1,
+        0,
+        required_mode=gpu_v2_model_runner.CUDAGraphMode.PIECEWISE,
+    )
+
+    assert inactive.cg_mode == gpu_v2_model_runner.CUDAGraphMode.FULL
+    assert active.cg_mode == gpu_v2_model_runner.CUDAGraphMode.PIECEWISE
+    assert active.cg_mode != gpu_v2_model_runner.CUDAGraphMode.FULL
+
+
+def test_v2_model_runner_binds_active_row_selects_piecewise_and_shares_workspace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     lease = ActiveKVLease(
@@ -911,7 +946,7 @@ def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
         dispatch_calls.append(kwargs)
         return (
             gpu_v2_model_runner.BatchExecutionDescriptor(
-                cg_mode=gpu_v2_model_runner.CUDAGraphMode.NONE,
+                cg_mode=gpu_v2_model_runner.CUDAGraphMode.PIECEWISE,
                 num_tokens=20,
                 num_reqs=2,
             ),
@@ -942,7 +977,9 @@ def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
         pre_forward=lambda output: None,
     )
     runner.is_encoder_decoder = False
-    runner.cudagraph_manager = object()
+    runner.cudagraph_manager = SimpleNamespace(
+        run_pw_graph=lambda model, inputs: model(**inputs)
+    )
     runner.dp_size = 1
     runner.dp_rank = 0
     runner.prepare_inputs = lambda output, batch_desc: input_batch
@@ -970,7 +1007,12 @@ def test_v2_model_runner_binds_active_row_forces_eager_and_shares_workspace(
     assert bound.query_start == 3
     assert bound.query_len == 17
     assert bound.sequence_len == 1297
-    assert dispatch_calls == [{"need_eager": True}]
+    assert dispatch_calls == [
+        {
+            "need_eager": False,
+            "required_mode": gpu_v2_model_runner.CUDAGraphMode.PIECEWISE,
+        }
+    ]
     assert workspace_creations == [bound]
     assert all(
         metadata.active_kv_plan == bound
