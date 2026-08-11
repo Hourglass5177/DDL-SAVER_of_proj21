@@ -67,7 +67,7 @@ index c5a251a..0421423 100644
 +            active_kv_telemetry=active_kv_telemetry,
 +        )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
-index 6ee827f..3b1bc83 100644
+index 6ee827f..f61543b 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -9,6 +9,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
@@ -240,7 +240,7 @@ index 6ee827f..3b1bc83 100644
                  del self._req_status[job_status.req_id]
 
      def request_finished(
-@@ -1008,23 +1110,59 @@ class OffloadingConnectorScheduler:
+@@ -1008,23 +1110,51 @@ class OffloadingConnectorScheduler:
          # which may have been deferred due to async scheduling
          req_status = self._req_status.get(request.request_id)
 
@@ -255,7 +255,7 @@ index 6ee827f..3b1bc83 100644
 +                RequestStatus.FINISHED_LENGTH_CAPPED,
 +                RequestStatus.FINISHED_REPETITION,
 +            }:
-+                telemetry = self._active_kv_telemetry.pop(
++                telemetry = self._active_kv_telemetry.get(
 +                    request.request_id, None
 +                )
 +                layers, num_bytes = telemetry or (0, 0)
@@ -264,15 +264,7 @@ index 6ee827f..3b1bc83 100644
 +                    "active_kv_completed_layers": layers,
 +                    "active_kv_h2d_bytes": num_bytes,
 +                }
-+                if telemetry is None:
-+                    req_status.active_kv_terminal_fields = terminal_fields
-+                else:
-+                    self.manager.record_active_kv_completed(
-+                        request.request_id,
-+                        source_blocks=lease.external_block_count,
-+                        completed_layers=layers,
-+                        h2d_bytes=num_bytes,
-+                    )
++                req_status.active_kv_terminal_fields = terminal_fields
 +            else:
 +                self._active_kv_telemetry.pop(request.request_id, None)
 +            req_status.active_kv_lease = None
@@ -304,7 +296,7 @@ index 6ee827f..3b1bc83 100644
 
      def take_events(self) -> Iterable[KVCacheEvent]:
          """Take the KV cache events from the connector.
-@@ -1058,6 +1196,13 @@ class OffloadingConnectorScheduler:
+@@ -1058,6 +1188,13 @@ class OffloadingConnectorScheduler:
          # Flush all in-flight jobs
          self._current_batch_jobs_to_flush.update(self._jobs.keys())
 

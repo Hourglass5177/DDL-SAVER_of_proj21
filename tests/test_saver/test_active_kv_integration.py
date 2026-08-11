@@ -945,33 +945,6 @@ def test_active_clean_terminal_includes_late_last_layer_and_clears_state() -> No
     assert scheduler._active_kv_telemetry == {}
     assert scheduler._req_status == {}
 
-
-def test_active_early_worker_meta_finishes_once_and_clears_state() -> None:
-    scheduler, request, events = _terminal_scheduler(
-        RequestStatus.FINISHED_STOPPED,
-        telemetry=(36, 360),
-    )
-
-    _delay, fields = scheduler.request_finished(request)
-
-    assert fields == {
-        "active_kv_source_blocks": 80,
-        "active_kv_completed_layers": 36,
-        "active_kv_h2d_bytes": 360,
-    }
-    assert events == [
-        (
-            "target",
-            {
-                "source_blocks": 80,
-                "completed_layers": 36,
-                "h2d_bytes": 360,
-            },
-        )
-    ]
-    assert scheduler._active_kv_telemetry == {}
-    assert scheduler._req_status == {}
-
     scheduler.update_connector_output(
         SimpleNamespace(
             kv_connector_worker_meta=OffloadingWorkerMetadata(
@@ -981,6 +954,48 @@ def test_active_early_worker_meta_finishes_once_and_clears_state() -> None:
     )
     assert len(events) == 1
     assert scheduler._active_kv_telemetry == {}
+
+
+def test_active_terminal_merges_history_with_same_step_meta_once() -> None:
+    scheduler, request, events = _terminal_scheduler(
+        RequestStatus.FINISHED_STOPPED,
+        telemetry=(31 * 36, 31 * 360),
+    )
+
+    _delay, fields = scheduler.request_finished(request)
+
+    assert fields == {
+        "active_kv_source_blocks": 80,
+        "active_kv_completed_layers": 31 * 36,
+        "active_kv_h2d_bytes": 31 * 360,
+    }
+    assert events == []
+    assert "target" in scheduler._req_status
+
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                active_kv_telemetry={"target": (36, 360)}
+            )
+        )
+    )
+    assert fields == {
+        "active_kv_source_blocks": 80,
+        "active_kv_completed_layers": 32 * 36,
+        "active_kv_h2d_bytes": 32 * 360,
+    }
+    assert events == [
+        (
+            "target",
+            {
+                "source_blocks": 80,
+                "completed_layers": 32 * 36,
+                "h2d_bytes": 32 * 360,
+            },
+        )
+    ]
+    assert scheduler._active_kv_telemetry == {}
+    assert scheduler._req_status == {}
 
 
 def test_active_abort_drops_late_telemetry_without_success() -> None:

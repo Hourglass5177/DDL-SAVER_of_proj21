@@ -50,6 +50,8 @@ def build_native_physical_prefix_reuse(
     raw: dict[str, Any],
     requests: list[dict[str, Any]],
     saver: dict[str, Any],
+    *,
+    active_kv_streaming: bool = False,
 ) -> dict[str, Any]:
     """Combine GPU-local APC with completed CPU/SSD loads."""
     cached = raw.get("cached_tokens")
@@ -208,6 +210,12 @@ def build_native_physical_prefix_reuse(
         attributed_tokens = external_tokens.get(offset, 0) + active_tokens.get(
             offset, 0
         )
+        if active_kv_streaming and api_cached > 0:
+            streamed_tokens = active_tokens.get(offset)
+            if streamed_tokens is None:
+                return _unavailable("active_kv_streaming_signature_missing")
+            if streamed_tokens != api_cached:
+                return _unavailable("active_kv_streaming_cached_tokens_mismatch")
         if attributed_tokens > api_cached:
             return _unavailable("active_streamed_tokens_exceed_cached_tokens")
         metric_requests.append(

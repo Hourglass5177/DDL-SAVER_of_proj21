@@ -1659,14 +1659,8 @@ def test_gpu_only_prefix_remains_valid_without_external_events():
     assert metric["continuous_reused_tokens"] == 32
 
 
-@pytest.mark.parametrize(
-    ("active_blocks", "expected_gpu_tokens"),
-    ((80, 0), (64, 256)),
-)
-def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse(
-    active_blocks,
-    expected_gpu_tokens,
-):
+def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse():
+    active_blocks = 80
     saver = {
         "external_gpu_loads": {
             "valid": True,
@@ -1704,20 +1698,74 @@ def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse(
             }
         ],
         saver,
+        active_kv_streaming=True,
     )
 
     assert metric["valid"] is True
-    assert metric["continuous_reused_tokens"] == expected_gpu_tokens
-    assert metric["ordinary_reused_tokens"] == expected_gpu_tokens
-    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == (
-        expected_gpu_tokens
-    )
+    assert metric["continuous_reused_tokens"] == 0
+    assert metric["ordinary_reused_tokens"] == 0
+    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 0
     assert metric["per_request"][0]["active_streamed_tokens"] == (
         active_blocks * 16
     )
     assert saver["active_kv_streaming"]["completed_request_signatures"][0][
         "source_blocks"
     ] == active_blocks
+
+
+@pytest.mark.parametrize(
+    "active",
+    (
+        {"available": False, "valid": True, "completed_request_signatures": []},
+        {
+            "available": True,
+            "valid": True,
+            "completed_request_signatures": [
+                {
+                    "request_id": "cmpl-target-0-server",
+                    "source_blocks": 64,
+                    "completed_layers": 36,
+                    "h2d_bytes": 1,
+                    "success": True,
+                }
+            ],
+        },
+    ),
+)
+def test_active_cached_tokens_require_matching_successful_signature(active):
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [1280],
+            "errors": [""],
+            "input_lens": [1281],
+            "output_lens": [32],
+        },
+        [
+            {
+                "request_id": "target",
+                "prompt_tokens": 1281,
+                "eligible_reuse_tokens": 1280,
+                "output_tokens": 32,
+                "block_tokens": 16,
+                "phase": "active-context",
+            }
+        ],
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [],
+            },
+            "active_kv_streaming": active,
+        },
+        active_kv_streaming=True,
+    )
+
+    assert metric["valid"] is False
+    assert metric["invalid_reasons"] == [
+        "active_kv_streaming_signature_missing"
+        if active["available"] is False
+        else "active_kv_streaming_cached_tokens_mismatch"
+    ]
 
 
 def test_invalid_or_excess_active_streaming_invalidates_physical_reuse():

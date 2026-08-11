@@ -1478,8 +1478,33 @@ active streaming结构或per-layer页布局。
 真实CUDA 33,792-byte copy已逐字节通过，stream创建/双向等待顺序、V1 HND与V2 per-layer隔离均有聚焦覆盖；
 active integration、Triton streaming、canonical runner和workload语义共80项通过，组合补丁继续可从官方vLLM
 0.23.0 clean tree应用。当前只允许将该补丁同步到云端并重跑原`boundary-active-all`一次，公平LRU继续继承；
-只有输出一致、80个source blocks、36层terminal和真实H2D同时闭合，才进入long点。若出现新的明确实现漏洞，先按
+只有输出一致、80个source blocks、完整层forward terminal和真实H2D同时闭合，才进入long点。若出现新的明确实现漏洞，先按
 最短路径修复；若数据面已无可修问题仍无收益，才对该结构作No-Go。
+
+该复验已在`c74d506`完成，工件为
+`/root/autodl-tmp/active-kv-streaming-c74d506/boundary-active-all`。DMA不再crash，2/2请求完成，active source
+精确为80 blocks，physical source有效且无event failure；但target输出为`10000000000000000000000000000000`，
+与继承GPU reference不一致，因此正确性仍为No-Go。其0.486920 RPS/935.373 tok/s只有公平LRU的35.42%/35.42%，
+不得计为性能结果。原terminal记录`1,116 layers / 3,016,949,760 bytes`精确等于31次`36 × 80 × 33,792`
+传输，但不是只执行31次forward：clean finish在final worker meta到达前提前发布并丢掉第32次。生命周期现改为无论
+是否已有历史telemetry都保留同一terminal fields，合并同step final meta后唯一发布；聚焦回归要求
+`31 × 36 + 36 = 1,152 layers`。同时修复active terminal缺失时API cached被错归GPU-local的问题：active模式
+只有成功signature且`source_blocks × block_tokens == cached_tokens`才可归为active source，否则physical无效；
+inactive与本次80-block有效分解均不变。
+
+正式geometry微检已进一步排除通用LSE公式、neutral slot、inline scale view和整页scratch copy：Qwen
+32Q/8KV/128、external 64+16、local77、q_len1217下streamed与dense无NaN且max/mean误差仅
+`1.2207e-4 / 6.67e-6`，但约38.09%的BF16元素不逐位相等。当前最高概率根因是三个独立softmax partial再归约
+改变了原生dense的累积顺序，36层后翻转首个token；生产CPU source页或逻辑顺序仍是次选且尚未直接对账。
+
+当前唯一实现任务为`ordered-active-attention-state`，先做无模型GPU证伪再动production：用一个跨chunk持续的
+FP32 `M/L/acc`状态按全局key顺序处理external 64、external16和local，最后只归一化一次，替换四槽独立partial
+与额外reduce；prefill保持原生2D tile顺序，decode保持原生全局segment边界。正式inline FP8 geometry的q_len1217
+和q_len1必须与对应dense路径逐位一致或至少完整Qwen首步top-1一致，workspace内存与kernel调用数必须下降；否则
+不写production补丁。通过后才重跑同一个boundary一次；若仍输出错误，只做一次同生命周期root GPU→CPU→scratch
+原始页逐字节/顺序对账，不使用hash。正确性闭合后优先做容量感知resident fast path：boundary的80 external +79
+local恰好等于159个可用数据页，应只加载一次而非每token重复；真正超过159页的long点才进入流式路径。last-copy
+继续先处理确定性放置，chain随后只学习它没有确定答案的剩余动作，在线学习特色与已验证结构收益均保留。
 
 ## 停止条件
 

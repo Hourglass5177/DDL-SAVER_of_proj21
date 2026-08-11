@@ -1567,7 +1567,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "output_lens": [row["output_tokens"] for row in results],
     }
     physical = build_native_physical_prefix_reuse(
-        raw, requests, measured_saver_metrics
+        raw,
+        requests,
+        measured_saver_metrics,
+        active_kv_streaming=bool(args.active_kv_streaming),
     )
     first = min(row["started"] for row in results)
     last = max(row["finished"] for row in results)
