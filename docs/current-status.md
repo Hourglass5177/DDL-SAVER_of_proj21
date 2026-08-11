@@ -1605,6 +1605,17 @@ resident fast path和`1.5912×`capacity继续作为当前基线/最佳结构。
 scratch页、attention launch或改变ordered状态的条件下预证明可重叠关键路径，再另写Go。不得恢复persistent-tail或改成
 其它常驻页比例，也不得用run波动挽救其吞吐失败。last-copy基础放置与chain残余在线学习集成仍保留为后续策略主线。
 
+静态审计已找到唯一满足上述约束的shape：保持64/64/32与同一64 scratch，利用相邻model layer的canonical KV tensor
+物理独立，在当前层完成第三次copy后，以同一DMA stream预取下一层首64块；该预取可与当前层最后32块attention、local
+attention及层间compute重叠，下一层首次attention前只等待对应ready event。H2D仍`6,228,541,440` bytes、每层仍
+3 DMA/4 attention，ordered顺序仍external64/64/32/local；35个steady layer的64-block预取共
+`2,422,210,560` bytes（38.8889%）具备重叠机会，其余60%仍串行。32/32双缓冲会各增加2,304次DMA与attention，
+明确排除。
+
+当前唯一Go只是无模型36-layer×32-forward timeline：逐位等于dense，scratch64、H2D与3,456/4,608 launches精确不变，
+35个跨层机会必须稳定正重叠，copy+attention critical P50至少改善5%、P95不退。任一失败立即No-Go，不写production、
+不跑模型；通过后才另立production/long Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
