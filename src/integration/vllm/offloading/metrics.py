@@ -323,21 +323,15 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
         ):
             invalid.append(f"{request_id}:active_kv_incomplete")
             continue
-        signature = {
-            "request_id": request_id,
-            "source_blocks": source_blocks,
-            "completed_layers": completed_layers,
-            "h2d_bytes": h2d_bytes,
-            "success": True,
-        }
-        if event.get("layer_local") is True:
-            signature.update(
-                {
-                    "layer_local": True,
-                    "resident_blocks": int(event.get("resident_blocks", 0) or 0),
-                }
-            )
-        signatures.append(signature)
+        signatures.append(
+            {
+                "request_id": request_id,
+                "source_blocks": source_blocks,
+                "completed_layers": completed_layers,
+                "h2d_bytes": h2d_bytes,
+                "success": True,
+            }
+        )
     return {
         "available": bool(signatures or invalid),
         "valid": not invalid,

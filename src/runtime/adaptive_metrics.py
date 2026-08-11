@@ -52,7 +52,6 @@ def build_native_physical_prefix_reuse(
     saver: dict[str, Any],
     *,
     active_kv_streaming: bool = False,
-    active_kv_layer_local: bool = False,
 ) -> dict[str, Any]:
     """Combine GPU-local APC with completed CPU/SSD loads."""
     cached = raw.get("cached_tokens")
@@ -82,8 +81,6 @@ def build_native_physical_prefix_reuse(
         return _unavailable("completed_request_signatures_invalid")
 
     active_tokens: dict[int, int] = {}
-    active_layer_local: dict[int, bool] = {}
-    active_resident_blocks: dict[int, int] = {}
     active = saver.get("active_kv_streaming")
     if active is not None:
         if not isinstance(active, dict):
@@ -109,10 +106,6 @@ def build_native_physical_prefix_reuse(
                     return _unavailable("active_kv_streaming_signature_invalid")
                 active_tokens[offset] = (
                     source_blocks * int(requests[offset]["block_tokens"])
-                )
-                active_layer_local[offset] = signature.get("layer_local") is True
-                active_resident_blocks[offset] = int(
-                    signature.get("resident_blocks", 0) or 0
                 )
 
     signatures_by_offset: dict[int, list[dict[str, Any]]] = {}
@@ -148,7 +141,6 @@ def build_native_physical_prefix_reuse(
     completions = []
     external_tokens: dict[int, int] = {}
     external_sources: dict[int, set[str]] = {}
-    external_positions: dict[int, set[int]] = {}
     expected_groups_by_offset: dict[int, int] = {}
     for offset, grouped_signatures in signatures_by_offset.items():
         request = requests[offset]
@@ -199,11 +191,6 @@ def build_native_physical_prefix_reuse(
             for signature in grouped_signatures
             for source in signature["key_sources"]
         }
-        external_positions[offset] = {
-            int(source["logical_position"])
-            for signature in grouped_signatures
-            for source in signature["key_sources"]
-        }
         expected_groups_by_offset[offset] = groups
         completions.append(
             {
@@ -231,20 +218,7 @@ def build_native_physical_prefix_reuse(
         )
         if attributed_tokens > api_cached:
             return _unavailable("active_streamed_tokens_exceed_cached_tokens")
-        if active_kv_layer_local and api_cached > 0:
-            resident_blocks = 64
-            streamed_blocks = 96
-            if not (
-                api_cached == (resident_blocks + streamed_blocks) * block_tokens
-                and external_tokens.get(offset, 0) == resident_blocks * block_tokens
-                and external_sources.get(offset) == {"cpu_primary"}
-                and external_positions.get(offset) == set(range(resident_blocks))
-                and active_tokens.get(offset, 0) == streamed_blocks * block_tokens
-                and active_layer_local.get(offset) is True
-                and active_resident_blocks.get(offset) == resident_blocks
-            ):
-                return _unavailable("layer_local_physical_source_incomplete")
-        elif active_kv_streaming and api_cached > 0:
+        if active_kv_streaming and api_cached > 0:
             active_complete = (
                 active_tokens.get(offset, 0) == api_cached
                 and external_tokens.get(offset, 0) == 0
@@ -275,40 +249,6 @@ def build_native_physical_prefix_reuse(
         requests=metric_requests,
         completions=completions,
     )
-    if active_kv_layer_local and result["valid"]:
-        for offset, item in enumerate(result["per_request"]):
-            streamed = active_tokens.get(offset, 0)
-            if streamed <= 0:
-                continue
-            item["continuous_reused_tokens"] = int(cached[offset])
-            item["first_gap_position"] = (
-                None
-                if int(cached[offset]) == item["eligible_tokens"]
-                else int(cached[offset]) // int(requests[offset]["block_tokens"])
-            )
-            item["resident_external_tokens"] = external_tokens[offset]
-        continuous = sum(
-            int(item["continuous_reused_tokens"])
-            for item in result["per_request"]
-        )
-        result["continuous_reused_tokens"] = continuous
-        eligible = int(result["eligible_tokens"] or 0)
-        result["continuous_reuse_rate"] = (
-            continuous / eligible if eligible else None
-        )
-        for phase, summary in result["by_phase"].items():
-            phase_items = [
-                item for item in result["per_request"] if item["phase"] == phase
-            ]
-            phase_continuous = sum(
-                int(item["continuous_reused_tokens"]) for item in phase_items
-            )
-            summary["continuous_reused_tokens"] = phase_continuous
-            phase_eligible = int(summary["eligible_tokens"] or 0)
-            summary["continuous_reuse_rate"] = (
-                phase_continuous / phase_eligible if phase_eligible else None
-            )
-        result["active_streamed_tokens"] = sum(active_tokens.values())
     if active_tokens:
         for offset, item in enumerate(result["per_request"]):
             item["active_streamed_tokens"] = active_tokens.get(offset, 0)

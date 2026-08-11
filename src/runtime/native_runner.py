@@ -96,9 +96,6 @@ def build_server_command(
         "block_size": args.block_size,
         "active_kv_streaming": bool(args.active_kv_streaming),
         "active_kv_scratch_blocks": int(args.active_kv_scratch_blocks),
-        "active_kv_layer_local": bool(args.active_kv_layer_local),
-        "active_kv_resident_blocks": int(args.active_kv_resident_blocks),
-        "active_kv_streamed_blocks": int(args.active_kv_streamed_blocks),
     }
     transfer_config = {
         "kv_connector": "SAVEROffloadingConnector",
@@ -145,13 +142,6 @@ def validate_native_geometry(
 ) -> None:
     active_kv_streaming = bool(getattr(args, "active_kv_streaming", False))
     active_kv_scratch_blocks = int(getattr(args, "active_kv_scratch_blocks", 0))
-    active_kv_layer_local = bool(getattr(args, "active_kv_layer_local", False))
-    active_kv_resident_blocks = int(
-        getattr(args, "active_kv_resident_blocks", 0)
-    )
-    active_kv_streamed_blocks = int(
-        getattr(args, "active_kv_streamed_blocks", 0)
-    )
     store_admission_mode = str(
         getattr(args, "store_admission_mode", "adaptive")
     )
@@ -161,22 +151,6 @@ def validate_native_geometry(
         raise ValueError("active-KV streaming requires store admission mode all")
     if not active_kv_streaming and active_kv_scratch_blocks != 0:
         raise ValueError("active-KV scratch blocks require active streaming")
-    if active_kv_layer_local and not active_kv_streaming:
-        raise ValueError("layer-local active-KV requires active streaming")
-    if active_kv_layer_local and (
-        args.gpu_blocks != 158
-        or active_kv_scratch_blocks != 64
-        or active_kv_resident_blocks != 64
-        or active_kv_streamed_blocks != 96
-    ):
-        raise ValueError(
-            "layer-local active-KV requires main/resident/streamed/scratch "
-            "geometry 158/64/96/64"
-        )
-    if not active_kv_layer_local and (
-        active_kv_resident_blocks != 0 or active_kv_streamed_blocks != 0
-    ):
-        raise ValueError("resident/streamed blocks require layer-local active-KV")
     required_tokens = max(
         int(request["prompt_tokens"]) + int(request["output_tokens"])
         for request in requests
@@ -1108,16 +1082,6 @@ def build_run_contract(
                 "active_kv_scratch_blocks": int(args.active_kv_scratch_blocks),
             }
         )
-    if args.active_kv_layer_local:
-        contract.update(
-            {
-                "active_kv_layer_local": True,
-                "active_kv_resident_blocks": int(args.active_kv_resident_blocks),
-                "active_kv_streamed_blocks": int(args.active_kv_streamed_blocks),
-                "active_kv_auxiliary_scope": "single_layer",
-                "active_kv_budget_reference_gpu_blocks": 160,
-            }
-        )
     if getattr(args, "allow_gpu_capacity_failure", False):
         contract["allow_gpu_capacity_failure"] = True
     return contract
@@ -1274,12 +1238,6 @@ def _build_inherited_output_qualification(
     active_signature: dict[str, Any] | None = None
     resident_signatures: list[dict[str, Any]] = []
     if probe.get("expected_source") == "active_cpu_stream":
-        block_tokens = int(measured.get("block_tokens", 0) or 0)
-        cached_blocks = (
-            measured_cached // block_tokens
-            if isinstance(measured_cached, int) and block_tokens > 0
-            else -1
-        )
         active = saver_metrics.get("active_kv_streaming", {})
         if isinstance(active, dict) and active.get("valid") is True:
             active_signature = next(
@@ -1295,12 +1253,19 @@ def _build_inherited_output_qualification(
                 ),
                 None,
             )
+            block_tokens = int(measured.get("block_tokens", 0) or 0)
+            source_blocks = (
+                measured_cached // block_tokens
+                if isinstance(measured_cached, int) and block_tokens > 0
+                else -1
+            )
             if (
                 active_signature is None
                 or active_signature.get("success") is not True
                 or not isinstance(measured_cached, int)
                 or block_tokens <= 0
                 or measured_cached % block_tokens
+                or active_signature.get("source_blocks") != source_blocks
                 or int(active_signature.get("completed_layers", 0) or 0) <= 0
                 or int(active_signature.get("h2d_bytes", 0) or 0) <= 0
             ):
@@ -1327,6 +1292,7 @@ def _build_inherited_output_qualification(
             for item in resident_sources
             if isinstance(item.get("logical_position"), int)
         }
+        block_tokens = int(measured.get("block_tokens", 0) or 0)
         resident_complete = (
             bool(resident_signatures)
             and all(
@@ -1337,26 +1303,6 @@ def _build_inherited_output_qualification(
             and isinstance(measured_cached, int)
             and len(resident_positions) * block_tokens == measured_cached
         )
-        all_stream_complete = (
-            active_signature is not None
-            and active_signature.get("layer_local") is not True
-            and active_signature.get("source_blocks") == cached_blocks
-        )
-        layer_local_complete = (
-            active_signature is not None
-            and active_signature.get("layer_local") is True
-            and cached_blocks == 160
-            and active_signature.get("resident_blocks") == 64
-            and active_signature.get("source_blocks") == 96
-            and resident_positions == set(range(64))
-            and all(item.get("source") == "cpu_primary" for item in resident_sources)
-            and all(
-                signature.get("position_scope") == "full_prefix"
-                for signature in resident_signatures
-            )
-        )
-        if not all_stream_complete and not layer_local_complete:
-            active_signature = None
         if active_signature is None and not resident_complete:
             invalid_reasons.append("active_streaming_target_not_completed")
 
@@ -1369,10 +1315,7 @@ def _build_inherited_output_qualification(
         "reference_cached_tokens": reference_cached,
         "target_matches_reference": target_matches_reference,
         "observed_target_sources": (
-            ["active_cpu_stream", "cpu_primary"]
-            if active_signature is not None
-            and active_signature.get("layer_local") is True
-            else ["active_cpu_stream"]
+            ["active_cpu_stream"]
             if active_signature is not None
             else (["cpu_primary"] if resident_complete else [])
         ),
@@ -1661,7 +1604,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         requests,
         measured_saver_metrics,
         active_kv_streaming=bool(args.active_kv_streaming),
-        active_kv_layer_local=bool(args.active_kv_layer_local),
     )
     first = min(row["started"] for row in results)
     last = max(row["finished"] for row in results)
@@ -1781,9 +1723,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--active-kv-streaming", action="store_true")
     parser.add_argument("--active-kv-scratch-blocks", type=int, default=0)
-    parser.add_argument("--active-kv-layer-local", action="store_true")
-    parser.add_argument("--active-kv-resident-blocks", type=int, default=0)
-    parser.add_argument("--active-kv-streamed-blocks", type=int, default=0)
     parser.add_argument(
         "--store-admission-mode",
         choices=("adaptive", "all"),

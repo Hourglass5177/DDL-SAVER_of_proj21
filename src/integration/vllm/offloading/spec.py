@@ -40,15 +40,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.active_kv_scratch_blocks = int(
             self.extra_config.get("active_kv_scratch_blocks", 64)
         )
-        self.active_kv_layer_local = bool(
-            self.extra_config.get("active_kv_layer_local", False)
-        )
-        self.active_kv_resident_blocks = int(
-            self.extra_config.get("active_kv_resident_blocks", 64)
-        )
-        self.active_kv_streamed_blocks = int(
-            self.extra_config.get("active_kv_streamed_blocks", 96)
-        )
         if self.active_kv_streaming and self.active_kv_scratch_blocks != 64:
             raise ValueError("active_kv_scratch_blocks must be 64")
         if self.num_blocks < 1:
