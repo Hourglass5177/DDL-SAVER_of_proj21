@@ -1301,6 +1301,17 @@ tokens及正式16次veto必须保持。request throughput至少2.85 RPS，reques
 继承LRU的95%。
 失败只允许修一次明确的数据面同义错误，不调策略、worker、stripe、rate、capacity、seed或geometry。
 
+`cefe897`的唯一受影响路径回归工件为
+`/root/autodl-tmp/lastcopy-chain-source-rewrite-tier-growing-cefe897/chain`，全部条件通过。48/48、
+same-producer output、physical、tier和geometry有效，fallback、event failure、parse error及resource skip为0；
+`cpu-recall/recall=1,920/6,992`、全trace38,400，继续相对继承LRU精确增加`0/+720/+1,344` tokens。
+正式freeze仍为16次veto，raw连同输出probe为20次；2次/41 blocks source-slot exchange全部成功且动作数不变。
+
+当前chain request/token throughput为2.950094 RPS/3,109.399 tok/s，较继承LRU均为-0.4894%，高于2.85
+且远高于95%门槛；较旧chain为-0.2541%，不宣称本点吞吐改善。TTFT/E2E P95为123.096/424.582 ms，
+较LRU增加22.14%/6.04%，继续作为组合的tail-latency代价。至此当前代码上的`last-copy + chain residual +
+parallel source-slot rewrite`组合资格闭合，不重复模型、不增加遥测或调参；在线学习特色及其可重复物理收益保留。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
