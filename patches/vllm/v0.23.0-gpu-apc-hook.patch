@@ -1,5 +1,5 @@
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py
-index c5a251a..cc259ec 100644
+index c5a251a..0421423 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/common.py
 @@ -1,6 +1,7 @@
@@ -10,7 +10,7 @@ index c5a251a..cc259ec 100644
 
  from vllm.distributed.kv_transfer.kv_connector.v1.base import (
      KVConnectorMetadata,
-@@ -24,12 +25,37 @@ class TransferJob:
+@@ -24,12 +25,30 @@ class TransferJob:
      transfer_spec: TransferSpec
 
 
@@ -30,13 +30,6 @@ index c5a251a..cc259ec 100644
 +    sequence_len: int = 0
 +
 +
-+@dataclass(frozen=True)
-+class ActiveKVCohort:
-+    """Two request rows consuming one shared external parent load."""
-+
-+    leases: tuple[ActiveKVLease, ActiveKVLease]
-+
-+
  @dataclass
  class OffloadingConnectorMetadata(KVConnectorMetadata):
      # Keyed by scheduler-assigned job IDs.
@@ -48,30 +41,25 @@ index c5a251a..cc259ec 100644
 
 
  @dataclass
-@@ -43,6 +69,9 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
+@@ -43,6 +62,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
      """
 
      completed_jobs: dict[int, int] = field(default_factory=dict)
-+    active_kv_telemetry: dict[ReqId, tuple[int, int, int, int]] = field(
-+        default_factory=dict
-+    )
++    active_kv_telemetry: dict[ReqId, tuple[int, int]] = field(default_factory=dict)
 
      def mark_completed(self, job_id: int) -> None:
          """Record a transfer job completion from this worker."""
-@@ -57,4 +86,18 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
+@@ -57,4 +77,15 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
          for job_id, v in other.completed_jobs.items():
              merged[job_id] = merged.get(job_id, 0) + v
 
 -        return OffloadingWorkerMetadata(completed_jobs=merged)
 +        active_kv_telemetry = dict(self.active_kv_telemetry)
-+        for req_id, values in other.active_kv_telemetry.items():
-+            layers, logical_bytes, physical_bytes, physical_loads = values
-+            old = active_kv_telemetry.get(req_id, (0, 0, 0, 0))
++        for req_id, (layers, num_bytes) in other.active_kv_telemetry.items():
++            old_layers, old_bytes = active_kv_telemetry.get(req_id, (0, 0))
 +            active_kv_telemetry[req_id] = (
-+                old[0] + layers,
-+                old[1] + logical_bytes,
-+                old[2] + physical_bytes,
-+                old[3] + physical_loads,
++                old_layers + layers,
++                old_bytes + num_bytes,
 +            )
 +
 +        return OffloadingWorkerMetadata(
@@ -79,7 +67,7 @@ index c5a251a..cc259ec 100644
 +            active_kv_telemetry=active_kv_telemetry,
 +        )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
-index 6ee827f..3f68264 100644
+index 6ee827f..2b28fe7 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -9,6 +9,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
@@ -120,7 +108,7 @@ index 6ee827f..3f68264 100644
 +        self.active_kv_scratch_blocks = int(
 +            getattr(spec, "active_kv_scratch_blocks", 64)
 +        )
-+        self._active_kv_telemetry: dict[ReqId, tuple[int, int, int, int]] = {}
++        self._active_kv_telemetry: dict[ReqId, tuple[int, int]] = {}
 
          full_attention_groups: list[int] = []
          sliding_window_groups: list[int] = []
@@ -164,38 +152,7 @@ index 6ee827f..3f68264 100644
          num_hit_tokens = self._lookup(req_status)
          req_status.update_num_hit_blocks(num_computed_tokens + (num_hit_tokens or 0))
 
-@@ -570,6 +607,30 @@ class OffloadingConnectorScheduler:
-
-         return num_hit_tokens, bool(num_hit_tokens)
-
-+    def can_cohort_active_kv(
-+        self,
-+        first_req_id: str,
-+        request: Request,
-+        num_external_tokens: int,
-+    ) -> bool:
-+        first = self._req_status[first_req_id].active_kv_lease
-+        candidate_status = self._req_status[request.request_id]
-+        candidate = candidate_status.active_kv_lease
-+        if first is None:
-+            return False
-+        if candidate is not None:
-+            return first.keys == candidate.keys
-+        group_config = self.config.kv_group_configs[0]
-+        start = (
-+            candidate_status.num_locally_computed_tokens
-+            // group_config.offloaded_block_size
-+        )
-+        count = num_external_tokens // group_config.offloaded_block_size
-+        keys = tuple(
-+            candidate_status.group_states[0].offload_keys[start : start + count]
-+        )
-+        return first.keys == keys
-+
-     def update_state_after_alloc(
-         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
-     ):
-@@ -578,6 +639,36 @@ class OffloadingConnectorScheduler:
+@@ -578,6 +615,36 @@ class OffloadingConnectorScheduler:
 
          req_status = self._req_status[request.request_id]
 
@@ -232,7 +189,7 @@ index 6ee827f..3f68264 100644
          num_locally_computed_tokens = req_status.num_locally_computed_tokens
          num_cached_tokens = num_locally_computed_tokens + num_external_tokens
 
-@@ -934,6 +1025,18 @@ class OffloadingConnectorScheduler:
+@@ -934,6 +1001,18 @@ class OffloadingConnectorScheduler:
              load_jobs=self._current_batch_load_jobs,
              store_jobs=self._build_store_jobs(scheduler_output),
              jobs_to_flush=self._current_batch_jobs_to_flush,
@@ -251,44 +208,32 @@ index 6ee827f..3f68264 100644
          )
          self._current_batch_load_jobs = {}
          self._current_batch_jobs_to_flush = set()
-@@ -952,6 +1055,44 @@ class OffloadingConnectorScheduler:
+@@ -952,6 +1031,32 @@ class OffloadingConnectorScheduler:
          if not isinstance(meta, OffloadingWorkerMetadata):
              assert meta is None
              meta = OffloadingWorkerMetadata()
-+        for req_id, values in meta.active_kv_telemetry.items():
-+            layers, logical_bytes, physical_bytes, physical_loads = values
++        for req_id, (layers, num_bytes) in meta.active_kv_telemetry.items():
 +            req_status = self._req_status.get(req_id)
 +            if req_status is None or (
 +                req_status.req.is_finished()
 +                and req_status.active_kv_terminal_fields is None
 +            ):
 +                continue
-+            old = self._active_kv_telemetry.get(req_id, (0, 0, 0, 0))
++            old_layers, old_bytes = self._active_kv_telemetry.get(req_id, (0, 0))
 +            self._active_kv_telemetry[req_id] = (
-+                old[0] + layers,
-+                old[1] + logical_bytes,
-+                old[2] + physical_bytes,
-+                old[3] + physical_loads,
++                old_layers + layers,
++                old_bytes + num_bytes,
 +            )
 +            terminal_fields = req_status.active_kv_terminal_fields
 +            if terminal_fields is not None:
-+                (
-+                    total_layers,
-+                    total_bytes,
-+                    physical_bytes,
-+                    physical_loads,
-+                ) = self._active_kv_telemetry.pop(req_id)
++                total_layers, total_bytes = self._active_kv_telemetry.pop(req_id)
 +                terminal_fields["active_kv_completed_layers"] = total_layers
 +                terminal_fields["active_kv_h2d_bytes"] = total_bytes
-+                terminal_fields["active_kv_physical_h2d_bytes"] = physical_bytes
-+                terminal_fields["active_kv_physical_loads"] = physical_loads
 +                self.manager.record_active_kv_completed(
 +                    req_id,
 +                    source_blocks=terminal_fields["active_kv_source_blocks"],
 +                    completed_layers=total_layers,
 +                    h2d_bytes=total_bytes,
-+                    physical_h2d_bytes=physical_bytes,
-+                    physical_loads=physical_loads,
 +                )
 +                req_status.active_kv_terminal_fields = None
 +                if not req_status.transfer_jobs:
@@ -296,7 +241,7 @@ index 6ee827f..3f68264 100644
          for job_id, count in meta.completed_jobs.items():
              assert count > 0
              if job_id < self._stale_job_threshold:
-@@ -987,7 +1128,11 @@ class OffloadingConnectorScheduler:
+@@ -987,7 +1092,11 @@ class OffloadingConnectorScheduler:
 
              del self._jobs[job_id]
              req_status.transfer_jobs.remove(job_id)
@@ -309,7 +254,7 @@ index 6ee827f..3f68264 100644
                  del self._req_status[job_status.req_id]
 
      def request_finished(
-@@ -1008,23 +1153,58 @@ class OffloadingConnectorScheduler:
+@@ -1008,23 +1117,51 @@ class OffloadingConnectorScheduler:
          # which may have been deferred due to async scheduling
          req_status = self._req_status.get(request.request_id)
 
@@ -327,18 +272,11 @@ index 6ee827f..3f68264 100644
 +                telemetry = self._active_kv_telemetry.get(
 +                    request.request_id, None
 +                )
-+                layers, num_bytes, physical_bytes, physical_loads = telemetry or (
-+                    0,
-+                    0,
-+                    0,
-+                    0,
-+                )
++                layers, num_bytes = telemetry or (0, 0)
 +                terminal_fields = {
 +                    "active_kv_source_blocks": lease.external_block_count,
 +                    "active_kv_completed_layers": layers,
 +                    "active_kv_h2d_bytes": num_bytes,
-+                    "active_kv_physical_h2d_bytes": physical_bytes,
-+                    "active_kv_physical_loads": physical_loads,
 +                }
 +                req_status.active_kv_terminal_fields = terminal_fields
 +            else:
@@ -372,7 +310,7 @@ index 6ee827f..3f68264 100644
 
      def take_events(self) -> Iterable[KVCacheEvent]:
          """Take the KV cache events from the connector.
-@@ -1058,6 +1238,13 @@ class OffloadingConnectorScheduler:
+@@ -1058,6 +1195,13 @@ class OffloadingConnectorScheduler:
          # Flush all in-flight jobs
          self._current_batch_jobs_to_flush.update(self._jobs.keys())
 
@@ -387,35 +325,32 @@ index 6ee827f..3f68264 100644
          self.manager.reset_cache()
 
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
-index 8957ce3..6cd22a8 100644
+index 8957ce3..387ddfb 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
-@@ -9,6 +9,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+@@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
      KVConnectorStats,
  )
  from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-+    ActiveKVCohort,
 +    ActiveKVLease,
      OffloadingConnectorMetadata,
      OffloadingWorkerMetadata,
      ReqId,
-@@ -49,6 +51,15 @@ class OffloadingConnectorWorker:
+@@ -49,6 +50,13 @@ class OffloadingConnectorWorker:
          self._load_jobs: dict[int, ReqId] = {}
          self._unsubmitted_store_jobs: list[tuple[int, TransferSpec]] = []
          self._connector_worker_meta = OffloadingWorkerMetadata()
 +        self._active_kv_leases: dict[ReqId, ActiveKVLease] = {}
-+        self._active_kv_cohort: ActiveKVCohort | None = None
 +        self._active_kv_layer_indices: dict[str, int] = {}
 +        self._active_kv_num_layers = 0
 +        self._active_kv_num_heads = 0
 +        self._active_kv_handler = None
 +        self._active_kv_current_layer: str | None = None
 +        self._active_kv_pending_bytes: dict[ReqId, int] = {}
-+        self._active_kv_pending_loads: dict[ReqId, int] = {}
 
      def _register_handlers(self, kv_caches: CanonicalKVCaches):
          for src_cls, dst_cls, handler in self.spec.get_handlers(kv_caches):
-@@ -94,7 +105,9 @@ class OffloadingConnectorWorker:
+@@ -94,7 +102,9 @@ class OffloadingConnectorWorker:
                      )
                      page_size_bytes[layer_name] = layer_kv_cache_spec.page_size_bytes
                      unpadded_page_size_bytes[layer_name] = (
@@ -426,7 +361,7 @@ index 8957ce3..6cd22a8 100644
                      )
 
                  elif isinstance(layer_kv_cache_spec, MambaSpec):
-@@ -181,6 +194,109 @@ class OffloadingConnectorWorker:
+@@ -181,6 +191,87 @@ class OffloadingConnectorWorker:
          )
 
          self._register_handlers(canonical_kv_caches)
@@ -450,12 +385,11 @@ index 8957ce3..6cd22a8 100644
 +        req_id_to_index: dict[str, int],
 +        num_scheduled_tokens: dict[str, int],
 +        num_computed_tokens,
-+    ) -> ActiveKVLease | ActiveKVCohort | None:
-+        """Attach model-runner rows and join a same-parent pair."""
++    ) -> ActiveKVLease | None:
++        """Attach the model-runner request row to the sole active lease."""
 +        row_query_lens = [0] * len(req_id_to_index)
 +        for req_id, row_index in req_id_to_index.items():
 +            row_query_lens[row_index] = int(num_scheduled_tokens.get(req_id, 0))
-+        bound_leases = []
 +        for req_id, lease in tuple(metadata.active_kv_leases.items()):
 +            row_index = req_id_to_index[req_id]
 +            query_len = row_query_lens[row_index]
@@ -467,23 +401,11 @@ index 8957ce3..6cd22a8 100644
 +                sequence_len=int(num_computed_tokens[row_index]) + query_len,
 +            )
 +            metadata.active_kv_leases[req_id] = bound
-+            bound_leases.append(bound)
-+        bound_leases.sort(key=lambda lease: lease.row_index)
-+        self._active_kv_leases = dict(metadata.active_kv_leases)
-+        if len(bound_leases) == 2:
-+            first, second = bound_leases
-+            assert first.keys == second.keys
-+            assert first.query_len == second.query_len
-+            assert first.sequence_len == second.sequence_len
-+            self._active_kv_cohort = ActiveKVCohort((first, second))
-+            return self._active_kv_cohort
-+        self._active_kv_cohort = None
-+        return bound_leases[0] if bound_leases else None
++            return bound
++        return None
 +
-+    def get_active_kv_plan(self) -> ActiveKVLease | ActiveKVCohort | None:
-+        return self._active_kv_cohort or next(
-+            iter(self._active_kv_leases.values()), None
-+        )
++    def get_active_kv_plan(self) -> ActiveKVLease | None:
++        return next(iter(self._active_kv_leases.values()), None)
 +
 +    def set_active_kv_layer(self, layer_name: str) -> None:
 +        if self._active_kv_leases:
@@ -494,9 +416,8 @@ index 8957ce3..6cd22a8 100644
 +        start_block: int,
 +        num_blocks: int,
 +    ) -> int:
-+        plan = self.get_active_kv_plan()
-+        assert plan is not None
-+        lease = plan.leases[0] if isinstance(plan, ActiveKVCohort) else plan
++        lease = self.get_active_kv_plan()
++        assert lease is not None
 +        layer_name = self._active_kv_current_layer
 +        assert layer_name is not None
 +        end_block = start_block + num_blocks
@@ -510,33 +431,25 @@ index 8957ce3..6cd22a8 100644
 +        self._active_kv_pending_bytes[lease.req_id] = (
 +            self._active_kv_pending_bytes.get(lease.req_id, 0) + num_bytes
 +        )
-+        self._active_kv_pending_loads[lease.req_id] = (
-+            self._active_kv_pending_loads.get(lease.req_id, 0) + 1
-+        )
 +        return num_bytes
 +
 +    def finish_active_kv_layer(self, layer_name: str) -> None:
-+        plan = self.get_active_kv_plan()
-+        if plan is None:
++        lease = self.get_active_kv_plan()
++        if lease is None:
 +            return
-+        leases = plan.leases if isinstance(plan, ActiveKVCohort) else (plan,)
-+        num_bytes = self._active_kv_pending_bytes.pop(leases[0].req_id, 0)
-+        num_loads = self._active_kv_pending_loads.pop(leases[0].req_id, 0)
-+        for index, lease in enumerate(leases):
-+            old = self._connector_worker_meta.active_kv_telemetry.get(
-+                lease.req_id, (0, 0, 0, 0)
-+            )
-+            self._connector_worker_meta.active_kv_telemetry[lease.req_id] = (
-+                old[0] + 1,
-+                old[1] + num_bytes,
-+                old[2] + (num_bytes if index == 0 else 0),
-+                old[3] + (num_loads if index == 0 else 0),
-+            )
++        num_bytes = self._active_kv_pending_bytes.pop(lease.req_id, 0)
++        layers, old_bytes = self._connector_worker_meta.active_kv_telemetry.get(
++            lease.req_id, (0, 0)
++        )
++        self._connector_worker_meta.active_kv_telemetry[lease.req_id] = (
++            layers + 1,
++            old_bytes + num_bytes,
++        )
 +        self._active_kv_current_layer = None
 
      def register_cross_layers_kv_cache(
          self, kv_cache: torch.Tensor, attn_backend: type[AttentionBackend]
-@@ -228,6 +344,14 @@ class OffloadingConnectorWorker:
+@@ -228,6 +319,14 @@ class OffloadingConnectorWorker:
          )
 
          self._register_handlers(canonical_kv_caches)
@@ -551,23 +464,15 @@ index 8957ce3..6cd22a8 100644
 
      def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
-@@ -239,6 +363,15 @@ class OffloadingConnectorWorker:
+@@ -239,6 +338,7 @@ class OffloadingConnectorWorker:
              self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
      def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
 +        self._active_kv_leases = dict(metadata.active_kv_leases)
-+        bound_leases = sorted(
-+            self._active_kv_leases.values(), key=lambda lease: lease.row_index
-+        )
-+        self._active_kv_cohort = (
-+            ActiveKVCohort((bound_leases[0], bound_leases[1]))
-+            if len(bound_leases) == 2
-+            else None
-+        )
          for job_id, transfer_spec in self._unsubmitted_store_jobs:
              success = self.worker.transfer_async(job_id, transfer_spec)
              assert success
-@@ -291,7 +424,10 @@ class OffloadingConnectorWorker:
+@@ -291,7 +391,10 @@ class OffloadingConnectorWorker:
 
      def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
          """Return completed transfer job IDs since the last call."""
@@ -579,18 +484,16 @@ index 8957ce3..6cd22a8 100644
              return None
          meta = self._connector_worker_meta
          self._connector_worker_meta = OffloadingWorkerMetadata()
-@@ -312,5 +448,9 @@ class OffloadingConnectorWorker:
+@@ -312,5 +415,7 @@ class OffloadingConnectorWorker:
      def shutdown(self) -> None:
          self._unsubmitted_store_jobs.clear()
          self._load_jobs.clear()
 +        self._active_kv_leases.clear()
-+        self._active_kv_cohort = None
 +        self._active_kv_pending_bytes.clear()
-+        self._active_kv_pending_loads.clear()
          self._connector_worker_meta = OffloadingWorkerMetadata()
          self.worker.shutdown()
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
-index 20888c7..3ec6440 100644
+index 20888c7..8afd9c7 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
 @@ -92,7 +92,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
@@ -640,26 +543,8 @@ index 20888c7..3ec6440 100644
 
      def wait_for_save(self):
          # Store deferral is handled in get_finished(), which always runs even
-@@ -144,6 +173,17 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
-             request, blocks, num_external_tokens
-         )
-
-+    def can_cohort_active_kv(
-+        self,
-+        first_req_id: str,
-+        request: "Request",
-+        num_external_tokens: int,
-+    ) -> bool:
-+        assert self.connector_scheduler is not None
-+        return self.connector_scheduler.can_cohort_active_kv(
-+            first_req_id, request, num_external_tokens
-+        )
-+
-     def build_connector_meta(
-         self, scheduler_output: SchedulerOutput
-     ) -> KVConnectorMetadata:
 diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
-index 716d56e..5ceea49 100644
+index 716d56e..30cf021 100644
 --- a/vllm/v1/attention/backends/triton_attn.py
 +++ b/vllm/v1/attention/backends/triton_attn.py
 @@ -3,7 +3,7 @@
@@ -711,7 +596,7 @@ index 716d56e..5ceea49 100644
  @dataclass
  class TritonAttentionMetadata:
      # NOTE(sang): Definition of context_len, query_len, and seq_len.
-@@ -88,6 +105,175 @@ class TritonAttentionMetadata:
+@@ -88,6 +105,85 @@ class TritonAttentionMetadata:
      prefix_scheduler_metadata: torch.Tensor | None = None
      mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
      mm_prefix_range_tensor: torch.Tensor | None = None
@@ -794,100 +679,10 @@ index 716d56e..5ceea49 100644
 +                [plan.sequence_len], dtype=torch.int32, device=device
 +            ),
 +        )
-+
-+    def create_active_kv_cohort_workspace(self, cohort: Any) -> ActiveKVWorkspace:
-+        first, second = cohort.leases
-+        leases = (first, second)
-+        device = self.block_table.device
-+        query_lens = tuple(lease.query_len for lease in leases)
-+        total_query_len = sum(query_lens)
-+        num_heads = self.softmax_segm_output.shape[1]
-+        head_size_padded = self.softmax_segm_output.shape[3]
-+        num_state_segments = (
-+            1 if first.query_len > 1 else NUM_PAR_SOFTMAX_SEGMENTS
-+        )
-+        external_chunks = (first.external_block_count + 63) // 64
-+        chunk_sizes = tuple(
-+            min(64, first.external_block_count - chunk_index * 64)
-+            for chunk_index in range(external_chunks)
-+        )
-+        query_starts = (0, query_lens[0], total_query_len)
-+        scratch_tables = tuple(
-+            torch.tensor(
-+                [
-+                    first.scratch_block_ids[:chunk_size],
-+                    first.scratch_block_ids[:chunk_size],
-+                ],
-+                dtype=torch.int32,
-+                device=device,
-+            )
-+            for chunk_size in chunk_sizes
-+        )
-+        local_tables = torch.stack(
-+            tuple(
-+                self.block_table[
-+                    lease.row_index,
-+                    lease.external_block_count :,
-+                ]
-+                for lease in leases
-+            )
-+        )
-+        local_seq_lens = tuple(
-+            lease.sequence_len
-+            - lease.external_block_count * lease.block_size
-+            for lease in leases
-+        )
-+        accumulator_shape = (
-+            (total_query_len, num_heads, head_size_padded)
-+            if num_state_segments == 1
-+            else (
-+                total_query_len,
-+                num_heads,
-+                num_state_segments,
-+                head_size_padded,
-+            )
-+        )
-+        scalar_shape = (
-+            (total_query_len, num_heads)
-+            if num_state_segments == 1
-+            else (total_query_len, num_heads, num_state_segments)
-+        )
-+        return ActiveKVWorkspace(
-+            ordered_acc=torch.empty(
-+                accumulator_shape, dtype=torch.float32, device=device
-+            ),
-+            ordered_max=torch.empty(
-+                scalar_shape, dtype=torch.float32, device=device
-+            ),
-+            ordered_expsum=torch.empty(
-+                scalar_shape, dtype=torch.float32, device=device
-+            ),
-+            query_start_loc=torch.tensor(
-+                query_starts, dtype=torch.int32, device=device
-+            ),
-+            scratch_block_tables=scratch_tables,
-+            external_seq_lens=tuple(
-+                torch.tensor(
-+                    [chunk_size * first.block_size] * 2,
-+                    dtype=torch.int32,
-+                    device=device,
-+                )
-+                for chunk_size in chunk_sizes
-+            ),
-+            local_block_table=local_tables,
-+            local_seq_lens=torch.tensor(
-+                local_seq_lens, dtype=torch.int32, device=device
-+            ),
-+            reduce_seq_lens=torch.tensor(
-+                [lease.sequence_len for lease in leases],
-+                dtype=torch.int32,
-+                device=device,
-+            ),
-+        )
 
      @staticmethod
      def compute_mm_prefix_range_tensor(
-@@ -418,31 +604,32 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -418,31 +514,32 @@ class TritonAttentionImpl(AttentionImpl):
              raw
          )
 
@@ -934,7 +729,7 @@ index 716d56e..5ceea49 100644
          )
          self._v_scale_cache.fill_(1.0)
 
-@@ -631,6 +818,22 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -631,6 +728,22 @@ class TritonAttentionImpl(AttentionImpl):
 
          mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
@@ -957,7 +752,7 @@ index 716d56e..5ceea49 100644
          unified_attention(
              q=query[:num_actual_tokens],
              k=key_cache,
-@@ -667,6 +870,335 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -667,6 +780,161 @@ class TritonAttentionImpl(AttentionImpl):
 
          return output
 
@@ -976,21 +771,6 @@ index 716d56e..5ceea49 100644
 +        output_scale,
 +    ) -> None:
 +        plan = attn_metadata.active_kv_plan
-+        if hasattr(plan, "leases"):
-+            self._forward_active_kv_cohort(
-+                query,
-+                output,
-+                key_cache,
-+                value_cache,
-+                attn_metadata,
-+                q_descale,
-+                k_descale,
-+                v_descale,
-+                k_scale_cache,
-+                v_scale_cache,
-+                output_scale,
-+            )
-+            return
 +        query_start = plan.query_start
 +        query_len = plan.query_len
 +        query_end = query_start + query_len
@@ -1117,165 +897,6 @@ index 716d56e..5ceea49 100644
 +            segm_expsum_ptr=workspace.ordered_expsum,
 +            seq_lens_ptr=workspace.reduce_seq_lens,
 +            num_seqs=1,
-+            num_query_heads=self.num_heads,
-+            out_scale_inv=1 / output_scale if output_scale is not None else 1.0,
-+            output_stride_0=output_slice.stride(0),
-+            output_stride_1=output_slice.stride(1),
-+            block_table_stride=workspace.local_block_table.stride(0),
-+            TILE_SIZE=tile_size,
-+            HEAD_SIZE=self.head_size,
-+            HEAD_SIZE_PADDED=head_size_padded,
-+            query_start_len_ptr=workspace.query_start_loc,
-+            BLOCK_Q=block_m // num_queries_per_kv,
-+            NUM_SEGMENTS_PER_SEQ=NUM_PAR_SOFTMAX_SEGMENTS,
-+            USE_FP8=output_scale is not None,
-+        )
-+
-+    def _forward_active_kv_cohort(
-+        self,
-+        query: torch.Tensor,
-+        output: torch.Tensor,
-+        key_cache: torch.Tensor,
-+        value_cache: torch.Tensor,
-+        attn_metadata: TritonAttentionMetadata,
-+        q_descale,
-+        k_descale,
-+        v_descale,
-+        k_scale_cache,
-+        v_scale_cache,
-+        output_scale,
-+    ) -> None:
-+        cohort = attn_metadata.active_kv_plan
-+        first, second = cohort.leases
-+        query_len = first.query_len
-+        total_query_len = first.query_len + second.query_len
-+        query_start = first.query_start
-+        query_end = query_start + total_query_len
-+        query_slice = query[query_start:query_end]
-+        output_slice = output[query_start:query_end]
-+        external_blocks = first.external_block_count
-+        external_chunks = (external_blocks + 63) // 64
-+        head_size_padded = next_power_of_2(self.head_size)
-+        workspace = attn_metadata.active_kv_workspace
-+        assert workspace is not None
-+        connector = get_kv_transfer_group()
-+
-+        def attend_chunk(
-+            chunk_index: int,
-+            chunk_start: int,
-+            seq_len: int,
-+            seq_lens: torch.Tensor,
-+            block_table: torch.Tensor,
-+            *,
-+            past_only: bool,
-+        ) -> None:
-+            unified_attention(
-+                q=query_slice,
-+                k=key_cache,
-+                v=value_cache,
-+                out=output_slice,
-+                cu_seqlens_q=workspace.query_start_loc,
-+                max_seqlen_q=query_len,
-+                seqused_k=seq_lens,
-+                max_seqlen_k=seq_len,
-+                softmax_scale=self.scale,
-+                causal=True,
-+                alibi_slopes=self.alibi_slopes,
-+                use_alibi_sqrt=self.use_alibi_sqrt,
-+                window_size=self.sliding_window,
-+                block_table=block_table,
-+                softcap=self.logits_soft_cap,
-+                q_descale=q_descale,
-+                k_descale=k_descale,
-+                v_descale=v_descale,
-+                seq_threshold_3D=attn_metadata.seq_threshold_3D,
-+                num_par_softmax_segments=(
-+                    1 if query_len > 1 else NUM_PAR_SOFTMAX_SEGMENTS
-+                ),
-+                softmax_segm_output=workspace.ordered_acc,
-+                softmax_segm_max=workspace.ordered_max,
-+                softmax_segm_expsum=workspace.ordered_expsum,
-+                sinks=self.sinks,
-+                output_scale=output_scale,
-+                kv_quant_mode=self._kv_quant_mode,
-+                k_scale_cache=k_scale_cache,
-+                v_scale_cache=v_scale_cache,
-+                chunk_lookback=self.chunk_lookback,
-+                use_td=self.use_td,
-+                past_only=past_only,
-+                defer_segment_reduce=query_len == 1,
-+                ordered_softmax_state=(
-+                    (
-+                        workspace.ordered_acc,
-+                        workspace.ordered_max,
-+                        workspace.ordered_expsum,
-+                    )
-+                    if query_len > 1
-+                    else None
-+                ),
-+                ordered_softmax_stage=(
-+                    1
-+                    if chunk_index == 0
-+                    else 3
-+                    if chunk_index == external_chunks
-+                    else 2
-+                ),
-+                ordered_segment_global_seq_len=(
-+                    first.sequence_len if query_len == 1 else 0
-+                ),
-+                ordered_segment_chunk_start=chunk_start,
-+            )
-+
-+        chunk_start = 0
-+        for chunk_index, (scratch_table, seq_lens) in enumerate(
-+            zip(
-+                workspace.scratch_block_tables,
-+                workspace.external_seq_lens,
-+                strict=True,
-+            )
-+        ):
-+            start_block = chunk_index * 64
-+            chunk_blocks = min(64, external_blocks - start_block)
-+            connector.load_active_kv_layer_chunk(start_block, chunk_blocks)
-+            attend_chunk(
-+                chunk_index,
-+                chunk_start,
-+                chunk_blocks * first.block_size,
-+                seq_lens,
-+                scratch_table,
-+                past_only=True,
-+            )
-+            chunk_start += chunk_blocks * first.block_size
-+
-+        local_seq_len = (
-+            first.sequence_len - external_blocks * first.block_size
-+        )
-+        attend_chunk(
-+            external_chunks,
-+            chunk_start,
-+            local_seq_len,
-+            workspace.local_seq_lens,
-+            workspace.local_block_table,
-+            past_only=False,
-+        )
-+
-+        if query_len > 1:
-+            return
-+
-+        tile_size = 16
-+        num_queries_per_kv = self.num_heads // self.num_kv_heads
-+        block_m = (
-+            16
-+            if num_queries_per_kv <= 16
-+            else next_power_of_2(num_queries_per_kv)
-+        )
-+        reduce_segments[(total_query_len, self.num_heads)](
-+            output_ptr=output_slice,
-+            segm_output_ptr=workspace.ordered_acc,
-+            segm_max_ptr=workspace.ordered_max,
-+            segm_expsum_ptr=workspace.ordered_expsum,
-+            seq_lens_ptr=workspace.reduce_seq_lens,
-+            num_seqs=2,
 +            num_query_heads=self.num_heads,
 +            out_scale_inv=1 / output_scale if output_scale is not None else 1.0,
 +            output_stride_0=output_slice.stride(0),
@@ -2202,109 +1823,38 @@ index 107a89c..a517841 100644
 
      kv_cache_configs: list[KVCacheConfig] = []
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 889232c..9953510 100644
+index 889232c..5195ea9 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -357,6 +357,7 @@ class Scheduler(SchedulerInterface):
-
-         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-         num_scheduled_tokens: dict[str, int] = {}
-+        scheduled_active_reqs: list[tuple[str, int, int]] = []
-         token_budget = self.max_num_scheduled_tokens
-         if self._pause_state == PauseState.PAUSED_ALL:
-             # Do not schedule any requests when paused.
-@@ -405,6 +406,16 @@ class Scheduler(SchedulerInterface):
+@@ -405,6 +405,9 @@ class Scheduler(SchedulerInterface):
                  + request.num_output_placeholders
                  - request.num_computed_tokens
              )
-+            if scheduled_active_reqs and not request.active_kv_streaming:
-+                req_index += 1
-+                continue
-+            if (
-+                request.active_kv_streaming
-+                and num_scheduled_tokens
-+                and not scheduled_active_reqs
-+            ):
++            if request.active_kv_streaming and num_scheduled_tokens:
 +                req_index += 1
 +                continue
              if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                  num_new_tokens = self.scheduler_config.long_prefill_token_threshold
              num_new_tokens = min(num_new_tokens, token_budget)
-@@ -456,6 +467,22 @@ class Scheduler(SchedulerInterface):
-                 req_index += 1
-                 continue
-
-+            if request.active_kv_streaming and scheduled_active_reqs:
-+                first_req_id, first_query_len, first_sequence_len = (
-+                    scheduled_active_reqs[0]
-+                )
-+                if (
-+                    len(scheduled_active_reqs) == 2
-+                    or first_query_len != num_new_tokens
-+                    or first_sequence_len
-+                    != request.num_computed_tokens + num_new_tokens
-+                    or not self.connector.can_cohort_active_kv(
-+                        first_req_id, request, 0
-+                    )
-+                ):
-+                    req_index += 1
-+                    continue
-+
-             # Schedule newly needed KV blocks for the request.
-             with record_function_or_nullcontext("schedule: allocate_slots"):
-                 while True:
-@@ -514,6 +541,14 @@ class Scheduler(SchedulerInterface):
+@@ -514,6 +517,8 @@ class Scheduler(SchedulerInterface):
              req_to_new_blocks[request_id] = new_blocks
              num_scheduled_tokens[request_id] = num_new_tokens
              token_budget -= num_new_tokens
 +            if request.active_kv_streaming:
-+                scheduled_active_reqs.append(
-+                    (
-+                        request_id,
-+                        num_new_tokens,
-+                        request.num_computed_tokens + num_new_tokens,
-+                    )
-+                )
++                token_budget = 0
              req_index += 1
 
              # Speculative decode related.
-@@ -572,6 +607,14 @@ class Scheduler(SchedulerInterface):
+@@ -572,6 +577,8 @@ class Scheduler(SchedulerInterface):
 
                  request = request_queue.peek_request()
                  request_id = request.request_id
-+                if scheduled_active_reqs and not request.active_kv_streaming:
-+                    break
-+                if (
-+                    request.active_kv_streaming
-+                    and num_scheduled_tokens
-+                    and not scheduled_active_reqs
-+                ):
++                if request.active_kv_streaming and num_scheduled_tokens:
 +                    break
 
                  # try to promote blocked statuses while traversing skipped queue.
                  if self._is_blocked_waiting_status(
-@@ -728,6 +771,20 @@ class Scheduler(SchedulerInterface):
-                     if num_new_tokens == 0:
-                         break
-
-+                if request.active_kv_streaming and scheduled_active_reqs:
-+                    first_req_id, first_query_len, first_sequence_len = (
-+                        scheduled_active_reqs[0]
-+                    )
-+                    if (
-+                        len(scheduled_active_reqs) == 2
-+                        or first_query_len != num_new_tokens
-+                        or first_sequence_len != num_computed_tokens + num_new_tokens
-+                        or not self.connector.can_cohort_active_kv(
-+                            first_req_id, request, num_external_computed_tokens
-+                        )
-+                    ):
-+                        break
-+
-                 # Handles an edge case when P/D Disaggregation
-                 # is used with Spec Decoding where an
-                 # extra block gets allocated which
-@@ -793,6 +850,7 @@ class Scheduler(SchedulerInterface):
+@@ -793,6 +800,7 @@ class Scheduler(SchedulerInterface):
                      if (
                          self.connector_prefix_cache_stats is not None
                          and connector_prefix_cache_queries != 0
@@ -2312,22 +1862,16 @@ index 889232c..9953510 100644
                      ):
                          self.connector_prefix_cache_stats.record(
                              num_tokens=connector_prefix_cache_queries,
-@@ -842,6 +900,14 @@ class Scheduler(SchedulerInterface):
+@@ -842,6 +850,8 @@ class Scheduler(SchedulerInterface):
                  )
                  num_scheduled_tokens[request_id] = num_new_tokens
                  token_budget -= num_new_tokens
 +                if request.active_kv_streaming:
-+                    scheduled_active_reqs.append(
-+                        (
-+                            request_id,
-+                            num_new_tokens,
-+                            num_computed_tokens + num_new_tokens,
-+                        )
-+                    )
++                    token_budget = 0
                  request.status = RequestStatus.RUNNING
                  request.num_computed_tokens = num_computed_tokens
                  # Only track requests that will still be prefilling after this chunk.
-@@ -1437,6 +1503,10 @@ class Scheduler(SchedulerInterface):
+@@ -1437,6 +1447,10 @@ class Scheduler(SchedulerInterface):
                      request_id=req_id,
                  )
 
@@ -2338,7 +1882,7 @@ index 889232c..9953510 100644
              # Free encoder inputs only after the step has actually executed.
              if request.has_encoder_inputs:
                  self._free_encoder_inputs(request)
-@@ -2177,6 +2247,10 @@ class Scheduler(SchedulerInterface):
+@@ -2177,6 +2191,10 @@ class Scheduler(SchedulerInterface):
              # Now that the blocks are ready, actually cache them.
              # This will cache the blocks iff caching is enabled.
              self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
@@ -2582,7 +2126,7 @@ index 44246e7..53f11ab 100644
          if pooling_params is not None:
              # Pooling models.
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 367147b..dd164d1 100644
+index 367147b..a9c69f6 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -30,6 +30,7 @@ import torch.nn as nn
@@ -2640,7 +2184,7 @@ index 367147b..dd164d1 100644
 
              if self.lora_config:
                  # Activate LoRA adapters.
-@@ -1200,6 +1218,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1200,6 +1218,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                  self.attn_groups,
                  self.kv_cache_config,
              )
@@ -2649,24 +2193,15 @@ index 367147b..dd164d1 100644
 +                for layer_metadata in attn_metadata.values():
 +                    layer_metadata.active_kv_plan = active_kv_plan
 +                    if active_kv_workspace is None:
-+                        if hasattr(active_kv_plan, "leases"):
-+                            active_kv_workspace = (
-+                                layer_metadata.create_active_kv_cohort_workspace(
-+                                    active_kv_plan
-+                                )
-+                            )
-+                        else:
-+                            active_kv_workspace = (
-+                                layer_metadata.create_active_kv_workspace(
-+                                    active_kv_plan
-+                                )
-+                            )
++                        active_kv_workspace = (
++                            layer_metadata.create_active_kv_workspace(active_kv_plan)
++                        )
 +                    layer_metadata.active_kv_workspace = active_kv_workspace
 
          inputs_embeds = None
          if self.supports_mm_inputs and self.is_first_pp_rank:
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index 801a857..9fb32c9 100644
+index 801a857..73fa9bb 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
 @@ -4007,6 +4007,7 @@ class GPUModelRunner(
@@ -2704,7 +2239,7 @@ index 801a857..9fb32c9 100644
                  num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
              )
 
-@@ -4228,6 +4242,25 @@ class GPUModelRunner(
+@@ -4228,6 +4242,18 @@ class GPUModelRunner(
                      slot_mappings=slot_mappings_by_group,
                  )
              )
@@ -2714,18 +2249,11 @@ index 801a857..9fb32c9 100644
 +                for layer_metadata in attn_metadata.values():
 +                    layer_metadata.active_kv_plan = active_kv_plan
 +                    if active_kv_workspace is None:
-+                        if hasattr(active_kv_plan, "leases"):
-+                            active_kv_workspace = (
-+                                layer_metadata.create_active_kv_cohort_workspace(
-+                                    active_kv_plan
-+                                )
++                        active_kv_workspace = (
++                            layer_metadata.create_active_kv_workspace(
++                                active_kv_plan
 +                            )
-+                        else:
-+                            active_kv_workspace = (
-+                                layer_metadata.create_active_kv_workspace(
-+                                    active_kv_plan
-+                                )
-+                            )
++                        )
 +                    layer_metadata.active_kv_workspace = active_kv_workspace
 
              (

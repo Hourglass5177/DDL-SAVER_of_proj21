@@ -314,8 +314,6 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
         source_blocks = int(event.get("source_blocks", 0) or 0)
         completed_layers = int(event.get("completed_layers", 0) or 0)
         h2d_bytes = int(event.get("h2d_bytes", 0) or 0)
-        physical_h2d_bytes = int(event.get("physical_h2d_bytes", 0) or 0)
-        physical_loads = int(event.get("physical_loads", 0) or 0)
         if (
             event.get("success") is not True
             or not request_id
@@ -331,8 +329,6 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
                 "source_blocks": source_blocks,
                 "completed_layers": completed_layers,
                 "h2d_bytes": h2d_bytes,
-                "physical_h2d_bytes": physical_h2d_bytes,
-                "physical_loads": physical_loads,
                 "success": True,
             }
         )
@@ -342,10 +338,6 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
         "invalid_reasons": invalid,
         "completed_request_count": len(signatures),
         "completed_request_signatures": signatures,
-        "physical_h2d_bytes": sum(
-            row["physical_h2d_bytes"] for row in signatures
-        ),
-        "physical_loads": sum(row["physical_loads"] for row in signatures),
     }
 
 

@@ -2,16 +2,13 @@ import math
 
 import pytest
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-    ActiveKVCohort,
-    ActiveKVLease,
-)
-from vllm.v1.attention.backends import triton_attn
+
 from vllm.v1.attention.ops.triton_unified_attention import (
     reduce_segments,
     unified_attention,
 )
 from vllm.v1.kv_cache_interface import KVQuantMode
+
 
 NUM_QUERY_HEADS = 32
 NUM_KV_HEADS = 8
@@ -523,138 +520,3 @@ def test_ordered_state_preserves_dense_decode_segments():
     )
 
     torch.testing.assert_close(ordered, dense, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("query_len", (1, 33))
-def test_production_active_cohort_matches_two_dense_siblings(
-    monkeypatch: pytest.MonkeyPatch, query_len: int
-) -> None:
-    external_blocks = 4
-    local_blocks = 3
-    local_seq_len = 33
-    generated = _make_qwen_cache(external_blocks + 2 * local_blocks)
-    key_cache = torch.empty_like(generated[0])
-    value_cache = torch.empty_like(generated[1])
-    key_scales = torch.empty_like(generated[2])
-    value_scales = torch.empty_like(generated[3])
-    for destination, source in zip(
-        (key_cache, value_cache, key_scales, value_scales), generated, strict=True
-    ):
-        destination[external_blocks:].copy_(source[external_blocks:])
-    host_external = tuple(
-        torch.empty_like(tensor[:external_blocks], device="cpu", pin_memory=True)
-        for tensor in generated
-    )
-    for destination, source in zip(host_external, generated, strict=True):
-        destination.copy_(source[:external_blocks], non_blocking=True)
-    torch.cuda.synchronize()
-
-    keys = tuple(range(external_blocks))
-    leases = tuple(
-        ActiveKVLease(
-            req_id=f"child-{index}",
-            keys=keys,
-            cpu_block_ids=keys,
-            external_block_count=external_blocks,
-            scratch_block_ids=keys,
-            row_index=index,
-            query_start=index * query_len,
-            query_len=query_len,
-            sequence_len=external_blocks * BLOCK_SIZE + local_seq_len,
-        )
-        for index in range(2)
-    )
-    cohort = ActiveKVCohort(leases)
-    block_table = torch.tensor(
-        [
-            [0] * external_blocks + list(range(4, 7)),
-            [0] * external_blocks + list(range(7, 10)),
-        ],
-        dtype=torch.int32,
-        device="cuda",
-    )
-    metadata = type("Metadata", (), {})()
-    metadata.active_kv_plan = cohort
-    metadata.seq_threshold_3D = 32
-    metadata.block_table = block_table
-    metadata.softmax_segm_output = torch.empty(
-        (1, NUM_QUERY_HEADS, 16, HEAD_SIZE), device="cuda"
-    )
-    metadata.active_kv_workspace = (
-        triton_attn.TritonAttentionMetadata.create_active_kv_cohort_workspace(
-            metadata, cohort
-        )
-    )
-
-    caches = (key_cache, value_cache, key_scales, value_scales)
-
-    class Connector:
-        def __init__(self) -> None:
-            self.calls = []
-
-        def load_active_kv_layer_chunk(self, start: int, count: int) -> None:
-            self.calls.append((start, count))
-            for destination, source in zip(caches, host_external, strict=True):
-                destination[:count].copy_(
-                    source[start : start + count], non_blocking=True
-                )
-
-    connector = Connector()
-    monkeypatch.setattr(triton_attn, "get_kv_transfer_group", lambda: connector)
-    impl = object.__new__(triton_attn.TritonAttentionImpl)
-    impl.num_heads = NUM_QUERY_HEADS
-    impl.num_kv_heads = NUM_KV_HEADS
-    impl.head_size = HEAD_SIZE
-    impl.scale = HEAD_SIZE**-0.5
-    impl.alibi_slopes = None
-    impl.use_alibi_sqrt = False
-    impl.sliding_window = (-1, -1)
-    impl.logits_soft_cap = 0.0
-    impl.sinks = None
-    impl._kv_quant_mode = KVQuantMode.FP8_PER_TOKEN_HEAD
-    impl.chunk_lookback = -1
-    impl.use_td = False
-    torch.manual_seed(3100 + query_len)
-    query = torch.randn(
-        2 * query_len,
-        NUM_QUERY_HEADS,
-        HEAD_SIZE,
-        dtype=torch.bfloat16,
-        device="cuda",
-    )
-    output = torch.empty_like(query)
-    one = torch.ones(1, dtype=torch.float32, device="cuda")
-
-    impl._forward_active_kv_streaming(
-        query,
-        output,
-        key_cache,
-        value_cache,
-        metadata,
-        one,
-        one,
-        one,
-        key_scales,
-        value_scales,
-        None,
-    )
-    dense_outputs = []
-    for sibling in range(2):
-        start = external_blocks + sibling * local_blocks
-        dense_cache = tuple(
-            torch.cat((generated[index][:external_blocks], generated[index][start : start + local_blocks]))
-            for index in range(4)
-        )
-        dense_outputs.append(
-            _run_dense(
-                query[sibling * query_len : (sibling + 1) * query_len],
-                *dense_cache,
-                external_blocks * BLOCK_SIZE + local_seq_len,
-                num_segments=16 if query_len == 1 else 1,
-            )
-        )
-    dense = torch.cat(dense_outputs)
-    torch.cuda.synchronize()
-
-    assert connector.calls == [(0, external_blocks)]
-    torch.testing.assert_close(output, dense, atol=0, rtol=0)
