@@ -1694,6 +1694,14 @@ all-stream与dense逐位一致，实际GPU KV字节不超过现有main160预算�
 不得读取旧resident layer，且critical P50至少改善10%、P95不退。任一失败立即No-Go，不扫描resident层数、bank、chunk、
 dtype、rate或geometry；通过后才允许最小production接线并只运行一次既有long。
 
+该唯一fixed point已在RTX4090完成并正式No-Go，工件为
+`/root/autodl-tmp/active-kv-bank-v1-fast.json`。decode与q_len=1,441 prefill相对all-stream和dense均逐位一致；
+2,304个scratch page-layer地址恰好覆盖现有预算且互斥，foreign resident slices不改local93，新lease首轮36层全部加载。
+H2D/DMA/attention精确为`3,882,024,960 / 2,154 / 4,608`，candidate P50从51.559 ms降至44.012 ms
+（-14.64%）；但P95从62.447 ms升至66.016 ms（+5.72%），违反预写“不退化”条件。因此不接production、不跑模型，
+也不扫描resident层数、bank、chunk或geometry。当前active-KV best仍为`6ebb728`；last-copy基础上的chain residual已由
+`tier-growing-recall@cefe897`保留`+720`计分tokens、`+1,344`全trace tokens与16次正式veto证据，无需重跑。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
