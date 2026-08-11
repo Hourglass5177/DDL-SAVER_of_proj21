@@ -2093,6 +2093,24 @@ rate、capacity或workload挽救。备忘录继续保留为设计参考。produc
 放置、CPU chain residual在线学习与exact active-KV；当前正式策略收益仍是公平统一点两次复现的`+336 tokens /
 +3.2967 pp`且吞吐不退化，数据层有效footprint扩展仍单列`1.578616×/1.805031×`。
 
+## CPU residual对象级局部排序结论
+
+`7069ef8`实现了无参数的candidate-local midrank融合：只对ordinary CPU chain residual，把oldest-64内既有
+LRU次序、衰减cohort heat、clean `finished_owners`与深prefix位置转换到相同候选尺度后等权求和；last-copy、
+backing legality、完整group、promotion/exact source-slot、Ghost gate和selected→applied反馈均未改变。大量并列
+值使用tie-aware midrank，避免LRU的0--63序位在形式等权时实际压倒其它特征。云端与本地聚焦测试均为47项通过。
+
+唯一云端Fast工件为`/root/autodl-tmp/chain-local-rank-7069ef8/fast`。同一Qwen3-4B、FP8/Triton、3 RPS、
+GPU/CPU/SSD `160/192/224`和既有LRU reference下，结果48/48，output、physical与tier有效，event failure与
+parse error为0；request/token throughput为`2.934975 RPS / 3,093.464 tok/s`，TTFT mean/P95为
+`78.263/142.540 ms`，E2E mean/P95为`379.938/500.844 ms`。但`cpu-recall/recall`仍逐token等于现chain
+baseline的`1,920/6,992`，总分仍为`8,912`，没有增加一个完整block，未达到预写`>=8,928`继续线。
+
+因此该局部rank融合严格No-Go并由`bb59475`精确退役；不调权重、特征、窗口、EWMA、Ghost阈值、rate、capacity、
+seed或workload，也不运行heldout挽救。production继续保留已经两次复现正收益的公平GPU APC、last-copy确定性
+放置、原始CPU chain residual和exact active-KV。后续策略改革必须先找到新的终态安全动作或所有权边界；仅重排
+当前oldest-64 safe集合、补观测或把同类特征换成另一种公式，均不再作为新路线。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
