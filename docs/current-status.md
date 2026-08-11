@@ -1845,6 +1845,22 @@ last-copy确定放置、chain残余学习和SSD生命周期；不让SSD直接参
 partial都非零、fallback/event failure为0，且request或total-token throughput至少一项严格高于已闭合baseline。失败只修一次
 真实正确性/接线缺陷；若无可修缺陷仍无收益即No-Go，不扫核数、sequence、chunk、dtype、rate或geometry。
 
+该production Fast已完成并严格No-Go，活跃实现已用两个独立revert退役。首次工件为
+`/root/autodl-tmp/active-kv-cpu-gpu-bd642fe/long-fast`：3/3请求与active physical来源有效，middle/target
+分别完成80/160-block CPU source，target的active H2D从原ordered路径`6,228,541,440`降至
+`213,069,312` bytes（-96.58%）；但target输出为`9locklock...`，不等于同边界GPU oracle的
+`9eb6791423af...`，且total-token throughput只有`1,257.611 tok/s`，较`6ebb728`的
+`1,595.151 tok/s`下降21.16%。
+
+根因是首版ISPC复现了完整反量化dense reference，而不是Triton FP8的16-token tile online-softmax、BF16
+舍入和scale顺序。唯一允许的同义修复只调整ISPC：raw K dot后乘k-scale、`P*v_scale`按RN-even舍入BF16，
+并按16-token tile维护M/L/acc；不改线程、布局、merge、telemetry或三级所有权。修复工件为
+`/root/autodl-tmp/active-kv-cpu-gpu-14abb03/long-fast`：3/3与物理来源继续有效，H2D保持上述精确值；
+request/total-token throughput达到`0.643818 RPS / 1,703.758 tok/s`，相对ordered baseline提高6.81%，
+但target仍稳定生成相同的`9locklock...`并再次违反输出硬底线。CPU ISPC无法自然复现Ada tensor-core MMA、
+Triton exp与归约位序，按预写规则不再仿真tensor-core、不扫线程/sequence/NUMA或误差容忍。该方向的字节
+和吞吐正收益只作结构研究证据，不能作为可用系统收益；production恢复为`6ebb728`的exact ordered active-KV。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
