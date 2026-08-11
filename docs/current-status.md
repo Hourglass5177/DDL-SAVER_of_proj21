@@ -1593,6 +1593,18 @@ lag几乎全是parent dependency wait，client queue仅约0.03 ms，主要新增
 GPU geometry、refcount、APC/physical-hit语义均不变。先只跑`1 cold + 31 warm`固定点，必须逐位一致、scratch仍64页、
 H2D与launch次数精确且copy+attention P50严格改善/P95不退化；任一失败停止，不扫描48/16、chunk、dtype或geometry。
 
+persistent-tail本地32项与逐位/H2D证据均通过，独立终审发现的同ID新lease旧tail污染也已修复；但唯一云端固定点
+`/root/autodl-tmp/active-kv-streaming-777166e/long-persistent-tail`未满足预写综合性能条件。它保持3/3、完整160-block
+source、oracle输出和`1.5912×`容量，H2D精确降至`5,625,151,488` bytes（-9.6875%），TTFT/E2E P95改善为
+`279.568/2,422.039 ms`（-2.54%/-3.48%）；但request/token throughput降至
+`0.578052 RPS / 1,529.718 tok/s`（-4.10%）。结构与正确性已无未修漏洞，故该候选正式No-Go：`777166e`已通过
+非改写历史的精确revert撤回production补丁与专属测试，不重复run、不调整48/16。`6ebb728`的ordered streaming、
+resident fast path和`1.5912×`capacity继续作为当前基线/最佳结构。
+
+下一加载方向只允许先审计“解除copy stream与compute stream逐chunk双向等待”的真实重叠机会；必须在不增加H2D、
+scratch页、attention launch或改变ordered状态的条件下预证明可重叠关键路径，再另写Go。不得恢复persistent-tail或改成
+其它常驻页比例，也不得用run波动挽救其吞吐失败。last-copy基础放置与chain残余在线学习集成仍保留为后续策略主线。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
