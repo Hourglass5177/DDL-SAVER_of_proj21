@@ -25,7 +25,7 @@ vLLM原生LRU。锁定补丁仍提供connector调用的休眠hook接口，但不
 
 ```bash
 python -m experiments.workload_generation \
-  --point conversation-growing-recall \
+  --point tier-growing-recall \
   --format canonical \
   --model-path /path/to/Qwen3-4B \
   --request-rate 3 \
@@ -37,15 +37,23 @@ python -m experiments.workload_generation \
 ```bash
 python -m src.runtime.native_runner \
   --model-path /path/to/Qwen3-4B \
-  --trace /path/to/workload/conversation-growing-recall/requests.jsonl \
+  --trace /path/to/workload/tier-growing-recall/requests.jsonl \
+  --manifest /path/to/workload/tier-growing-recall/manifest.json \
   --policy lru \
-  --cpu-gb 1 \
-  --ssd-gb 0 \
-  --gpu-blocks 727 \
+  --cpu-gb 0.217529296875 \
+  --ssd-gb 0.25379669666290283 \
+  --gpu-blocks 160 \
+  --request-rate 3 \
+  --max-model-len 2048 \
+  --ssd-last-copy-admission \
+  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--attention-backend=TRITON_ATTN \
   --output-dir /path/to/lru
 ```
 
-只改变 `--policy chain` 运行候选。A/B 必须共用模型、trace、arrival、GPU blocks、CPU/SSD
+复制同一命令，只把`--policy lru`改成`--policy chain`、output目录改为chain并增加
+`--reference-result /path/to/lru`运行候选。`--ssd-last-copy-admission`必须在两侧同时保留；它是冻结组合的
+确定性放置基础，不是`chain`的隐式默认值。A/B 必须共用模型、trace、arrival、GPU blocks、CPU/SSD
 容量、采样和输出长度。代表性输出逐请求直接比较；物理 prefix 必须来自 GPU-local 或实际完成的
 CPU/SSD→GPU load。
 
@@ -56,6 +64,56 @@ Qwen3-4B tokenizer下五个phase累计完整块应为137/335/352/508/557，对�
 `cpu-recall`与`recall`共同评分，output probe接受GPU/CPU/SSD任一真实复用来源（`any_reused`）。
 该点最大请求为 1632 tokens，固定使用`--max-model-len 2048`；160 GPU blocks 无法启动声明
 4096-token 上限的 vLLM 服务，runner 会在加载模型前直接报告 geometry 不一致。
+
+## 有效上下文固定点
+
+先物化显式`active-kv-capacity`点：
+
+```bash
+python -m experiments.workload_generation \
+  --point active-kv-capacity --format canonical \
+  --model-path /path/to/Qwen3-4B --request-rate 3 \
+  --output-dir /path/to/active-workload
+```
+
+GPU288只生成同边界正确性oracle，不作为性能baseline：
+
+```bash
+python -m src.runtime.native_runner \
+  --model-path /path/to/Qwen3-4B \
+  --trace /path/to/active-workload/active-kv-capacity/requests.jsonl \
+  --manifest /path/to/active-workload/active-kv-capacity/manifest.json \
+  --output-dir /path/to/gpu288-oracle --policy lru \
+  --cpu-gb 0.217529296875 --ssd-gb 0.25379669666290283 \
+  --workload-gpu-blocks 288 --request-rate 3 --max-model-len 4608 \
+  --store-admission-mode all --ssd-last-copy-admission \
+  --output-probe-source gpu_local \
+  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--attention-backend=TRITON_ATTN
+```
+
+随后在160-block GPU上运行active candidate：
+
+```bash
+python -m src.runtime.native_runner \
+  --model-path /path/to/Qwen3-4B \
+  --trace /path/to/active-workload/active-kv-capacity/requests.jsonl \
+  --manifest /path/to/active-workload/active-kv-capacity/manifest.json \
+  --output-dir /path/to/gpu160-active --policy lru \
+  --cpu-gb 0.217529296875 --ssd-gb 0.25379669666290283 \
+  --workload-gpu-blocks 160 --request-rate 3 --max-model-len 4608 \
+  --store-admission-mode all --active-kv-streaming \
+  --active-kv-scratch-blocks 64 --ssd-last-copy-admission \
+  --output-oracle-dir /path/to/gpu288-oracle \
+  --output-probe-request-id active-kv-capacity-target \
+  --output-probe-source active_cpu_stream \
+  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--attention-backend=TRITON_ATTN
+```
+
+合格结果必须是3/3、target输出与oracle逐字一致、active source为192 blocks且physical有效。该点证明固定
+parent-chain完整请求footprint从vanilla 159页扩展到287页（1.805031×）；oracle的额外GPU页不计为候选资源或
+吞吐对照，策略命中收益也不与该倍率相乘。
 
 `model-a`默认路由到基础模型。`agent-model-switch`的`model-b`必须是真实 LoRA，不能用两个别名
 伪造模型切换：

@@ -40,7 +40,7 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 - `last-copy`：三级放置的确定性基础规则。SSD replacement 先保留唯一的下层副本，promotion需要换槽时
   先完成现有source-slot事务；这些已经有确定答案的位置不交给学习器改写。
 - `chain`：只处理last-copy没有确定答案的剩余admission/victim/keep-demote-drop空间。CPU候选只看最旧
-  64个物理项，按完整KV group合并后对逻辑内容评分；真实selected→applied后才登记逐出，真实recall
+  64个物理项，按完整KV group合并后对逻辑内容评分；policy map完成选中项移除后才登记逐出，真实recall
   后才形成反馈；request clean finish提交，abort丢弃。学习器不能反转last-copy intentional skip或未完成
   的迁移事务。
 
@@ -49,7 +49,7 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 ### 冻结的生产组合
 
 策略层当前冻结为`last-copy deterministic base -> chain residual learning`：确定性规则先保护最后副本并完成
-source-slot事务，chain只在ordinary CPU的完整、安全候选中使用真实selected→applied与后续clean recall反馈。
+source-slot事务，chain只在ordinary CPU的完整、安全候选中使用policy移除闭环与后续clean recall反馈。
 GPU APC继续使用vLLM原生LRU。该边界保留在线学习对增长、复访和热点迁移的适应性，又不允许学习器推翻已经
 验证有效的三级放置动作。
 

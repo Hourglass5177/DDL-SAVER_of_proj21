@@ -7,7 +7,7 @@ LRU与chain必须使用同一模型、trace、arrival、GPU blocks、CPU/SSD容�
 
 ```bash
 python -m experiments.workload_generation \
-  --point conversation-growing-recall \
+  --point tier-growing-recall \
   --format canonical \
   --model-path /path/to/Qwen3-4B \
   --request-rate 3 \
@@ -54,12 +54,15 @@ LRU/chain run contract 保持一致。tier 点的 160/192/224 split 才由 runne
 ```bash
 python -m src.runtime.native_runner \
   --model-path /path/to/Qwen3-4B \
-  --trace tmp/workloads/conversation-growing-recall/requests.jsonl \
+  --trace tmp/workloads/tier-growing-recall/requests.jsonl \
+  --manifest tmp/workloads/tier-growing-recall/manifest.json \
   --output-dir tmp/native/lru \
   --policy lru \
-  --gpu-blocks 727 \
-  --cpu-gb 1 \
-  --ssd-gb 2
+  --gpu-blocks 160 --cpu-gb 0.217529296875 \
+  --ssd-gb 0.25379669666290283 --request-rate 3 \
+  --max-model-len 2048 --ssd-last-copy-admission \
+  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--attention-backend=TRITON_ATTN
 ```
 
 ## 3. chain候选
@@ -67,13 +70,16 @@ python -m src.runtime.native_runner \
 ```bash
 python -m src.runtime.native_runner \
   --model-path /path/to/Qwen3-4B \
-  --trace tmp/workloads/conversation-growing-recall/requests.jsonl \
+  --trace tmp/workloads/tier-growing-recall/requests.jsonl \
+  --manifest tmp/workloads/tier-growing-recall/manifest.json \
   --output-dir tmp/native/chain \
   --policy chain \
   --reference-result tmp/native/lru \
-  --gpu-blocks 727 \
-  --cpu-gb 1 \
-  --ssd-gb 2
+  --gpu-blocks 160 --cpu-gb 0.217529296875 \
+  --ssd-gb 0.25379669666290283 --request-rate 3 \
+  --max-model-len 2048 --ssd-last-copy-admission \
+  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--attention-backend=TRITON_ATTN
 ```
 
 `--reference-result`只接受 trace、arrival rate、模型和全部资源参数一致的 run contract，然后把

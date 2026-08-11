@@ -12,8 +12,11 @@ CPU/SSD策略输出是有序的完整 group 动作：
 - `drop`：允许重算；
 - `promote`：已有完整 backing 时请求提升。
 
-allocator 和 manager 执行动作。只有 applied closure 才改变策略状态：未应用的选择不登记 eviction；
+allocator 和 manager 执行动作。只有候选已从policy map移除后才改变策略状态：未应用的选择不登记 eviction；
 完整 ready/load 后才反馈 recall；clean request finish 提交事务，abort/rollback 丢弃。
+
+当前vLLM CPU allocator随后把该`BlockStatus`追加到free list；这条追加路径不失败。上述闭环描述的是策略
+所有权边界，不把它夸大为独立的物理allocator成功回执。
 
 `chain` 在CPU replacement只检查最旧 64 个物理候选，先合并完整 group，再对逻辑 content 评分。候选窗口不足以完整
 释放容量时使用现有 LRU 结果且不训练。低压力或证据不足时也保持硬 LRU。
