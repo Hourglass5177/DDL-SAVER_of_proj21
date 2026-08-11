@@ -128,7 +128,7 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
     assert len(rows) == 24
     assert Counter(phases) == {"learn": 14, "shift": 8, "recall": 2}
     assert {row["suffix_tokens"] for row in rows} == {1}
-    assert all(row["prompt"].endswith("\n") for row in rows)
+    assert all(row["prompt"].endswith(("\n", " |")) for row in rows)
     assert max(row["prompt_tokens"] for row in rows) == 1985
 
     manifest = build_canonical_manifest(

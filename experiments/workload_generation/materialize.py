@@ -171,10 +171,20 @@ def materialize_canonical_rows(
             suffix = ""
             prompt_tokens = prefix_tokens
         elif suffix_tokens == 1:
-            suffix = "\n"
-            prompt_tokens = len(
-                tokenizer.encode(prefix + suffix, add_special_tokens=False)
-            )
+            prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+            suffix = ""
+            prompt_tokens = prefix_tokens
+            for boundary in ("\n", " |"):
+                prompt_ids = tokenizer.encode(
+                    prefix + boundary, add_special_tokens=False
+                )
+                if (
+                    len(prompt_ids) == prompt_target
+                    and prompt_ids[:prefix_tokens] == prefix_ids
+                ):
+                    suffix = boundary
+                    prompt_tokens = len(prompt_ids)
+                    break
         elif request.request_id == point.output_probe_request_id:
             anchor = (
                 " A"

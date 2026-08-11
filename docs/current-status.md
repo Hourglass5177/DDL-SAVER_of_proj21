@@ -1203,8 +1203,9 @@ placement已经取得容量收益而删除。pairwise容量与chain在线收益�
 
 首次Qwen物化暴露并修复了一个通用parent-chain缺陷：任意拟合出的1-token suffix以`Requ`词片段结束时，
 C5文本虽仍是C6文本前缀，Qwen BPE却在追加extension后重分词末尾，使token LCP少16 tokens，工作集错误变成
-`240/365/373`。显式1-token suffix现固定为换行边界；云端静态探针已确认全部21条parent edge追加下一段时
-保留完整token前缀。必须在新commit重新物化并恢复`240/364/372`后才允许下述diagnostic。
+`240/365/373`。显式1-token suffix不再使用拟合词片段，只在换行与` |`两个固定候选中选择正好增加1 token
+且不改写已有prefix token IDs的边界；云端静态探针已确认后者在全部21条parent edge追加下一段时保留完整token
+前缀。必须在新commit重新物化并恢复`240/364/372`后才允许下述diagnostic。
 
 独立终审确认容量算术不能单独证明在线动作：deferred backing允许A3--A7的CPU overflow因没有direct-safe
 victim而不产生actual eviction，phase barrier也不保证后台backing已闭合。因此当前唯一原生Go只是同一新commit

@@ -16,7 +16,7 @@
 
 - 文本parent关系不等于token parent关系。BPE可能在child追加文本时重分词父prompt末尾，使字符串仍为前缀、
   token LCP却少一个完整KV block；增长链必须在真实模型tokenizer下逐edge核对完整块LCP。当前显式1-token
-  suffix使用换行边界，不能再用任意截断词片段代替。
+  suffix只使用不改写已有prefix token IDs的固定边界，不能再用任意截断词片段代替。
 - **接口支持不等于正式场景覆盖。** `parent_id`、LCP materializer或micro test存在，不能证明活跃
   workload真的包含增长链或branch。审计时直接统计正式场景的parent edge、每session长度序列、branch、
   root数、请求数和访问顺序；不能只读数据模型与测试工具。
