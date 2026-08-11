@@ -2129,6 +2129,27 @@ C/D pressure→cpu-recall边界保住一个完整block，晚期32-token改善不
 workload，也不追加repeat/heldout。该结果同时说明简单改变CPU新块插入位置不足以稳定改善在线学习的核心因果
 窗口；production继续以公平统一点已两次复现的chain正收益作为正式策略结论。
 
+## agent branching独立heldout Go
+
+现有conversation diagnostic已书面退役，gradual-drift与hot-cold-scan又分别超过2,048-token服务边界或缺少
+`feedback -> pressure -> revisit`窗口，均不重跑或临时放宽资源。唯一新heldout修复`agent-branching-recall`：
+保留原15请求和两条search/deploy分支，把8个独立tool-noise root缩为每个48 blocks，并用1-token非完整尾部，
+使最大prefix/prompt/含32-token输出footprint为`1,984/1,985/127 blocks`。真实phase barrier改为
+`learn -> pressure-1 -> feedback(search retry) -> pressure-2 -> recall(deploy retry)`；累计唯一工作集依次为
+`152/344/360/552/568 blocks`，固定GPU/CPU/SSD=`160/192/224`，不改变dtype、模型、arrival或策略参数。
+
+该设计让search branch先在第一轮工具噪声后完成真实外部恢复与clean feedback，再让第二轮独立噪声形成chain可
+行动的压力，最终只以sibling deploy retry作为因果主指标。先物化真实Qwen trace并核对上述长度、parent edge、
+独立root LCP和tier contract；随后只运行一次LRU。LRU必须15/15、output/physical/tier有效、feedback request有
+真实external source，且deploy retry尚未完整命中全部eligible tokens，才允许同输入运行一次chain。
+
+chain继续线预写为：deploy retry连续物理prefix至少比LRU增加一个完整block（`+16 tokens`）；15/15、output、
+physical与tier有效，fallback、event failure、parse error和resource skip为0；request/token throughput均至少为
+LRU的95%。TTFT/E2E、CPU/RSS、GPU与SSD I/O全部报告但不新增门槛。LRU没有辨识空间则场景N/A；chain无block
+收益或越过正确性/吞吐底线则heldout No-Go，不调root、noise、phase、score、rate、capacity、窗口或策略。通过后
+结合已经两次复现的tier-growing收益即可冻结`last-copy deterministic base -> chain residual learning`策略层；
+active-KV有效上下文与pairwise容量继续独立归因，不与在线学习增量相乘。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

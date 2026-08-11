@@ -164,6 +164,94 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
     }
 
 
+def test_agent_branching_is_bounded_independent_tier_heldout():
+    point = _points()["agent-branching-recall"]
+    tokenizer = _CharacterTokenizer()
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    by_id = {row["request_id"]: row for row in rows}
+
+    assert [
+        (request.request_id, request.parent_request_id)
+        for request in point.requests
+    ] == [
+        ("agent-branching-recall-root", None),
+        ("agent-branching-recall-search", "agent-branching-recall-root"),
+        ("agent-branching-recall-deploy", "agent-branching-recall-root"),
+        (
+            "agent-branching-recall-search-failed",
+            "agent-branching-recall-search",
+        ),
+        (
+            "agent-branching-recall-deploy-failed",
+            "agent-branching-recall-deploy",
+        ),
+        *((f"agent-branching-recall-noise-{index}", None) for index in range(4)),
+        (
+            "agent-branching-recall-search-retry",
+            "agent-branching-recall-search-failed",
+        ),
+        *((f"agent-branching-recall-noise-{index}", None) for index in range(4, 8)),
+        (
+            "agent-branching-recall-deploy-retry",
+            "agent-branching-recall-deploy-failed",
+        ),
+    ]
+    assert {
+        node.block_count
+        for node in point.nodes
+        if node.content_id.startswith("tool-noise-")
+    } == {48}
+    assert {request.suffix_blocks for request in point.requests} == {0}
+    assert {request.suffix_tokens for request in point.requests} == {1}
+    assert max(row["prefix_tokens"] for row in rows) == 1984
+    assert max(row["prompt_tokens"] for row in rows) == 1985
+    assert max(
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in rows
+    ) == 127
+    for row in rows:
+        parent_id = row["parent_request_id"]
+        if parent_id:
+            assert row["prompt"].startswith(by_id[parent_id]["prompt"])
+
+    manifest = build_canonical_manifest(point, rows, tokenizer, request_rate=3.0)
+    assert manifest["arrival_process"] == {
+        "kind": "fixed_rate",
+        "request_rate": 3.0,
+        "phase_barriers": True,
+        "phase_order": [
+            "learn",
+            "pressure-1",
+            "feedback",
+            "pressure-2",
+            "recall",
+        ],
+    }
+    pressure = manifest["resource_pool"]["tier_pressure_contract"]
+    assert pressure["capacity_blocks"] == {"gpu": 160, "cpu": 192, "ssd": 224}
+    assert pressure["working_set_blocks_by_phase"] == {
+        "learn": 152,
+        "pressure-1": 344,
+        "feedback": 360,
+        "pressure-2": 552,
+        "recall": 568,
+    }
+    assert pressure["expected_zone_by_phase"] == {
+        "learn": "gpu",
+        "pressure-1": "cpu",
+        "feedback": "ssd",
+        "pressure-2": "ssd",
+        "recall": "ssd",
+    }
+    assert manifest["output_probe"] == {
+        "required": True,
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
+        "score_phases": ["feedback", "recall"],
+        "target_request_id": "agent-branching-recall-deploy-retry",
+        "expected_source": "any_reused",
+    }
+
+
 def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
     tokenizer = _CharacterTokenizer()
     points = {point.point_id: point for point in build_active_kv_workloads()}
@@ -532,22 +620,30 @@ def test_capacity_family_changes_only_blocks_per_root():
     assert {
         request.suffix_blocks
         for point in native_points
-        if point.point_id != "conversation-growing-recall"
+        if point.point_id
+        not in {"conversation-growing-recall", "agent-branching-recall"}
         for request in point.requests
     } == {4}
-    conversation = next(
-        point
+    one_token_suffix_points = {
+        point.point_id: point
         for point in native_points
-        if point.point_id == "conversation-growing-recall"
+        if point.point_id
+        in {"conversation-growing-recall", "agent-branching-recall"}
+    }
+    assert all(
+        {request.suffix_blocks for request in point.requests} == {0}
+        for point in one_token_suffix_points.values()
     )
-    assert {request.suffix_blocks for request in conversation.requests} == {0}
     assert {
         request.suffix_tokens
         for point in native_points
-        if point.point_id != "conversation-growing-recall"
+        if point.point_id not in one_token_suffix_points
         for request in point.requests
     } == {None}
-    assert {request.suffix_tokens for request in conversation.requests} == {1}
+    assert all(
+        {request.suffix_tokens for request in point.requests} == {1}
+        for point in one_token_suffix_points.values()
+    )
 
     rows = materialize_canonical_rows(smaller, _CharacterTokenizer(), request_rate=3.0)
     manifest = build_canonical_manifest(

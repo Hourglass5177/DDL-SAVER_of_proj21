@@ -328,7 +328,7 @@ def build_agent_branching_point() -> WorkloadPointSpec:
         ContentNode("agent-deploy-failed", "agent-deploy", 20),
         ContentNode("agent-search-retry", "agent-search-failed", 16),
         ContentNode("agent-deploy-retry", "agent-deploy-failed", 16),
-        *_flat_nodes(tuple(f"tool-noise-{index}" for index in range(8)), 72),
+        *_flat_nodes(tuple(f"tool-noise-{index}" for index in range(8)), 48),
     )
     specs = (
         ("root", "agent-root", "learn", None),
@@ -336,16 +336,34 @@ def build_agent_branching_point() -> WorkloadPointSpec:
         ("deploy", "agent-deploy", "learn", "root"),
         ("search-failed", "agent-search-failed", "learn", "search"),
         ("deploy-failed", "agent-deploy-failed", "learn", "deploy"),
-        *((f"noise-{index}", f"tool-noise-{index}", "shift", None) for index in range(8)),
-        ("search-retry", "agent-search-retry", "recall", "search-failed"),
-        ("deploy-retry", "agent-deploy-retry", "recall", "deploy-failed"),
+        *(
+            (f"noise-{index}", f"tool-noise-{index}", "pressure-1", None)
+            for index in range(4)
+        ),
+        (
+            "search-retry",
+            "agent-search-retry",
+            "feedback",
+            "search-failed",
+        ),
+        *(
+            (f"noise-{index}", f"tool-noise-{index}", "pressure-2", None)
+            for index in range(4, 8)
+        ),
+        (
+            "deploy-retry",
+            "agent-deploy-retry",
+            "recall",
+            "deploy-failed",
+        ),
     )
     rows = tuple(
         RequestSpec(
             request_id=f"{point_id}-{label}",
             timestamp=float(index),
             leaf_id=leaf,
-            suffix_blocks=4,
+            suffix_blocks=0,
+            suffix_tokens=1,
             output_tokens=OUTPUT_TOKENS,
             phase=phase,
             scenario="agent_branching",
@@ -354,14 +372,31 @@ def build_agent_branching_point() -> WorkloadPointSpec:
         )
         for index, (label, leaf, phase, parent) in enumerate(specs)
     )
+    tier_capacity = TierCapacitySpec(
+        gpu_blocks=160,
+        cpu_blocks=192,
+        ssd_blocks=224,
+        expected_zone_by_phase=(
+            ("learn", "gpu"),
+            ("pressure-1", "cpu"),
+            ("feedback", "ssd"),
+            ("pressure-2", "ssd"),
+            ("recall", "ssd"),
+        ),
+    )
     return _point(
         point_id,
         "adaptability",
         "agent_branching",
         nodes,
         rows,
-        "Shared plan root with two tool branches, failures, pressure, and retries.",
-        score_phases=("recall",),
+        "Independent heldout with a shared plan root, two tool branches, "
+        "pressure, and terminal retry barriers.",
+        capacity_blocks=576,
+        tier_capacity=tier_capacity,
+        score_phases=("feedback", "recall"),
+        output_probe_request_id="agent-branching-recall-deploy-retry",
+        output_probe_expected_source="any_reused",
     )
 
 
