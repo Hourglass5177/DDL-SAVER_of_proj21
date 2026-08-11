@@ -1815,6 +1815,20 @@ attention比较。必须全量读取K/V、partial output/LSE数值与dense refer
 FP8 per-token-head适配必然更慢，立即No-Go，不安装production kernel、不改active scheduler。只有该乐观上限通过，才允许
 另写FP8 scale-aware ISPC microbench Go；不得使用top-k、丢token或以非逐字最终输出冒充Release正确性。
 
+该乐观上限已在云端Xeon Platinum 8352V、12核cgroup额度与RTX4090上单次闭合，结果保留为
+`/root/autodl-tmp/proj21-pacpu-upper-bound-result.json`。固定Q32/KV8/D128、block16、3,072 tokens/192 blocks和
+FP16全量K/V；PACPU P50/P95为`0.515310/0.524746 ms`，同页数12,582,912-byte H2D+vLLM Triton为
+`1.081344/1.090592 ms`，CPU P50/P95分别改善52.35%/51.88%。PACPU与Triton对dense的最大绝对误差分别为
+`9.31e-9/5.28e-6`；早期Triton大误差已定位为探针把NEO的`[block,head,slot,dim]`直接交给vLLM
+`[block,slot,head,dim]`，修正布局后不存在正确性缺口。这只证明CPU attention值得继续，不计为系统或策略收益。
+
+下一唯一Go是同几何的FP8 per-token-head scale-aware ISPC微基准，仍不改production。CPU端必须直接消费
+当前inline FP8完整页的K/V与逐token/head scale，全量读取3,072 tokens，输出与LSE对同一解码payload的
+dense reference数值一致；baseline是同FP8页的H2D+Triton，不再用FP16对照。仍只跑12线程一个固定点：CPU
+P50至少快10%且P95不退才能进production接线；失败立即No-Go，不扫线程、sequence、dtype、NUMA或分块。通过后
+才能把CPU external partial与现有GPU local partial/LSE merge接入active-KV，并只跑一次现有long；last-copy、chain、allocator/
+refcount和三级放置所有权不改。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
