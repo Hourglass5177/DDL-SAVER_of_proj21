@@ -2046,6 +2046,22 @@ middle/target source与H2D全部正确，total-token throughput却只有`1,650.6
 也不把无模型copy收益宣传成系统收益。当前数据面恢复公平APC后的exact eager active-KV；下一主线回到
 last-copy确定性放置之后的chain残余在线学习结构优化。
 
+下一策略Fast书面Go为`GPU-observed unified chain cohort`，不新增公开模式。chain模式只启用锁定vLLM GPU
+APC hook的access tracking，admission与victim selection保持关闭；真实scheduler step完成后，把GPU-local full-block
+hit与新发布完整块按绝对逻辑位置提交到现有唯一chain request generation。GPU hit只更新完整parent chain的cohort、
+heat和clean reuse，不得关闭CPU Ghost、增加takeover evidence或登记GPU eviction；CPU Ghost仍只来自真实CPU
+selected→applied后的external recall。last-copy intentional skip、promotion source-slot exact transaction、allocator/
+ref/protected/backing-safe过滤继续先终结确定动作，chain仍只在first-overflow和oldest-64 CPU residual中行动。
+
+唯一原生Fast复用现有`active-kv-tier-growing`、GPU252 oracle与公平chain baseline，不重跑LRU；Qwen3-4B、FP8
+per-token-head/Triton、3 RPS、GPU/CPU/SSD=`160/192/224`、adaptive+deferred、scratch64和last-copy全部固定。
+active target只验证156-block CPU source、1,152 layer-forward、`6,072,827,904` H2D与逐字输出，不计在线策略收益。
+因果主分只取E/F压力后每root首次revisit的A7/B7；当前chain为67/68 blocks、合计2,160 tokens。候选至少达到
+2,320 tokens（再增10 blocks），52/52、physical/output/active有效、fallback/event failure为0，GPU admission/victim
+动作必须为0，request与token throughput均不低于同commit observation-off chain baseline的95%。通过后只重复一次
+candidate；失败立即移除只读hook接线，不调EWMA、Ghost阈值、64窗口、rate、capacity或geometry。该Fast只证明
+在线策略物理命中收益；既有`1.578616×/1.805031×`固定footprint仍属于数据层，不与策略增量相乘。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
