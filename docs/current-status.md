@@ -1845,8 +1845,8 @@ last-copy确定放置、chain残余学习和SSD生命周期；不让SSD直接参
 partial都非零、fallback/event failure为0，且request或total-token throughput至少一项严格高于已闭合baseline。失败只修一次
 真实正确性/接线缺陷；若无可修缺陷仍无收益即No-Go，不扫核数、sequence、chunk、dtype、rate或geometry。
 
-该production Fast已完成并严格No-Go，活跃实现已用两个独立revert退役。首次工件为
-`/root/autodl-tmp/active-kv-cpu-gpu-bd642fe/long-fast`：3/3请求与active physical来源有效，middle/target
+该production Fast已完成并严格No-Go，活跃实现已用两个独立revert退役。首次Fast的可再生raw在摘要闭合后已删除：
+3/3请求与active physical来源有效，middle/target
 分别完成80/160-block CPU source，target的active H2D从原ordered路径`6,228,541,440`降至
 `213,069,312` bytes（-96.58%）；但target输出为`9locklock...`，不等于同边界GPU oracle的
 `9eb6791423af...`，且total-token throughput只有`1,257.611 tok/s`，较`6ebb728`的
