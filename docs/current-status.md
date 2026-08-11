@@ -1280,6 +1280,27 @@ TTFT/E2E SLO，不能据此提高服务合格容量边界。
 容量对称barrier不再承担chain学习验证；没有非零residual selected->applied密度与既有同点baseline时不改代码、
 不跑模型。在线Ghost/chain适应性必须保留，但不得反转last-copy已经验证的确定性收益。
 
+该静态审计已闭合且无需新策略实现。SSD intentional skip在tier内部完整group规划后直接终结，chain无入口；
+promotion source-slot先按oldest-64、backing safety和完整group生成exact offer，terminal exact reserve绕过chain，
+只有exact状态因并发失效后的一次ordinary safe retry属于residual；GPU production hook仍为`None`。ordinary CPU
+路径先过滤allocator/ref/protected和backing safety，chain只对剩余direct-safe完整group做first-overflow veto或
+oldest-64 victim排序。exact last-copy eviction登记Ghost只观测真实applied动作，request-begin冻结证据保证它
+不能反转当前事务。
+
+现有`tier-growing-recall`仍是唯一闭合的在线因果点：A/B cpu-recall clean terminal先于E/F pressure，后者又
+先于A/B scored revisit；两次`b782e3d` candidate均稳定取得score +720、全trace +1,344 tokens。正式freeze的
+16次veto在cpu-recall前为0；takeover前提在代码上至少蕴含一次更早的exact selected->applied eviction、Ghost
+recall和clean commit，但raw没有单独持久化三者精确数量，因此不得补写数值或为此增加遥测/重跑。
+
+source-slot并行rewrite实际触及上述历史chain的2次/41 blocks，历史同点last-copy LRU触及0次。因此唯一受影响
+路径资格Go为在当前commit只运行一次chain，继承且不重跑
+`/root/autodl-tmp/lastcopy-chain-first-overflow-tier-growing-b782e3d/lru`。模型、trace、arrival、FP8/Triton、
+160/192/224 geometry、CPU/SSD字节预算和全部native参数必须相同；48/48、same-producer output、physical、tier
+有效，fallback/event failure/parse error/resource skip为0，`cpu-recall/recall=1,920/6,992`、全trace38,400
+tokens及正式16次veto必须保持。request throughput至少2.85 RPS，request/token throughput均不得低于
+继承LRU的95%。
+失败只允许修一次明确的数据面同义错误，不调策略、worker、stripe、rate、capacity、seed或geometry。
+
 当前容量目录保留`/root/autodl-tmp/pairwise-capacity-boundary-a6ce88b`中的LRU132通过、138失败、同点378
 LRU reference、pairwise378最佳点和`capacity.json`，保留C576完整A/B与最终C690失败；首次修复C690 raw及
 原始C690 candidate已在摘要闭合后删除。Git历史与本状态保留其余结论。
