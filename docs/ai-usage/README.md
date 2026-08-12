@@ -10,7 +10,7 @@
 |---|---|---|
 | 仓库与早期模拟器 | 目录、三级缓存模拟器与策略接口初稿 | 确认赛题范围和模块边界 |
 | vLLM 原生接入 | OffloadingSpec、Connector 生命周期、CPU/SSD 数据路径 | 用真实 vLLM 请求检查输出与物理恢复 |
-| 策略与 workload | LRU/chain、canonical parent-chain workload、指标归并 | 固定 A/B 条件并限制结论范围 |
+| 策略与 workload | LRU/chain/Regret2、canonical parent-chain workload、指标归并 | 固定 A/B 条件并限制结论范围 |
 | 性能诊断 | 云端命令执行、日志对账、GPU/CPU/SSD 压力分析 | 只采信绑定环境和工件的真实运行结果 |
 | 仓库收敛 | 删除退休实现、合并 runner、更新文档和测试 | 审阅完整 diff，恢复比赛交付与必要功能 |
 

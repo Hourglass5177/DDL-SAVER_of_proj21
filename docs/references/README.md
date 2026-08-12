@@ -1,7 +1,7 @@
 # 参考资料与第三方内容
 
-项目通过已安装的 vLLM 0.23.0 公开 `OffloadingConnector`、`OffloadingSpec` 和 shared offload
-region 接口集成，不在本仓库复制 vLLM 或 LMCache 源码。
+项目通过已安装的 vLLM 0.23.0 `OffloadingConnector`、`OffloadingSpec` 和 shared offload region
+接口集成，并对该锁定版本应用仓库内的窄 GPU APC hook 补丁；不复制 vLLM 或 LMCache 源码。
 
 ## 当前依赖与参考
 
@@ -18,10 +18,10 @@ region 接口集成，不在本仓库复制 vLLM 或 LMCache 源码。
 
 | 能力 | 上游提供 | 本项目实现 |
 |---|---|---|
-| GPU KV 生命周期 | vLLM allocator、ref count、free queue、APC | 计划中的窄 admission/victim 决策 hook |
+| GPU KV 生命周期 | vLLM allocator、ref count、free queue、APC | 已实现的窄 admission/victim 决策 hook；仅Regret2单组模式启用 |
 | CPU offload | vLLM shared offload region 与 tier manager | policy coordinator、完整 group 动作和反馈 |
 | SSD backing | 无本项目专用实现 | run-scoped slab、完整批发布、staged load、promotion |
-| 策略和指标 | vLLM 基础 LRU/APC 事件 | chain survival、tier exchange、物理连续 prefix reducer |
+| 策略和指标 | vLLM 基础 LRU/APC 事件 | chain对照、per-tier Regret2、tier exchange、物理连续 prefix reducer |
 
-SAVER 不复制上游 allocator 或直接修改 ref count；后续允许对锁定 vLLM 版本增加最窄 hook，具体
-所有权以 `docs/design.md` 和 `docs/current-status.md` 为准。
+SAVER 不复制上游 allocator 或直接修改 ref count；补丁只暴露有界候选和实际应用回执，具体所有权以
+`docs/design.md` 和 `docs/current-status.md` 为准。

@@ -6,9 +6,9 @@
   再把完整KV group且已完成GPU load的CPU/SSD位置接回连续前缀。
 - 文件存在、catalog命中、lookup positive和策略decision都不是物理命中。
 - arrival按canonical offset调度。吞吐比较同时查看最大dispatch lag，避免把客户端排队误判为服务收益。
-- LRU与chain只改变`policy_mode`。模型、trace、request rate、GPU blocks、CPU/SSD容量、block size和
-  concurrency必须一致。
-- chain使用LRU的`requests.jsonl`做逐请求文本诊断；请求执行错误才是请求失败，跨server文本差异不改写
+- policy A/B（包括Regret2）只改变`policy_mode`。模型、trace、request rate、GPU blocks、CPU/SSD容量、
+  block size、last-copy和concurrency必须一致。
+- 候选使用LRU的`requests.jsonl`做逐请求文本诊断；请求执行错误才是请求失败，跨server文本差异不改写
   goodput。同server、同cached boundary的恢复探针才是输出正确性资格。
 - 进程清理只针对当前runner直接启动的独立进程组，不使用全局进程匹配。
 
@@ -41,8 +41,10 @@
 
 - 物理复用的eligible范围来自tokenizer验证后的完整block LCP，不是整个prompt长度。cold请求、独立
   suffix和不足一个block的LCP不能进入可复用分母。
+- child prompt若包含父请求已经生成并冻结的continuation，该部分也属于真实物化依赖边界；eligible reducer
+  必须按执行顺序纳入，不能只看静态输入prompt，也不能截断或伪造API cached tokens。
 - 输出reference必须与候选保持同trace、arrival rate和执行边界。不同rate或不同batch shape的独立
-  server可能产生低精度数值路径差异，不能复用第一个LRU run作为全部chain rate的reference。
+  server可能产生低精度数值路径差异，不能复用第一个LRU run作为其他rate候选的reference。
 - runner子进程失败时不能读取目录里的旧结果；先看本次return code，再读取本次新输出目录。继承LRU
   时直接核对关键argv与trace/resource配置，不用文件存在代替同边界证据。
 - request goodput和token throughput要区分成功完成与尝试流量；失败请求的token不能制造吞吐提升。

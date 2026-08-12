@@ -13,8 +13,8 @@
 | `tests/test_saver/` | 当前活跃状态机的聚焦测试 |
 | `docs/contest/` | 比赛原始材料 |
 
-工作树不保存 legacy、archive、analysis、handoff、可再生结果、模型或临时日志。`docs/progress`
-只保留比赛交付入口页，历史过程由 Git 保存。`AGENTS.md` 与 `CLAUDE.md` 是忽略的本地协作规范。
+工作树不保存 legacy、archive、analysis、handoff、可再生结果、模型或临时日志；历史过程由 Git 保存。
+`AGENTS.md` 与 `CLAUDE.md` 是忽略的本地协作规范。
 
 新增代码应进入上述现有所有权，不创建第二套 runner、catalog、payload store、策略 adapter 或指标
 authority。GPU hook 的 vLLM 补丁单独放在明确的 vendor/patch 边界，避免把整份上游源码混入主包。

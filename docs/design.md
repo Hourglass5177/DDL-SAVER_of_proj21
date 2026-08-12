@@ -32,17 +32,18 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 
 ## 策略
 
-在线学习策略与GPU接口的结构改革背景、评价维度和后续路线集中记录在
-[在线学习策略现状与GPU接口结构改革备忘录](online-learning-gpu-interface-reform.md)。该备忘录保留讨论原文；
-实际启用的候选、固定点和停止条件仍以[current-status](current-status.md)为准。
+稳定接口以[策略合同](policy-contract.md)为准；实际启用的候选、固定点和停止条件以
+[current-status](current-status.md)为准。失败方案与阶段性路线只保留在 Git 历史中。
 
 - `lru`：按 vLLM 的可逐出顺序选择，作为公平基线。
 - `last-copy`：三级放置的确定性基础规则。SSD replacement 先保留唯一的下层副本，promotion需要换槽时
   先完成现有source-slot事务；这些已经有确定答案的位置不交给学习器改写。
-- `chain`：只处理last-copy没有确定答案的剩余admission/victim/keep-demote-drop空间。CPU候选只看最旧
+- `chain`：冻结的历史学习对照，只处理last-copy没有确定答案的剩余CPU动作空间。CPU候选只看最旧
   64个物理项，按完整KV group合并后对逻辑内容评分；policy map完成选中项移除后才登记逐出，真实recall
   后才形成反馈；request clean finish提交，abort丢弃。学习器不能反转last-copy intentional skip或未完成
   的迁移事务。
+- `regret2`：当前冻结候选，在每个tier让LRU与reuse-prefix专家竞争。它只评价完整、释放单位相同且
+  可立即终结的计划，并把选择、实际应用和clean finish反馈闭合到同一请求。
 
 策略不扫描allocator resident全集，不修改ref count，不读取未来、phase或tenant标签；request identity只用于
 把同一请求内的选择、实际应用和clean反馈闭合。

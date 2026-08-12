@@ -29,5 +29,6 @@ CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给�
 策略不得使用 phase、scenario、tenant、未来访问、物理 slot ID 或 resident 全表扫描；不得直接修改
 payload、SSD catalog、ref count 或异步任务状态。
 
-`lru`和`chain`不注册GPU APC hook。`regret2`只注册锁定vLLM补丁提供的admission/victim hook；vLLM仍拥有
-allocator、ref count与slot生命周期，策略仅在原生候选集合内选择keep/demote/drop并接收实际应用结果。
+`lru`和`chain`不注册GPU APC hook。`regret2`仅在`expected_kv_groups == 1`时注册锁定vLLM补丁提供的
+admission/victim hook；hybrid模型保持原生路径。vLLM仍拥有allocator、ref count与slot生命周期，
+策略仅在原生候选集合内选择keep/demote/drop并接收实际应用结果。
