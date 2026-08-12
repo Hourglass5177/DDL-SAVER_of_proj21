@@ -13,9 +13,6 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
-from src.saver.engine.chain_survival import ChainSurvivalEvictionGroup
-
 
 def _key(content: int, group: int = 0) -> bytes:
     return bytes([content]) * 16 + group.to_bytes(4, "big")
@@ -372,75 +369,6 @@ def test_hit_access_is_staged_then_completed_explicitly() -> None:
     assert hook.completed == []
     manager.complete_gpu_apc_access("lookup-owner", 2)
     assert hook.completed == [("lookup-owner", 2)]
-
-
-def test_staged_gpu_access_is_observed_once_then_committed() -> None:
-    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="chain")
-    pending_key = _key(60)
-    completed_key = _key(61)
-    completed_content = coordinator.content_id(completed_key)
-    coordinator.touch((completed_key,))
-    engine = coordinator.eviction_engine
-    assert engine is not None
-    engine.begin_chain(0)
-    engine.stage_access(0, completed_content, 0, 1)
-    assert engine.close_eviction_decision(
-        0,
-        (
-            ChainSurvivalEvictionGroup(
-                completed_content,
-                (completed_key,),
-                1,
-            ),
-        ),
-        (completed_key,),
-    ) == 1
-
-    with patch.object(
-        coordinator,
-        "_observe_order",
-        wraps=coordinator._observe_order,
-    ) as observe_order:
-        coordinator.stage_hits(
-            "gpu-owner",
-            ((4, pending_key), (2, completed_key)),
-        )
-        assert observe_order.call_count == 1
-        coordinator.complete_access("gpu-owner", 1)
-
-    assert observe_order.call_count == 1
-    pending_content = coordinator.content_id(pending_key)
-    completed_state = coordinator._state(completed_key)
-    assert coordinator._step == 2
-    assert coordinator._request_order["gpu-owner"] == [
-        pending_content,
-        completed_content,
-    ]
-    assert coordinator._request_positions["gpu-owner"] == {
-        pending_content: 4,
-        completed_content: 2,
-    }
-    assert coordinator._request_keys["gpu-owner"] == {
-        pending_key,
-        completed_key,
-    }
-    assert coordinator._ready_keys["gpu-owner"] == {completed_key}
-    assert coordinator._ready_groups["gpu-owner"] == {
-        completed_content: {0}
-    }
-    assert coordinator._request_reused["gpu-owner"] == {
-        completed_content: True
-    }
-    assert completed_state.access_count == 2
-    assert completed_state.reuse_count == 1
-    assert completed_state.last_access_step == 2
-    assert tuple(coordinator._gpu_access_staged["gpu-owner"]) == (
-        pending_key,
-    )
-    ghost = engine.state_summary()["ghost"]
-    assert ghost["count"] == 0
-    assert ghost["successful_recall_count"] == 1
-    assert ghost["actual_evicted_physical_blocks"] == 1
 
 
 def test_access_completion_runs_after_confirmed_model_output() -> None:

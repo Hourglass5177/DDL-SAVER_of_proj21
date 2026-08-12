@@ -983,7 +983,7 @@ class SAVERPolicyCoordinator:
             for key, (position, _new) in staged.items()
             if position in completed_positions
         )
-        self._commit_touch(completed, request_id)
+        self.touch(completed, request_id)
         if self.regret2_engine is not None:
             recomputed = tuple(
                 key
@@ -1100,18 +1100,11 @@ class SAVERPolicyCoordinator:
 
     def touch(self, keys: Iterable[OffloadKey], req_id: str | None = None) -> None:
         key_list = list(keys)
+        self._step += 1
         if req_id is not None:
             self.begin_request(req_id)
             self._observe_order(key_list, req_id, self.block_tokens)
-        self._commit_touch(key_list, req_id)
-
-    def _commit_touch(
-        self,
-        keys: Iterable[OffloadKey],
-        req_id: str | None = None,
-    ) -> None:
-        self._step += 1
-        for key in keys:
+        for key in key_list:
             state = self._state(key)
             if req_id is None:
                 state.reuse_count += int(state.access_count > 0)
