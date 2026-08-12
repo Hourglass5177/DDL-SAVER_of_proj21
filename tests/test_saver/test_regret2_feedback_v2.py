@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
 
+from src.integration.vllm.offloading import policy as policy_module
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.runtime.native_runner import build_server_command, parse_args
 from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
 
 
@@ -36,6 +40,168 @@ def _select_and_close(
         decision.plan.release_units,
     )
     return decision
+
+
+class _Metrics:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, object]]] = []
+
+    def record(self, event: str, **fields: object) -> None:
+        self.events.append((event, fields))
+
+
+def _offload_key(content: int, group: int = 0) -> bytes:
+    return bytes([content]) * 16 + group.to_bytes(4, "big")
+
+
+def test_regret2_hot_path_profiling_is_zero_cost_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        metrics=metrics,
+    )
+
+    def unexpected_clock_read() -> int:
+        raise AssertionError("disabled profiling read the diagnostic clock")
+
+    monkeypatch.setattr(
+        policy_module.time,
+        "perf_counter_ns",
+        unexpected_clock_read,
+    )
+    coordinator.stage_hits("default-off", ((0, _offload_key(1)),))
+    coordinator.finish_request("default-off")
+
+    assert coordinator._regret2_hot_path_profiles is None
+    assert not any(
+        event == "regret2_hot_path_profile"
+        for event, _fields in metrics.events
+    )
+
+
+def test_regret2_hot_path_profiling_aggregates_one_event_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        metrics=metrics,
+        regret2_hot_path_profiling=True,
+    )
+    tick = 0
+
+    def diagnostic_clock() -> int:
+        nonlocal tick
+        tick += 1_000
+        return tick
+
+    monkeypatch.setattr(
+        policy_module.time,
+        "perf_counter_ns",
+        diagnostic_clock,
+    )
+    request_id = "profiled"
+    first = _offload_key(2)
+    second = _offload_key(3)
+    coordinator.stage_hits(request_id, ((0, first),))
+    coordinator.stage_hits(request_id, ((0, first),))
+    coordinator.stage_new_blocks(request_id, ((1, second),))
+    coordinator.complete_access(request_id, 2)
+    coordinator.prepare_native_victims(
+        request_id,
+        ((0, 10, None),),
+        (0,),
+    )
+    coordinator.prepare_native_victims(
+        request_id,
+        ((0, 11, first), (1, 12, second)),
+        (0,),
+    )
+    coordinator.finish_request(request_id)
+    coordinator.finish_request(request_id)
+
+    events = [
+        fields
+        for event, fields in metrics.events
+        if event == "regret2_hot_path_profile"
+    ]
+    assert len(events) == 1
+    profile = events[0]
+    assert profile["request_id"] == request_id
+    assert profile["stage_hits_calls"] == 2
+    assert profile["stage_hits_keys"] == 2
+    assert profile["stage_new_blocks_calls"] == 1
+    assert profile["stage_new_blocks_keys"] == 1
+    assert profile["stage_new_blocks_epoch_groups"] == 1
+    assert profile["complete_access_calls"] == 1
+    assert profile["complete_access_keys"] == 2
+    assert profile["complete_access_groups"] == 2
+    assert profile["prepare_native_victims_calls"] == 2
+    assert profile["prepare_native_victims_candidate_keys"] == 2
+    assert profile["prepare_native_victims_native_keys"] == 1
+    for field in (
+        "stage_hits_total_us",
+        "stage_new_blocks_epoch_group_us",
+        "stage_new_blocks_staging_order_us",
+        "stage_new_blocks_total_us",
+        "complete_access_selection_extract_us",
+        "complete_access_touch_us",
+        "complete_access_feedback_us",
+        "complete_access_total_us",
+        "prepare_native_victims_candidate_us",
+        "prepare_native_victims_selection_us",
+        "prepare_native_victims_total_us",
+    ):
+        assert profile[field] > 0
+
+
+def test_native_cli_passes_regret2_hot_path_profiling_to_extra_config(
+    tmp_path,
+) -> None:
+    base = [
+        "--model-path",
+        "model",
+        "--trace",
+        "requests.jsonl",
+        "--output-dir",
+        str(tmp_path),
+        "--policy",
+        "regret2",
+    ]
+    disabled = parse_args(base)
+    disabled.ssd_root = tmp_path / "disabled-ssd"
+    disabled_command = build_server_command(
+        disabled,
+        metrics_dir=tmp_path / "disabled-events",
+        run_id="disabled",
+    )
+    disabled_config = json.loads(
+        disabled_command[disabled_command.index("--kv-transfer-config") + 1]
+    )
+
+    enabled = parse_args([*base, "--regret2-hot-path-profiling"])
+    enabled.ssd_root = tmp_path / "enabled-ssd"
+    enabled_command = build_server_command(
+        enabled,
+        metrics_dir=tmp_path / "enabled-events",
+        run_id="enabled",
+    )
+    enabled_config = json.loads(
+        enabled_command[enabled_command.index("--kv-transfer-config") + 1]
+    )
+
+    assert disabled.regret2_hot_path_profiling is False
+    assert disabled_config["kv_connector_extra_config"][
+        "regret2_hot_path_profiling"
+    ] is False
+    assert enabled.regret2_hot_path_profiling is True
+    assert enabled_config["kv_connector_extra_config"][
+        "regret2_hot_path_profiling"
+    ] is True
 
 
 def test_chosen_only_uses_factual_source_and_cost() -> None:

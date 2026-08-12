@@ -60,6 +60,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.regret2_selection_semantics = str(
             self.extra_config.get("regret2_selection_semantics", "v2")
         ).lower()
+        self.regret2_hot_path_profiling = bool(
+            self.extra_config.get("regret2_hot_path_profiling", False)
+        )
         if self.policy_mode not in {"chain", "lru", "regret2"}:
             raise ValueError("policy_mode must be chain, lru or regret2")
         self.promotion_max_owners = int(
@@ -247,6 +250,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
             regret2_selection_semantics=self.regret2_selection_semantics,
+            regret2_hot_path_profiling=self.regret2_hot_path_profiling,
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,

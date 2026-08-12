@@ -118,6 +118,12 @@ class _Regret2CandidateGroup:
     lru_order: int
 
 
+def _accumulate_hot_path(
+    profile: dict[str, int | float], field: str, value: int | float
+) -> None:
+    profile[field] = profile.get(field, 0) + value
+
+
 class SAVERPolicyCoordinator:
     """Own request observations, SSD staging state and chain feedback."""
 
@@ -138,6 +144,7 @@ class SAVERPolicyCoordinator:
         max_entries: int = 64_000,
         policy_mode: str = "chain",
         regret2_selection_semantics: str = "v2",
+        regret2_hot_path_profiling: bool = False,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -182,6 +189,9 @@ class SAVERPolicyCoordinator:
             if self.policy_mode == "regret2"
             else None
         )
+        self._regret2_hot_path_profiles: (
+            dict[str, dict[str, int | float]] | None
+        ) = {} if regret2_hot_path_profiling else None
         self.resident_candidates = ResidentCandidateIndex(("cpu", "ssd"))
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._cpu_blocks: dict[OffloadKey, BlockStatus] = {}
@@ -861,12 +871,45 @@ class SAVERPolicyCoordinator:
         candidates: Sequence[tuple[int, int, OffloadKey | None]],
         native_handles: Sequence[int],
     ) -> tuple[int | None, Sequence[int] | None]:
+        profiles = self._regret2_hot_path_profiles
+        profile = (
+            profiles.setdefault(request_id, {})
+            if profiles is not None
+            else None
+        )
+        started_ns = time.perf_counter_ns() if profile is not None else 0
         cached_native = tuple(
             candidates[handle][2]
             for handle in native_handles
             if candidates[handle][2] is not None
         )
+        candidate_done_ns = (
+            time.perf_counter_ns() if profile is not None else 0
+        )
+        if profile is not None:
+            _accumulate_hot_path(profile, "prepare_native_victims_calls", 1)
+            _accumulate_hot_path(
+                profile,
+                "prepare_native_victims_candidate_keys",
+                sum(key is not None for _handle, _block_id, key in candidates),
+            )
+            _accumulate_hot_path(
+                profile,
+                "prepare_native_victims_native_keys",
+                len(cached_native),
+            )
+            _accumulate_hot_path(
+                profile,
+                "prepare_native_victims_candidate_us",
+                (candidate_done_ns - started_ns) / 1_000.0,
+            )
         if not cached_native:
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    "prepare_native_victims_total_us",
+                    (candidate_done_ns - started_ns) / 1_000.0,
+                )
             return None, None
         result = self.select_regret2_eviction(
             (key for _handle, _block_id, key in candidates if key is not None),
@@ -875,7 +918,22 @@ class SAVERPolicyCoordinator:
             request_id=request_id,
             preserve_last_copy=True,
         )
+        selection_done_ns = (
+            time.perf_counter_ns() if profile is not None else 0
+        )
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                "prepare_native_victims_selection_us",
+                (selection_done_ns - candidate_done_ns) / 1_000.0,
+            )
         if result is None:
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    "prepare_native_victims_total_us",
+                    (selection_done_ns - started_ns) / 1_000.0,
+                )
             return None, None
         selected_keys, token, _reason = result
         handle_by_key = {
@@ -891,6 +949,17 @@ class SAVERPolicyCoordinator:
         selected_handles = tuple(
             (*blank_handles, *(handle_by_key[key] for key in selected_keys))
         )
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                "prepare_native_victims_selected_keys",
+                len(selected_keys),
+            )
+            _accumulate_hot_path(
+                profile,
+                "prepare_native_victims_total_us",
+                (time.perf_counter_ns() - started_ns) / 1_000.0,
+            )
         return (
             token,
             None
@@ -944,14 +1013,39 @@ class SAVERPolicyCoordinator:
         request_id: str,
         candidates: Sequence[tuple[int, OffloadKey]],
     ) -> None:
+        profiles = self._regret2_hot_path_profiles
+        profile = (
+            profiles.setdefault(request_id, {})
+            if profiles is not None
+            else None
+        )
+        started_ns = time.perf_counter_ns() if profile is not None else 0
         self._stage_gpu_access(request_id, candidates, recomputed=False)
+        if profile is not None:
+            _accumulate_hot_path(profile, "stage_hits_calls", 1)
+            _accumulate_hot_path(profile, "stage_hits_keys", len(candidates))
+            _accumulate_hot_path(
+                profile,
+                "stage_hits_total_us",
+                (time.perf_counter_ns() - started_ns) / 1_000.0,
+            )
 
     def stage_new_blocks(
         self,
         request_id: str,
         candidates: Sequence[tuple[int, OffloadKey]],
     ) -> None:
+        profiles = self._regret2_hot_path_profiles
+        profile = (
+            profiles.setdefault(request_id, {})
+            if profiles is not None
+            else None
+        )
+        started_ns = time.perf_counter_ns() if profile is not None else 0
         engine = self.regret2_engine
+        epoch_sequence_before = (
+            self._content_epoch_sequence if profile is not None else 0
+        )
         if engine is not None and engine.cost_feedback_enabled:
             self._recompute_started_ns.setdefault(
                 request_id, time.perf_counter_ns()
@@ -963,11 +1057,68 @@ class SAVERPolicyCoordinator:
                 self._content_epochs[group.content_id] = (
                     self._content_epoch_sequence
                 )
+        epoch_group_done_ns = (
+            time.perf_counter_ns() if profile is not None else 0
+        )
         self._stage_gpu_access(request_id, candidates, recomputed=True)
+        if profile is not None:
+            finished_ns = time.perf_counter_ns()
+            _accumulate_hot_path(profile, "stage_new_blocks_calls", 1)
+            _accumulate_hot_path(
+                profile, "stage_new_blocks_keys", len(candidates)
+            )
+            _accumulate_hot_path(
+                profile,
+                "stage_new_blocks_epoch_groups",
+                self._content_epoch_sequence - epoch_sequence_before,
+            )
+            _accumulate_hot_path(
+                profile,
+                "stage_new_blocks_epoch_group_us",
+                (epoch_group_done_ns - started_ns) / 1_000.0,
+            )
+            _accumulate_hot_path(
+                profile,
+                "stage_new_blocks_staging_order_us",
+                (finished_ns - epoch_group_done_ns) / 1_000.0,
+            )
+            _accumulate_hot_path(
+                profile,
+                "stage_new_blocks_total_us",
+                (finished_ns - started_ns) / 1_000.0,
+            )
 
     def complete_access(self, request_id: str, completed_blocks: int) -> None:
+        profiles = self._regret2_hot_path_profiles
+        profile = (
+            profiles.setdefault(request_id, {})
+            if profiles is not None
+            else None
+        )
+        profile_started_ns = (
+            time.perf_counter_ns() if profile is not None else 0
+        )
+        if profile is not None:
+            _accumulate_hot_path(profile, "complete_access_calls", 1)
+            _accumulate_hot_path(
+                profile,
+                "complete_access_requested_blocks",
+                int(completed_blocks),
+            )
         staged = self._gpu_access_staged.get(request_id)
         if staged is None or completed_blocks <= 0:
+            if profile is not None:
+                finished_ns = time.perf_counter_ns()
+                _accumulate_hot_path(
+                    profile,
+                    "complete_access_selection_extract_us",
+                    (finished_ns - profile_started_ns) / 1_000.0,
+                )
+                _accumulate_hot_path(
+                    profile,
+                    "complete_access_total_us",
+                    (finished_ns - profile_started_ns) / 1_000.0,
+                )
             return
         positions = sorted({position for position, _new in staged.values()})[
             : int(completed_blocks)
@@ -978,7 +1129,27 @@ class SAVERPolicyCoordinator:
             for key, (position, _new) in staged.items()
             if position in completed_positions
         )
+        selection_done_ns = (
+            time.perf_counter_ns() if profile is not None else 0
+        )
+        if profile is not None:
+            _accumulate_hot_path(
+                profile, "complete_access_keys", len(completed)
+            )
+            _accumulate_hot_path(
+                profile,
+                "complete_access_selection_extract_us",
+                (selection_done_ns - profile_started_ns) / 1_000.0,
+            )
         self.touch(completed, request_id)
+        touch_done_ns = time.perf_counter_ns() if profile is not None else 0
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                "complete_access_touch_us",
+                (touch_done_ns - selection_done_ns) / 1_000.0,
+            )
+        feedback_groups = 0
         if self.regret2_engine is not None:
             recomputed = tuple(
                 key
@@ -986,6 +1157,7 @@ class SAVERPolicyCoordinator:
                 if staged[key][1]
             )
             recomputed_groups = self._complete_regret2_groups(recomputed)
+            feedback_groups += len(recomputed_groups)
             if not self.regret2_engine.cost_feedback_enabled:
                 for group in recomputed_groups:
                     if self.regret2_engine.tracks(group.content_id):
@@ -998,6 +1170,21 @@ class SAVERPolicyCoordinator:
                     staged.pop(key, None)
                 if not staged:
                     self._gpu_access_staged.pop(request_id, None)
+                if profile is not None:
+                    finished_ns = time.perf_counter_ns()
+                    _accumulate_hot_path(
+                        profile, "complete_access_groups", feedback_groups
+                    )
+                    _accumulate_hot_path(
+                        profile,
+                        "complete_access_feedback_us",
+                        (finished_ns - touch_done_ns) / 1_000.0,
+                    )
+                    _accumulate_hot_path(
+                        profile,
+                        "complete_access_total_us",
+                        (finished_ns - profile_started_ns) / 1_000.0,
+                    )
                 return
             started_ns = self._recompute_started_ns.get(request_id)
             if recomputed_groups and started_ns is not None:
@@ -1014,7 +1201,9 @@ class SAVERPolicyCoordinator:
             recomputed_contents = {
                 group.content_id for group in recomputed_groups
             }
-            for group in self._complete_regret2_groups(completed):
+            completed_groups = self._complete_regret2_groups(completed)
+            feedback_groups = len(completed_groups)
+            for group in completed_groups:
                 if not self.regret2_engine.tracks(group.content_id):
                     continue
                 recomputed_access = group.content_id in recomputed_contents
@@ -1031,6 +1220,21 @@ class SAVERPolicyCoordinator:
         if not staged:
             self._gpu_access_staged.pop(request_id, None)
             self._recompute_started_ns.pop(request_id, None)
+        if profile is not None:
+            finished_ns = time.perf_counter_ns()
+            _accumulate_hot_path(
+                profile, "complete_access_groups", feedback_groups
+            )
+            _accumulate_hot_path(
+                profile,
+                "complete_access_feedback_us",
+                (finished_ns - touch_done_ns) / 1_000.0,
+            )
+            _accumulate_hot_path(
+                profile,
+                "complete_access_total_us",
+                (finished_ns - profile_started_ns) / 1_000.0,
+            )
 
     def begin_request(self, req_id: str) -> bool:
         created = req_id not in self._active_request_ids
@@ -1182,6 +1386,17 @@ class SAVERPolicyCoordinator:
         self._gpu_access_staged.pop(req_id, None)
         self._recompute_started_ns.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
+        profiles = self._regret2_hot_path_profiles
+        if profiles is not None:
+            profile = profiles.pop(req_id, None)
+            if profile is not None and self.metrics is not None:
+                self.metrics.record(
+                    "regret2_hot_path_profile",
+                    success=True,
+                    request_id=req_id,
+                    commit_allowed=commit_allowed,
+                    **profile,
+                )
         self._trim_states()
 
     def rollback_request_start(
@@ -1208,6 +1423,8 @@ class SAVERPolicyCoordinator:
             self._request_reused.pop(req_id, None)
             self._gpu_access_staged.pop(req_id, None)
             self._recompute_started_ns.pop(req_id, None)
+            if self._regret2_hot_path_profiles is not None:
+                self._regret2_hot_path_profiles.pop(req_id, None)
             if self.regret2_engine is not None:
                 self.regret2_engine.finish_request(
                     req_id,
@@ -1693,6 +1910,8 @@ class SAVERPolicyCoordinator:
         self._chain_generations.clear()
         self._gpu_access_staged.clear()
         self._recompute_started_ns.clear()
+        if self._regret2_hot_path_profiles is not None:
+            self._regret2_hot_path_profiles.clear()
         self._urgent_backing.clear()
         self._inflight_backing.clear()
         self._recompute_profiles.clear()

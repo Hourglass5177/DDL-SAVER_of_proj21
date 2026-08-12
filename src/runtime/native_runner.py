@@ -97,6 +97,9 @@ def build_server_command(
         "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
         "regret2_selection_semantics": args.regret2_selection_semantics,
+        "regret2_hot_path_profiling": bool(
+            args.regret2_hot_path_profiling
+        ),
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -1828,6 +1831,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--regret2-selection-semantics",
         choices=("v2", "legacy_v1", "legacy_only"),
         default="v2",
+    )
+    parser.add_argument(
+        "--regret2-hot-path-profiling",
+        action="store_true",
     )
     parser.add_argument("--reference-result", type=Path)
     parser.add_argument("--output-oracle-dir", type=Path)
