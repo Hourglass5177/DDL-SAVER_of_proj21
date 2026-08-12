@@ -204,6 +204,55 @@ def test_native_cli_passes_regret2_hot_path_profiling_to_extra_config(
     ] is True
 
 
+def test_native_cli_passes_expected_recovery_shadow_to_extra_config(
+    tmp_path,
+) -> None:
+    base = [
+        "--model-path",
+        "model",
+        "--trace",
+        "requests.jsonl",
+        "--output-dir",
+        str(tmp_path),
+        "--policy",
+        "regret2",
+    ]
+    disabled = parse_args(base)
+    disabled.ssd_root = tmp_path / "disabled-ssd"
+    disabled_command = build_server_command(
+        disabled,
+        metrics_dir=tmp_path / "disabled-events",
+        run_id="disabled",
+    )
+    disabled_config = json.loads(
+        disabled_command[disabled_command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+
+    enabled = parse_args(
+        [
+            *base,
+            "--expected-recovery-shadow",
+            "--regret2-hot-path-profiling",
+        ]
+    )
+    enabled.ssd_root = tmp_path / "enabled-ssd"
+    enabled_command = build_server_command(
+        enabled,
+        metrics_dir=tmp_path / "enabled-events",
+        run_id="enabled",
+    )
+    enabled_config = json.loads(
+        enabled_command[enabled_command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+
+    assert disabled.expected_recovery_shadow is False
+    assert disabled_config["expected_recovery_shadow"] is False
+    assert disabled_config["regret2_hot_path_profiling"] is False
+    assert enabled.expected_recovery_shadow is True
+    assert enabled_config["expected_recovery_shadow"] is True
+    assert enabled_config["regret2_hot_path_profiling"] is True
+
+
 def test_chosen_only_uses_factual_source_and_cost() -> None:
     engine = Regret2Engine()
     plans = (

@@ -751,6 +751,99 @@ def test_resident_index_plan_is_repeatable_and_non_destructive():
     assert examined == []
 
 
+def test_resident_index_snapshot_legal_is_complete_filtered_repeatable_and_read_only():
+    index = ResidentCandidateIndex()
+    index.publish_member(
+        "cpu", "first", 0, "first-key", 1, ResidentValue(token_start=1)
+    )
+    index.publish_member("cpu", "incomplete", 0, "incomplete-key-0", 2, ResidentValue())
+    index.publish_member(
+        "cpu", "multi", 0, "multi-key-0", 2, ResidentValue(token_start=2)
+    )
+    index.publish_member(
+        "cpu", "multi", 1, "multi-key-1", 2, ResidentValue(token_start=3)
+    )
+    index.publish_member(
+        "cpu", "filtered", 0, "filtered-key", 1, ResidentValue(token_start=4)
+    )
+    index.publish_member(
+        "cpu", "stale", 0, "stale-key", 1, ResidentValue(token_start=5)
+    )
+    # Leave a complete group behind an old queue version.  The public update
+    # operations keep this invariant themselves; this models an entry that
+    # a read-side snapshot must reject if one ever reaches the queue.
+    index._groups["cpu"]["stale"].version -= 1
+
+    def mutable_state():
+        return {
+            "summary": index.state_summary(),
+            "event_sequence": index._event_sequence,
+            "residency_epoch_sequence": index._residency_epoch_sequence,
+            "groups": {
+                tier: {
+                    logical_content_id: (
+                        group.expected_group_count,
+                        dict(group.physical_keys),
+                        dict(group.values),
+                        group.lru_event,
+                        group.version,
+                        group.residency_epoch,
+                    )
+                    for logical_content_id, group in groups.items()
+                }
+                for tier, groups in index._groups.items()
+            },
+            "queues": {
+                queue_name: {
+                    tier: (tuple(queue._heap), dict(queue._positions))
+                    for tier, queue in queues.items()
+                }
+                for queue_name, queues in (
+                    ("lru", index._lru_heaps),
+                    ("value", index._value_heaps),
+                )
+            },
+        }
+
+    plans_before = index.plans("cpu", 1, lambda _candidate: True)
+    state_before = mutable_state()
+    examined = []
+
+    def legal(candidate):
+        examined.append(candidate.logical_content_id)
+        return candidate.logical_content_id != "filtered"
+
+    first = index.snapshot_legal("CPU", legal)
+    first_examined = list(examined)
+    state_after_first = mutable_state()
+    examined.clear()
+    second = index.snapshot_legal("cpu", legal)
+
+    assert tuple(candidate.logical_content_id for candidate in first) == (
+        "first",
+        "multi",
+    )
+    assert first[0].physical_keys == ("first-key",)
+    assert first[1].physical_keys == ("multi-key-0", "multi-key-1")
+    assert first_examined == ["first", "multi", "filtered"]
+    assert second == first
+    assert examined == first_examined
+    assert state_after_first == state_before
+    assert mutable_state() == state_before
+
+    all_candidates = index.snapshot_legal("cpu", lambda _candidate: True)
+    assert tuple(candidate.logical_content_id for candidate in all_candidates) == (
+        "first",
+        "multi",
+        "filtered",
+    )
+    assert index.snapshot_legal("unknown", lambda _candidate: True) == ()
+    assert mutable_state() == state_before
+
+    plans_after = index.plans("cpu", 1, lambda _candidate: True)
+    assert plans_after == plans_before
+
+
 def test_resident_index_skips_value_plan_when_lru_is_impossible(monkeypatch):
     index = ResidentCandidateIndex()
     calls = []

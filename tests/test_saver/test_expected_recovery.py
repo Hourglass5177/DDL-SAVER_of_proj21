@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 
 import pytest
 
@@ -8,10 +9,12 @@ from src.saver.engine import expected_recovery
 from src.saver.engine.expected_recovery import (
     AccessObservation,
     CandidateSnapshot,
+    ExpectedRecoveryMutation,
     ExpectedRecoveryPlan,
     ExpectedRecoveryPlanner,
     ShadowAction,
     evaluate_expected_recovery,
+    evaluate_expected_recovery_events,
 )
 
 EXPERTS = ("lru", "reuse_prefix", "expected_recovery_cost")
@@ -200,7 +203,6 @@ def test_factual_counterfactual_overlap_and_same_request_isolation() -> None:
         _access(12, "shared", cost=0.2),
         _access(12, "factual", cost=0.4),
         _access(12, "counter", cost=0.01),
-        _access(12, "erc-one", cost=0.99, tier="cpu"),
         _access(13, "erc-one", cost=0.99, tier="gpu"),
         _access(13, "erc-two", cost=0.99, tier="gpu"),
     )
@@ -291,6 +293,20 @@ def test_epoch_or_necessary_missing_data_censors_whole_action(
     assert sum(summary["censors"].values()) == 1
 
 
+def test_wrong_tier_observation_censors_instead_of_maturing_to_zero() -> None:
+    candidate = _candidate("wrong-tier")
+    action = _action(1, 1, _plans((candidate,), (candidate,), (candidate,)))
+
+    summary = evaluate_expected_recovery(
+        (action,),
+        (_access(2, "wrong-tier", tier="cpu"),),
+        trace_end_clean_serial=65,
+    )
+
+    assert summary["paired_count"] == 0
+    assert summary["censors"]["wrong_tier"] == 1
+
+
 def test_censored_action_does_not_contribute_independence_evidence() -> None:
     plans = _plans(
         (_candidate("lru", epoch=1),),
@@ -344,6 +360,42 @@ def test_supersession_censors_whole_old_action_without_double_charge() -> None:
         {"lru": 0.7, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
     )
     assert summary["paired_actions"][0]["action_sequence"] == 2
+
+
+def test_aborted_action_mutation_still_supersedes_old_sample() -> None:
+    candidate = _candidate("shared")
+    plans = _plans((candidate,), (candidate,), (candidate,))
+    old = _action(1, 1, plans)
+    aborted = _action(2, 2, plans, committed=False)
+
+    summary = evaluate_expected_recovery(
+        (old, aborted), (), trace_end_clean_serial=65
+    )
+
+    assert summary["action_count"] == 1
+    assert summary["paired_count"] == 0
+    assert summary["censors"]["superseded"] == 1
+
+
+def test_generic_mutation_supersedes_old_sample() -> None:
+    candidate = _candidate("shared")
+    action = _action(1, 1, _plans((candidate,), (candidate,), (candidate,)))
+    mutation = ExpectedRecoveryMutation(
+        mutation_sequence=2,
+        clean_serial=2,
+        request_id="physical",
+        tier="gpu",
+        path="native",
+        applied_content_ids=("shared",),
+        applied_release_units=(1,),
+    )
+
+    summary = evaluate_expected_recovery(
+        (action,), (), mutations=(mutation,), trace_end_clean_serial=65
+    )
+
+    assert summary["paired_count"] == 0
+    assert summary["censors"]["superseded"] == 1
 
 
 def test_actions_are_statistical_samples_and_losses_are_unit_weighted() -> None:
@@ -453,17 +505,375 @@ def test_evaluation_is_deterministic_under_input_permutation() -> None:
     )
 
 
+def test_10k_overlapping_actions_do_not_regress_to_quadratic_runtime() -> None:
+    candidate = _candidate("shared")
+    plans = _plans((candidate,), (candidate,), (candidate,))
+    actions = tuple(
+        _action(index, 1, plans, request=f"request-{index}")
+        for index in range(1, 10_001)
+    )
+
+    started = time.perf_counter()
+    summary = evaluate_expected_recovery(
+        actions, (), trace_end_clean_serial=65
+    )
+    elapsed = time.perf_counter() - started
+
+    assert summary["censors"]["superseded"] == 9_999
+    assert summary["paired_count"] == 1
+    assert elapsed < 8.0
+
+
 def test_public_surface_and_source_have_no_runtime_selector_dependencies() -> None:
     source = inspect.getsource(expected_recovery).lower()
 
     assert expected_recovery.__all__ == [
         "AccessObservation",
         "CandidateSnapshot",
+        "ExpectedRecoveryMutation",
         "ExpectedRecoveryPlan",
         "ExpectedRecoveryPlanner",
         "ShadowAction",
         "evaluate_expected_recovery",
+        "evaluate_expected_recovery_events",
     ]
     assert "regret2" not in source
     assert "vllm" not in source
     assert "torch" not in source
+
+
+def _sidecar_fixture() -> list[dict[str, object]]:
+    candidates = [
+        {
+            "content_id_hex": content,
+            "release_units": 1,
+            "reuse_count": reuse,
+            "clean_seen_count": seen,
+            "clean_age": 0,
+            "lru_event": lru,
+            "token_start": 0,
+            "epoch": 1,
+            "fallback_source": source,
+            "cost": cost,
+        }
+        for content, reuse, seen, lru, source, cost in (
+            ("aa", 1, 1, 1, "cpu_primary", 0.8),
+            ("bb", 0, 1, 2, "ssd_promotion", 0.6),
+            ("cc", 0, 1, 3, "cpu_primary", 0.1),
+        )
+    ]
+    rows: list[dict[str, object]] = [
+        {
+            "event": "expected_recovery_snapshot",
+            "snapshot_id": 1,
+            "request_id": "action",
+            "tier": "gpu",
+            "required_units": 1,
+            "baseline_expert": "lru",
+            "candidates": candidates,
+            "current_plans": [
+                {
+                    "expert": "lru",
+                    "content_ids_hex": ["aa"],
+                    "release_units": [1],
+                },
+                {
+                    "expert": "reuse_prefix",
+                    "content_ids_hex": ["bb"],
+                    "release_units": [1],
+                },
+            ],
+        },
+        {
+            "event": "expected_recovery_action",
+            "snapshot_id": 1,
+            "action_sequence": 1,
+            "mutation_sequence": 1,
+            "clean_serial": 1,
+            "request_id": "action",
+            "tier": "gpu",
+            "path": "gpu_native",
+            "applied_content_ids_hex": ["aa"],
+            "applied_release_units": [1],
+        },
+        {
+            "event": "expected_recovery_request_terminal",
+            "request_id": "action",
+            "commit_allowed": True,
+            "clean_serial": 1,
+        },
+    ]
+    for content, source, cost in (
+        ("aa", "cpu_primary", 0.8),
+        ("bb", "gpu_primary", 0.0),
+        ("cc", "gpu_primary", 0.0),
+    ):
+        rows.append(
+            {
+                "event": "expected_recovery_access",
+                "request_id": "feedback",
+                "content_id_hex": content,
+                "source": source,
+                "cost": cost,
+                "epoch": 1,
+                "access_tier": "gpu",
+            }
+        )
+    rows.extend(
+        (
+            {
+                "event": "expected_recovery_request_terminal",
+                "request_id": "feedback",
+                "commit_allowed": True,
+                "clean_serial": 2,
+            },
+            {
+                "event": "expected_recovery_request_terminal",
+                "request_id": "end",
+                "commit_allowed": True,
+                "clean_serial": 65,
+            },
+        )
+    )
+    observation_sequence = 0
+    for row in rows:
+        row.update(role="scheduler", pid=101, segment_id="segment-a")
+        if row["event"] in {
+            "expected_recovery_access",
+            "expected_recovery_request_terminal",
+        }:
+            observation_sequence += 1
+            row["observation_sequence"] = observation_sequence
+    return rows
+
+
+def test_native_sidecar_events_build_one_strict_paired_action() -> None:
+    result = evaluate_expected_recovery_events(_sidecar_fixture())
+
+    assert result["sidecar"]["ready"] is True
+    assert result["sidecar"]["extraction_coverage"] == 1.0
+    assert result["paired_count"] == 1
+    assert result["strict_new_count"] == 1
+    assert result["loss_by_expert"] == pytest.approx(
+        {"lru": 0.8, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
+    )
+
+
+def test_native_sidecar_conflicting_access_fails_closed() -> None:
+    rows = _sidecar_fixture()
+    conflict = next(
+        dict(row)
+        for row in rows
+        if row.get("event") == "expected_recovery_access"
+        and row.get("content_id_hex") == "aa"
+    )
+    conflict["cost"] = 0.2
+    terminal_index = next(
+        index
+        for index, row in enumerate(rows)
+        if row.get("event") == "expected_recovery_request_terminal"
+        and row.get("request_id") == "feedback"
+    )
+    rows.insert(terminal_index, conflict)
+    observation_sequence = 0
+    for row in rows:
+        if row["event"] in {
+            "expected_recovery_access",
+            "expected_recovery_request_terminal",
+        }:
+            observation_sequence += 1
+            row["observation_sequence"] = observation_sequence
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["sidecar"]["ready"] is False
+    assert result["sidecar"]["extraction_errors"]["conflicting_access"] == 1
+    assert result["gate"]["passes"] is False
+
+
+def test_action_keeps_physical_serial_when_terminal_is_delayed() -> None:
+    rows = _sidecar_fixture()
+    action = next(row for row in rows if row["event"] == "expected_recovery_action")
+    action["clean_serial"] = 5
+    feedback_terminal = next(
+        row
+        for row in rows
+        if row["event"] == "expected_recovery_request_terminal"
+        and row["request_id"] == "feedback"
+    )
+    feedback_terminal["clean_serial"] = 6
+    rows[-1]["clean_serial"] = 69
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["paired_count"] == 1
+    assert result["paired_actions"][0]["clean_serial"] == 5
+
+
+def test_missing_action_terminal_is_an_explicit_extraction_error() -> None:
+    rows = [
+        row
+        for row in _sidecar_fixture()
+        if not (
+            row["event"] == "expected_recovery_request_terminal"
+            and row["request_id"] == "action"
+        )
+    ]
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["sidecar"]["action_event_count"] == 1
+    assert result["sidecar"]["extracted_action_count"] == 0
+    assert result["sidecar"]["extraction_coverage"] == 0.0
+    assert result["sidecar"]["extraction_errors"]["missing_terminal"] == 1
+    assert result["gate"]["passes"] is False
+
+
+def test_generic_mutation_event_supersedes_scoring_action() -> None:
+    rows = _sidecar_fixture()
+    action_index = next(
+        index
+        for index, row in enumerate(rows)
+        if row["event"] == "expected_recovery_action"
+    )
+    rows.insert(
+        action_index + 1,
+        {
+            "event": "expected_recovery_mutation",
+            "role": "scheduler",
+            "pid": 101,
+            "segment_id": "segment-a",
+            "mutation_sequence": 2,
+            "clean_serial": 2,
+            "request_id": "native-mutation",
+            "tier": "gpu",
+            "path": "native",
+            "applied_content_ids_hex": ["aa"],
+            "applied_release_units": [1],
+        },
+    )
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["paired_count"] == 0
+    assert result["censors"]["superseded"] == 1
+
+
+def test_same_local_ids_are_isolated_across_producers() -> None:
+    first = _sidecar_fixture()
+    second = _sidecar_fixture()
+    for row in second:
+        row["role"] = "worker"
+        row["pid"] = 202
+    snapshot = next(
+        row for row in second if row["event"] == "expected_recovery_snapshot"
+    )
+    snapshot["required_units"] = 3
+    for candidate in snapshot["candidates"]:
+        candidate["release_units"] = 3
+    for plan in snapshot["current_plans"]:
+        plan["release_units"] = [3]
+    action = next(row for row in second if row["event"] == "expected_recovery_action")
+    action["applied_release_units"] = [3]
+    factual = next(
+        row
+        for row in second
+        if row["event"] == "expected_recovery_access"
+        and row["content_id_hex"] == "aa"
+    )
+    factual["cost"] = 0.2
+
+    result = evaluate_expected_recovery_events((*first, *second))
+
+    assert result["sidecar"]["stream_count"] == 2
+    assert result["action_count"] == 2
+    assert result["paired_count"] == 2
+    assert {action["producer"]["pid"] for action in result["paired_actions"]} == {
+        101,
+        202,
+    }
+    assert result["loss_by_expert"] == pytest.approx(
+        {"lru": 0.35, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
+    )
+
+
+def test_reset_ends_segment_before_local_ids_are_reused() -> None:
+    first = _sidecar_fixture()
+    second = _sidecar_fixture()
+    reset = {
+        "event": "expected_recovery_reset",
+        "role": "scheduler",
+        "pid": 101,
+        "segment_id": "segment-a",
+    }
+
+    result = evaluate_expected_recovery_events((*first, reset, *second))
+
+    assert result["sidecar"]["reset_count"] == 1
+    assert result["sidecar"]["stream_count"] == 2
+    assert result["paired_count"] == 2
+    assert {stream["generation"] for stream in result["streams"]} == {0, 1}
+
+
+def test_reused_request_id_isolated_by_terminal_occurrence() -> None:
+    rows = _sidecar_fixture()
+    for row in rows:
+        if row.get("request_id") in {"action", "feedback"}:
+            row["request_id"] = "repeat"
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["paired_count"] == 1
+    assert result["sidecar"]["extraction_errors"]["missing_terminal"] == 0
+
+
+@pytest.mark.parametrize(
+    ("replacement", "error_name"),
+    (({}, "stale_terminal"), ({"commit_allowed": False}, "conflicting_terminal")),
+)
+def test_repeated_terminal_is_explicitly_rejected(
+    replacement: dict[str, object], error_name: str
+) -> None:
+    rows = _sidecar_fixture()
+    terminal_index = next(
+        index
+        for index, row in enumerate(rows)
+        if row["event"] == "expected_recovery_request_terminal"
+        and row["request_id"] == "action"
+    )
+    duplicate = dict(rows[terminal_index])
+    duplicate.update(replacement)
+    rows.insert(terminal_index + 1, duplicate)
+    for sequence, row in enumerate(
+        (
+            row
+            for row in rows
+            if row["event"]
+            in {
+                "expected_recovery_access",
+                "expected_recovery_request_terminal",
+            }
+        ),
+        1,
+    ):
+        row["observation_sequence"] = sequence
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["sidecar"]["extraction_errors"][error_name] == 1
+    assert result["gate"]["passes"] is False
+
+
+def test_sequence_gap_and_malformed_rows_fail_closed_without_raising() -> None:
+    rows = _sidecar_fixture()
+    action = next(row for row in rows if row["event"] == "expected_recovery_action")
+    action["mutation_sequence"] = 2
+    rows.append({"event": "expected_recovery_action"})
+    rows.append(object())  # type: ignore[arg-type]
+
+    result = evaluate_expected_recovery_events(rows)  # type: ignore[arg-type]
+
+    assert result["sidecar"]["extraction_errors"]["sequence_gap"] == 1
+    assert result["sidecar"]["extraction_errors"]["invalid_namespace"] == 1
+    assert result["sidecar"]["extraction_errors"]["invalid_event"] == 1
+    assert result["gate"]["passes"] is False

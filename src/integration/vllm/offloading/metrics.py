@@ -12,7 +12,6 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 
-
 _FLUSH_INTERVAL_S = 0.1
 _IMMEDIATE_FLUSH_EVENTS = {
     "active_kv_streaming_completed",
@@ -424,12 +423,39 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
 
     external = _completed_external_loads(events)
     active_kv_streaming = _completed_active_kv_streaming(events)
+    expected_recovery_events = [
+        event
+        for event in events
+        if str(event.get("event") or "").startswith("expected_recovery_")
+    ]
+    expected_recovery_shadow: dict[str, Any] | None = None
+    if expected_recovery_events:
+        from src.saver.engine.expected_recovery import (
+            evaluate_expected_recovery_events,
+        )
+
+        expected_recovery_shadow = evaluate_expected_recovery_events(
+            expected_recovery_events
+        )
+        checks = dict(expected_recovery_shadow["gate"]["checks"])
+        checks["event_stream_parse_errors==0"] = not parse_errors
+        expected_recovery_shadow["event_stream"] = {
+            "event_count": len(expected_recovery_events),
+            "parse_errors": tuple(parse_errors),
+        }
+        expected_recovery_shadow["gate"] = {
+            "passes": all(checks.values()),
+            "checks": checks,
+            "failures": tuple(
+                name for name, passed in checks.items() if not passed
+            ),
+        }
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
     phase_latency_us = {
         name: {field: _distribution(samples) for field, samples in fields.items()}
         for name, fields in phase_samples.items()
     }
-    return {
+    summary = {
         "metrics_run_id": expected_run_id,
         "identity": identity,
         "metrics_processes": [f"{role}:p{pid}" for role, pid in sorted(processes)],
@@ -465,6 +491,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             ),
         },
     }
+    if expected_recovery_shadow is not None:
+        summary["expected_recovery_shadow"] = expected_recovery_shadow
+    return summary
 
 
 __all__ = ["OffloadMetrics", "aggregate_metrics"]

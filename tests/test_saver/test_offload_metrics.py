@@ -138,6 +138,70 @@ def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     }
 
 
+def test_expected_recovery_sidecar_is_reduced_into_native_summary(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "erc-shadow", "scheduler")
+    metrics.record(
+        "expected_recovery_request_terminal",
+        segment_id="segment-a",
+        request_id="request-1",
+        clean_serial=1,
+        commit_allowed=True,
+    )
+
+    summary = aggregate_metrics(tmp_path, "erc-shadow")
+
+    shadow = summary["expected_recovery_shadow"]
+    assert shadow["schema_version"] == "saver.expected-recovery-shadow.v1"
+    assert shadow["event_stream"] == {
+        "event_count": 1,
+        "parse_errors": (),
+    }
+    assert shadow["gate"]["passes"] is False
+
+
+def test_expected_recovery_aggregation_keeps_producer_namespaces_separate(
+    tmp_path,
+):
+    scheduler = OffloadMetrics(str(tmp_path), "erc-streams", "scheduler")
+    worker = OffloadMetrics(str(tmp_path), "erc-streams", "worker")
+    for metrics in (scheduler, worker):
+        metrics.record(
+            "expected_recovery_request_terminal",
+            segment_id="segment-a",
+            observation_sequence=1,
+            request_id="same-local-id",
+            clean_serial=1,
+            commit_allowed=True,
+        )
+
+    shadow = aggregate_metrics(tmp_path, "erc-streams")["expected_recovery_shadow"]
+
+    assert shadow["sidecar"]["stream_count"] == 2
+    assert {(stream["role"], stream["pid"]) for stream in shadow["streams"]} == {
+        ("scheduler", os.getpid()),
+        ("worker", os.getpid()),
+    }
+    assert shadow["gate"]["passes"] is False
+
+
+def test_expected_recovery_aggregation_fails_closed_on_malformed_action(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "erc-malformed", "scheduler")
+    metrics.record(
+        "expected_recovery_action",
+        segment_id="segment-a",
+        action_sequence=1,
+        mutation_sequence=1,
+    )
+
+    shadow = aggregate_metrics(tmp_path, "erc-malformed")["expected_recovery_shadow"]
+
+    assert shadow["sidecar"]["action_event_count"] == 1
+    assert shadow["sidecar"]["extraction_errors"]["invalid_mutation"] == 1
+    assert shadow["gate"]["passes"] is False
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os

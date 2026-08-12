@@ -28,13 +28,14 @@ def _job(
     rows: list[int],
     *,
     load: bool = False,
+    req_id: str | None = None,
 ) -> JobMetadata:
     return JobMetadata(
         job_id,
         keys,
         np.asarray(rows),
         load,
-        ReqContext(f"request-{job_id}"),
+        ReqContext(req_id or f"request-{job_id}"),
     )
 
 
@@ -61,6 +62,17 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
                 return result
         time.sleep(0.005)
     raise AssertionError(f"job {job_id} did not finish")
+
+
+class _RecordingMetrics:
+    def __init__(self):
+        self.events = []
+
+    def record(self, event, **fields):
+        self.events.append((event, fields))
+
+    def named(self, event):
+        return [fields for name, fields in self.events if name == event]
 
 
 def test_last_copy_admission_off_keeps_native_ssd_replacement(tmp_path):
@@ -359,6 +371,237 @@ def test_regret2_commits_actual_ssd_eviction_before_store_terminal(
         assert summary["aborts"] == int(not commit_allowed)
     finally:
         release.set()
+        tier.shutdown()
+
+
+def test_ssd_expected_recovery_closes_agree_selection_with_none_token(
+    tmp_path,
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    first, second, incoming = _key(82), _key(83), _key(84)
+    metrics = _RecordingMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        expected_recovery_shadow=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [first, second], [0, 1]))
+        assert _finished(tier, 1).success
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        assert _finished(tier, 2).success
+
+        snapshot = metrics.named("expected_recovery_snapshot")
+        actions = metrics.named("expected_recovery_action")
+        assert len(snapshot) == 1
+        assert snapshot[0]["experts_agree"] is True
+        assert len(actions) == 1
+        action = actions[0]
+        evicted = next(
+            key
+            for key in (first, second)
+            if not tier.lookup(key, ReqContext("eviction-check"))
+        )
+        assert action["request_id"] == "request-2"
+        assert action["tier"] == "ssd"
+        assert action["path"] == "ssd_reservation"
+        assert action["mutation_sequence"] == 1
+        assert action["applied_content_ids_hex"] == [
+            coordinator.content_id(evicted).hex()
+        ]
+        assert metrics.named("expected_recovery_mutation") == []
+        assert metrics.named("expected_recovery_discard") == []
+    finally:
+        tier.shutdown()
+
+
+def test_ssd_expected_recovery_discards_agree_selection_on_overbudget(
+    tmp_path,
+    monkeypatch,
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    first, second, incoming = _key(85), _key(86), _key(87)
+    metrics = _RecordingMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        expected_recovery_shadow=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [first, second], [0, 1]))
+        assert _finished(tier, 1).success
+        monkeypatch.setattr(tier._executor, "can_submit", lambda *_args: False)
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        result = _finished(tier, 2)
+
+        assert result.success
+        assert metrics.named("expected_recovery_action") == []
+        discards = metrics.named("expected_recovery_discard")
+        assert len(discards) == 1
+        assert discards[0]["request_id"] == "request-2"
+        assert discards[0]["tier"] == "ssd"
+        assert discards[0]["path"] == "ssd_reservation"
+        assert discards[0]["reason"] == "selected_applied_mismatch"
+        assert tier.lookup(first, ReqContext("first-retained"))
+        assert tier.lookup(second, ReqContext("second-retained"))
+        assert not tier.lookup(incoming, ReqContext("incoming-skipped"))
+    finally:
+        tier.shutdown()
+
+
+def test_ssd_expected_recovery_default_off_has_no_effect(tmp_path, monkeypatch):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    first, second, incoming = _key(88), _key(89), _key(90)
+    metrics = _RecordingMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        policy_mode="regret2",
+        ssd_enabled=True,
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "close_expected_recovery_action",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("disabled sidecar closed an SSD action")
+        ),
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [first, second], [0, 1]))
+        assert _finished(tier, 1).success
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        assert _finished(tier, 2).success
+
+        assert not any(
+            name.startswith("expected_recovery_") for name, _fields in metrics.events
+        )
+        assert coordinator._expected_recovery_snapshot_sequence == 0
+        assert coordinator._expected_recovery_action_sequence == 0
+        assert coordinator._expected_recovery_mutation_sequence == 0
+        assert tier.lookup(incoming, ReqContext("incoming-published"))
+    finally:
+        tier.shutdown()
+
+
+def test_deferred_ssd_action_uses_physical_action_clean_serial(tmp_path):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    first, second, incoming = _key(91), _key(92), _key(93)
+    metrics = _RecordingMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        expected_recovery_shadow=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [first, second], [0, 1]))
+        assert _finished(tier, 1).success
+        coordinator.observe_request([incoming], "deferred-owner")
+        coordinator.finish_request("deferred-owner")
+        owner_terminal = next(
+            row
+            for row in metrics.named("expected_recovery_request_terminal")
+            if row["request_id"] == "deferred-owner"
+        )
+        assert owner_terminal["clean_serial"] == 1
+        coordinator.begin_request("later-clean")
+        coordinator.finish_request("later-clean")
+        assert coordinator._expected_recovery_clean_serial == 2
+
+        tier.submit_store(
+            _job(
+                2,
+                [incoming],
+                [2],
+                req_id="__saver_deferred_backing__",
+            )
+        )
+        assert _finished(tier, 2).success
+
+        snapshot = metrics.named("expected_recovery_snapshot")[0]
+        action = metrics.named("expected_recovery_action")[0]
+        assert snapshot["request_id"] == "deferred-owner"
+        assert action["request_id"] == "deferred-owner"
+        assert snapshot["clean_serial"] == 2
+        assert action["clean_serial"] == 2
+        assert action["clean_serial"] != owner_terminal["clean_serial"]
+    finally:
+        tier.shutdown()
+
+
+def test_ssd_nonindexed_complete_group_eviction_records_mutation(tmp_path):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    victims = [_key(94, group) for group in (0, 1)]
+    incoming = [_key(95, group) for group in (0, 1)]
+    metrics = _RecordingMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        policy_mode="lru",
+        ssd_enabled=True,
+        expected_kv_groups=2,
+        expected_recovery_shadow=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, victims, [0, 1]))
+        assert _finished(tier, 1).success
+        tier.submit_store(_job(2, incoming, [2, 3]))
+        assert _finished(tier, 2).success
+
+        assert metrics.named("expected_recovery_snapshot") == []
+        assert metrics.named("expected_recovery_action") == []
+        mutation = metrics.named("expected_recovery_mutation")[0]
+        assert mutation["request_id"] == "request-2"
+        assert mutation["tier"] == "ssd"
+        assert mutation["path"] == "ssd_reservation"
+        assert mutation["applied_content_ids_hex"] == [
+            coordinator.content_id(victims[0]).hex()
+        ]
+        assert mutation["applied_release_units"] == [2]
+    finally:
         tier.shutdown()
 
 
@@ -698,10 +941,13 @@ def test_source_slot_exchange_selects_deepest_complete_interleaved_group(tmp_pat
     deep = [_key(107, group) for group in (0, 1)]
     victims = [_key(108, group) for group in (0, 1)]
     incoming = [shallow[0], deep[0], shallow[1], deep[1]]
+    metrics = _RecordingMetrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
+        metrics=metrics,
         expected_kv_groups=2,
         policy_mode="lru",
+        expected_recovery_shadow=True,
     )
     tier = _tier(tmp_path, rows, coordinator=coordinator)
     try:
@@ -724,10 +970,19 @@ def test_source_slot_exchange_selects_deepest_complete_interleaved_group(tmp_pat
         assert {
             tier._catalog[ssd_module._key_text(key)].slot for key in victims
         } == deep_slots
+        assert metrics.named("expected_recovery_mutation") == []
         assert tier.touch(incoming, ReqContext("recency")) == 2
         tier.complete_source_slot_exchange(2, [6, 7, 8, 9])
         np.testing.assert_array_equal(rows[6:10], expected)
         assert tier.stats()["active_key_ref_count"] == 0
+        mutation = metrics.named("expected_recovery_mutation")[0]
+        assert mutation["request_id"] == "request-2"
+        assert mutation["tier"] == "ssd"
+        assert mutation["path"] == "ssd_promotion_source_slot"
+        assert mutation["applied_content_ids_hex"] == [
+            coordinator.content_id(deep[0]).hex()
+        ]
+        assert mutation["applied_release_units"] == [2]
     finally:
         tier.shutdown()
 

@@ -100,6 +100,7 @@ def build_server_command(
         "regret2_hot_path_profiling": bool(
             args.regret2_hot_path_profiling
         ),
+        "expected_recovery_shadow": bool(args.expected_recovery_shadow),
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -1798,6 +1799,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "resources": resources,
         "saver": measured_saver_metrics,
     }
+    expected_recovery_shadow = measured_saver_metrics.get(
+        "expected_recovery_shadow"
+    )
+    if isinstance(expected_recovery_shadow, dict):
+        shadow_path = output_dir / "expected-recovery-shadow.json"
+        _write_json(shadow_path, expected_recovery_shadow)
+        summary["expected_recovery_shadow"] = expected_recovery_shadow
+        summary["artifacts"]["expected_recovery_shadow"] = str(
+            shadow_path.resolve()
+        )
     summary["request_performance"] = summarize_request_performance(summary, results)
     summary["gpu_apc_hooks"] = summarize_gpu_apc_hooks(summary)
     if tier_pressure is not None:
@@ -1836,6 +1847,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--regret2-hot-path-profiling",
         action="store_true",
     )
+    parser.add_argument("--expected-recovery-shadow", action="store_true")
     parser.add_argument("--reference-result", type=Path)
     parser.add_argument("--output-oracle-dir", type=Path)
     parser.add_argument("--request-rate", type=float)

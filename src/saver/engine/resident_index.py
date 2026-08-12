@@ -365,6 +365,43 @@ class ResidentCandidateIndex:
             residency_epoch=group.residency_epoch,
         )
 
+    def snapshot_legal(
+        self,
+        tier: str,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> tuple[ResidentCandidate, ...]:
+        """Return every current complete candidate accepted by ``legal``.
+
+        Candidates are returned in the LRU heap's non-mutating pop order, the
+        same stable order used when the LRU expert scans candidates in
+        :meth:`plan`.  Only entries whose heap version and priority still
+        match the current group are considered.  This is a read-only snapshot:
+        it does not create tiers or modify groups, queues, positions, or event
+        clocks.
+        """
+        tier = str(tier).lower()
+        groups = self._groups.get(tier)
+        heap = self._lru_heaps.get(tier)
+        if groups is None or heap is None:
+            return ()
+
+        candidates: list[ResidentCandidate] = []
+        for item in heap.iter_ordered():
+            logical_content_id = item[2]
+            version = item[1]
+            group = groups.get(logical_content_id)
+            if (
+                group is None
+                or not group.complete
+                or group.version != version
+                or item[0] != group.lru_event
+            ):
+                continue
+            candidate = self._snapshot(tier, logical_content_id, group)
+            if legal(candidate):
+                candidates.append(candidate)
+        return tuple(candidates)
+
     def plan(
         self,
         tier: str,

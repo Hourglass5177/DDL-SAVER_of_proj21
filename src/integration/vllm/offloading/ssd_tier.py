@@ -104,6 +104,7 @@ class _SourceSlotExchangeResult:
     outcome: _Outcome
     read_bytes: int
     write_bytes: int
+    request_id: str
 
 
 @dataclass(frozen=True)
@@ -843,6 +844,43 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     len(new), set(key_map)
                 )
                 intentional_skipped = ()
+            if (
+                reservation is not None
+                and reservation[1]
+                and self._coordinator is not None
+                and self._coordinator.expected_recovery_shadow
+            ):
+                evicted_keys = tuple(
+                    key
+                    for key_id in reservation[1]
+                    if (key := self._coordinator.key_by_text(key_id))
+                    is not None
+                )
+                self._coordinator.close_expected_recovery_action(
+                    regret2_request_id,
+                    "ssd",
+                    (
+                        plan.regret2_selected_keys
+                        if plan is not None and plan.regret2_selected_keys
+                        else evicted_keys
+                    ),
+                    evicted_keys,
+                    "ssd_reservation",
+                )
+            if (
+                plan is not None
+                and plan.regret2_selected_keys
+                and reservation is None
+                and self._coordinator is not None
+                and self._coordinator.expected_recovery_shadow
+            ):
+                self._coordinator.close_expected_recovery_action(
+                    regret2_request_id,
+                    "ssd",
+                    plan.regret2_selected_keys,
+                    (),
+                    "ssd_reservation",
+                )
             if (
                 plan is not None
                 and plan.regret2_token is not None
@@ -1645,6 +1683,21 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             staging_view.release()
         with self._lock:
             self._release_source_slot_result_locked(result)
+        if (
+            self._coordinator is not None
+            and self._coordinator.expected_recovery_shadow
+            and exchange.source_items
+        ):
+            evicted_keys = tuple(
+                key for _index, key, _block_id, _slot in exchange.source_items
+            )
+            self._coordinator.close_expected_recovery_action(
+                result.request_id,
+                "ssd",
+                evicted_keys,
+                evicted_keys,
+                "ssd_promotion_source_slot",
+            )
 
     def rollback_source_slot_exchange(self, job_id: int) -> None:
         with self._lock:
@@ -1726,6 +1779,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             outcome,
                             pending.read_bytes,
                             pending.write_bytes,
+                            pending.request_id,
                         )
                     )
             finished.append(JobResult(job_id=job_id, success=outcome.success))
