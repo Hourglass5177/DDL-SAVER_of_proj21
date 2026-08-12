@@ -493,6 +493,13 @@ class SAVERPolicyCoordinator:
         request_id: str,
         legal: Callable[[ResidentCandidate], bool],
     ) -> tuple[tuple[OffloadKey, ...], int | None, str] | None:
+        profiles = self._regret2_hot_path_profiles
+        profile = (
+            profiles.setdefault(request_id, {})
+            if profiles is not None
+            else None
+        )
+        started_ns = time.perf_counter_ns() if profile is not None else 0
         engine = self.regret2_engine
         if engine is None:
             return None
@@ -506,12 +513,36 @@ class SAVERPolicyCoordinator:
             required_units,
             legal,
         )
+        indexed_done_ns = time.perf_counter_ns() if profile is not None else 0
+        prefix = f"indexed_{tier_name}"
+        if profile is not None:
+            _accumulate_hot_path(profile, f"{prefix}_calls", 1)
+            _accumulate_hot_path(
+                profile, f"{prefix}_required_units", required_units
+            )
+            _accumulate_hot_path(
+                profile,
+                f"{prefix}_candidate_plan_us",
+                (indexed_done_ns - started_ns) / 1_000.0,
+            )
         if indexed is None:
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    f"{prefix}_total_us",
+                    (indexed_done_ns - started_ns) / 1_000.0,
+                )
             return None
         lru, value = indexed
         if frozenset(lru.logical_content_ids) == frozenset(
             value.logical_content_ids
         ):
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    f"{prefix}_total_us",
+                    (time.perf_counter_ns() - started_ns) / 1_000.0,
+                )
             return (
                 cast(tuple[OffloadKey, ...], lru.physical_keys),
                 None,
@@ -554,8 +585,28 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             ),
         )
+        snapshot_done_ns = time.perf_counter_ns() if profile is not None else 0
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                f"{prefix}_snapshot_us",
+                (snapshot_done_ns - indexed_done_ns) / 1_000.0,
+            )
         decision = engine.select(tier_name, request_id, plans)
+        selection_done_ns = time.perf_counter_ns() if profile is not None else 0
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                f"{prefix}_selection_us",
+                (selection_done_ns - snapshot_done_ns) / 1_000.0,
+            )
         if decision is None:
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    f"{prefix}_total_us",
+                    (selection_done_ns - started_ns) / 1_000.0,
+                )
             return None
         selected = lru if decision.expert == REGRET2_EXPERTS[0] else value
         if self.metrics is not None:
@@ -568,6 +619,12 @@ class SAVERPolicyCoordinator:
                 release_units=selected.release_units,
                 disagreement=True,
                 candidate_source="resident_index",
+            )
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                f"{prefix}_total_us",
+                (time.perf_counter_ns() - started_ns) / 1_000.0,
             )
         return (
             cast(tuple[OffloadKey, ...], selected.physical_keys),
@@ -1344,6 +1401,9 @@ class SAVERPolicyCoordinator:
                     )
 
     def finish_request(self, req_id: str, *, commit_allowed: bool = True) -> None:
+        profiles = self._regret2_hot_path_profiles
+        profile = profiles.get(req_id) if profiles is not None else None
+        finish_started_ns = time.perf_counter_ns() if profile is not None else 0
         was_active = req_id in self._active_request_ids
         self._active_request_ids.discard(req_id)
         self._request_order.pop(req_id, None)
@@ -1359,6 +1419,13 @@ class SAVERPolicyCoordinator:
                 self.refresh_resident(Tier.CPU, key)
             if state.ssd_resident:
                 self.refresh_resident(Tier.SSD, key)
+        refresh_done_ns = time.perf_counter_ns() if profile is not None else 0
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                "finish_resident_refresh_us",
+                (refresh_done_ns - finish_started_ns) / 1_000.0,
+            )
         self._request_positions.pop(req_id, None)
         self._ready_keys.pop(req_id, None)
         self._ready_groups.pop(req_id, None)
@@ -1383,13 +1450,30 @@ class SAVERPolicyCoordinator:
                     published_decisions=commit.published_decisions,
                     feedback_updates=commit.feedback_updates,
                 )
+        feedback_done_ns = time.perf_counter_ns() if profile is not None else 0
+        if profile is not None:
+            _accumulate_hot_path(
+                profile,
+                "finish_feedback_commit_us",
+                (feedback_done_ns - refresh_done_ns) / 1_000.0,
+            )
         self._gpu_access_staged.pop(req_id, None)
         self._recompute_started_ns.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
-        profiles = self._regret2_hot_path_profiles
+        self._trim_states()
         if profiles is not None:
             profile = profiles.pop(req_id, None)
             if profile is not None and self.metrics is not None:
+                _accumulate_hot_path(
+                    profile,
+                    "finish_cleanup_us",
+                    (time.perf_counter_ns() - feedback_done_ns) / 1_000.0,
+                )
+                _accumulate_hot_path(
+                    profile,
+                    "finish_total_us",
+                    (time.perf_counter_ns() - finish_started_ns) / 1_000.0,
+                )
                 self.metrics.record(
                     "regret2_hot_path_profile",
                     success=True,
@@ -1397,7 +1481,6 @@ class SAVERPolicyCoordinator:
                     commit_allowed=commit_allowed,
                     **profile,
                 )
-        self._trim_states()
 
     def rollback_request_start(
         self,
