@@ -226,6 +226,12 @@ class _Coordinator:
     def decide_load(self, *_args, **_kwargs):
         return SAVERDecision("load", True, Tier.GPU, 1, "accepted")
 
+    def resident_epoch(self, *_args):
+        return None
+
+    def record_external_gpu_load_cost(self, _source, transfer_us):
+        return transfer_us
+
     def emit_feature_summary(self):
         return None
 
