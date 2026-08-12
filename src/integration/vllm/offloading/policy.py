@@ -659,164 +659,6 @@ class SAVERPolicyCoordinator:
             group.lru_order,
         )
 
-    def _select_single_group_gpu_regret2_eviction(
-        self,
-        keys: tuple[OffloadKey, ...],
-        required_units: int,
-        *,
-        request_id: str,
-    ) -> tuple[tuple[OffloadKey, ...], int | None, str] | None:
-        engine = self.regret2_engine
-        if engine is None:
-            return None
-
-        normalized = tuple(
-            (key, self.content_id(key), int(get_offload_group_idx(key)), order)
-            for order, key in enumerate(keys)
-        )
-        content_ids = tuple(
-            content_id
-            for _key, content_id, _group, _order in normalized
-        )
-        if (
-            any(group != 0 for _key, _content_id, group, _order in normalized)
-            or len(set(content_ids)) != len(content_ids)
-        ):
-            return self.select_regret2_eviction(
-                keys,
-                required_units,
-                tier=Tier.GPU,
-                request_id=request_id,
-                preserve_last_copy=True,
-            )
-        if required_units < 1 or required_units > len(normalized):
-            return None
-
-        readiness: dict[bytes, tuple[bool, bool]] = {}
-        copied: list[tuple[OffloadKey, bytes, int, int]] = []
-        unique: list[tuple[OffloadKey, bytes, int, int]] = []
-        for item in normalized:
-            key, content_id, _group, _order = item
-            cpu_ready = self.cpu_is_ready(key)
-            ssd_ready = not cpu_ready and self.ssd_is_ready(key)
-            readiness[content_id] = (cpu_ready, ssd_ready)
-            (copied if cpu_ready or ssd_ready else unique).append(item)
-
-        lru = normalized[:required_units]
-        deterministic = (*copied, *unique)[:required_units]
-        if tuple(item[1] for item in deterministic) != tuple(
-            item[1] for item in lru
-        ):
-            return (
-                tuple(item[0] for item in deterministic),
-                None,
-                "last_copy_duplicate_first",
-            )
-
-        def value_priority(
-            item: tuple[OffloadKey, bytes, int, int],
-        ) -> tuple[int, int, int, int, int]:
-            state = self._state(item[0])
-            return (
-                state.reuse_count,
-                state.finished_owners,
-                -state.token_start,
-                state.last_access_step,
-                item[3],
-            )
-
-        copied_units = min(required_units, len(copied))
-        unique_units = required_units - copied_units
-        value_parts: list[tuple[OffloadKey, bytes, int, int]] = []
-        if copied_units:
-            value_parts.extend(
-                sorted(copied, key=value_priority)[:copied_units]
-            )
-        if unique_units:
-            value_parts.extend(
-                sorted(unique, key=value_priority)[:unique_units]
-            )
-        value = tuple(value_parts)
-
-        def plan(
-            expert: str,
-            items: tuple[tuple[OffloadKey, bytes, int, int], ...],
-            snapshots: dict[bytes, tuple[int | None, str, float | None]],
-        ) -> Regret2Plan:
-            logical_content_ids = tuple(item[1] for item in items)
-            release_units = (1,) * len(items)
-            if not engine.cost_feedback_enabled:
-                return Regret2Plan(
-                    expert,
-                    logical_content_ids,
-                    release_units,
-                )
-            return Regret2Plan(
-                expert,
-                logical_content_ids,
-                release_units,
-                tuple(
-                    snapshots[content_id][0]
-                    for content_id in logical_content_ids
-                ),
-                tuple(
-                    snapshots[content_id][1]
-                    for content_id in logical_content_ids
-                ),
-                tuple(
-                    snapshots[content_id][2]
-                    for content_id in logical_content_ids
-                ),
-            )
-
-        snapshots: dict[bytes, tuple[int | None, str, float | None]] = {}
-        if engine.cost_feedback_enabled:
-            for _key, content_id, _group, _order in (*lru, *value):
-                if content_id in snapshots:
-                    continue
-                cpu_ready, ssd_ready = readiness[content_id]
-                source = (
-                    "cpu_primary"
-                    if cpu_ready
-                    else "ssd_promotion" if ssd_ready else "recompute"
-                )
-                snapshots[content_id] = (
-                    self._content_epochs.get(content_id),
-                    source,
-                    self._normalized_recovery_cost(source, 1, request_id),
-                )
-        plans = (
-            plan(REGRET2_EXPERTS[0], lru, snapshots),
-            plan(REGRET2_EXPERTS[1], value, snapshots),
-        )
-        if frozenset(plans[0].logical_content_ids) == frozenset(
-            plans[1].logical_content_ids
-        ):
-            return (
-                tuple(item[0] for item in lru),
-                None,
-                "regret2_experts_agree",
-            )
-        decision = engine.select("gpu", request_id, plans)
-        if decision is None:
-            return None
-        selected_by_content = {item[1]: item[0] for item in normalized}
-        selected = tuple(
-            selected_by_content[content_id]
-            for content_id in decision.plan.logical_content_ids
-        )
-        if self.metrics is not None:
-            self.metrics.record(
-                "regret2_plan_selected",
-                success=True,
-                request_id=request_id,
-                tier="gpu",
-                expert=decision.expert,
-                release_units=decision.plan.total_release_units,
-                disagreement=decision.disagreement,
-            )
-        return selected, decision.token, "regret2_expert"
-
     def select_regret2_eviction(
         self,
         keys: Iterable[OffloadKey],
@@ -1098,9 +940,6 @@ class SAVERPolicyCoordinator:
             for handle in native_handles
             if candidates[handle][2] is not None
         )
-        candidate_keys = tuple(
-            key for _handle, _block_id, key in candidates if key is not None
-        )
         candidate_done_ns = (
             time.perf_counter_ns() if profile is not None else 0
         )
@@ -1129,20 +968,12 @@ class SAVERPolicyCoordinator:
                     (candidate_done_ns - started_ns) / 1_000.0,
                 )
             return None, None
-        result = (
-            self._select_single_group_gpu_regret2_eviction(
-                candidate_keys,
-                len(cached_native),
-                request_id=request_id,
-            )
-            if self.expected_kv_groups == 1
-            else self.select_regret2_eviction(
-                candidate_keys,
-                len(cached_native),
-                tier=Tier.GPU,
-                request_id=request_id,
-                preserve_last_copy=True,
-            )
+        result = self.select_regret2_eviction(
+            (key for _handle, _block_id, key in candidates if key is not None),
+            len(cached_native),
+            tier=Tier.GPU,
+            request_id=request_id,
+            preserve_last_copy=True,
         )
         selection_done_ns = (
             time.perf_counter_ns() if profile is not None else 0
