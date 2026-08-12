@@ -273,6 +273,29 @@ class ResidentCandidateIndex:
         self._publish_priority(tier, logical_content_id, group)
         return event
 
+    def refresh_and_touch(
+        self,
+        tier: str,
+        members: Iterable[tuple[Hashable, int, ResidentValue]],
+    ) -> None:
+        tier = self._tier(tier)
+        groups = self._groups[tier]
+        affected: dict[Hashable, _ResidentGroup] = {}
+        for logical_content_id, group_index, value in members:
+            group = groups.get(logical_content_id)
+            index = int(group_index)
+            if group is None or index not in group.physical_keys:
+                continue
+            group.values[index] = value
+            affected.setdefault(logical_content_id, group)
+        for logical_content_id, group in affected.items():
+            event = self._next_event()
+            if group.complete:
+                group.lru_event = event
+            group.version = event
+            if group.complete:
+                self._publish_priority(tier, logical_content_id, group)
+
     def touch(self, tier: str, logical_content_id: Hashable) -> int | None:
         tier = self._tier(tier)
         group = self._groups[tier].get(logical_content_id)
