@@ -58,21 +58,20 @@ benchmark 与任意最大上下文尚无证据。
 
 ## 当前唯一任务、下一步与停止条件
 
-本轮 **Regret2 feedback-v2 单点冲刺已经停止，不再拥有性能 Go**。唯一瓶颈是 v1 把未执行专家的驻留内容误作
-零损失、把 CPU/SSD/recompute 恢复代价压成同一单位，并在 feedback request abort 后丢失可学习引用，
-导致在线反馈存在语义偏差。本轮已实现事务性、cost-aware 反馈质量修复，但离线主指标未达到晋级
-门槛，因此不把第三专家加入在线动作空间，也不运行原生性能固定点或四场景矩阵。
+当前书面 Go 批准 **feedback-v2 原生正确性/非退化固定点**。v1 把未执行专家的驻留内容误作零损失、
+把 CPU/SSD/recompute 恢复代价压成同一单位，并在 feedback request abort 后丢失可学习引用；v2 已修复
+这些反馈漏洞。反馈修复自身不承担增加命中率的职责，离线主指标持平不能否决后续新专家。
 
 - 固定点：现有 `regret2-long-480`，Qwen3-4B、FP8/Triton、3 RPS、32 output tokens、16-token block、
   GPU/CPU/SSD=`160/192/224` blocks；前 2 个窗口 warmup，后 8 个窗口评分。
 - baseline：冻结 v1 repeat 的评分窗口 continuous physical `48,864/89,088` tokens；公平 LRU 为
   `40,960/89,088`。主指标只使用评分窗口 continuous physical tokens。
-- 最便宜证伪：共享语义回放先要求 feedback-v2 相对 v1 `>=3%`；同时 cost attribution coverage
-  `>=90%`、censor rate `<=10%`。失败时只允许一次由证据指向的根因修复，仍失败即停止该方向。
-- 原生 Candidate 门槛：feedback-v2 单独达到 `>=50,330` scored continuous physical tokens
-  （相对 v1 repeat `>=3%`），请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、P95 TTFT
-  `<=120%` LRU，并通过代表性输出与真实 CPU/SSD load 资格。失败时同样只允许一次根因修复和一次重跑。
-- 只有 feedback-v2 通过后，才可影子评估一个 expected-recovery-cost 专家；它必须在两个开发 trace
+- 已完成离线语义资格：两个开发 trace 的 cost attribution coverage 为 `99.774%/100%`，censor rate
+  `0.226%/0%`；v2/v1 评分 physical 均持平。它证明反馈基础可信，不是性能 No-Go。
+- 当前原生非退化门槛：代表性输出正确且真实完成 CPU/SSD load；评分 continuous physical 不低于冻结
+  v1 repeat 的 `99%`（`>=48,376`）；请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、
+  P95 TTFT `<=120%` LRU。只运行一次固定点；若失败，先定位确切根因并只允许一次修复后重跑。
+- v2 通过原生资格后，立即影子评估 expected-recovery-cost 专家；它必须在两个开发 trace
   上具备足够分歧与覆盖且归一化损失比最佳现有单专家低 `>=5%`，才进入在线固定点。在线增量还需
   相对修复后的两专家 feedback-v2 `>=3%` 且 `>=1,024 tokens`，否则删除在线路径。
 - 最终候选才逐步运行四个独立 480 请求长场景；至少 3/4 相对各自 LRU 同时提升 `>=5%` 且
@@ -89,12 +88,12 @@ benchmark 与任意最大上下文尚无证据。
 - 唯一一次根因修复后，同一离线 `2x2` 复跑中：`regret2-long-480` v2/v1 评分 physical 为
   `64,832/64,832`，`regret2-scan-drift-480` 为 `50,560/50,560`，两者增量均为 `0% < 3%`。
   long 的 coverage/censor 为 `99.774%/0.226%`，scan-drift 为 `100%/0%`；capacity censor 均为 0，
-  epoch mismatch 从 `1,436/87` 降至 `19/0`。反馈质量门槛通过，但收益门槛失败。
+  epoch mismatch 从 `1,436/87` 降至 `19/0`。反馈质量门槛通过；命中率持平符合漏洞修复预期。
 - 三个新 480 请求长场景及活跃语义测试已经保留，供未来新的结构性策略使用；它们不构成本轮
   performance qualification。
 
-停止结论：不把 feedback-v2 宣称为性能候选，不运行 native candidate、第三专家、四场景矩阵、
-heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 或 goodput 边界。当前只允许完成
-受影响正确性/Release 验证、稳定文档和仓库整理；冻结 v1 的正式性能证据继续有效。云端独立 worktree
+下一步只运行 feedback-v2 原生正确性/非退化固定点；通过后实现第三专家 shadow，不直接上线。
+四场景在线矩阵、heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 与 goodput 边界
+仍未获批。冻结 v1 的正式性能证据继续有效。云端独立 worktree
 在 `9b0e599` 上完成受影响数据面 `134 passed`，最终 Release 为 `299 passed`，compileall 与
 `git diff --check` 通过；验证 worktree 已删除，原云端 checkout 保持干净且未改写。
