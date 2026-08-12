@@ -849,19 +849,27 @@ class Regret2Engine:
         )
 
     def _commit_events(self, events: tuple[_AttributionEvent, ...]) -> int:
+        if not events:
+            return 0
         committed: list[tuple[_AttributionEvent, _AppliedDecision]] = []
         for event in events:
             action = self._actions.get(event.token)
-            if action is None or not action.committed:
-                continue
+            if action is None or not action.committed or not event.clean:
+                return 0
             committed.append((event, action))
+
+        v2_losses_by_tier = [
+            [0.0] * len(REGRET2_EXPERTS) for _tier in self._tiers
+        ]
+        feedback_tier_updates = [False] * len(self._tiers)
+        v2_tier_updates = [False] * len(self._tiers)
+        for event, action in committed:
+            tier_index = _TIER_DEPTH[action.tier]
+            feedback_tier_updates[tier_index] = True
             if event.v2_losses is not None:
-                state = self._tiers[action.tier]
                 for expert, loss in enumerate(event.v2_losses):
-                    state.scores[expert] = (
-                        state.scores[expert] * self.decay - loss
-                    )
-                state.feedback_updates += 1
+                    v2_losses_by_tier[tier_index][expert] += loss
+                v2_tier_updates[tier_index] = True
             if event.legacy_losses is not None:
                 totals = self._legacy_pending_losses.setdefault(
                     event.request_id, {}
@@ -870,6 +878,15 @@ class Regret2Engine:
                 )
                 for expert, loss in enumerate(event.legacy_losses):
                     totals[expert] += loss
+
+        for tier, state in self._tiers.items():
+            tier_index = _TIER_DEPTH[tier]
+            if not v2_tier_updates[tier_index]:
+                continue
+            for expert, loss in enumerate(v2_losses_by_tier[tier_index]):
+                state.scores[expert] = state.scores[expert] * self.decay - loss
+            state.feedback_updates += 1
+        updates = sum(feedback_tier_updates)
 
         for event, action in committed:
             self._attribution_events += 1
@@ -891,7 +908,7 @@ class Regret2Engine:
             self._remove_event_from_request(event)
             self._remove_event_from_action(event)
             self._maybe_remove_action(event.token)
-        return len(committed)
+        return updates
 
     def _drain_legacy_requests(self) -> None:
         while self._legacy_clean_requests:
@@ -916,12 +933,15 @@ class Regret2Engine:
         if action is None or action.committed:
             return 0, 0
         action.committed = True
-        updates = self._commit_events(
-            tuple(
-                event
-                for event in self._events_by_action.get(int(token), ())
-                if event.clean
+        clean_requests: list[str] = []
+        for event in self._events_by_action.get(int(token), ()):
+            if event.clean and event.request_id not in clean_requests:
+                clean_requests.append(event.request_id)
+        updates = sum(
+            self._commit_events(
+                tuple(self._feedback_by_request.get(request_id, ()))
             )
+            for request_id in clean_requests
         )
         self._maybe_remove_action(int(token))
         return 1, updates
@@ -1039,8 +1059,21 @@ class Regret2Engine:
             self._drain_legacy_requests()
             self._clean_commits += 1
         else:
+            clean_feedback_requests: list[str] = []
             for token in tuple(self._actions_by_request.get(request_id, ())):
+                for event in self._events_by_action.get(token, ()):
+                    if (
+                        event.clean
+                        and event.request_id not in clean_feedback_requests
+                    ):
+                        clean_feedback_requests.append(event.request_id)
                 self._remove_action(token)
+            for feedback_request_id in clean_feedback_requests:
+                updates += self._commit_events(
+                    tuple(
+                        self._feedback_by_request.get(feedback_request_id, ())
+                    )
+                )
             self._abort_feedback(request_id)
             for token in tuple(self._selected_by_request.get(request_id, ())):
                 self._drop_selected(token)

@@ -117,7 +117,10 @@ def test_overlap_assigns_the_same_factual_cost_to_both_experts() -> None:
     assert summary["attribution_modes"]["overlap"] == 1
 
 
-def test_action_abort_deletes_provisional_action_and_feedback() -> None:
+@pytest.mark.parametrize("finish_order", ("action_first", "feedback_first"))
+def test_action_abort_deletes_provisional_action_and_feedback(
+    finish_order: str,
+) -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
@@ -128,8 +131,14 @@ def test_action_abort_deletes_provisional_action_and_feedback() -> None:
         "feedback", b"chosen", source="cpu_primary", cost=0.3, epoch=1
     ) == 1
 
-    engine.finish_request("action", commit_allowed=False)
-    feedback = engine.finish_request("feedback", commit_allowed=True)
+    if finish_order == "feedback_first":
+        feedback = engine.finish_request("feedback", commit_allowed=True)
+        assert feedback.feedback_updates == 0
+        action = engine.finish_request("action", commit_allowed=False)
+        assert action.feedback_updates == 0
+    else:
+        engine.finish_request("action", commit_allowed=False)
+        feedback = engine.finish_request("feedback", commit_allowed=True)
 
     summary = engine.state_summary()
     assert feedback.feedback_updates == 0
@@ -183,6 +192,65 @@ def test_feedback_clean_can_precede_action_clean() -> None:
     assert engine.state_summary()["tiers"]["gpu"]["scores"] == pytest.approx(
         (-0.45, 0.0)
     )
+
+
+@pytest.mark.parametrize("cpu_commit_allowed", (True, False))
+def test_early_clean_feedback_waits_for_all_action_terminals(
+    cpu_commit_allowed: bool,
+) -> None:
+    engine = Regret2Engine()
+    gpu_plans = (
+        _plan("lru", (b"gpu-chosen", 1, "cpu_primary", 0.3)),
+        _plan("reuse_prefix", (b"gpu-other", 2, "recompute", 0.8)),
+    )
+    cpu_plans = (
+        _plan("lru", (b"cpu-chosen", 3, "ssd_promotion", 0.5)),
+        _plan("reuse_prefix", (b"cpu-other", 4, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "gpu-action", gpu_plans, tier="gpu")
+    _select_and_close(engine, "cpu-action", cpu_plans, tier="cpu")
+    assert engine.observe_access(
+        "feedback",
+        b"gpu-chosen",
+        source="cpu_primary",
+        cost=0.2,
+        epoch=1,
+    ) == 1
+    assert engine.observe_access(
+        "feedback",
+        b"cpu-chosen",
+        source="ssd_promotion",
+        cost=0.4,
+        epoch=3,
+    ) == 1
+
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 0
+    assert engine.finish_request(
+        "gpu-action", commit_allowed=True
+    ).feedback_updates == 0
+    pending = engine.state_summary()
+    assert pending["feedback_pending"] == 2
+    assert pending["tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert pending["tiers"]["cpu"]["scores"] == (0.0, 0.0)
+
+    terminal = engine.finish_request(
+        "cpu-action", commit_allowed=cpu_commit_allowed
+    )
+    assert terminal.feedback_updates == (2 if cpu_commit_allowed else 1)
+    summary = engine.state_summary()
+    assert summary["feedback_pending"] == 0
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.2, 0.0))
+    expected_cpu_scores = (-0.4, 0.0) if cpu_commit_allowed else (0.0, 0.0)
+    assert summary["tiers"]["cpu"]["scores"] == pytest.approx(
+        expected_cpu_scores
+    )
+    assert summary["tiers"]["gpu"]["feedback_updates"] == 1
+    assert summary["tiers"]["cpu"]["feedback_updates"] == int(
+        cpu_commit_allowed
+    )
+    assert summary["attribution_events"] == (2 if cpu_commit_allowed else 1)
 
 
 def test_action_request_does_not_train_on_its_own_eviction() -> None:
@@ -259,7 +327,7 @@ def test_new_same_tier_action_supersedes_old_content_reference() -> None:
     assert summary["attribution_events"] == 1
 
 
-def test_feedback_decays_per_event_and_empty_request_does_not_decay() -> None:
+def test_feedback_aggregates_same_tier_events_before_one_decay() -> None:
     engine = Regret2Engine()
     plans = (
         _plan(
@@ -283,9 +351,10 @@ def test_feedback_decays_per_event_and_empty_request_does_not_decay() -> None:
     )
     assert engine.finish_request(
         "feedback", commit_allowed=True
-    ).feedback_updates == 2
+    ).feedback_updates == 1
     before = engine.state_summary()["tiers"]["gpu"]["scores"]
-    assert before == pytest.approx((-0.25 * engine.decay - 0.125, 0.0))
+    assert before == pytest.approx((-0.375, 0.0))
+    assert engine.state_summary()["tiers"]["gpu"]["feedback_updates"] == 1
 
     assert engine.finish_request("empty", commit_allowed=True).feedback_updates == 0
     after = engine.state_summary()["tiers"]["gpu"]["scores"]
@@ -435,15 +504,15 @@ def test_legacy_v1_aggregates_one_request_tier_before_decay() -> None:
         ) == 1
     assert engine.finish_request(
         "feedback", commit_allowed=True
-    ).feedback_updates == 2
+    ).feedback_updates == 1
 
     summary = engine.state_summary()
     assert summary["selection_tiers"]["gpu"]["scores"] == (-1.0, 0.0)
     assert summary["selection_tiers"]["gpu"]["feedback_updates"] == 1
     assert summary["shadow_v2_tiers"]["gpu"]["scores"] == pytest.approx(
-        (-0.1 * engine.decay - 0.1, 0.0)
+        (-0.2, 0.0)
     )
-    assert summary["shadow_v2_tiers"]["gpu"]["feedback_updates"] == 2
+    assert summary["shadow_v2_tiers"]["gpu"]["feedback_updates"] == 1
 
 
 def test_legacy_v1_keeps_early_clean_feedback_requests_distinct() -> None:
