@@ -1845,13 +1845,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 / 1_000.0
                 / len(key_list)
             )
+            cost_by_source: dict[str, float] = {}
             for source in attribution.source_by_key.values():
                 source_name = str(source.get("source", ""))
-                source["recovery_cost_us"] = (
-                    self._coordinator.record_external_gpu_load_cost(
+                recovery_cost = cost_by_source.get(source_name)
+                if recovery_cost is None:
+                    recovery_cost = self._coordinator.record_external_gpu_load_cost(
                         source_name, transfer_us
                     )
-                )
+                    cost_by_source[source_name] = recovery_cost
+                source["recovery_cost_us"] = recovery_cost
         if attribution is not None:
             self._commit_completed_ssd_recency(
                 key_list,

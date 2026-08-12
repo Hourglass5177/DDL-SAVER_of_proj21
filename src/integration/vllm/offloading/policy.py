@@ -276,6 +276,14 @@ class SAVERPolicyCoordinator:
     def _complete_regret2_groups(
         self, keys: Iterable[OffloadKey]
     ) -> tuple[_Regret2CandidateGroup, ...]:
+        if self.expected_kv_groups == 1:
+            return tuple(
+                _Regret2CandidateGroup(
+                    self.content_id(key), (key,), 1, order
+                )
+                for order, key in enumerate(keys)
+                if int(get_offload_group_idx(key)) == 0
+            )
         grouped: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
         for key in keys:
             grouped.setdefault(self.content_id(key), []).append(key)
@@ -443,12 +451,17 @@ class SAVERPolicyCoordinator:
         tier: str,
         request_id: str,
         candidates: Iterable[tuple[bytes, tuple[OffloadKey, ...], int, int | None]],
+        fallback_cache: dict[bytes, tuple[str, float | None]],
     ) -> Regret2Plan:
         items = tuple(candidates)
-        fallbacks = tuple(
-            self._fallback_snapshot(tier, keys, request_id)
-            for _content, keys, _units, _epoch in items
-        )
+        fallback_list: list[tuple[str, float | None]] = []
+        for content, keys, _units, _epoch in items:
+            fallback = fallback_cache.get(content)
+            if fallback is None:
+                fallback = self._fallback_snapshot(tier, keys, request_id)
+                fallback_cache[content] = fallback
+            fallback_list.append(fallback)
+        fallbacks = tuple(fallback_list)
         return Regret2Plan(
             expert,
             tuple(content for content, _keys, _units, _epoch in items),
@@ -490,6 +503,7 @@ class SAVERPolicyCoordinator:
                 None,
                 "regret2_experts_agree",
             )
+        fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         plans = (
             self._regret2_plan(
                 REGRET2_EXPERTS[0],
@@ -506,6 +520,7 @@ class SAVERPolicyCoordinator:
                     )
                     for candidate in lru.candidates
                 ),
+                fallback_cache,
             ),
             self._regret2_plan(
                 REGRET2_EXPERTS[1],
@@ -522,6 +537,7 @@ class SAVERPolicyCoordinator:
                     )
                     for candidate in value.candidates
                 ),
+                fallback_cache,
             ),
         )
         decision = engine.select(tier_name, request_id, plans)
@@ -656,6 +672,7 @@ class SAVERPolicyCoordinator:
             )
         if value_groups is None:
             return None
+        fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         plans = (
             self._regret2_plan(
                 REGRET2_EXPERTS[0],
@@ -670,6 +687,7 @@ class SAVERPolicyCoordinator:
                     )
                     for group in lru_groups
                 ),
+                fallback_cache,
             ),
             self._regret2_plan(
                 REGRET2_EXPERTS[1],
@@ -684,6 +702,7 @@ class SAVERPolicyCoordinator:
                     )
                     for group in value_groups
                 ),
+                fallback_cache,
             ),
         )
         if frozenset(plans[0].logical_content_ids) == frozenset(
@@ -764,6 +783,8 @@ class SAVERPolicyCoordinator:
             return 0
         staged = 0
         for group in self._complete_regret2_groups(keys):
+            if not self.regret2_engine.tracks(group.content_id):
+                continue
             sources = {source_by_key[key].get("source") for key in group.keys}
             if len(sources) != 1:
                 continue
@@ -964,6 +985,8 @@ class SAVERPolicyCoordinator:
                 group.content_id for group in recomputed_groups
             }
             for group in self._complete_regret2_groups(completed):
+                if not self.regret2_engine.tracks(group.content_id):
+                    continue
                 recomputed_access = group.content_id in recomputed_contents
                 self.regret2_engine.observe_access(
                     request_id,

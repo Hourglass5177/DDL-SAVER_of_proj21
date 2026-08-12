@@ -612,6 +612,9 @@ class Regret2Engine:
             legacy=False,
         )
 
+    def tracks(self, logical_content_id: bytes) -> bool:
+        return bytes(logical_content_id) in self._candidate_index
+
     def observe_recall(
         self,
         request_id: str,
