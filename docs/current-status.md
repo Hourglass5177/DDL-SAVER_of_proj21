@@ -71,6 +71,13 @@ benchmark 与任意最大上下文尚无证据。
 - 首次原生结果为 scored physical `48,672`（v1 `48,864`）、吞吐 `2.99849 req/s`，但 mean/P95 TTFT
   `63.53/107.32 ms`，相对 v1 增加 `11.79%/10.34%`。它证明当前实现不能直接视为合格；总 physical
   持平也不能掩盖 GPU-local 向 CPU/SSD 深层恢复迁移。
+- 根因消融确认最初的 `legacy_v1` shadow 并未复现冻结 v1：它把 selection loss 按 content event
+  衰减，冻结 v1 则按每个 clean request、每 tier 聚合并衰减一次。修复 request-grain 与 clean-order
+  后，`legacy_only` 原生 scored physical 为 `48,848`，相对冻结 v1 仅 `-16 tokens`；mean/P95 TTFT
+  为 `61.97/101.16 ms`，较错误消融的 `64.83/109.43 ms` 明显恢复，但 mean 仍未通过 LRU guardrail。
+- 修复消融与冻结 v1 的 CPU/SSD 恢复为 `27,264/24,288` 对 `28,704/22,912 tokens`，仍有约
+  `1,376 tokens` 下沉到 SSD；GPU 专家选择为 LRU/reuse-prefix `170/234`，冻结 v1 为 `77/371`。
+  因此剩余根因优先定位事务 candidate 生命周期和 supersession 语义，不再把 v2 成本计时视为唯一热路径根因。
 - 当前原生非退化门槛：代表性输出正确且真实完成 CPU/SSD load；评分 continuous physical 不低于冻结
   v1 repeat 的 `99%`（`>=48,376`）；请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、
   P95 TTFT `<=120%` LRU。只运行一次固定点；若失败，先定位确切根因并只允许一次修复后重跑。
@@ -99,7 +106,8 @@ benchmark 与任意最大上下文尚无证据。
 - 三个新 480 请求长场景及活跃语义测试已经保留，供未来新的结构性策略使用；它们不构成本轮
   performance qualification。
 
-下一步只运行上述两项固定点根因消融；通过后实现第三专家 shadow，不直接上线。
+下一步只对账并修复事务 candidate 生命周期与冻结 v1 的非漏洞语义差异；v2 通过原生资格后实现第三专家
+shadow，不直接上线。
 四场景在线矩阵、heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 与 goodput 边界
 仍未获批。冻结 v1 的正式性能证据继续有效。云端独立 worktree
 在 `9b0e599` 上完成受影响数据面 `134 passed`，最终 Release 为 `299 passed`，compileall 与
