@@ -112,6 +112,8 @@ class _StoreReservationPlan:
     free_count: int
     victims: tuple[tuple[str, int], ...]
     intentional_skip_positions: frozenset[int]
+    regret2_token: int | None = None
+    regret2_selected_keys: tuple[OffloadKey, ...] = ()
 
 
 class SAVERSSDSecondaryTier(SecondaryTierManager):
@@ -251,12 +253,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def touch(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> int:
         del req_context
         applied = 0
+        applied_keys: list[OffloadKey] = []
         with self._lock:
             for key in keys:
                 key_id = _key_text(key)
                 if key_id in self._catalog:
                     self._catalog.move_to_end(key_id)
                     applied += 1
+                    applied_keys.append(key)
+        if self._coordinator is not None and applied_keys:
+            self._coordinator.touch_resident("ssd", applied_keys)
         return applied
 
     def _hold_keys_locked(self, keys: Iterable[str]) -> None:
@@ -322,21 +328,57 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self,
         rows: tuple[tuple[int, OffloadKey], ...],
         protected: set[str],
+        request_id: str,
     ) -> _StoreReservationPlan | None:
         count = len(rows)
         free_count = min(count, len(self._free_slots))
         needed = count - free_count
-        victims: list[tuple[str, int]] = []
-        for key_id, entry in self._catalog.items():
-            if key_id in protected or key_id in self._active_key_refs:
-                continue
-            victims.append((key_id, entry.slot))
-            if len(victims) == needed:
-                break
-        if len(victims) != needed:
-            return None
+        if needed == 0:
+            return _StoreReservationPlan(
+                rows,
+                free_count,
+                (),
+                frozenset(),
+            )
+        regret2_active = bool(
+            self._coordinator is not None
+            and self._coordinator.regret2_engine is not None
+        )
+        if regret2_active:
+
+            def resident_legal(candidate: Any) -> bool:
+                return all(
+                    (key_id := _key_text(key)) in self._catalog
+                    and key_id not in protected
+                    and key_id not in self._active_key_refs
+                    for key in candidate.physical_keys
+                )
+
+            lru_plan = self._coordinator.resident_candidates.plan(
+                "ssd",
+                "lru",
+                needed,
+                resident_legal,
+            )
+            if lru_plan is None:
+                return None
+            victims: list[tuple[str, int]] = [
+                (_key_text(key), self._catalog[_key_text(key)].slot)
+                for key in lru_plan.physical_keys
+            ]
+        else:
+            victims = []
+            for key_id, entry in self._catalog.items():
+                if key_id in protected or key_id in self._active_key_refs:
+                    continue
+                victims.append((key_id, entry.slot))
+                if len(victims) == needed:
+                    break
+            if len(victims) != needed:
+                return None
 
         intentional_skip_positions: set[int] = set()
+        incoming_duplicate_present = False
         if needed and self._coordinator is not None:
             incoming_rows = tuple(
                 (position, key)
@@ -358,6 +400,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 frozenset(position for position, _key in group): group
                 for group in victim_groups
             }
+            incoming_duplicate_present = any(
+                all(
+                    self._coordinator.cpu_is_ready(key)
+                    or self._coordinator.gpu_is_ready(key)
+                    for _position, key in incoming_group
+                )
+                for incoming_group in incoming_groups
+            )
             for incoming_group in incoming_groups:
                 positions = frozenset(
                     position for position, _key in incoming_group
@@ -377,11 +427,53 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 )
                 if incoming_duplicate and victim_ssd_only:
                     intentional_skip_positions.update(positions)
+        regret2_token = None
+        regret2_selected_keys: tuple[OffloadKey, ...] = ()
+        if (
+            needed
+            and not intentional_skip_positions
+            and regret2_active
+        ):
+
+            def legal(candidate: Any) -> bool:
+                for key in candidate.physical_keys:
+                    key_id = _key_text(key)
+                    if (
+                        key_id not in self._catalog
+                        or key_id in protected
+                        or key_id in self._active_key_refs
+                    ):
+                        return False
+                return not (
+                    incoming_duplicate_present
+                    and all(
+                        not self._coordinator.cpu_is_ready(key)
+                        and not self._coordinator.gpu_is_ready(key)
+                        for key in candidate.physical_keys
+                    )
+                )
+
+            selected = self._coordinator.select_indexed_regret2_eviction(
+                needed,
+                tier="ssd",
+                request_id=request_id,
+                legal=legal,
+            )
+            if selected is None:
+                return None
+            selected_keys, regret2_token, _reason = selected
+            victims = tuple(
+                (_key_text(key), self._catalog[_key_text(key)].slot)
+                for key in selected_keys
+            )
+            regret2_selected_keys = tuple(selected_keys)
         return _StoreReservationPlan(
             rows,
             free_count,
             tuple(victims),
             frozenset(intentional_skip_positions),
+            regret2_token,
+            regret2_selected_keys,
         )
 
     def _commit_store_reservation_locked(
@@ -659,6 +751,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def submit_store(self, job_metadata: JobMetadata) -> None:
         keys = list(job_metadata.keys)
         key_map = {_key_text(key): key for key in keys}
+        regret2_request_id = job_metadata.req_context.req_id
+        if (
+            regret2_request_id == "__saver_deferred_backing__"
+            and self._coordinator is not None
+        ):
+            regret2_request_id = (
+                self._coordinator.latest_request_id(keys)
+                or regret2_request_id
+            )
         now_ns = time.monotonic_ns()
         with self._lock:
             existing = tuple(key_id for key_id in key_map if key_id in self._catalog)
@@ -670,9 +771,20 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             ]
             plan = None
             candidate_new = tuple(new)
-            if self._last_copy_admission_enabled and new:
+            if (
+                new
+                and (
+                    self._last_copy_admission_enabled
+                    or (
+                        self._coordinator is not None
+                        and self._coordinator.regret2_engine is not None
+                    )
+                )
+            ):
                 plan = self._plan_last_copy_store_locked(
-                    tuple(new), set(key_map)
+                    tuple(new),
+                    set(key_map),
+                    regret2_request_id,
                 )
                 if plan is not None:
                     candidate_new = tuple(
@@ -710,11 +822,36 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 reservation = self._commit_store_reservation_locked(plan)
                 candidate_new, slots, evicted, intentional_skipped = reservation
                 reservation = (slots, evicted)
+                if plan.regret2_token is not None:
+                    selected_by_id = {
+                        _key_text(key): key
+                        for key in plan.regret2_selected_keys
+                    }
+                    self._coordinator.close_regret2_eviction(
+                        plan.regret2_token,
+                        plan.regret2_selected_keys,
+                        tuple(selected_by_id[key_id] for key_id in evicted),
+                    )
+            elif (
+                self._coordinator is not None
+                and self._coordinator.regret2_engine is not None
+            ):
+                reservation = None
+                intentional_skipped = ()
             else:
                 reservation = self._reserve_slots_locked(
                     len(new), set(key_map)
                 )
                 intentional_skipped = ()
+            if (
+                plan is not None
+                and plan.regret2_token is not None
+                and reservation is None
+                and self._coordinator is not None
+            ):
+                self._coordinator.discard_regret2_selection(
+                    plan.regret2_token
+                )
             if not new:
                 future = self._terminal_future(
                     _Outcome(True, len(keys), existing_keys=existing)

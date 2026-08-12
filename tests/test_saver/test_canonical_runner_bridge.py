@@ -28,9 +28,11 @@ from src.runtime.native_runner import (
     _model_for_request,
     arrival_offsets,
     build_output_qualification,
+    build_run_contract,
     build_server_command,
     compare_outputs,
     evaluate_tier_pressure_qualification,
+    materialized_reuse_boundaries,
     native_result_succeeded,
     parse_args,
     qualify_output_isolation,
@@ -204,6 +206,17 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
     assert enabled_config["kv_connector_extra_config"][
         "ssd_last_copy_admission"
     ] is True
+    manifest = {
+        "point_id": "fixed",
+        "arrival_process": {"request_rate": 3.0},
+    }
+    contract = build_run_contract(
+        enabled,
+        Path("requests.jsonl"),
+        Path("manifest.json"),
+        manifest,
+    )
+    assert contract["ssd_last_copy_admission"] is True
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
@@ -237,8 +250,10 @@ def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
     assert manifest["output_probe"]["expected_source"] == "ssd_promotion"
 
     args.output_probe_request_id = None
+    manifest["output_probe"]["required"] = False
     override_output_probe(manifest, args)
     assert "target_request_id" not in manifest["output_probe"]
+    assert manifest["output_probe"]["required"] is True
 
 
 def test_gpu_blocks_reaches_vllm_override(tmp_path):
@@ -1636,6 +1651,71 @@ def test_tier_pressure_recall_requires_completed_external_load(
         assert qualification["invalid_reasons"] == [
             "recall_completed_external_load_not_observed"
         ]
+
+
+def test_tier_pressure_uses_contract_phase_names_for_external_recall() -> None:
+    manifest = {
+        "resource_pool": {
+            "tier_pressure_contract": {
+                "capacity_blocks": {"gpu": 160, "cpu": 192, "ssd": 224},
+                "expected_zone_by_phase": {"epoch-3": "cpu"},
+                "physical_qualification": {
+                    "recall_requires_completed_external_load": True,
+                },
+            }
+        }
+    }
+    qualification = evaluate_tier_pressure_qualification(
+        manifest,
+        [{"request_id": "child", "phase": "epoch-3"}],
+        {
+            "event_successes": {
+                "cpu_store_complete": 1,
+                "ssd_store_complete": 1,
+            },
+            "cache_geometry": {
+                "valid": True,
+                "gpu_logical_blocks": 160,
+                "cpu_logical_blocks": 192,
+                "ssd_logical_blocks": 224,
+            },
+            "tier_store_path": {"cpu_ssd_overlap_key_blocks": 1},
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("child", [(0, "cpu_primary")])
+                ],
+            },
+        },
+    )
+    assert qualification is not None and qualification["valid"] is True
+    assert qualification["completed_external_recall_request_ids"] == ["child"]
+
+
+def test_materialized_reuse_includes_dependency_generated_continuation() -> None:
+    requests = [
+        {
+            "request_id": "parent",
+            "prompt": "A" * 16,
+            "block_tokens": 4,
+            "eligible_reuse_tokens": 0,
+        },
+        {
+            "request_id": "child",
+            "prompt": "A" * 16 + "B" * 8 + "C",
+            "block_tokens": 4,
+            "eligible_reuse_tokens": 16,
+            "parent_request_id": "parent",
+        },
+    ]
+    results = [
+        {"request_id": "parent", "text": "B" * 8},
+        {"request_id": "child", "text": ""},
+    ]
+    measured = materialized_reuse_boundaries(
+        requests, results, _CharacterTokenizer()
+    )
+    assert measured[1]["eligible_reuse_tokens"] == 24
 
 
 def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():

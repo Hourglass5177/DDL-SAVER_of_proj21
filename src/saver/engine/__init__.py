@@ -7,10 +7,38 @@ from .chain_survival import (
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
 )
+from .regret2 import (
+    REGRET2_DECAY,
+    REGRET2_ETA,
+    REGRET2_EXPERTS,
+    REGRET2_POLICY_ID,
+    Regret2Commit,
+    Regret2Decision,
+    Regret2Engine,
+    Regret2Plan,
+)
+from .resident_index import (
+    ResidentCandidate,
+    ResidentCandidateIndex,
+    ResidentCandidatePlan,
+    ResidentValue,
+)
 __all__ = [
     "EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID",
     "ChainSurvivalCandidate",
     "ChainSurvivalDecision",
     "ChainSurvivalEvictionGroup",
     "EvidenceGatedChainSurvivalEngine",
+    "REGRET2_DECAY",
+    "REGRET2_ETA",
+    "REGRET2_EXPERTS",
+    "REGRET2_POLICY_ID",
+    "Regret2Commit",
+    "Regret2Decision",
+    "Regret2Engine",
+    "Regret2Plan",
+    "ResidentCandidate",
+    "ResidentCandidateIndex",
+    "ResidentCandidatePlan",
+    "ResidentValue",
 ]

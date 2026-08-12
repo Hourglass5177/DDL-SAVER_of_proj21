@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+from collections.abc import Mapping, Sequence
 from typing import Callable, Generic, TypeVar
 
 
@@ -928,6 +929,181 @@ def build_competition_scorecard(
     }
 
 
+def build_scored_request_windows(
+    request_rows: Sequence[Mapping],
+    *,
+    scored_phases: Sequence[str] | None = None,
+    window_field: str = "score_window",
+) -> list[dict]:
+    """Build generic analysis windows from contiguous request rows.
+
+    A window is a selection for scoring only.  It does not reorder rows,
+    split a phase, or alter replay state.  Unlike the capacity evaluator this
+    function has no fixed request count, phase names, or root grain.
+    """
+    selected = {str(value) for value in scored_phases or ()}
+    windows: list[dict] = []
+    current: dict | None = None
+    for index, row in enumerate(request_rows):
+        window_id = str(row.get(window_field) or row.get("phase") or "window-0")
+        if current is None or current["window_id"] != window_id:
+            current = {
+                "window_id": window_id,
+                "phase": str(row.get("phase") or window_id),
+                "score": not selected or window_id in selected,
+                "start_request_index": index,
+                "end_request_index": index,
+                "request_ids": [],
+            }
+            windows.append(current)
+        current["end_request_index"] = index
+        request_id = str(row.get("request_id") or "")
+        if request_id and request_id not in current["request_ids"]:
+            current["request_ids"].append(request_id)
+    return windows
+
+
+def select_scored_request_ids(
+    request_rows: Sequence[Mapping],
+    windows: Sequence[Mapping],
+) -> tuple[str, ...]:
+    """Return request IDs selected by generic scored windows in stream order."""
+    selected = {
+        str(window.get("window_id"))
+        for window in windows
+        if bool(window.get("score", True))
+    }
+    return tuple(
+        str(row.get("request_id") or "")
+        for row in request_rows
+        if str(row.get("score_window") or row.get("phase") or "window-0")
+        in selected
+    )
+
+
+def compare_offline_replays(
+    replays: Mapping[str, Mapping[str, object]],
+    *,
+    baseline: str = "lru",
+) -> dict:
+    """Compare same-stream offline replay summaries without capacity rules."""
+    reference = replays.get(baseline)
+    if reference is None:
+        raise ValueError(f"offline replay baseline is missing: {baseline}")
+
+    def value(result: Mapping[str, object], field: str):
+        value = result.get(field)
+        if value is None:
+            value = result.get("scored_metrics", {}).get(field)  # type: ignore[union-attr]
+        return value
+
+    base_r = value(reference, "R_phys")
+    base_physical = value(reference, "physical_reused_tokens")
+    comparisons: dict[str, dict] = {}
+    for name, result in replays.items():
+        candidate_r = value(result, "R_phys")
+        candidate_physical = value(result, "physical_reused_tokens")
+        recovery_multiple = (
+            candidate_physical / base_physical
+            if isinstance(candidate_physical, (int, float))
+            and isinstance(base_physical, (int, float))
+            and base_physical
+            else None
+        )
+        comparisons[name] = {
+            "R_phys": candidate_r,
+            "external_recovery_rate": value(result, "external_recovery_rate"),
+            "physical_reused_tokens": candidate_physical,
+            "M_recovery": recovery_multiple,
+            "R_phys_delta": (
+                candidate_r - base_r
+                if isinstance(candidate_r, (int, float)) and isinstance(base_r, (int, float))
+                else None
+            ),
+            "R_phys_relative": (
+                candidate_r / base_r - 1.0
+                if isinstance(candidate_r, (int, float))
+                and isinstance(base_r, (int, float))
+                and base_r
+                else None
+            ),
+            "M_recovery_delta": (
+                recovery_multiple - 1.0
+                if isinstance(recovery_multiple, (int, float))
+                else None
+            ),
+            "event_count": result.get("event_count"),
+            "decision_count": result.get("decision_count"),
+            "expert_disagreements": result.get("expert_disagreements", 0),
+            "feedback_count": result.get("feedback_count", 0),
+            "pre_score_feedback_count": result.get("pre_score_feedback_count", 0),
+            "post_score_feedback_count": result.get("post_score_feedback_count", 0),
+            "tier_sources": result.get("tier_sources", {}),
+        }
+    oracle = comparisons.get("oracle", {})
+    oracle_multiple = oracle.get("M_recovery")
+    oracle_physical = oracle.get("physical_reused_tokens")
+    return {
+        "schema_version": "saver.offline-replay-comparison.v1",
+        "baseline": baseline,
+        "policies": comparisons,
+        "oracle_headroom": (
+            oracle_physical - base_physical
+            if isinstance(oracle_physical, (int, float))
+            and isinstance(base_physical, (int, float))
+            else None
+        ),
+        "oracle_headroom_relative": (
+            oracle_multiple - 1.0
+            if isinstance(oracle_multiple, (int, float))
+            else None
+        ),
+    }
+
+
+def assess_regret2_replay(
+    replays: Mapping[str, Mapping[str, object]],
+    *,
+    baseline: str = "lru",
+    minimum_oracle_gain: float = 0.05,
+    minimum_disagreements: int = 64,
+    minimum_feedback: int = 16,
+) -> dict:
+    """Apply the written cheap-stop and formal-evidence observations."""
+    comparison = compare_offline_replays(replays, baseline=baseline)
+    oracle_gain = comparison["oracle_headroom_relative"]
+    oracle_has_headroom = isinstance(oracle_gain, (int, float)) and oracle_gain >= minimum_oracle_gain
+    regret = comparison["policies"].get("regret2", {})
+    pre_score_feedback = int(
+        regret.get(
+            "pre_score_feedback_count",
+            regret.get("feedback_count", 0),
+        )
+        or 0
+    )
+    return {
+        **comparison,
+        "oracle_has_headroom": oracle_has_headroom,
+        "stop_before_native": not oracle_has_headroom,
+        "formal_evidence": {
+            "expert_disagreements": int(regret.get("expert_disagreements", 0) or 0),
+            "feedback_count": int(regret.get("feedback_count", 0) or 0),
+            "pre_score_feedback_count": pre_score_feedback,
+            "enough_disagreements": int(regret.get("expert_disagreements", 0) or 0) >= minimum_disagreements,
+            "enough_feedback": pre_score_feedback >= minimum_feedback,
+            "minimum_disagreements": minimum_disagreements,
+            "minimum_feedback": minimum_feedback,
+        },
+        "needs_one_time_extension": (
+            oracle_has_headroom
+            and (
+                int(regret.get("expert_disagreements", 0) or 0) < minimum_disagreements
+                or pre_score_feedback < minimum_feedback
+            )
+        ),
+    }
+
+
 __all__ = [
     "BoundaryResult",
     "CAPACITY_MINIMUM_CHAIN_TOKEN_THROUGHPUT_RATIO",
@@ -938,12 +1114,16 @@ __all__ = [
     "GPU_APC_HOOK_EVENTS",
     "ProbeRecord",
     "assess_capacity_candidate",
+    "assess_regret2_replay",
+    "build_scored_request_windows",
     "build_competition_scorecard",
+    "compare_offline_replays",
     "evaluate_capacity_point",
     "evaluate_slo",
     "fixed_point_summary",
     "search_integer_boundary",
     "search_sustainable_rate",
+    "select_scored_request_ids",
     "summarize_gpu_apc_hooks",
     "summarize_request_performance",
 ]

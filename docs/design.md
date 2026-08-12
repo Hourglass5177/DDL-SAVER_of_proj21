@@ -8,8 +8,8 @@ vLLM 拥有 GPU 与 CPU allocator、ref count、free queue、物理槽和真实 
 1. CPU replacement 时选择完整 KV group，并把可复用块写入 run-scoped SSD；
 2. CPU/SSD lookup 命中时预留完整 prefix，再由 vLLM 完成 GPU load。
 
-GPU APC 当前保持 vLLM 原生 LRU。仓库保留的 admission/victim patch 只提供研究插桩，production
-connector 默认不注册动作 hook。
+GPU APC 在`lru`与`chain`保持 vLLM 原生 LRU；`regret2`通过仓库保留的admission/victim窄patch
+注册动作hook。
 
 逻辑内容键使用 vLLM 已生成的 `OffloadKey`，SAVER 把它当作不透明值，不再派生新键。
 
@@ -44,31 +44,28 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
   后才形成反馈；request clean finish提交，abort丢弃。学习器不能反转last-copy intentional skip或未完成
   的迁移事务。
 
-策略不扫描 resident 全集，不修改 ref count，不读取未来、phase、tenant 或 request identity。
+策略不扫描allocator resident全集，不修改ref count，不读取未来、phase或tenant标签；request identity只用于
+把同一请求内的选择、实际应用和clean反馈闭合。
 
 ### 冻结的生产组合
 
-策略层当前冻结为`last-copy deterministic base -> chain residual learning`：确定性规则先保护最后副本并完成
-source-slot事务，chain只在ordinary CPU的完整、安全候选中使用policy移除闭环与后续clean recall反馈。
-GPU APC继续使用vLLM原生LRU。该边界保留在线学习对增长、复访和热点迁移的适应性，又不允许学习器推翻已经
-验证有效的三级放置动作。
+策略层候选为`last-copy deterministic base -> per-tier regret2 residual learning`：确定性规则先保护最后副本并完成
+source-slot事务；regret2在GPU/CPU/SSD分别让LRU与reuse-prefix专家竞争，只对完整、可立即终结且释放单位相同的
+计划学习。增量resident index保存逻辑group与tier优先级，不拥有物理slot。选择必须闭合到实际应用group，随后由
+clean request finish提交延迟反馈；promotion仍走确定性路径，不进入专家竞争。
 
-原生证据分开解释：tier-growing两次复现证明chain在recurrent高压增长流量中增加物理连续prefix且吞吐基本
-不退化；agent branching验证独立工具噪声与sibling retry下不增加prefix但吞吐、延迟和资源不退化；pairwise
-容量与active-KV有效上下文属于数据层能力，不能与chain增量相乘。新的策略研究只有发现此前不可达的终态安全
-动作空间，且在独立场景预先证明反馈先于压力与评分访问时才重开；不再用新权重、阈值或同一victim集合排序公式
-继续微调。
+原生证据分开解释：480请求长trace两次证明regret2相对同trace LRU增加约18.2%全trace连续物理prefix，
+评分窗口增加约19.3%，吞吐与TTFT guardrail通过；旧chain只作新增学习收益对照。pairwise容量与active-KV
+有效上下文属于数据层能力，不能与策略增量相乘。heldout、容量搜索和新矩阵仍需`current-status`另行Go。
 
-## GPU hook（默认休眠）
+## GPU hook（模式有界）
 
 vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；研究 hook 收到
 最旧 64 项内的不透明 key、临时窗口位置和容量需求，返回 admission mask 或 victim 窗口位置，随后
 接收实际 admitted/bypassed keys 与 applied victims。默认无注册 hook、单次申请超过 64 blocks 或
 无法在窗口内完整释放时保持 vLLM 原行为。首版只为单一 KV group 注册 hook；hybrid 模型仍走原生路径。
 
-当前 connector 始终传入 `None`，GPU 已计算的完整块按原生 APC 处理。历史 Fast 已证明把 CPU frontier
-用于 GPU admission、重排 native victim 或同步 demote 都会降低 prefix 或吞吐；只有新的结构证据和
-`current-status`书面 Go 才允许重新绑定该插桩。
+`lru`与`chain` connector传入`None`；`regret2`传入有界adapter，GPU已计算的完整块仍由原生APC分配和释放。
 
 ## 指标
 

@@ -22,7 +22,7 @@ class SAVEROffloadingConnector(OffloadingConnector):
         self._gpu_block_pool = gpu_block_pool
         manager = self.connector_scheduler.manager
         manager.record_cache_geometry(gpu_block_pool.num_gpu_blocks)
-        gpu_block_pool.set_gpu_apc_hook(None)
+        gpu_block_pool.set_gpu_apc_hook(getattr(manager, "gpu_apc_hook", None))
         if self.connector_scheduler.active_kv_streaming:
             scratch_ids = gpu_block_pool.reserve_active_kv_scratch(
                 self.connector_scheduler.active_kv_scratch_blocks

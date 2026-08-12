@@ -12,6 +12,8 @@ from .scenarios import (
     build_active_kv_workloads,
     build_capacity_point,
     build_native_workloads,
+    build_regret2_point,
+    build_regret2_workloads,
 )
 
 
@@ -30,8 +32,8 @@ def main() -> int:
         help=(
             "workload point ID; active-kv-long, active-kv-boundary, "
             "active-kv-capacity, active-kv-shared-branch, and "
-            "active-kv-tier-growing are "
-            "explicit-only, while all preserves the default native suite"
+            "active-kv-tier-growing and regret2 mechanism/smoke/long/extension "
+            "are explicit-only, while all preserves the default native suite"
         ),
     )
     parser.add_argument("--format", choices=("canonical",), default="canonical")
@@ -49,7 +51,11 @@ def main() -> int:
     available_points = (
         default_points
         if args.capacity_blocks
-        else (*default_points, *build_active_kv_workloads())
+        else (
+            *default_points,
+            *build_active_kv_workloads(),
+            *build_regret2_workloads(),
+        )
     )
     if args.list:
         print("\n".join(point.point_id for point in available_points))
@@ -60,11 +66,15 @@ def main() -> int:
         parser.error("--model-path is required")
     if args.request_rate is None or args.request_rate <= 0:
         parser.error("--request-rate must be positive")
-    selected = (
-        list(default_points)
-        if args.point == "all"
-        else [point for point in available_points if point.point_id == args.point]
-    )
+    if args.point == "all":
+        selected = list(default_points)
+    elif args.point.startswith("regret2-"):
+        try:
+            selected = [build_regret2_point(args.point)]
+        except KeyError:
+            selected = []
+    else:
+        selected = [point for point in available_points if point.point_id == args.point]
     if not selected:
         parser.error(f"unknown workload point: {args.point}")
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import importlib.metadata
 import json
 import os
@@ -23,8 +22,14 @@ from src.runtime.adaptive_metrics import (
 )
 from src.runtime.adaptive_trace import load_trace
 from src.runtime.competition_metrics import (
+    assess_regret2_replay,
+    compare_offline_replays,
     summarize_gpu_apc_hooks,
     summarize_request_performance,
+)
+from src.runtime.prefix_reuse_metrics import (
+    OfflineReplayConfig,
+    replay_policies,
 )
 from src.runtime.system_metrics import SystemMetricsSampler
 
@@ -409,6 +414,44 @@ async def replay(
                 assert results[index] is not None
                 results[index]["phase_index"] = phase_index
     return [result for result in results if result is not None]
+
+
+def materialized_reuse_boundaries(
+    requests: list[dict[str, Any]],
+    results: list[dict[str, Any]],
+    tokenizer: Any,
+) -> list[dict[str, Any]]:
+    """Include a completed dependency's generated continuation in reuse LCP."""
+    request_by_id = {str(row["request_id"]): row for row in requests}
+    result_by_id = {str(row["request_id"]): row for row in results}
+    measured: list[dict[str, Any]] = []
+    for request in requests:
+        row = dict(request)
+        dependency_id = str(
+            request.get("depends_on_request_id")
+            or request.get("parent_request_id")
+            or ""
+        )
+        dependency = request_by_id.get(dependency_id)
+        dependency_result = result_by_id.get(dependency_id)
+        if dependency is not None and dependency_result is not None:
+            materialized = tokenizer.encode(
+                str(dependency["prompt"]) + str(dependency_result.get("text") or ""),
+                add_special_tokens=False,
+            )
+            prompt = tokenizer.encode(str(request["prompt"]), add_special_tokens=False)
+            lcp = 0
+            for left, right in zip(materialized, prompt):
+                if left != right:
+                    break
+                lcp += 1
+            block_tokens = int(request["block_tokens"])
+            row["eligible_reuse_tokens"] = max(
+                int(request["eligible_reuse_tokens"]),
+                lcp // block_tokens * block_tokens,
+            )
+        measured.append(row)
+    return measured
 
 
 def _model_for_request(args: argparse.Namespace, request: dict[str, Any]) -> str | None:
@@ -905,6 +948,7 @@ def override_output_probe(manifest: dict[str, Any], args: argparse.Namespace) ->
         probe.pop("target_request_id", None)
     if args.output_probe_source is not None:
         probe["expected_source"] = args.output_probe_source
+    probe["required"] = True
     manifest["output_probe"] = probe
 
 
@@ -1054,8 +1098,9 @@ def build_run_contract(
     manifest: dict[str, Any],
 ) -> dict[str, Any]:
     contract = {
-        "trace_sha256": hashlib.sha256(trace_path.read_bytes()).hexdigest(),
-        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "trace_path": str(trace_path.resolve()),
+        "manifest_path": str(manifest_path.resolve()),
+        "manifest_point_id": str(manifest.get("point_id") or ""),
         "model_path": str(args.model_path.resolve()),
         "request_rate": float(
             manifest["arrival_process"]["request_rate"]
@@ -1073,6 +1118,7 @@ def build_run_contract(
         "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
         "store_admission_mode": str(args.store_admission_mode),
+        "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
         contract.update(
@@ -1086,6 +1132,58 @@ def build_run_contract(
     return contract
 
 
+def run_offline_replay(
+    trace_path: Path,
+    *,
+    manifest_path: Path | None = None,
+    event_path: Path | None = None,
+    policies: tuple[str, ...] = (
+        "lru",
+        "last-copy",
+        "current-chain",
+        "regret2",
+        "oracle",
+    ),
+    gpu_blocks: int = 160,
+    cpu_blocks: int = 192,
+    ssd_blocks: int = 224,
+) -> dict[str, Any]:
+    """Replay an emitted event stream without starting vLLM."""
+    from src.runtime.adaptive_trace import build_event_stream, load_event_stream
+
+    requests, manifest = load_trace(trace_path, manifest_path)
+    events = load_event_stream(
+        event_path,
+        trace_path=trace_path,
+        manifest=manifest,
+    )
+    if not events:
+        events = build_event_stream(
+            requests,
+            block_tokens=int(manifest.get("block_tokens", 16)),
+        )
+    replay_results = replay_policies(
+        events,
+        policies=policies,
+        config=OfflineReplayConfig(
+            gpu_blocks=gpu_blocks,
+            cpu_blocks=cpu_blocks,
+            ssd_blocks=ssd_blocks,
+        ),
+        scored_windows=manifest.get("scored_windows"),
+    )
+    comparison = compare_offline_replays(replay_results)
+    return {
+        "schema_version": "saver.regret2-offline-run.v1",
+        "trace": str(trace_path.resolve()),
+        "event_count": len(events),
+        "request_count": len(requests),
+        "policies": replay_results,
+        "comparison": comparison,
+        "regret2_assessment": assess_regret2_replay(replay_results),
+    }
+
+
 def evaluate_tier_pressure_qualification(
     manifest: dict[str, Any],
     requests: list[dict[str, Any]],
@@ -1095,10 +1193,15 @@ def evaluate_tier_pressure_qualification(
     if not isinstance(contract, dict):
         return None
     expected_zones = contract.get("expected_zone_by_phase", {})
+    request_phases = {str(request.get("phase") or "") for request in requests}
     expected_sources = {
-        str(phase): "ssd_promotion" if zone == "ssd" else "cpu_primary"
+        str(phase): (
+            "ssd_promotion"
+            if zone == "ssd"
+            else "cpu_primary" if zone == "cpu" else None
+        )
         for phase, zone in expected_zones.items()
-        if zone in {"cpu", "ssd"} and "recall" in str(phase)
+        if zone in {"cpu", "ssd", "overflow"} and str(phase) in request_phases
     }
     canonical_ids = {str(request["request_id"]) for request in requests}
     phase_by_id = {
@@ -1138,18 +1241,21 @@ def evaluate_tier_pressure_qualification(
         phase = phase_by_id[request_id]
         # completed_request_signatures already contains only successful,
         # complete physical KV-group loads from the metrics reducer.
-        if phase == "recall":
+        if phase in expected_sources:
             completed_external_recall_ids.add(request_id)
         expected = expected_sources.get(phase)
-        if expected and any(
-            isinstance(source, dict) and source.get("source") == expected
-            for source in key_sources
+        if phase in expected_sources and (
+            expected is None
+            or any(
+                isinstance(source, dict) and source.get("source") == expected
+                for source in key_sources
+            )
         ):
             observed_by_phase[phase].add(request_id)
     ssd_recall_ids = sorted(
         request_id
         for phase, request_ids in observed_by_phase.items()
-        if phase == "recall" and expected_sources[phase] == "ssd_promotion"
+        if expected_sources[phase] == "ssd_promotion"
         for request_id in request_ids
     )
     invalid_reasons: list[str] = []
@@ -1587,9 +1693,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         probe_saver_metrics,
         output_isolation_run,
     )
+    from transformers import AutoTokenizer
+
+    metric_requests = materialized_reuse_boundaries(
+        requests,
+        results,
+        AutoTokenizer.from_pretrained(args.model_path, local_files_only=True),
+    )
     tier_pressure = evaluate_tier_pressure_qualification(
         manifest,
-        requests,
+        metric_requests,
         measured_saver_metrics,
     )
     raw = {
@@ -1600,7 +1713,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     physical = build_native_physical_prefix_reuse(
         raw,
-        requests,
+        metric_requests,
         measured_saver_metrics,
         active_kv_streaming=bool(args.active_kv_streaming),
         required_active_request_ids={
@@ -1707,7 +1820,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--trace", type=Path, required=True)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--policy", choices=("lru", "chain"), required=True)
+    parser.add_argument(
+        "--policy", choices=("lru", "chain", "regret2"), required=True
+    )
     parser.add_argument("--reference-result", type=Path)
     parser.add_argument("--output-oracle-dir", type=Path)
     parser.add_argument("--request-rate", type=float)

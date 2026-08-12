@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import islice
@@ -22,6 +22,16 @@ from src.saver.engine.chain_survival import (
     ChainSurvivalCandidate,
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
+)
+from src.saver.engine.regret2 import (
+    REGRET2_EXPERTS,
+    Regret2Engine,
+    Regret2Plan,
+)
+from src.saver.engine.resident_index import (
+    ResidentCandidate,
+    ResidentCandidateIndex,
+    ResidentValue,
 )
 
 
@@ -99,8 +109,18 @@ class _RecomputeProfile:
     token_count: int
 
 
+@dataclass(frozen=True)
+class _Regret2CandidateGroup:
+    content_id: bytes
+    keys: tuple[OffloadKey, ...]
+    release_units: int
+    lru_order: int
+
+
 class SAVERPolicyCoordinator:
     """Own request observations, SSD staging state and chain feedback."""
+
+    admission_enabled = False
 
     def __init__(
         self,
@@ -142,8 +162,8 @@ class SAVERPolicyCoordinator:
         self.expected_kv_groups = max(1, int(expected_kv_groups))
         self.max_entries = max(1, int(max_entries))
         self.policy_mode = str(policy_mode).lower()
-        if self.policy_mode not in {"lru", "chain"}:
-            raise ValueError("policy_mode must be lru or chain")
+        if self.policy_mode not in {"lru", "chain", "regret2"}:
+            raise ValueError("policy_mode must be lru, chain or regret2")
         if self.backing_mode not in {"eager", "deferred"}:
             raise ValueError("backing_mode must be eager or deferred")
         if self.store_admission_mode not in {"all", "adaptive"}:
@@ -155,6 +175,10 @@ class SAVERPolicyCoordinator:
             if self.policy_mode == "chain"
             else None
         )
+        self.regret2_engine = (
+            Regret2Engine() if self.policy_mode == "regret2" else None
+        )
+        self.resident_candidates = ResidentCandidateIndex(("cpu", "ssd"))
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._cpu_blocks: dict[OffloadKey, BlockStatus] = {}
         self._keys_by_text: dict[str, OffloadKey] = {}
@@ -176,6 +200,9 @@ class SAVERPolicyCoordinator:
         self._ssd_load_cost_us: float | None = None
         self._ssd_store_cost_us: float | None = None
         self._gpu_residency_probe: Callable[[OffloadKey], bool] | None = None
+        self._gpu_access_staged: dict[
+            str, OrderedDict[OffloadKey, tuple[int, bool]]
+        ] = {}
 
     @staticmethod
     def content_id(key: OffloadKey) -> bytes:
@@ -216,6 +243,7 @@ class SAVERPolicyCoordinator:
                     if key != protected
                     and not state.active_requests
                     and not state.cpu_resident
+                    and not state.ssd_resident
                 ),
                 None,
             )
@@ -230,6 +258,538 @@ class SAVERPolicyCoordinator:
                 keys.discard(victim)
                 if not keys:
                     self._keys_by_content.pop(content)
+
+    @property
+    def victim_selection_enabled(self) -> bool:
+        return self.regret2_engine is not None
+
+    @property
+    def access_tracking_enabled(self) -> bool:
+        return self.regret2_engine is not None
+
+    def _complete_regret2_groups(
+        self, keys: Iterable[OffloadKey]
+    ) -> tuple[_Regret2CandidateGroup, ...]:
+        grouped: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in keys:
+            grouped.setdefault(self.content_id(key), []).append(key)
+        expected = set(range(self.expected_kv_groups))
+        groups: list[_Regret2CandidateGroup] = []
+        for order, (content_id, group_keys) in enumerate(grouped.items()):
+            ordered = tuple(sorted(group_keys, key=get_offload_group_idx))
+            if (
+                len(ordered) != self.expected_kv_groups
+                or {int(get_offload_group_idx(key)) for key in ordered}
+                != expected
+            ):
+                continue
+            groups.append(
+                _Regret2CandidateGroup(
+                    content_id,
+                    ordered,
+                    len(ordered),
+                    order,
+                )
+            )
+        return tuple(groups)
+
+    def _resident_value(self, key: OffloadKey) -> ResidentValue:
+        state = self._state(key)
+        return ResidentValue(
+            reuse_count=state.reuse_count,
+            request_seen_count=(
+                state.finished_owners + len(state.active_requests)
+            ),
+            token_start=state.token_start,
+            last_access_step=state.last_access_step,
+        )
+
+    def publish_resident(self, tier: Tier | str, key: OffloadKey) -> None:
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        self.resident_candidates.publish_member(
+            tier_name,
+            self.content_id(key),
+            int(get_offload_group_idx(key)),
+            key,
+            self.expected_kv_groups,
+            self._resident_value(key),
+        )
+
+    def retire_resident(self, tier: Tier | str, key: OffloadKey) -> None:
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        self.resident_candidates.retire_member(
+            tier_name,
+            self.content_id(key),
+            int(get_offload_group_idx(key)),
+            key,
+        )
+
+    def refresh_resident(self, tier: Tier | str, key: OffloadKey) -> None:
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        self.resident_candidates.refresh_member(
+            tier_name,
+            self.content_id(key),
+            int(get_offload_group_idx(key)),
+            self._resident_value(key),
+        )
+
+    def touch_resident(
+        self, tier: Tier | str, keys: Iterable[OffloadKey]
+    ) -> None:
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        contents: OrderedDict[bytes, None] = OrderedDict()
+        for key in keys:
+            self.refresh_resident(tier_name, key)
+            contents.setdefault(self.content_id(key), None)
+        for content_id in contents:
+            self.resident_candidates.touch(tier_name, content_id)
+
+    def select_indexed_regret2_eviction(
+        self,
+        required_units: int,
+        *,
+        tier: Tier | str,
+        request_id: str,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> tuple[tuple[OffloadKey, ...], int | None, str] | None:
+        engine = self.regret2_engine
+        if engine is None:
+            return None
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        indexed = self.resident_candidates.plans(
+            tier_name,
+            required_units,
+            legal,
+        )
+        if indexed is None:
+            return None
+        lru, value = indexed
+        if frozenset(lru.logical_content_ids) == frozenset(
+            value.logical_content_ids
+        ):
+            return (
+                cast(tuple[OffloadKey, ...], lru.physical_keys),
+                None,
+                "regret2_experts_agree",
+            )
+        plans = (
+            Regret2Plan(
+                REGRET2_EXPERTS[0],
+                cast(tuple[bytes, ...], lru.logical_content_ids),
+                tuple(candidate.release_units for candidate in lru.candidates),
+            ),
+            Regret2Plan(
+                REGRET2_EXPERTS[1],
+                cast(tuple[bytes, ...], value.logical_content_ids),
+                tuple(candidate.release_units for candidate in value.candidates),
+            ),
+        )
+        decision = engine.select(tier_name, request_id, plans)
+        if decision is None:
+            return None
+        selected = lru if decision.expert == REGRET2_EXPERTS[0] else value
+        if self.metrics is not None:
+            self.metrics.record(
+                "regret2_plan_selected",
+                success=True,
+                request_id=request_id,
+                tier=tier_name,
+                expert=decision.expert,
+                release_units=selected.release_units,
+                disagreement=True,
+                candidate_source="resident_index",
+            )
+        return (
+            cast(tuple[OffloadKey, ...], selected.physical_keys),
+            decision.token,
+            "regret2_indexed_expert",
+        )
+
+    @staticmethod
+    def _take_regret2_groups(
+        groups: Iterable[_Regret2CandidateGroup], required_units: int
+    ) -> tuple[_Regret2CandidateGroup, ...] | None:
+        selected: list[_Regret2CandidateGroup] = []
+        released = 0
+        for group in groups:
+            if released + group.release_units > required_units:
+                continue
+            selected.append(group)
+            released += group.release_units
+            if released == required_units:
+                return tuple(selected)
+        return None
+
+    def _regret2_value_priority(
+        self, group: _Regret2CandidateGroup
+    ) -> tuple[int, int, int, int, int]:
+        states = [self._state(key) for key in group.keys]
+        return (
+            sum(state.reuse_count for state in states),
+            sum(state.finished_owners for state in states),
+            -max(state.token_start for state in states),
+            max(state.last_access_step for state in states),
+            group.lru_order,
+        )
+
+    def select_regret2_eviction(
+        self,
+        keys: Iterable[OffloadKey],
+        required_units: int,
+        *,
+        tier: Tier | str,
+        request_id: str,
+        preserve_last_copy: bool = False,
+    ) -> tuple[tuple[OffloadKey, ...], int | None, str] | None:
+        engine = self.regret2_engine
+        if engine is None:
+            return None
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        groups = self._complete_regret2_groups(keys)
+        lru_groups = self._take_regret2_groups(groups, required_units)
+        if lru_groups is None:
+            return None
+
+        value_groups: tuple[_Regret2CandidateGroup, ...] | None = None
+        if preserve_last_copy:
+
+            def has_other_copy(key: OffloadKey) -> bool:
+                if tier_name == "gpu":
+                    return self.cpu_is_ready(key) or self.ssd_is_ready(key)
+                if tier_name == "cpu":
+                    return self.gpu_is_ready(key) or self.ssd_is_ready(key)
+                return self.gpu_is_ready(key) or self.cpu_is_ready(key)
+
+            copied_groups = tuple(
+                group
+                for group in groups
+                if all(has_other_copy(key) for key in group.keys)
+            )
+            unique_groups = tuple(
+                group for group in groups if group not in copied_groups
+            )
+            deterministic = self._take_regret2_groups(
+                (*copied_groups, *unique_groups),
+                required_units,
+            )
+            if deterministic is not None and tuple(
+                group.content_id for group in deterministic
+            ) != tuple(group.content_id for group in lru_groups):
+                return (
+                    tuple(key for group in deterministic for key in group.keys),
+                    None,
+                    "last_copy_duplicate_first",
+                )
+            if deterministic is not None:
+                copied_units = sum(
+                    group.release_units
+                    for group in deterministic
+                    if group in copied_groups
+                )
+                unique_units = required_units - copied_units
+                value_parts: list[_Regret2CandidateGroup] = []
+                if copied_units:
+                    copied_value = self._take_regret2_groups(
+                        sorted(copied_groups, key=self._regret2_value_priority),
+                        copied_units,
+                    )
+                    if copied_value is None:
+                        return None
+                    value_parts.extend(copied_value)
+                if unique_units:
+                    unique_value = self._take_regret2_groups(
+                        sorted(unique_groups, key=self._regret2_value_priority),
+                        unique_units,
+                    )
+                    if unique_value is None:
+                        return None
+                    value_parts.extend(unique_value)
+                value_groups = tuple(value_parts)
+        if value_groups is None:
+            value_groups = self._take_regret2_groups(
+                sorted(groups, key=self._regret2_value_priority),
+                required_units,
+            )
+        if value_groups is None:
+            return None
+        plans = (
+            Regret2Plan(
+                REGRET2_EXPERTS[0],
+                tuple(group.content_id for group in lru_groups),
+                tuple(group.release_units for group in lru_groups),
+            ),
+            Regret2Plan(
+                REGRET2_EXPERTS[1],
+                tuple(group.content_id for group in value_groups),
+                tuple(group.release_units for group in value_groups),
+            ),
+        )
+        if frozenset(plans[0].logical_content_ids) == frozenset(
+            plans[1].logical_content_ids
+        ):
+            return (
+                tuple(key for group in lru_groups for key in group.keys),
+                None,
+                "regret2_experts_agree",
+            )
+        decision = engine.select(
+            tier_name,
+            request_id,
+            plans,
+        )
+        if decision is None:
+            return None
+        selected_groups = {group.content_id: group for group in groups}
+        selected = tuple(
+            key
+            for content_id in decision.plan.logical_content_ids
+            for key in selected_groups[content_id].keys
+        )
+        if self.metrics is not None:
+            self.metrics.record(
+                "regret2_plan_selected",
+                success=True,
+                request_id=request_id,
+                tier=tier_name,
+                expert=decision.expert,
+                release_units=decision.plan.total_release_units,
+                disagreement=decision.disagreement,
+            )
+        return selected, decision.token, "regret2_expert"
+
+    def close_regret2_eviction(
+        self,
+        token: int | None,
+        selected: Iterable[OffloadKey],
+        applied: Iterable[OffloadKey],
+    ) -> bool:
+        if token is None or self.regret2_engine is None:
+            return False
+        selected_keys = tuple(selected)
+        applied_keys = tuple(applied)
+        if selected_keys != applied_keys:
+            return False
+        groups = self._complete_regret2_groups(selected_keys)
+        if sum(group.release_units for group in groups) != len(selected_keys):
+            return False
+        closed = self.regret2_engine.close_applied(
+            token,
+            tuple(group.content_id for group in groups),
+            tuple(group.release_units for group in groups),
+        )
+        if closed and self.metrics is not None:
+            self.metrics.record(
+                "regret2_plan_applied",
+                success=True,
+                logical_groups=len(groups),
+                release_units=len(selected_keys),
+            )
+        return closed
+
+    def discard_regret2_selection(self, token: int | None) -> bool:
+        return bool(
+            self.regret2_engine is not None
+            and self.regret2_engine.discard(token)
+        )
+
+    def observe_external_load_feedback(
+        self,
+        keys: Iterable[OffloadKey],
+        request_id: str,
+        source_by_key: dict[OffloadKey, dict[str, Any]],
+    ) -> int:
+        if self.regret2_engine is None:
+            return 0
+        staged = 0
+        for group in self._complete_regret2_groups(keys):
+            sources = {source_by_key[key].get("source") for key in group.keys}
+            if len(sources) != 1:
+                continue
+            source = next(iter(sources))
+            if source not in {"cpu_primary", "ssd_promotion"}:
+                continue
+            staged += self.regret2_engine.observe_recall(
+                request_id,
+                group.content_id,
+                source=str(source),
+            )
+        return staged
+
+    def latest_request_id(self, keys: Iterable[OffloadKey]) -> str:
+        for key in keys:
+            state = self._states.get(key)
+            if state is not None and state.latest_request_id:
+                return state.latest_request_id
+        return ""
+
+    def admit(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, OffloadKey]],
+    ) -> Sequence[bool]:
+        del request_id
+        return (True,) * len(candidates)
+
+    def close_admission(
+        self,
+        request_id: str,
+        admitted_keys: Sequence[OffloadKey],
+        bypassed_keys: Sequence[OffloadKey],
+    ) -> None:
+        del request_id, admitted_keys, bypassed_keys
+
+    def prepare_native_victims(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, int, OffloadKey | None]],
+        native_handles: Sequence[int],
+    ) -> tuple[int | None, Sequence[int] | None]:
+        cached_native = tuple(
+            candidates[handle][2]
+            for handle in native_handles
+            if candidates[handle][2] is not None
+        )
+        if not cached_native:
+            return None, None
+        result = self.select_regret2_eviction(
+            (key for _handle, _block_id, key in candidates if key is not None),
+            len(cached_native),
+            tier=Tier.GPU,
+            request_id=request_id,
+            preserve_last_copy=True,
+        )
+        if result is None:
+            return None, None
+        selected_keys, token, _reason = result
+        handle_by_key = {
+            key: handle
+            for handle, _block_id, key in candidates
+            if key is not None
+        }
+        blank_handles = [
+            handle
+            for handle in native_handles
+            if candidates[handle][2] is None
+        ]
+        selected_handles = tuple(
+            (*blank_handles, *(handle_by_key[key] for key in selected_keys))
+        )
+        return (
+            token,
+            None
+            if selected_handles == tuple(native_handles)
+            else selected_handles,
+        )
+
+    def close_native_victims(
+        self,
+        request_id: str,
+        token: int | None,
+        selected: Sequence[tuple[int, int, OffloadKey]],
+        applied: Sequence[tuple[int, int, OffloadKey]],
+    ) -> None:
+        del request_id
+        self.close_regret2_eviction(
+            token,
+            (key for _handle, _block_id, key in selected),
+            (key for _handle, _block_id, key in applied),
+        )
+
+    def _stage_gpu_access(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, OffloadKey]],
+        *,
+        recomputed: bool,
+    ) -> None:
+        positions = {
+            self.content_id(key): int(position) for position, key in candidates
+        }
+        self.begin_request(request_id)
+        self._observe_order(
+            (key for _position, key in candidates),
+            request_id,
+            self.block_tokens,
+            positions,
+        )
+        staged = self._gpu_access_staged.setdefault(
+            request_id, OrderedDict()
+        )
+        for position, key in candidates:
+            prior = staged.get(key)
+            staged[key] = (
+                int(position),
+                recomputed or (prior is not None and prior[1]),
+            )
+
+    def stage_hits(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, OffloadKey]],
+    ) -> None:
+        self._stage_gpu_access(request_id, candidates, recomputed=False)
+
+    def stage_new_blocks(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, OffloadKey]],
+    ) -> None:
+        self._stage_gpu_access(request_id, candidates, recomputed=True)
+
+    def complete_access(self, request_id: str, completed_blocks: int) -> None:
+        staged = self._gpu_access_staged.get(request_id)
+        if staged is None or completed_blocks <= 0:
+            return
+        positions = sorted({position for position, _new in staged.values()})[
+            : int(completed_blocks)
+        ]
+        completed_positions = set(positions)
+        completed = tuple(
+            key
+            for key, (position, _new) in staged.items()
+            if position in completed_positions
+        )
+        self.touch(completed, request_id)
+        if self.regret2_engine is not None:
+            recomputed = tuple(
+                key
+                for key in completed
+                if staged[key][1]
+            )
+            for group in self._complete_regret2_groups(recomputed):
+                self.regret2_engine.observe_recall(
+                    request_id,
+                    group.content_id,
+                    source="recompute",
+                )
+        for key in completed:
+            staged.pop(key, None)
+        if not staged:
+            self._gpu_access_staged.pop(request_id, None)
 
     def begin_request(self, req_id: str) -> bool:
         created = req_id not in self._active_request_ids
@@ -339,6 +899,7 @@ class SAVERPolicyCoordinator:
                     )
 
     def finish_request(self, req_id: str, *, commit_allowed: bool = True) -> None:
+        was_active = req_id in self._active_request_ids
         self._active_request_ids.discard(req_id)
         self._request_order.pop(req_id, None)
         for key in self._request_keys.pop(req_id, set()):
@@ -349,6 +910,10 @@ class SAVERPolicyCoordinator:
             state.active_requests.discard(req_id)
             if commit_allowed:
                 state.finished_owners += 1
+            if state.cpu_resident:
+                self.refresh_resident(Tier.CPU, key)
+            if state.ssd_resident:
+                self.refresh_resident(Tier.SSD, key)
         self._request_positions.pop(req_id, None)
         self._ready_keys.pop(req_id, None)
         self._ready_groups.pop(req_id, None)
@@ -359,6 +924,21 @@ class SAVERPolicyCoordinator:
                 generation,
                 commit_allowed=commit_allowed,
             )
+        if was_active and self.regret2_engine is not None:
+            commit = self.regret2_engine.finish_request(
+                req_id,
+                commit_allowed=commit_allowed,
+            )
+            if self.metrics is not None:
+                self.metrics.record(
+                    "regret2_clean_feedback",
+                    success=True,
+                    request_id=req_id,
+                    commit_allowed=commit.clean,
+                    published_decisions=commit.published_decisions,
+                    feedback_updates=commit.feedback_updates,
+                )
+        self._gpu_access_staged.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
         self._trim_states()
 
@@ -384,6 +964,12 @@ class SAVERPolicyCoordinator:
             self._ready_keys.pop(req_id, None)
             self._ready_groups.pop(req_id, None)
             self._request_reused.pop(req_id, None)
+            self._gpu_access_staged.pop(req_id, None)
+            if self.regret2_engine is not None:
+                self.regret2_engine.finish_request(
+                    req_id,
+                    commit_allowed=False,
+                )
         if not profile_existed:
             self._recompute_profiles.pop(req_id, None)
 
@@ -607,10 +1193,14 @@ class SAVERPolicyCoordinator:
     def track_cpu_block(self, key: OffloadKey, block: BlockStatus) -> None:
         self._cpu_blocks[key] = block
         self._state(key).cpu_resident = True
+        self.publish_resident(Tier.CPU, key)
 
     def mark_cpu_resident(self, key: OffloadKey, resident: bool) -> None:
         self._state(key).cpu_resident = bool(resident)
-        if not resident:
+        if resident:
+            self.publish_resident(Tier.CPU, key)
+        else:
+            self.retire_resident(Tier.CPU, key)
             self._cpu_blocks.pop(key, None)
             self._urgent_backing.pop(key, None)
 
@@ -662,9 +1252,11 @@ class SAVERPolicyCoordinator:
         state.ssd_resident = bool(success)
         state.ssd_backing_state = "resident" if success else "failed"
         if success:
+            self.publish_resident(Tier.SSD, key)
             state.ssd_backing_attempts = 0
             self._urgent_backing.pop(key, None)
         else:
+            self.retire_resident(Tier.SSD, key)
             state.ssd_backing_attempts += 1
 
     def mark_ssd_skipped(self, key: OffloadKey, *, reason: str) -> None:
@@ -673,6 +1265,7 @@ class SAVERPolicyCoordinator:
         self._inflight_backing.discard(key)
         state.ssd_resident = False
         state.ssd_backing_state = "failed"
+        self.retire_resident(Tier.SSD, key)
         state.ssd_backing_attempts += 1
 
     def observe_ssd_resident(self, key: OffloadKey) -> None:
@@ -680,12 +1273,14 @@ class SAVERPolicyCoordinator:
         state.ssd_resident = True
         state.ssd_backing_state = "resident"
         state.ssd_backing_attempts = 0
+        self.publish_resident(Tier.SSD, key)
 
     def mark_ssd_absent(self, key: OffloadKey) -> None:
         state = self._state(key)
         was_resident = state.ssd_resident or state.ssd_backing_state == "resident"
         state.ssd_resident = False
         state.ssd_backing_state = "not_requested"
+        self.retire_resident(Tier.SSD, key)
         if was_resident:
             state.ssd_backing_attempts = 0
 
@@ -840,11 +1435,15 @@ class SAVERPolicyCoordinator:
         self._ready_groups.clear()
         self._request_reused.clear()
         self._chain_generations.clear()
+        self._gpu_access_staged.clear()
         self._urgent_backing.clear()
         self._inflight_backing.clear()
         self._recompute_profiles.clear()
+        self.resident_candidates.clear()
         if self.eviction_engine is not None:
             self.eviction_engine.reset()
+        if self.regret2_engine is not None:
+            self.regret2_engine.reset()
 
     def emit_feature_summary(self) -> None:
         return
@@ -864,6 +1463,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         )
         self.cache_capacity = int(cache_capacity)
         self._pending_source_slot_offer: PromotionSourceSlotOffer | None = None
+        self._pending_eviction_request_id = ""
         self._pending_eviction_generation: int | None = None
         self._pending_promotion_eviction = False
         self._eviction_shortfall: dict[str, int | str] | None = None
@@ -877,6 +1477,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         *,
         promotion: bool = False,
     ) -> None:
+        self._pending_eviction_request_id = req_id
         self._pending_eviction_generation = self.coordinator._chain_generations.get(
             req_id
         )
@@ -884,6 +1485,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self._pending_promotion_eviction = promotion
 
     def discard_staged_eviction(self) -> None:
+        self._pending_eviction_request_id = ""
         self._pending_eviction_generation = None
         self._pending_source_slot_offer = None
         self._pending_promotion_eviction = False
@@ -1024,9 +1626,12 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self.coordinator.mark_cpu_resident(key, False)
 
     def touch(self, keys: Iterable[OffloadKey]) -> None:
+        touched: list[OffloadKey] = []
         for key in reversed(tuple(keys)):
             if key in self.blocks:
                 self.blocks.move_to_end(key)
+                touched.append(key)
+        self.coordinator.touch_resident(Tier.CPU, touched)
 
     def first_admission_reference(
         self,
@@ -1075,9 +1680,11 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self._promotion_eviction_action = None
         self._promotion_source_slot_offer = None
         exact_plan = self._pending_source_slot_offer
+        request_id = self._pending_eviction_request_id
         generation = self._pending_eviction_generation
         promotion = self._pending_promotion_eviction
         self._pending_source_slot_offer = None
+        self._pending_eviction_request_id = ""
         self._pending_eviction_generation = None
         self._pending_promotion_eviction = False
         if n == 0:
@@ -1088,8 +1695,39 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self.coordinator.update_cpu_pressure(
             len(self.blocks) / max(1, self.cache_capacity)
         )
-        physical_window = tuple(
-            islice(self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW)
+        indexed_regret2 = None
+        if (
+            exact_plan is None
+            and self.coordinator.policy_mode == "regret2"
+            and not promotion
+        ):
+
+            def legal(candidate: ResidentCandidate) -> bool:
+                for key in candidate.physical_keys:
+                    block = self.blocks.get(key)
+                    if (
+                        block is None
+                        or block.ref_cnt != 0
+                        or key in protected
+                        or not self.coordinator.can_evict_without_backing(key)
+                    ):
+                        return False
+                return True
+
+            indexed_regret2 = self.coordinator.select_indexed_regret2_eviction(
+                n,
+                tier=Tier.CPU,
+                request_id=request_id,
+                legal=legal,
+            )
+            if indexed_regret2 is None:
+                return None
+        physical_window = (
+            ()
+            if indexed_regret2 is not None
+            else tuple(
+                islice(self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW)
+            )
         )
         window_candidates = [
             (key, block)
@@ -1120,8 +1758,12 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             if not valid:
                 self._capture_eviction_shortfall(n, protected)
                 return None
+        elif indexed_regret2 is not None:
+            indexed_selected, regret2_token, _reason = indexed_regret2
+            selected = list(indexed_selected)
         else:
             selected: list[OffloadKey] | None = None
+            regret2_token: int | None = None
             chain_window = (
                 self.coordinator.policy_mode == "chain"
                 and (
@@ -1202,7 +1844,10 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         for key, _block in candidates
                         if key not in safe_keys
                     )
-                    if promotion and self.coordinator.policy_mode == "lru":
+                    if promotion and self.coordinator.policy_mode in {
+                        "lru",
+                        "regret2",
+                    }:
                         selected = list(
                             islice(
                                 (
@@ -1217,7 +1862,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         )
                     if selected is None or len(selected) < n:
                         offer_allowed = promotion and (
-                            self.coordinator.policy_mode == "lru"
+                            self.coordinator.policy_mode in {"lru", "regret2"}
                             or n > CHAIN_SURVIVAL_CANDIDATE_WINDOW
                         )
                         if offer_allowed:
@@ -1252,6 +1897,8 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     if chain_window
                     else [key for key, _block in candidates[:n]]
                 )
+        if exact_plan is not None:
+            regret2_token = None
 
         victims = [(key, self.blocks[key]) for key in selected]
         applied: list[OffloadKey] = []
@@ -1259,6 +1906,11 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             del self.blocks[key]
             self.coordinator.record_eviction(key)
             applied.append(key)
+        self.coordinator.close_regret2_eviction(
+            regret2_token,
+            selected,
+            applied,
+        )
         self.coordinator.close_eviction(selected, applied, generation)
         return victims
 

@@ -3,7 +3,7 @@
 | 路径 | 用途 |
 |---|---|
 | `src/integration/vllm/offloading/` | OffloadingSpec、CPU/SSD manager、策略 adapter、I/O 与事件 |
-| `src/saver/engine/` | chain survival 与 tier exchange |
+| `src/saver/engine/` | chain survival、regret2在线专家、逻辑resident index与tier exchange |
 | `src/runtime/native_runner.py` | canonical 原生服务、arrival replay、结果与物理指标 |
 | `src/runtime/competition_metrics.py` | 容量/RPS 边界、SLO goodput 与比赛汇总 |
 | `src/runtime/prefix_reuse_metrics.py` | 连续 prefix / scatter reducer |

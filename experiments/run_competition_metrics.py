@@ -28,6 +28,20 @@ from src.runtime.competition_metrics import (
     search_integer_boundary,
     search_sustainable_rate,
 )
+from src.runtime.adaptive_trace import (
+    build_event_stream,
+    build_scored_windows,
+    load_event_stream,
+    load_trace,
+)
+from src.runtime.prefix_reuse_metrics import (
+    OfflineReplayConfig,
+    replay_policies,
+)
+from src.runtime.competition_metrics import (
+    assess_regret2_replay,
+    compare_offline_replays,
+)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -759,6 +773,62 @@ def _build_scorecard(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def _run_regret2(args: argparse.Namespace) -> dict[str, Any]:
+    """Run the same local event stream through the offline policy engines."""
+    manifest_path = args.manifest or args.trace.with_name("manifest.json")
+    requests, manifest = load_trace(args.trace, manifest_path)
+    events = load_event_stream(
+        args.event_stream,
+        trace_path=args.trace,
+        manifest=manifest,
+    )
+    if not events:
+        events = build_event_stream(
+            requests,
+            block_tokens=int(manifest.get("block_tokens", 16)),
+        )
+    windows = manifest.get("scored_windows")
+    if not isinstance(windows, list):
+        windows = build_scored_windows(
+            events,
+            scored_phases=tuple(manifest.get("score_phases") or ()),
+        )
+    policies = tuple(args.policies)
+    replay_results = replay_policies(
+        events,
+        policies=policies,
+        config=OfflineReplayConfig(
+            gpu_blocks=args.gpu_blocks,
+            cpu_blocks=args.cpu_blocks,
+            ssd_blocks=args.ssd_blocks,
+        ),
+        scored_windows=windows,
+    )
+    report = {
+        "schema_version": "saver.regret2-offline-cli.v1",
+        "trace": str(args.trace.resolve()),
+        "manifest": str(manifest_path.resolve()),
+        "request_count": len(requests),
+        "event_count": len(events),
+        "trace_profile": {
+            "trace_kind": manifest.get("trace_kind"),
+            "session_count": manifest.get("session_count"),
+            "epoch_count": manifest.get("epoch_count"),
+            "formal_performance_point": (
+                int(manifest.get("request_count", 0) or 0) == 480
+                and int(manifest.get("session_count", 0) or 0) == 64
+            ),
+            "severe_degradation_smoke": int(manifest.get("request_count", 0) or 0) == 64,
+        },
+        "scored_windows": windows,
+        "policies": replay_results,
+        "comparison": compare_offline_replays(replay_results),
+    }
+    report["regret2_assessment"] = assess_regret2_replay(replay_results)
+    _write_json(args.output_dir / "regret2.json", report)
+    return report
+
+
 def _common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--trace", type=Path, required=True)
@@ -843,6 +913,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     scorecard.add_argument("--capacity-result", type=Path)
     scorecard.add_argument("--throughput-result", type=Path)
     scorecard.add_argument("--output-dir", type=Path, required=True)
+
+    regret2 = commands.add_parser(
+        "regret2",
+        help="replay one emitted event stream through offline regret2 policies",
+    )
+    regret2.add_argument("--trace", type=Path, required=True)
+    regret2.add_argument("--manifest", type=Path)
+    regret2.add_argument("--event-stream", type=Path)
+    regret2.add_argument("--output-dir", type=Path, required=True)
+    regret2.add_argument(
+        "--policies",
+        nargs="+",
+        default=["lru", "last-copy", "current-chain", "regret2", "oracle"],
+        choices=("lru", "last-copy", "current-chain", "regret2", "oracle"),
+    )
+    regret2.add_argument("--gpu-blocks", type=int, default=160)
+    regret2.add_argument("--cpu-blocks", type=int, default=192)
+    regret2.add_argument("--ssd-blocks", type=int, default=224)
     return parser.parse_args(argv)
 
 
@@ -856,6 +944,8 @@ def main(argv: list[str] | None = None) -> int:
         report = _run_capacity(args)
     elif args.command == "assess-capacity":
         report = _assess_capacity(args)
+    elif args.command == "regret2":
+        report = _run_regret2(args)
     else:
         report = _build_scorecard(args)
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))

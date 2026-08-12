@@ -79,6 +79,16 @@ def _admission_manager() -> SAVERPrimaryTierOffloadingManager:
     return manager
 
 
+def test_hybrid_regret2_keeps_gpu_hook_dormant() -> None:
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="regret2",
+    )
+    assert manager.gpu_apc_hook is None
+
+
 def _activate_admission_chain(manager: SAVERPrimaryTierOffloadingManager) -> None:
     engine = manager._coordinator.eviction_engine
     assert engine is not None

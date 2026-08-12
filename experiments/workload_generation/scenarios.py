@@ -126,6 +126,10 @@ def _point(
     dynamic_output_probe: bool = False,
     capacity_experiment: CapacityExperimentSpec | None = None,
     namespaces: tuple[str, ...] = ("model-a",),
+    trace_kind: str = "canonical",
+    session_count: int | None = None,
+    epoch_count: int | None = None,
+    scored_window_phases: tuple[str, ...] = (),
 ) -> WorkloadPointSpec:
     result = WorkloadPointSpec(
         point_id=point_id,
@@ -146,6 +150,10 @@ def _point(
         ),
         output_probe_expected_source=output_probe_expected_source,
         capacity_experiment=capacity_experiment,
+        trace_kind=trace_kind,
+        session_count=session_count,
+        epoch_count=epoch_count,
+        scored_window_phases=scored_window_phases,
     )
     result.validate()
     return result
@@ -1005,6 +1013,356 @@ def build_active_kv_workloads() -> tuple[WorkloadPointSpec, ...]:
     )
 
 
+def _regret2_schedule(session_count: int, epoch: int) -> tuple[int, ...]:
+    """Return a deterministic hot/cold order without random trace state."""
+    return tuple(
+        sorted(
+            range(session_count),
+            key=lambda index: ((index * 7 + epoch * 11) % session_count, index),
+        )
+    )
+
+
+def _build_regret2_point(
+    point_id: str,
+    *,
+    request_count: int,
+    session_count: int,
+    epoch_count: int,
+    base_blocks: int,
+    extension_blocks: int,
+    extra_per_epoch: int = 0,
+    role: str = "adaptability",
+) -> WorkloadPointSpec:
+    """Build the small mechanism, smoke, formal, and extension traces.
+
+    Epoch zero opens one root per session. Later epochs append one real child
+    per session and optionally revisit a deterministic hot subset.  Revisit
+    rows point at an existing leaf, so the materializer measures reuse from
+    token LCP rather than from a scenario label.
+    """
+    if request_count <= 0 or session_count <= 0 or epoch_count <= 0:
+        raise ValueError("regret2 trace dimensions must be positive")
+    if request_count < session_count:
+        raise ValueError("regret2 trace needs one root request per session")
+    rows: list[RequestSpec] = []
+    nodes: list[ContentNode] = []
+    last_node: dict[int, str] = {}
+    last_request: dict[int, str] = {}
+    turns: dict[int, int] = {}
+
+    def append_request(
+        session: int,
+        phase: str,
+        *,
+        new_node: bool,
+        parent_request_id: str | None = None,
+    ) -> None:
+        turn = turns.get(session, 0) + 1 if new_node else turns.get(session, 1)
+        request_id = f"{point_id}-e{phase.rsplit('-', 1)[-1]}-s{session:03d}-t{turn:02d}-{len(rows):04d}"
+        if new_node:
+            node_id = f"{point_id}-session-{session:03d}-turn-{turn:02d}"
+            nodes.append(
+                ContentNode(
+                    node_id,
+                    last_node.get(session),
+                    base_blocks if turn == 1 else extension_blocks,
+                    sharing_scope="content_shared",
+                )
+            )
+            last_node[session] = node_id
+            turns[session] = turn
+            parent_request_id = last_request.get(session)
+        else:
+            node_id = last_node[session]
+        rows.append(
+            RequestSpec(
+                request_id=request_id,
+                timestamp=float(len(rows)),
+                leaf_id=node_id,
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase=phase,
+                scenario="regret2_long_trace",
+                tenant_id=f"session-{session:03d}",
+                parent_request_id=parent_request_id,
+                epoch=int(phase.rsplit("-", 1)[-1]),
+            )
+        )
+        last_request[session] = request_id
+
+    for epoch in range(epoch_count):
+        phase = f"epoch-{epoch}"
+        target = session_count if epoch == 0 else session_count + extra_per_epoch
+        remaining = request_count - len(rows)
+        target = min(target, remaining)
+        if target <= 0:
+            break
+        order = _regret2_schedule(session_count, epoch)
+        if epoch == 0:
+            for session in order[:target]:
+                append_request(session, phase, new_node=True)
+            continue
+        base_count = min(session_count, target)
+        for session in order[:base_count]:
+            append_request(session, phase, new_node=True)
+        for session in order[: target - base_count]:
+            append_request(session, phase, new_node=False)
+
+    if len(rows) != request_count:
+        raise ValueError(
+            f"regret2 trace schedule produced {len(rows)} requests, expected {request_count}"
+        )
+    score_phases = tuple(f"epoch-{epoch}" for epoch in range(1, epoch_count))
+    node_by_id = {node.content_id: node for node in nodes}
+    seen_nodes: set[str] = set()
+    working_set_by_phase: dict[str, int] = {}
+
+    def path_ids(leaf_id: str) -> tuple[str, ...]:
+        path: list[str] = []
+        current = leaf_id
+        while current:
+            path.append(current)
+            current = node_by_id[current].parent_id or ""
+        return tuple(reversed(path))
+
+    for request in rows:
+        for node_id in path_ids(request.leaf_id):
+            seen_nodes.add(node_id)
+        working_set_by_phase[request.phase] = sum(
+            node_by_id[node_id].block_count for node_id in seen_nodes
+        )
+
+    def zone(blocks: int) -> str:
+        if blocks <= 160:
+            return "gpu"
+        if blocks <= 352:
+            return "cpu"
+        return "ssd"
+
+    tier_capacity = TierCapacitySpec(
+        gpu_blocks=160,
+        cpu_blocks=192,
+        ssd_blocks=224,
+        expected_zone_by_phase=tuple(
+            (phase, zone(blocks)) for phase, blocks in working_set_by_phase.items()
+        ),
+    )
+    return _point(
+        point_id,
+        role,
+        "regret2_long_trace",
+        tuple(nodes),
+        tuple(rows),
+        f"Deterministic regret2 trace with {request_count} requests, {session_count} sessions, and {epoch_count} epochs.",
+        capacity_blocks=576,
+        tier_capacity=tier_capacity,
+        score_phases=score_phases,
+        output_probe=False,
+        output_probe_expected_source=None,
+        trace_kind="regret2",
+        session_count=session_count,
+        epoch_count=epoch_count,
+        scored_window_phases=score_phases,
+    )
+
+
+def build_regret2_mechanism_point() -> WorkloadPointSpec:
+    return _build_regret2_point(
+        "regret2-mechanism-16",
+        request_count=16,
+        session_count=4,
+        epoch_count=4,
+        base_blocks=6,
+        extension_blocks=2,
+    )
+
+
+def build_regret2_smoke_point() -> WorkloadPointSpec:
+    return _build_regret2_point(
+        "regret2-smoke-64",
+        request_count=64,
+        session_count=16,
+        epoch_count=4,
+        base_blocks=6,
+        extension_blocks=2,
+        role="calibration",
+    )
+
+
+def build_regret2_long_trace_point() -> WorkloadPointSpec:
+    point_id = "regret2-long-480"
+    window_names = (
+        "w00-warmup-stable",
+        "w01-warmup-pressure-feedback",
+        "w02-stable-recall",
+        "w03-branch-expand",
+        "w04-drift-old-working-set",
+        "w05-pressure-scan",
+        "w06-migration-new-working-set",
+        "w07-pressure-branch",
+        "w08-migration-return",
+        "w09-stable-branch-recall",
+    )
+    nodes: list[ContentNode] = []
+    requests: list[RequestSpec] = []
+    roots: dict[int, str] = {}
+    latest_request_by_node: dict[str, str] = {}
+    branches: dict[tuple[str, int], str] = {}
+
+    def append(
+        session: int,
+        window_index: int,
+        *,
+        node_id: str | None = None,
+        branch: str | None = None,
+        branch_blocks: int = 8,
+    ) -> None:
+        phase = f"epoch-{window_index // 2}"
+        window = window_names[window_index]
+        parent_request_id = None
+        if session not in roots:
+            node_id = f"{point_id}-session-{session:03d}-root"
+            nodes.append(ContentNode(node_id, None, 12))
+            roots[session] = node_id
+        elif branch is not None:
+            parent_id = roots[session]
+            node_id = f"{point_id}-session-{session:03d}-{branch}"
+            nodes.append(ContentNode(node_id, parent_id, branch_blocks))
+            branches[(branch, session)] = node_id
+            parent_request_id = latest_request_by_node[parent_id]
+        elif node_id is None:
+            node_id = roots[session]
+        request_id = f"{point_id}-{window}-s{session:03d}-{len(requests):03d}"
+        requests.append(
+            RequestSpec(
+                request_id=request_id,
+                timestamp=float(len(requests)),
+                leaf_id=node_id,
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase=phase,
+                scenario=window.removeprefix(f"w{window_index:02d}-"),
+                tenant_id=f"session-{session:03d}",
+                parent_request_id=parent_request_id,
+                epoch=window_index // 2,
+                score_window=window,
+            )
+        )
+        latest_request_by_node[node_id] = request_id
+
+    for session in range(32):
+        append(session, 0)
+    for session in range(16):
+        append(session, 0)
+
+    for session in range(32, 64):
+        append(session, 1)
+    for session in range(16):
+        append(session, 1)
+
+    for _ in range(3):
+        for session in range(16):
+            append(session, 2)
+
+    for session in range(16):
+        append(session, 3, branch="branch-a", branch_blocks=4)
+    for _ in range(2):
+        for session in range(16):
+            append(session, 3, node_id=branches[("branch-a", session)])
+
+    for _ in range(3):
+        for session in range(16, 32):
+            append(session, 4)
+
+    for session in range(32, 64):
+        append(session, 5, branch="pressure-a")
+    for session in range(32, 48):
+        append(session, 5, node_id=branches[("pressure-a", session)])
+
+    for _ in range(3):
+        for session in range(32, 48):
+            append(session, 6, node_id=branches[("pressure-a", session)])
+
+    for session in range(16, 48):
+        append(session, 7, branch="pressure-b")
+    for session in range(32, 48):
+        append(session, 7, node_id=branches[("pressure-b", session)])
+
+    for _ in range(3):
+        for session in range(16):
+            append(session, 8)
+
+    for _ in range(3):
+        for session in range(16):
+            append(session, 9, node_id=branches[("branch-a", session)])
+
+    tier_capacity = TierCapacitySpec(
+        gpu_blocks=160,
+        cpu_blocks=192,
+        ssd_blocks=224,
+        expected_zone_by_phase=tuple(
+            (f"epoch-{epoch}", "overflow") for epoch in range(5)
+        ),
+    )
+    return _point(
+        point_id,
+        "adaptability",
+        "regret2_long_trace",
+        tuple(nodes),
+        tuple(requests),
+        "Ten contiguous analysis windows over five barrier epochs with warmup feedback, stable, branch, drift, pressure, and working-set migration.",
+        capacity_blocks=576,
+        tier_capacity=tier_capacity,
+        score_phases=tuple(f"epoch-{epoch}" for epoch in range(1, 5)),
+        output_probe=False,
+        output_probe_expected_source=None,
+        trace_kind="regret2",
+        session_count=64,
+        epoch_count=5,
+        scored_window_phases=window_names[2:],
+    )
+
+
+def build_regret2_extension_point() -> WorkloadPointSpec:
+    return _build_regret2_point(
+        "regret2-extension-800",
+        request_count=800,
+        session_count=100,
+        epoch_count=5,
+        base_blocks=1,
+        extension_blocks=1,
+        extra_per_epoch=75,
+    )
+
+
+def build_regret2_workloads() -> tuple[WorkloadPointSpec, ...]:
+    """Return explicit-only regret2 traces in cheap-to-expensive order."""
+    return (
+        build_regret2_mechanism_point(),
+        build_regret2_smoke_point(),
+        build_regret2_long_trace_point(),
+        build_regret2_extension_point(),
+    )
+
+
+def build_regret2_point(point_id: str) -> WorkloadPointSpec:
+    points = {point.point_id: point for point in build_regret2_workloads()}
+    aliases = {
+        "regret2-mechanism": "regret2-mechanism-16",
+        "regret2-smoke": "regret2-smoke-64",
+        "regret2-long": "regret2-long-480",
+        "regret2-extension": "regret2-extension-800",
+    }
+    return points[aliases.get(point_id, point_id)]
+
+
+# Short aliases keep the public workload API convenient for experiment code.
+build_regret2_long_trace = build_regret2_long_trace_point
+
+
 def build_native_workloads() -> tuple[WorkloadPointSpec, ...]:
     return (
         build_tier_growing_point(),
@@ -1029,5 +1387,12 @@ __all__ = [
     "build_high_stable_hot_cold_point",
     "build_multi_tenant_abrupt_recall_point",
     "build_native_workloads",
+    "build_regret2_extension_point",
+    "build_regret2_long_trace",
+    "build_regret2_long_trace_point",
+    "build_regret2_mechanism_point",
+    "build_regret2_point",
+    "build_regret2_smoke_point",
+    "build_regret2_workloads",
     "build_rag_long_doc_point",
 ]

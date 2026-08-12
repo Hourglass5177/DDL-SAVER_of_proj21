@@ -89,10 +89,38 @@ abrupt点的LRU虽然48/48、physical/tier有效，但target的1536-token `cpu_p
 最终是五个有正确性资格的场景全部正收益或非退化，其中tier-growing保留可复现的在线prefix正收益；六个计划点中
 五个达到冻结目标，一个因输出正确性判为N/A。策略层到此冻结，不再用新权重、阈值或同一victim集合排序公式微调。
 
-## 当前任务：无，策略层已冻结
+## regret2长trace三级在线学习冲刺：Candidate成功
 
-Release检查为`263 passed`；compileall与`git diff --check`通过。云端最终矩阵工件和abrupt失败工件保留，
-runner与vLLM进程已经清空。此后仅当发现新的终态安全动作空间及可辨识固定点时才重开策略研究。
+已实现确定性last-copy/source-slot基座上的GPU/CPU/SSD分tier双专家残余学习。策略只在LRU与reuse-prefix
+专家形成相同释放单位的完整计划时选择，实际应用后等待request clean finish提交反馈；promotion仍走确定性路径。
+全局resident index只保存逻辑内容与完整group，不保存allocator slot或物理block ID。
+
+正式固定点为Qwen3-4B、FP8/Triton、3 RPS、32 output tokens、16-token block、GPU/CPU/SSD=
+`160/192/224`、480请求/64会话。trace含10个连续48请求窗口，前2个warmup、后8个评分；累计完整逻辑工作集
+为`768/832/1088/1344/1344 blocks`。正式原始工件位于
+`/root/autodl-tmp/regret2-formal-20260812`，保留bundle、LRU、冻结chain、regret2、repeat与Release日志。
+
+| run | 评分窗口continuous physical | 全trace continuous physical | request throughput | mean/P95 TTFT |
+|---|---:|---:|---:|---:|
+| LRU | `40,960/89,088` | `44,032/95,232` | `2.997461 req/s` | `53.010/102.615 ms` |
+| frozen chain | `36,864/89,088` | `39,936/95,232` | `3.000501 req/s` | `40.295/55.346 ms` |
+| regret2 | `48,896/89,088` | `52,064/95,232` | `2.998284 req/s` | `58.564/101.962 ms` |
+| regret2 repeat | `48,864/89,088` | `52,032/95,232` | `2.998776 req/s` | `56.826/97.263 ms` |
+
+- repeat评分收益相对LRU为`+7,904 tokens / +19.296%`，相对冻结chain为`+12,000 tokens / +32.552%`；
+  全trace相对LRU为`+18.169%`。两次regret2全trace只差32 tokens。
+- repeat吞吐为LRU的`100.044%`，mean TTFT为`107.198%`，P95为`94.784%`，通过95%/110%/120% guardrail。
+- 四个正式run均480/480成功，physical与tier资格有效。chain和两次regret2还用动态`any_external` probe验证：
+  真实CPU或SSD完整load形成的192-token边界与同服务GPU-resident reference输出逐字一致。
+- regret2首轮有563次专家分歧选择并全部应用；GPU/CPU分别明显选择reuse-prefix与LRU两种专家，480个请求均clean
+  finish，反馈不依赖catalog或文件计数。小trace未触发GPU victim hook不作收益判断。
+- 早期smoke暴露两项benchmark实现错误并已修复：tier资格曾硬编码`phase == recall`；eligible LCP曾漏记依赖请求
+  已生成且成为子prompt的冻结continuation。修复后只扩大真实物化复用边界，不截断或伪造API cached tokens。
+- 最终审计补齐三项实际闭环：run contract记录有效last-copy且策略不再隐式改变该边界；SSD reservation删除victim
+  后立即登记actual applied；离线replay复用生产三级Regret2生命周期。hybrid GPU hook保持原生路径。
+
+最终Release检查为`277 passed`；compileall与`git diff --check`通过。冲刺完成，当前无性能任务。
+heldout、容量搜索、800请求扩展、`M_working-set`与新矩阵均未获Go，不运行。
 
 ## 比赛对齐与范围
 

@@ -57,8 +57,8 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(
             self.extra_config.get("policy_mode", "chain")
         ).lower()
-        if self.policy_mode not in {"chain", "lru"}:
-            raise ValueError("policy_mode must be chain or lru")
+        if self.policy_mode not in {"chain", "lru", "regret2"}:
+            raise ValueError("policy_mode must be chain, lru or regret2")
         self.promotion_max_owners = int(
             self.extra_config.get("promotion_max_owners", 2)
         )
@@ -255,6 +255,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_run_id=metrics_run_id,
             coordinator=coordinator,
         )
+        last_copy_enabled = bool(self.ssd_last_copy_admission)
         secondary = []
         if self.ssd_bytes:
             secondary.append(
@@ -285,7 +286,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                         if "ssd_max_pending_write_bytes" in self.extra_config
                         else None
                     ),
-                    last_copy_admission_enabled=self.ssd_last_copy_admission,
+                    last_copy_admission_enabled=last_copy_enabled,
                     coordinator=coordinator,
                 )
             )
@@ -307,7 +308,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_block_bytes=self.kv_bytes_per_offloaded_block,
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
-            ssd_last_copy_admission_enabled=self.ssd_last_copy_admission,
+            ssd_last_copy_admission_enabled=last_copy_enabled,
             coordinator=coordinator,
         )
         logger.info(

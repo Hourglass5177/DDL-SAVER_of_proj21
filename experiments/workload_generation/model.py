@@ -34,6 +34,8 @@ class RequestSpec:
     parent_request_id: str | None = None
     depends_on_request_id: str | None = None
     suffix_tokens: int | None = None
+    epoch: int | None = None
+    score_window: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,10 @@ class WorkloadPointSpec:
     output_probe_request_id: str | None = None
     output_probe_expected_source: str | None = None
     capacity_experiment: CapacityExperimentSpec | None = None
+    trace_kind: str = "canonical"
+    session_count: int | None = None
+    epoch_count: int | None = None
+    scored_window_phases: tuple[str, ...] = ()
 
     def node_map(self) -> dict[str, ContentNode]:
         return {node.content_id: node for node in self.nodes}
@@ -137,8 +143,12 @@ class WorkloadPointSpec:
                 self.tier_capacity.expected_zone_by_phase
             ):
                 raise ValueError("tier pressure phases need one expected zone each")
-            if not set(expected.values()).issubset({"gpu", "cpu", "ssd"}):
-                raise ValueError("tier pressure zone must be gpu, cpu, or ssd")
+            if not set(expected.values()).issubset(
+                {"gpu", "cpu", "ssd", "overflow"}
+            ):
+                raise ValueError(
+                    "tier pressure zone must be gpu, cpu, ssd, or overflow"
+                )
         block_bytes_by_namespace: dict[str, int] = {}
         for node in self.nodes:
             if not node.content_id or node.block_count <= 0 or node.block_bytes <= 0:
@@ -197,3 +207,12 @@ class WorkloadPointSpec:
                 raise ValueError("capacity experiment value must be positive")
             if not self.capacity_experiment.invariant_id:
                 raise ValueError("capacity experiment invariant must be named")
+        if self.session_count is not None and self.session_count <= 0:
+            raise ValueError("workload session count must be positive")
+        if self.epoch_count is not None and self.epoch_count <= 0:
+            raise ValueError("workload epoch count must be positive")
+        window_ids = {
+            request.score_window or request.phase for request in self.requests
+        }
+        if not set(self.scored_window_phases).issubset(window_ids):
+            raise ValueError("scored windows must name workload analysis windows")

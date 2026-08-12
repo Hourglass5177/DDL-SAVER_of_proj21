@@ -109,13 +109,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             metrics_run_id,
             "scheduler",
         )
-        if policy_mode in {"chain", "lru"}:
+        if policy_mode in {"chain", "lru", "regret2"}:
             self._policy = SAVERAdvisoryCachePolicy(
                 cache_capacity=self._num_blocks,
                 coordinator=coordinator,
             )
         else:
-            raise ValueError("policy_mode must be chain or lru")
+            raise ValueError("policy_mode must be chain, lru or regret2")
         self._recent_store_blocks = 0
         self._backing_burst_ewma = 0.0
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
@@ -617,6 +617,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     @property
     def ssd_last_copy_admission_enabled(self) -> bool:
         return self._ssd_last_copy_admission_enabled
+
+    @property
+    def gpu_apc_hook(self) -> SAVERPolicyCoordinator | None:
+        if (
+            self._coordinator.regret2_engine is None
+            or self._coordinator.expected_kv_groups != 1
+        ):
+            return None
+        return self._coordinator
 
     @property
     def active_kv_scratch_block_ids(self) -> tuple[int, ...]:
@@ -1827,7 +1836,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 attribution,
             )
         if key_list:
-            self._record_external_gpu_load(
+            recorded = self._record_external_gpu_load(
                 "external_gpu_load_completed",
                 req_context.req_id,
                 key_list,
@@ -1835,6 +1844,17 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 None if attribution is None else attribution.logical_position_by_key,
                 "prepare_key_order" if attribution is None else attribution.position_basis,
             )
+            if (
+                recorded
+                and attribution is not None
+                and getattr(self._coordinator, "regret2_engine", None)
+                is not None
+            ):
+                self._coordinator.observe_external_load_feedback(
+                    key_list,
+                    req_context.req_id,
+                    attribution.source_by_key,
+                )
 
     def complete_store(
         self,

@@ -266,6 +266,102 @@ def test_last_copy_admission_never_partially_skips_complete_group(tmp_path):
         tier.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("failure", "commit_allowed"),
+    (("submit", True), ("worker", False), ("cancel", True)),
+)
+def test_regret2_commits_actual_ssd_eviction_before_store_terminal(
+    tmp_path,
+    monkeypatch,
+    failure,
+    commit_allowed,
+):
+    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
+    lru_victim, value_victim, incoming = _key(79), _key(80), _key(81)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    release = threading.Event()
+    try:
+        tier.submit_store(_job(1, [lru_victim, value_victim], [0, 1]))
+        assert _finished(tier, 1).success
+        coordinator._state(lru_victim).reuse_count = 1
+        coordinator.refresh_resident("ssd", lru_victim)
+        coordinator.observe_request([incoming], "request-2")
+
+        if failure == "submit":
+            monkeypatch.setattr(
+                tier._executor,
+                "submit_batch",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    RuntimeError("submit")
+                ),
+            )
+        elif failure == "worker":
+            monkeypatch.setattr(
+                tier,
+                "_store_stripe",
+                lambda assignments: ssd_module._Outcome(
+                    False,
+                    len(assignments),
+                    failure_code="injected",
+                ),
+            )
+        else:
+            entered = (threading.Event(), threading.Event())
+
+            def occupy_worker(index):
+                entered[index].set()
+                release.wait(2)
+
+            tier._executor.submit("load", occupy_worker, 0)
+            tier._executor.submit("load", occupy_worker, 1)
+            assert all(event.wait(1) for event in entered)
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        summary = coordinator.regret2_engine.state_summary()
+        assert summary["applied"] == 1
+        assert summary["selected_pending"] == 0
+        assert summary["applied_pending_clean"] == 1
+
+        if failure == "cancel":
+            assert tier._executor.cancel(2) == CancelDisposition.QUEUED_CANCELED
+            release.set()
+        _finished(tier, 2)
+
+        assert not tier.lookup(lru_victim, ReqContext("regret2-evicted"))
+        assert tier.lookup(value_victim, ReqContext("regret2-retained"))
+        assert not tier.lookup(incoming, ReqContext("store-failed"))
+        summary = coordinator.regret2_engine.state_summary()
+        assert summary["applied"] == 1
+        assert summary["selected_pending"] == 0
+        assert summary["applied_pending_clean"] == 1
+
+        coordinator.finish_request(
+            "request-2",
+            commit_allowed=commit_allowed,
+        )
+        summary = coordinator.regret2_engine.state_summary()
+        assert summary["applied_pending_clean"] == 0
+        assert summary["open_decisions"] == int(commit_allowed)
+        assert summary["clean_commits"] == int(commit_allowed)
+        assert summary["aborts"] == int(not commit_allowed)
+    finally:
+        release.set()
+        tier.shutdown()
+
+
 def test_promotion_load_reads_directly_into_reserved_primary_rows(
     tmp_path, monkeypatch
 ):
