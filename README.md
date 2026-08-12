@@ -1,4 +1,4 @@
-**D**ata-**D**riven **L**ayered **S**cenario-**A**daptive **V**ersatile **E**viction, **R**eloading & **R**eduction
+# **D**ata-**D**riven **L**ayered **S**cenario-**A**daptive **V**ersatile **E**viction, **R**eloading & **R**eduction
 —— 数据驱动的异构层级化情境自适应KVCache驱逐、加载与压缩策略
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
@@ -6,6 +6,8 @@
 **队伍名：** MustSaveDDL，华中科技大学
 
 **成员名单：** 高致远，沈茜琳，李金轩
+
+答辩PPT与视频正在制作中。正式实验矩阵正在测试中。
 
 DDL-SAVER 是一个面向真实 vLLM 服务的 GPU/CPU/SSD 三级 KV Cache 管理原型。它把
 KV Cache 的物理所有权留给 vLLM，只在明确的 offloading、SSD backing、promotion 与可选 GPU
