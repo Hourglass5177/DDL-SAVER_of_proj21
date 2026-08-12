@@ -50,6 +50,9 @@ def build_native_physical_prefix_reuse(
     raw: dict[str, Any],
     requests: list[dict[str, Any]],
     saver: dict[str, Any],
+    *,
+    active_kv_streaming: bool = False,
+    required_active_request_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Combine GPU-local APC with completed CPU/SSD loads."""
     cached = raw.get("cached_tokens")
@@ -68,6 +71,11 @@ def build_native_physical_prefix_reuse(
         return _unavailable("cached_tokens_detail_invalid")
 
     index = {str(row["request_id"]): offset for offset, row in enumerate(requests)}
+    required_active_offsets = {
+        index[request_id]
+        for request_id in required_active_request_ids or ()
+        if request_id in index
+    }
     attribution = saver.get("external_gpu_loads")
     if not isinstance(attribution, dict):
         return _unavailable("external_gpu_load_telemetry_missing")
@@ -77,6 +85,34 @@ def build_native_physical_prefix_reuse(
     signatures = attribution.get("completed_request_signatures", [])
     if not isinstance(signatures, list):
         return _unavailable("completed_request_signatures_invalid")
+
+    active_tokens: dict[int, int] = {}
+    active = saver.get("active_kv_streaming")
+    if active is not None:
+        if not isinstance(active, dict):
+            return _unavailable("active_kv_streaming_telemetry_invalid")
+        if active.get("valid") is not True:
+            reasons = active.get("invalid_reasons") or [
+                "active_kv_streaming_invalid"
+            ]
+            return _unavailable(str(reasons[0]))
+        if active.get("available") is True:
+            active_signatures = active.get("completed_request_signatures", [])
+            if not isinstance(active_signatures, list):
+                return _unavailable("active_kv_streaming_signatures_invalid")
+            for signature in active_signatures:
+                if not isinstance(signature, dict):
+                    return _unavailable("active_kv_streaming_signature_invalid")
+                native_request_id = str(signature.get("request_id") or "")
+                offset = _request_index(native_request_id, index)
+                if offset is None:
+                    return _unavailable("active_kv_streaming_signature_unmatched")
+                source_blocks = int(signature.get("source_blocks", 0) or 0)
+                if signature.get("success") is not True or source_blocks <= 0:
+                    return _unavailable("active_kv_streaming_signature_invalid")
+                active_tokens[offset] = (
+                    source_blocks * int(requests[offset]["block_tokens"])
+                )
 
     signatures_by_offset: dict[int, list[dict[str, Any]]] = {}
     for signature in signatures:
@@ -177,13 +213,25 @@ def build_native_physical_prefix_reuse(
         api_cached = int(cached[offset] or 0)
         if api_cached > eligible:
             return _unavailable("api_cached_tokens_exceed_eligible_lcp")
+        attributed_tokens = external_tokens.get(offset, 0) + active_tokens.get(
+            offset, 0
+        )
+        if attributed_tokens > api_cached:
+            return _unavailable("active_streamed_tokens_exceed_cached_tokens")
+        if active_kv_streaming and offset in required_active_offsets:
+            active_complete = (
+                api_cached > 0
+                and active_tokens.get(offset, 0) == api_cached
+                and external_tokens.get(offset, 0) == 0
+            )
+            if not active_complete:
+                return _unavailable("active_kv_physical_source_incomplete")
         metric_requests.append(
             {
                 "request_id": str(request["request_id"]),
                 "block_tokens": block_tokens,
                 "eligible_tokens": eligible,
-                "gpu_local_prefix_tokens": api_cached
-                - external_tokens.get(offset, 0),
+                "gpu_local_prefix_tokens": api_cached - attributed_tokens,
                 "expected_kv_groups": expected_groups_by_offset.get(offset, 1),
                 "output_correct": (
                     not errors[offset]
@@ -193,10 +241,14 @@ def build_native_physical_prefix_reuse(
                 "phase": str(request.get("phase") or "unknown"),
             }
         )
-    return build_physical_prefix_reuse(
+    result = build_physical_prefix_reuse(
         requests=metric_requests,
         completions=completions,
     )
+    if active_tokens:
+        for offset, item in enumerate(result["per_request"]):
+            item["active_streamed_tokens"] = active_tokens.get(offset, 0)
+    return result
 
 
 __all__ = ["build_native_physical_prefix_reuse", "resolve_canonical_request_id"]

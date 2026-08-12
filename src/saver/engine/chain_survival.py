@@ -91,6 +91,7 @@ class _CohortState:
 
 @dataclass
 class _PendingChain:
+    takeover_evidence: float = 0.0
     cohort_id: Hashable | None = None
     content_positions: OrderedDict[Hashable, int] = field(
         default_factory=OrderedDict
@@ -205,7 +206,9 @@ class EvidenceGatedChainSurvivalEngine:
         if generation in self._pending_chains:
             self._pending_chains.move_to_end(generation)
             return False
-        self._pending_chains[generation] = _PendingChain()
+        self._pending_chains[generation] = _PendingChain(
+            takeover_evidence=self._takeover_evidence()
+        )
         if len(self._pending_chains) > self._pending_chain_capacity:
             self._pending_chains.popitem(last=False)
             self._pending_chain_capacity_aborts += 1
@@ -430,6 +433,99 @@ class EvidenceGatedChainSurvivalEngine:
         evicted = self._fast_evicted_blocks + self._slow_evicted_blocks / 4.0
         return recalled / evicted if evicted > 0.0 else 0.0
 
+    @staticmethod
+    def _bounded_pressure(pressure: float | None) -> float:
+        if pressure is None:
+            return 0.0
+        try:
+            return min(1.0, max(0.0, float(pressure)))
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    def _rank_key(
+        self,
+        logical_content_id: Hashable,
+        *,
+        generation: int | None = None,
+    ) -> tuple[float, int]:
+        current_generation = (
+            self._latest_generation if generation is None else int(generation)
+        )
+        pending_chain = self._pending_chains.get(current_generation)
+        if (
+            pending_chain is not None
+            and pending_chain.cohort_id is not None
+            and logical_content_id in pending_chain.content_positions
+        ):
+            return (
+                self._heat(pending_chain.cohort_id, current_generation),
+                -pending_chain.content_positions[logical_content_id],
+            )
+        metadata = self._content_metadata.get(logical_content_id)
+        if metadata is None:
+            return 0.0, 1
+        return (
+            self._heat(metadata.cohort_id, current_generation),
+            -metadata.position,
+        )
+
+    def placement_takeover_active(
+        self,
+        *,
+        pressure: float | None,
+        generation: int | None = None,
+    ) -> bool:
+        """Return whether committed chain evidence may guide placement."""
+
+        pending = (
+            self._pending_chains.get(int(generation))
+            if generation is not None
+            else None
+        )
+        evidence = (
+            pending.takeover_evidence
+            if pending is not None
+            else self._takeover_evidence()
+        )
+        return bool(
+            self._bounded_pressure(pressure)
+            > CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE
+            and evidence >= CHAIN_SURVIVAL_TAKEOVER_THRESHOLD
+        )
+
+    def placement_priority(
+        self,
+        logical_content_id: Hashable,
+        *,
+        pressure: float | None,
+        generation: int | None = None,
+    ) -> tuple[float, int] | None:
+        """Expose the request-gated rank used by victim selection."""
+
+        if not self.placement_takeover_active(
+            pressure=pressure,
+            generation=generation,
+        ):
+            return None
+        return self._rank_key(logical_content_id, generation=generation)
+
+    def preflight_lru_fallback_reason(
+        self,
+        *,
+        pressure: float | None,
+        generation: int | None = None,
+    ) -> str | None:
+        bounded_pressure = self._bounded_pressure(pressure)
+        if bounded_pressure <= CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE:
+            return "chain_survival_low_pressure_hard_lru"
+        if not self.placement_takeover_active(
+            pressure=bounded_pressure,
+            generation=generation,
+        ):
+            self._evidence_bypass_decision_count += 1
+            return "chain_survival_insufficient_ghost_evidence_hard_lru"
+        return None
+
     def select_victims(
         self,
         candidates: Sequence[ChainSurvivalCandidate],
@@ -441,57 +537,24 @@ class EvidenceGatedChainSurvivalEngine:
         if required_free_units <= 0:
             return ChainSurvivalDecision((), (), "no_eviction_required", False)
         window = tuple(candidates[:CHAIN_SURVIVAL_CANDIDATE_WINDOW])
-        if pressure is None:
-            bounded_pressure = 0.0
-        else:
-            try:
-                bounded_pressure = min(1.0, max(0.0, float(pressure)))
-            except (TypeError, ValueError, OverflowError):
-                bounded_pressure = 0.0
-        if bounded_pressure <= CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE:
-            return ChainSurvivalDecision(
-                (), (), "chain_survival_low_pressure_hard_lru", True
-            )
-        if self._takeover_evidence() < CHAIN_SURVIVAL_TAKEOVER_THRESHOLD:
-            self._evidence_bypass_decision_count += 1
-            return ChainSurvivalDecision(
-                (),
-                (),
-                "chain_survival_insufficient_ghost_evidence_hard_lru",
-                True,
-            )
+        fallback_reason = self.preflight_lru_fallback_reason(
+            pressure=pressure,
+            generation=generation,
+        )
+        if fallback_reason is not None:
+            return ChainSurvivalDecision((), (), fallback_reason, True)
         complete = tuple(candidate for candidate in window if candidate.complete)
         if sum(candidate.release_units for candidate in complete) < required_free_units:
             return ChainSurvivalDecision(
                 (), (), "chain_survival_multi_victim_hard_lru", True
             )
-        current_generation = (
-            self._latest_generation if generation is None else int(generation)
+        ranked = sorted(
+            complete,
+            key=lambda candidate: self._rank_key(
+                candidate.logical_content_id,
+                generation=generation,
+            ),
         )
-        pending_chain = self._pending_chains.get(current_generation)
-
-        def rank(candidate: ChainSurvivalCandidate) -> tuple[float, int]:
-            content_id = candidate.logical_content_id
-            if (
-                pending_chain is not None
-                and pending_chain.cohort_id is not None
-                and content_id in pending_chain.content_positions
-            ):
-                return (
-                    self._heat(
-                        pending_chain.cohort_id, current_generation
-                    ),
-                    -pending_chain.content_positions[content_id],
-                )
-            metadata = self._content_metadata.get(content_id)
-            if metadata is None:
-                return 0.0, 1
-            return (
-                self._heat(metadata.cohort_id, current_generation),
-                -metadata.position,
-            )
-
-        ranked = sorted(complete, key=rank)
         selected: list[ChainSurvivalCandidate] = []
         released = 0
         for candidate in ranked:

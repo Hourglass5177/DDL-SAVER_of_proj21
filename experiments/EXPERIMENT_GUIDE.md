@@ -1,90 +1,118 @@
-# 原生实验入口
+# 原生实验指南
 
-仓库只保留一条正式运行链：canonical workload → `native_runner` → vLLM → SAVER。
-LRU与chain必须使用同一模型、trace、arrival、GPU blocks、CPU/SSD容量和服务参数。
+仓库只有一条正式运行链：canonical workload → `native_runner` → vLLM → SAVER。所有 policy A/B
+必须使用同一模型、trace、arrival、GPU blocks、CPU/SSD 容量、block size 和服务参数。
 
-## 1. 物化workload
+## 1. Workload 物化与覆盖
 
 ```bash
+python -m experiments.workload_generation --list
 python -m experiments.workload_generation \
-  --point conversation-growing-recall \
-  --format canonical \
-  --model-path /path/to/Qwen3-4B \
-  --request-rate 3 \
+  --point tier-growing-recall --format canonical \
+  --model-path /path/to/Qwen3-4B --request-rate 3 \
   --output-dir tmp/workloads
 ```
 
-输出目录包含 canonical v2 `requests.jsonl`与`manifest.json`。同一 phase 内按固定 offset 发请求；phase 之间有
-完成 barrier。只有显式传入`--request-rate`时才等比例改变 phase 内 arrival。
+`--list` 共列出 19 个点。默认 `--point all` 只物化下面 10 个 native 场景；5 个 active-KV 点和
+4 个 Regret2 点必须显式选择。
 
-当前 suite 可用 `--list` 查看，共十个互补点。`tier-growing-recall` 依次进入 nominal GPU、CPU、SSD
-压力区间，并在 manifest 中记录边界和阶段累计工作集；正式 SSD 资格仍要求物理 store/load 事件。
-相同 prefix 的行为仅由低压 guardrail 覆盖。独立 root 的首个完整 token block 必须不同；物化器
-发现跨 root 完整块 LCP 时拒绝输出。
-
-| point | 设计语义 |
+| 默认点 | 设计语义 |
 |---|---|
-| `tier-growing-recall` | 每阶段增长两条链；Qwen3-4B tokenizer 下累计完整块为 137→341→497→563，跨越 160/192/224-block GPU/CPU/SSD 配置 |
-| `conversation-growing-recall` | 两个会话交错增长，暂停运行干扰会话，再从原 parent 继续 |
-| `agent-branching-recall` | 共享计划分成 search/deploy，经历失败、工具噪声后分别 retry |
-| `low-stable-long-prefix` | 唯一相同 prefix 重复点，12 次低压访问用于回退 guardrail |
-| `hot-cold-scan` | 两个热点会话持续增长，与 24 个 one-shot 冷 prefix 按固定 seed 随机混排 |
-| `gradual-drift` | 四个增长会话按 old:new 的 6:2→4:4→2:6→1:7→6:2 渐进迁移并恢复旧热点 |
-| `high-stable-hot-cold` | 两个固定长热点与 16 个 one-shot 冷 prefix 交替，验证高压稳定热点保护 |
-| `rag-long-doc` | 两个稳定长文档经过一轮检索文档扫描后再次复用 |
-| `multi-tenant-abrupt-recall` | 等长 A/B→C/D→A/B 校准点，用于隔离突发租户切换 |
-| `agent-model-switch` | 单个 agent 在基础模型与真实 LoRA 路由间切换并分别 recall |
+| `tier-growing-recall` | 48 请求增长链，依次跨越 GPU、CPU 与 SSD 压力并回访 |
+| `conversation-growing-recall` | 两个会话交错增长、暂停后从原 parent 继续 |
+| `agent-branching-recall` | 共享计划分支，经失败与工具噪声后 retry |
+| `low-stable-long-prefix` | 低压固定长 prefix 回退 guardrail |
+| `hot-cold-scan` | 增长热点与 one-shot 冷扫描交错 |
+| `gradual-drift` | 多会话热点比例渐进迁移并回归 |
+| `high-stable-hot-cold` | 固定长热点在高压冷流量中保持 |
+| `rag-long-doc` | 长文档检索扫描后再次复用 |
+| `multi-tenant-abrupt-recall` | A/B→C/D→A/B 突发切换校准 |
+| `agent-model-switch` | 基础模型与真实 LoRA 分别 recall |
 
-parent/depends-on edge 等待父请求终态；同 phase 无依赖请求保持并发。每个点都把测量阶段的显式
-target 输出与同一 server 内串行生成的 salted GPU reference 比较；target 的物理来源只取测量阶段
-已经完成的请求，不能由探针再次访问改写。普通点要求 GPU-local，tier 点要求 SSD promotion，
-capacity 接受任一真实 GPU/CPU/SSD reuse。探针不进入 measured 吞吐、物理 prefix、fallback、tier
-store 或资源统计。`result.json`中的真实 cache geometry 必须与 tier manifest 一致。
+显式点为 `active-kv-long`、`active-kv-boundary`、`active-kv-capacity`、`active-kv-shared-branch`、
+`active-kv-tier-growing`，以及 `regret2-mechanism-16`、`regret2-smoke-64`、`regret2-long-480`、
+`regret2-extension-800`。小点用于机制与退化检查；正式 Regret2 特色由长 trace 判断。
 
-非 tier 点的`design_capacity_blocks`只记录场景设计值，manifest 明确标为`descriptive_only`；它不
-冒充 runner 已执行的 GPU 或三级总容量。正式固定点必须在`current-status`写明实际 geometry，并由
-LRU/chain run contract 保持一致。tier 点的 160/192/224 split 才由 runner 原生强制核对。
-运行 tier 点时同时固定`--max-model-len 2048`；runner 会在启动前检查服务上限既能容纳最长请求，
-又不超过`gpu_blocks × block_tokens`。
+输出是 canonical v2 `requests.jsonl` 与 `manifest.json`。parent/depends-on edge 等待父请求终态；同 phase
+无依赖请求保持并发；phase 之间有完成 barrier。物化器使用目标 tokenizer 核对增长 edge 的完整块 LCP，
+并隔离独立 root 的首个完整块。
 
-## 2. LRU基线
+普通点的 `design_capacity_blocks` 只是描述。正式资源以完整 argv、run contract 和原生
+`cache_geometry` 为准；`tier-growing-recall` 的 GPU/CPU/SSD=`160/192/224` split 由 runner 强制核对。
 
-```bash
-python -m src.runtime.native_runner \
-  --model-path /path/to/Qwen3-4B \
-  --trace tmp/workloads/conversation-growing-recall/requests.jsonl \
-  --output-dir tmp/native/lru \
-  --policy lru \
-  --gpu-blocks 727 \
-  --cpu-gb 1 \
-  --ssd-gb 2
-```
+## 2. 原生 LRU、chain 与 Regret2
 
-## 3. chain候选
+LRU 基线示例：
 
 ```bash
 python -m src.runtime.native_runner \
   --model-path /path/to/Qwen3-4B \
-  --trace tmp/workloads/conversation-growing-recall/requests.jsonl \
-  --output-dir tmp/native/chain \
-  --policy chain \
-  --reference-result tmp/native/lru \
-  --gpu-blocks 727 \
-  --cpu-gb 1 \
-  --ssd-gb 2
+  --trace tmp/workloads/tier-growing-recall/requests.jsonl \
+  --manifest tmp/workloads/tier-growing-recall/manifest.json \
+  --output-dir tmp/native/lru --policy lru \
+  --gpu-blocks 160 --cpu-gb 0.217529296875 \
+  --ssd-gb 0.25379669666290283 --request-rate 3 \
+  --max-model-len 2048 --ssd-last-copy-admission \
+  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--attention-backend=TRITON_ATTN
 ```
 
-`--reference-result`只接受 trace、arrival rate、模型和全部资源参数一致的 run contract，然后把
-跨 server 文本差异记录为诊断，不改写请求成功或 goodput。同一 server 的恢复探针才负责 measured
-target 与 GPU reference 的正确性资格。`result.json`保存commit/dirty、环境、完整argv、吞吐、
-输出资格和物理连续prefix；`requests.jsonl`保存逐请求结果；`events/`保存connector原始事件；
-`server.log`保存服务输出。runner只终止自己启动的独立进程组。
+同边界候选只改变 policy、output 和 reference：
 
-旧实验矩阵和双runner入口已删除。需要新固定点时扩展canonical workload IR，不再新增另一套runner。
+```bash
+--policy regret2
+--output-dir tmp/native/regret2
+--reference-result tmp/native/lru
+```
+
+`chain` 用法相同，但它是冻结的历史对照。`lru`/`chain` 不注册 GPU hook；`regret2` 仅在单 KV-group
+模式启用窄 hook。`--ssd-last-copy-admission` 必须在 A/B 两侧一致，不能作为候选隐式变量。
+
+正式长 trace 使用：
+
+```bash
+python -m experiments.workload_generation \
+  --point regret2-long-480 --format canonical \
+  --model-path /path/to/Qwen3-4B --request-rate 3 \
+  --output-dir tmp/regret2-bundle
+```
+
+然后用上面的 `160/192/224` geometry、3 RPS、`--max-model-len 2048`、FP8/Triton 和 last-copy 分别运行
+LRU 与 Regret2；候选增加 `--output-probe-source any_external`。正式参数和资格见
+[`docs/reproduction.md`](../docs/reproduction.md)，是否允许新 run 只看
+[`docs/current-status.md`](../docs/current-status.md)。
+
+`--reference-result` 核对 trace、arrival、模型和资源合同；跨 server 文本差异只作诊断。同一 server、
+同 cached boundary 的 GPU reference 探针才负责输出资格。`result.json` 保存环境、argv、吞吐、延迟和
+物理连续 prefix；`requests.jsonl`、`events/` 与 `server.log` 保留逐请求及数据面证据。
+
+## 3. Active-KV 与模型切换
+
+active-KV capacity 先生成 `active-kv-capacity`，再用 GPU288 LRU 生成同边界输出 oracle，最后在 GPU160
+运行 `--active-kv-streaming --active-kv-scratch-blocks 64` 候选。两侧模型、trace、CPU/SSD 和采样必须相同；
+oracle 不是性能 baseline，额外 GPU 页不计入候选资源。合格结果要求 3/3、target 与 oracle 一致、
+active source 为 192 blocks 且 physical 有效。
+
+`agent-model-switch` 的 `model-b` 必须是真实兼容 LoRA：
+
+```bash
+python -m src.runtime.native_runner \
+  --model-path /path/to/Qwen3-4B \
+  --trace tmp/workloads/agent-model-switch/requests.jsonl \
+  --policy lru --output-dir tmp/native/model-switch \
+  --model-route model-b=model-b \
+  --server-arg=--enable-lora \
+  --server-arg=--lora-modules \
+  --server-arg=model-b=/path/to/compatible-lora
+```
+
+不能用两个别名伪造模型切换。当前多模型没有正式 Regret2 资格，命令只说明路由合同。
 
 ## 4. 比赛边界与汇总
 
-`run_competition_metrics`只编排上述`native_runner`，不实现另一条数据路径。单点A/B：
+`experiments.run_competition_metrics` 只编排同一 `native_runner`。其 `ab`、`throughput` 和 `capacity`
+当前固定为 LRU/chain，不支持原生 Regret2 候选；`regret2` 子命令是离线事件 replay，不替代
+`native_runner --policy regret2` 的 GPU/CPU/SSD 实测。
 
 ```bash
 python -m experiments.run_competition_metrics ab \
@@ -94,36 +122,17 @@ python -m experiments.run_competition_metrics ab \
   --request-rate 3 --gpu-blocks 727
 ```
 
-`throughput`为每个 chain rate 使用相同 rate 的 LRU reference，并按包含客户端排队/dispatch lag
-的TTFT/E2E SLO搜索可持续RPS。`capacity`当前默认冻结；只有每个bundle声明
-`saver.capacity-single-variable.v1`且共享同一 invariant ID 时才允许运行。其`--trace`可使用
-`{value}`占位符。两项完成后用
-`scorecard`合并`competition.json`、`capacity.json`和`throughput.json`，得到有效上下文扩展倍数与
-可持续RPS倍数。未确认的边界不会发布倍数。边界搜索只运行LRU与chain；每次原生执行仍保存完整的
-`result.json`与请求明细。
+`throughput` 按同 rate 的 LRU reference 和包含 dispatch lag 的 TTFT/E2E SLO 搜索可持续 RPS。
+`capacity` 只有 bundle 声明同一 single-variable contract 才可运行。两者都必须先获得状态页书面 Go；
+没有确认的边界不得发布倍率。已闭合且输入未变的 LRU 固定点可以只读继承，不重复重型实验。
 
-容量 family 只改变 12 个 root 的 block 数；请求数固定为 60，五个 phase 的访问顺序和 arrival
-不变。family 值表示 12 个 root 的唯一 blocks 总数：
+## 5. 判读底线
 
-```bash
-python -m experiments.workload_generation \
-  --capacity-blocks 960 --capacity-blocks 1200 \
-  --format canonical --model-path /path/to/Qwen3-4B \
-  --request-rate 3 --output-dir tmp/capacity-workloads
-```
+- 请求必须成功，代表性恢复输出必须与同边界 GPU reference 一致。
+- 正命中必须有完整 payload 并真实完成 GPU load；catalog、文件、APC counter 和策略事件不算命中。
+- continuous physical prefix 在首个缺口停止；scatter hit 单列。无物理样本为 N/A。
+- 失败请求不能制造吞吐或 goodput；同时查看 dispatch lag、TTFT/E2E、GPU/RSS 与进程 I/O。
+- active-KV、last-copy、FP8 和在线学习各自归因，不相乘、不混写。
+- runner 只终止自己登记的独立进程组。
 
-已闭合且输入边界未变的 LRU 固定点可通过 `ab --lru-dir /path/to/lru` 只读继承。容量与吞吐搜索
-必须等待 `docs/current-status.md` 的单独书面 Go；当前 GPU second-touch admission 已在 Fast 停止。
-
-`agent-model-switch`原生运行必须给`model-b`配置与 Qwen3-4B 兼容的真实 LoRA：
-
-```bash
-python -m src.runtime.native_runner \
-  --model-path /path/to/Qwen3-4B \
-  --trace tmp/workloads/agent-model-switch/requests.jsonl \
-  --policy chain --output-dir tmp/native/model-switch \
-  --model-route model-b=model-b \
-  --server-arg=--enable-lora \
-  --server-arg=--lora-modules \
-  --server-arg=model-b=/path/to/compatible-lora
-```
+常见 trace、指标和数据面误判见 [`BENCHMARK_PITFALLS.md`](BENCHMARK_PITFALLS.md)。

@@ -1,8 +1,8 @@
 # 复现
 
-## 环境
+## 环境与锁定补丁
 
-原生性能只在 Linux/CUDA 环境运行。安装锁定的 vLLM 0.23.0、仓库依赖和本地模型快照：
+原生性能只在 Linux/CUDA 环境运行。安装仓库依赖、vLLM 0.23.0 和本地模型快照：
 
 ```bash
 python -m pip install -r requirements.txt
@@ -16,63 +16,95 @@ git apply /path/to/proj21/patches/vllm/v0.23.0-gpu-apc-hook.patch
 python -m pip install -e .
 ```
 
-`native_runner`会加载 `SAVEROffloadingConnector`；`lru`不注册 GPU hook，`chain`在单一 KV group
-模型上注册 hook。未应用补丁的 vLLM 不支持该实验路径。
+`native_runner` 加载 `SAVEROffloadingConnector`。`lru` 与 `chain` 不注册 GPU hook；`regret2` 仅在
+`expected_kv_groups == 1` 时注册有界 admission/victim hook，hybrid 模型走原生路径。三种模式都由
+vLLM 拥有 allocator、ref count 和物理 load/store。
 
-每次记录 commit/dirty、GPU/driver/CUDA、CPU/cgroup、RAM、SSD、依赖、模型 revision 和完整 argv。
+首次进入环境记录 GPU/driver/CUDA、CPU/cgroup、RAM、SSD、依赖和模型身份。每个结果由 runner 记录
+commit/dirty、核心环境、完整 argv、run contract 和工件路径。
 
-## 生成 canonical workload
+## 冻结 Regret2 长 trace
+
+物化 480 请求显式点；它不属于默认 `--point all`：
 
 ```bash
 python -m experiments.workload_generation \
-  --point conversation-growing-recall \
+  --point regret2-long-480 \
   --format canonical \
   --model-path /path/to/Qwen3-4B \
   --request-rate 3 \
+  --output-dir /path/to/bundle
+```
+
+先运行 LRU：
+
+```bash
+python -m src.runtime.native_runner \
+  --model-path /path/to/Qwen3-4B \
+  --trace /path/to/bundle/regret2-long-480/requests.jsonl \
+  --manifest /path/to/bundle/regret2-long-480/manifest.json \
+  --output-dir /path/to/runs/lru \
+  --policy lru \
+  --gpu-blocks 160 \
+  --cpu-gb 0.217529296875 \
+  --ssd-gb 0.25379669666290283 \
+  --request-rate 3 \
+  --max-model-len 2048 \
+  --ssd-last-copy-admission \
+  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--attention-backend=TRITON_ATTN
+```
+
+复制同一命令运行候选，只改以下参数：
+
+```bash
+--output-dir /path/to/runs/regret2
+--policy regret2
+--reference-result /path/to/runs/lru
+--output-probe-source any_external
+```
+
+需要历史对照时使用同边界 `--policy chain`，但 chain 不是当前候选。`--ssd-last-copy-admission` 必须在
+所有 A/B 侧显式一致；不能把确定性放置收益归因给 Regret2。正式比较还必须共用模型、trace、arrival、
+GPU blocks、CPU/SSD 容量、block size、输出长度与服务参数。
+
+合格 run 必须请求全部成功，代表性恢复边界与同服务 GPU reference 输出一致，physical/tier 资格有效；
+正命中必须有完整 payload 并实际完成 GPU load。策略事件、catalog、文件和 API counter 不算命中。
+
+每个输出目录至少包含：
+
+- `result.json`：环境、argv、run contract、吞吐/延迟和汇总资格；
+- `requests.jsonl`：逐请求结果；
+- `events/`：connector 原始物理事件；
+- `server.log`：服务日志；
+- 使用输出探针时的 `output-probe.json`。
+
+## 其他场景
+
+默认 native suite 仍用同一物化与运行链：
+
+```bash
+python -m experiments.workload_generation \
+  --point tier-growing-recall --format canonical \
+  --model-path /path/to/Qwen3-4B --request-rate 3 \
   --output-dir /path/to/workload
 ```
 
-## 原生运行
+`tier-growing-recall` 固定 GPU/CPU/SSD=`160/192/224` blocks 与 `--max-model-len 2048`；普通点
+manifest 的 `design_capacity_blocks` 只是场景描述，正式资源以 argv、run contract 和原生
+`cache_geometry` 为准。旧 bundle 缺少 parent completion、phase barrier 或 root block 隔离时必须重物化。
 
-```bash
-python -m src.runtime.native_runner \
-  --model-path /path/to/Qwen3-4B \
-  --trace /path/to/workload/conversation-growing-recall/requests.jsonl \
-  --policy lru \
-  --cpu-gb 1 \
-  --ssd-gb 0 \
-  --gpu-blocks 727 \
-  --output-dir /path/to/lru
-```
+active-KV 固定点、真实 LoRA 模型切换和比赛边界编排的完整命令见
+[实验指南](../experiments/EXPERIMENT_GUIDE.md)。active-KV 的 GPU oracle 只用于同边界输出正确性，
+不作性能 baseline，其有效上下文倍率不能与策略命中收益相乘。
 
-只改变 `--policy chain` 运行候选。A/B 必须共用模型、trace、arrival、GPU blocks、CPU/SSD
-容量、采样和输出长度。代表性输出逐请求直接比较；物理 prefix 必须来自 GPU-local 或实际完成的
-CPU/SSD→GPU load。
+`experiments.run_competition_metrics ab/throughput/capacity` 当前只编排 LRU/chain；原生 Regret2 必须直接用
+`native_runner --policy regret2`。容量、吞吐边界、heldout 和扩展 trace 只有
+[当前状态](current-status.md)书面 Go 后才能运行。
 
-普通点 manifest 的`design_capacity_blocks`是场景设计值，不声称由 runner 执行；正式运行以完整
-argv、run contract 和原生`cache_geometry`为准。`tier-growing-recall`例外：其 manifest 明确要求
-160 GPU / 192 CPU / 224 SSD logical blocks，任一不一致均为不合格。
-该点最大请求为 1632 tokens，固定使用`--max-model-len 2048`；160 GPU blocks 无法启动声明
-4096-token 上限的 vLLM 服务，runner 会在加载模型前直接报告 geometry 不一致。
+## Release 检查
 
-`model-a`默认路由到基础模型。`agent-model-switch`的`model-b`必须是真实 LoRA，不能用两个别名
-伪造模型切换：
-
-```bash
-python -m src.runtime.native_runner \
-  --model-path /path/to/Qwen3-4B \
-  --trace /path/to/workload/agent-model-switch/requests.jsonl \
-  --policy chain --output-dir /path/to/model-switch \
-  --model-route model-b=model-b \
-  --server-arg=--enable-lora \
-  --server-arg=--lora-modules \
-  --server-arg=model-b=/path/to/compatible-lora
-```
-
-旧 workload bundle 没有 parent completion、phase barrier 和独立 root block 隔离，必须重新物化。
-当前冻结 capacity 结论；不要给普通 fixed-point manifest 手工补 capacity contract。
-
-## 本地检查
+只在最终候选、合并检查点或对外结论运行：
 
 ```bash
 python -m pytest tests/test_saver -q

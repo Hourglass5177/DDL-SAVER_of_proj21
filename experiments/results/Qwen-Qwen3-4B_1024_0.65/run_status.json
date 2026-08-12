@@ -1,8 +1,0 @@
-{
-  "schema_version": 1,
-  "status": "failed",
-  "error_type": "ValueError",
-  "error": "legacy compression cannot be combined with packed MLT transfer",
-  "runtime_root": "/home/lt/projects/project21/project3136859-389485/tmp/saver_runtime/1784640254971213510-p2-port18910",
-  "timestamp_ns": 1784640255549954483
-}

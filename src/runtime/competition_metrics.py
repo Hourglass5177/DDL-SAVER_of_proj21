@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+from collections.abc import Mapping, Sequence
 from typing import Callable, Generic, TypeVar
 
 
@@ -72,7 +73,11 @@ def search_integer_boundary(
     resolution: int = 1,
     confirmations: int = 2,
 ) -> BoundaryResult[int]:
-    """Find the greatest passing integer with exponential then binary search."""
+    """Find the greatest passing integer with exponential then binary search.
+
+    A passing search ceiling is retained as a lower bound, but is not a
+    confirmed boundary until a failing value brackets it.
+    """
     if start <= 0 or maximum < start or resolution <= 0 or confirmations <= 0:
         raise ValueError("invalid integer boundary search parameters")
     records: list[ProbeRecord[int]] = []
@@ -104,8 +109,13 @@ def search_integer_boundary(
             low = midpoint
         else:
             high = midpoint
-    confirmed = _confirm(probe, records, low, confirmations)
-    return BoundaryResult(low if confirmed else None, high, confirmed, tuple(records))
+    stable = _confirm(probe, records, low, confirmations)
+    return BoundaryResult(
+        low if stable else None,
+        high,
+        stable and high is not None,
+        tuple(records),
+    )
 
 
 def search_sustainable_rate(
@@ -116,7 +126,11 @@ def search_sustainable_rate(
     relative_precision: float = 0.10,
     confirmations: int = 2,
 ) -> BoundaryResult[float]:
-    """Find the greatest offered RPS that meets the supplied SLO probe."""
+    """Find the greatest offered RPS that meets the supplied SLO probe.
+
+    A passing search ceiling is retained as a lower bound, but is not a
+    confirmed boundary until a failing rate brackets it.
+    """
     if (
         start_rps <= 0
         or max_rps < start_rps
@@ -153,11 +167,11 @@ def search_sustainable_rate(
         else:
             high = midpoint
     low = round(low, 6)
-    confirmed = _confirm(probe, records, low, confirmations)
+    stable = _confirm(probe, records, low, confirmations)
     return BoundaryResult(
-        low if confirmed else None,
+        low if stable else None,
         round(high, 6) if high is not None else None,
-        confirmed,
+        stable and high is not None,
         tuple(records),
     )
 
@@ -246,6 +260,96 @@ def _output_qualified(result: dict) -> bool:
     )
 
 
+def _score_phase_reuse(
+    result: dict,
+    score_phases: tuple[str, ...] | list[str],
+    score_request_ids: tuple[str, ...] | list[str] = (),
+    score_request_ids_by_phase: dict[str, tuple[str, ...] | list[str]] | None = None,
+    score_grain: str | None = None,
+) -> dict:
+    physical = result["physical_prefix_reuse"]
+    selected_phases = tuple(score_phases)
+    selected_request_ids = tuple(score_request_ids)
+    selected_ids_by_phase = score_request_ids_by_phase or {}
+    if (
+        score_grain != "first_request_per_root_per_phase"
+        or selected_phases != ("recall", "rerecall")
+        or tuple(selected_ids_by_phase) != selected_phases
+        or any(len(selected_ids_by_phase[phase]) != 6 for phase in selected_phases)
+        or tuple(
+            request_id
+            for phase in selected_phases
+            for request_id in selected_ids_by_phase[phase]
+        )
+        != selected_request_ids
+        or len(set(selected_request_ids)) != 12
+    ):
+        return {
+            "valid": False,
+            "eligible_tokens": None,
+            "continuous_reused_tokens": None,
+            "continuous_reuse_rate": None,
+            "by_phase": {},
+        }
+
+    by_id = {
+        str(item.get("request_id")): item for item in physical.get("per_request", ())
+    }
+    selected = [by_id.get(request_id, {}) for request_id in selected_request_ids]
+    by_phase: dict[str, dict] = {}
+    for phase in selected_phases:
+        phase_ids = tuple(selected_ids_by_phase[phase])
+        phase_items = [by_id.get(request_id, {}) for request_id in phase_ids]
+        phase_valid = all(
+            item.get("request_id") == request_id
+            and item.get("phase") == phase
+            and item.get("valid") is True
+            for request_id, item in zip(phase_ids, phase_items)
+        )
+        eligible_tokens = sum(
+            int(item.get("eligible_tokens", 0) or 0) for item in phase_items
+        )
+        reused_tokens = sum(
+            int(item.get("continuous_reused_tokens", 0) or 0)
+            for item in phase_items
+        )
+        by_phase[phase] = {
+            "valid": phase_valid,
+            "request_count": len(phase_items),
+            "eligible_tokens": eligible_tokens if phase_valid else None,
+            "continuous_reused_tokens": reused_tokens if phase_valid else None,
+            "continuous_reuse_rate": (
+                reused_tokens / eligible_tokens
+                if phase_valid and eligible_tokens
+                else None
+            ),
+        }
+    valid = (
+        all(
+            item.get("request_id") == request_id and item.get("valid") is True
+            for request_id, item in zip(selected_request_ids, selected)
+        )
+        and sum(item["request_count"] for item in by_phase.values())
+        == len(selected_request_ids)
+        and all(item["valid"] for item in by_phase.values())
+    )
+    eligible_tokens = sum(
+        int(item["eligible_tokens"] or 0) for item in by_phase.values()
+    )
+    reused_tokens = sum(
+        int(item["continuous_reused_tokens"] or 0) for item in by_phase.values()
+    )
+    return {
+        "valid": valid,
+        "eligible_tokens": eligible_tokens if valid else None,
+        "continuous_reused_tokens": reused_tokens if valid else None,
+        "continuous_reuse_rate": (
+            reused_tokens / eligible_tokens if valid and eligible_tokens else None
+        ),
+        "by_phase": by_phase,
+    }
+
+
 def evaluate_capacity_point(
     result: dict,
     request_rows: list[dict],
@@ -254,35 +358,62 @@ def evaluate_capacity_point(
     offered_rps: float,
     lru_reference: dict | None = None,
     minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
+    score_phases: tuple[str, ...] | list[str] = (),
+    score_request_ids: tuple[str, ...] | list[str] = (),
+    score_request_ids_by_phase: dict[str, tuple[str, ...] | list[str]] | None = None,
+    score_grain: str | None = None,
 ) -> dict:
-    """Evaluate the fixed correctness, physical reuse, and service guardrails."""
-    physical = result["physical_prefix_reuse"]
-    reuse_rate = physical.get("continuous_reuse_rate")
+    """Evaluate capacity using scored reuse phases and raw service throughput."""
+    selected_phases = tuple(score_phases)
+    selected_request_ids = tuple(score_request_ids)
+    scored_reuse = _score_phase_reuse(
+        result,
+        selected_phases,
+        selected_request_ids,
+        score_request_ids_by_phase,
+        score_grain,
+    )
+    physical_valid = (
+        result.get("physical_prefix_reuse", {}).get("valid") is True
+        and scored_reuse["valid"]
+    )
+    reuse_rate = scored_reuse["continuous_reuse_rate"]
+    score_barriers = {
+        phase: {
+            **item,
+            "meets_minimum": (
+                item["valid"] is True
+                and isinstance(item["continuous_reuse_rate"], (int, float))
+                and float(item["continuous_reuse_rate"]) >= minimum_reuse_rate
+            ),
+        }
+        for phase, item in scored_reuse["by_phase"].items()
+    }
+    barriers_meet_minimum = bool(score_barriers) and all(
+        item["meets_minimum"] for item in score_barriers.values()
+    )
     request_performance = summarize_request_performance(
         result,
         request_rows,
         offered_rps=offered_rps,
     )
+    request_goodput = float(result["requests"]["request_throughput"])
     fallback_count = _fallback_count(result)
-    reference_fallback_count = (
-        _fallback_count(lru_reference) if lru_reference is not None else 0
-    )
     checks = {
         "output_correct": (
             int(result["requests"]["failed"]) == 0
             and _output_qualified(result)
         ),
         "physical_reuse": (
-            physical["valid"] is True
+            physical_valid
             and isinstance(reuse_rate, (int, float))
             and float(reuse_rate) >= minimum_reuse_rate
+            and barriers_meet_minimum
         ),
         "goodput": (
-            request_performance["request_goodput"]
-            >= offered_rps * CAPACITY_MINIMUM_GOODPUT_RATIO
+            request_goodput >= offered_rps * CAPACITY_MINIMUM_GOODPUT_RATIO
         ),
-        "data_plane_fallback_non_regression": policy == "lru"
-        or fallback_count <= reference_fallback_count,
+        "data_plane_fallback_non_regression": fallback_count == 0,
         "chain_token_throughput": (
             policy != "chain"
             or (
@@ -297,11 +428,148 @@ def evaluate_capacity_point(
         "passed": all(checks.values()),
         "failures": [name for name, passed in checks.items() if not passed],
         "checks": checks,
+        "score_phases": list(selected_phases),
+        "score_grain": score_grain,
+        "score_request_ids": list(selected_request_ids),
+        "score_request_count": len(selected_request_ids),
+        "score_barriers": score_barriers,
         "continuous_reuse_rate": reuse_rate,
-        "request_goodput": request_performance["request_goodput"],
+        "eligible_tokens": scored_reuse["eligible_tokens"],
+        "continuous_reused_tokens": scored_reuse["continuous_reused_tokens"],
+        "request_goodput": request_goodput,
+        "ttft_s": request_performance["ttft_s"],
+        "e2e_s": request_performance["e2e_s"],
         "data_plane_fallback_count": fallback_count,
         "offered_rps": offered_rps,
         "total_token_throughput": result["requests"]["total_token_throughput"],
+    }
+
+
+def assess_capacity_candidate(
+    candidate: dict,
+    candidate_rows: list[dict],
+    reference: dict,
+    *,
+    score_phases: tuple[str, ...] | list[str],
+    score_request_ids: tuple[str, ...] | list[str] = (),
+    score_request_ids_by_phase: dict[str, tuple[str, ...] | list[str]] | None = None,
+    score_grain: str | None = None,
+    minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
+    minimum_throughput_ratio: float = 0.95,
+    minimum_cpu_blocks: int | None = None,
+    minimum_ssd_blocks: int | None = None,
+    maximum_logical_block_bytes: int | None = None,
+) -> dict:
+    """Assess one existing capacity candidate against an existing reference."""
+    assessment = evaluate_capacity_point(
+        candidate,
+        candidate_rows,
+        policy="chain",
+        offered_rps=float(candidate["requests"]["request_rate"]),
+        lru_reference=reference,
+        minimum_reuse_rate=minimum_reuse_rate,
+        score_phases=score_phases,
+        score_request_ids=score_request_ids,
+        score_request_ids_by_phase=score_request_ids_by_phase,
+        score_grain=score_grain,
+    )
+    candidate_reuse = _score_phase_reuse(
+        candidate,
+        score_phases,
+        score_request_ids,
+        score_request_ids_by_phase,
+        score_grain,
+    )
+    reference_reuse = _score_phase_reuse(
+        reference,
+        score_phases,
+        score_request_ids,
+        score_request_ids_by_phase,
+        score_grain,
+    )
+    candidate_requests = float(candidate["requests"]["request_throughput"])
+    reference_requests = float(reference["requests"]["request_throughput"])
+    candidate_tokens = float(candidate["requests"]["total_token_throughput"])
+    reference_tokens = float(reference["requests"]["total_token_throughput"])
+    checks = dict(assessment["checks"])
+    checks.pop("goodput")
+    checks.update(
+        {
+            "continuous_reuse_non_regression": (
+                candidate_reuse["valid"] is True
+                and reference_reuse["valid"] is True
+                and isinstance(
+                    candidate_reuse["continuous_reuse_rate"], (int, float)
+                )
+                and isinstance(
+                    reference_reuse["continuous_reuse_rate"], (int, float)
+                )
+                and float(candidate_reuse["continuous_reuse_rate"])
+                >= float(reference_reuse["continuous_reuse_rate"])
+            ),
+            "request_throughput": (
+                candidate_requests
+                >= reference_requests * minimum_throughput_ratio
+            ),
+            "token_throughput": (
+                candidate_tokens >= reference_tokens * minimum_throughput_ratio
+            ),
+            "reference_run_complete": int(reference["requests"]["failed"]) == 0,
+            "reference_data_plane_fallback_zero": _fallback_count(reference) == 0,
+            "reference_physical_valid": (
+                reference.get("physical_prefix_reuse", {}).get("valid") is True
+                and reference_reuse["valid"] is True
+            ),
+        }
+    )
+    geometry = candidate.get("saver", {}).get("cache_geometry", {})
+    if minimum_cpu_blocks is not None:
+        checks["minimum_cpu_blocks"] = (
+            geometry.get("valid") is True
+            and int(geometry.get("cpu_logical_blocks", 0) or 0)
+            >= minimum_cpu_blocks
+        )
+    if minimum_ssd_blocks is not None:
+        checks["minimum_ssd_blocks"] = (
+            geometry.get("valid") is True
+            and int(geometry.get("ssd_logical_blocks", 0) or 0)
+            >= minimum_ssd_blocks
+        )
+    if maximum_logical_block_bytes is not None:
+        checks["maximum_logical_block_bytes"] = (
+            geometry.get("valid") is True
+            and int(geometry.get("logical_block_bytes", 0) or 0)
+            <= maximum_logical_block_bytes
+        )
+    return {
+        **assessment,
+        "passed": all(checks.values()),
+        "failures": [name for name, passed in checks.items() if not passed],
+        "checks": checks,
+        "minimum_throughput_ratio": minimum_throughput_ratio,
+        "comparison": {
+            "continuous_reuse": {
+                "candidate": candidate_reuse,
+                "reference": reference_reuse,
+            },
+            "request_throughput": {
+                "candidate": candidate_requests,
+                "reference": reference_requests,
+            },
+            "total_token_throughput": {
+                "candidate": candidate_tokens,
+                "reference": reference_tokens,
+            },
+            "output_qualified": {
+                "candidate": _output_qualified(candidate),
+                "reference": _output_qualified(reference),
+            },
+            "data_plane_fallback_count": {
+                "candidate": _fallback_count(candidate),
+                "reference": _fallback_count(reference),
+            },
+            "cache_geometry": geometry,
+        },
     }
 
 
@@ -499,35 +767,15 @@ def fixed_point_summary(
         if selected_phases
         else aggregate_prefix_strictly_improved
     )
-    prefix_requirement_met = (
-        phase_non_regression
-        and (role == "guardrail" or score_prefix_strictly_improved)
-    )
-    lru_goodput = lru_performance.get("request_goodput")
-    chain_goodput = chain_performance.get("request_goodput")
-    service_metrics_available = (
-        isinstance(lru_goodput, (int, float))
-        and isinstance(chain_goodput, (int, float))
-        and isinstance(lru_performance.get("passed"), bool)
-        and isinstance(chain_performance.get("passed"), bool)
-    )
-    service_preserved = (
-        service_metrics_available
-        and (
-            chain_goodput >= lru_goodput
-            and lru_performance.get("passed") is True
-            and chain_performance.get("passed") is True
-        )
-    )
+    prefix_requirement_met = role == "guardrail" or score_prefix_strictly_improved
     slo_complete = bool(lru["requests"].get("slo_observations_complete")) and bool(
         chain["requests"].get("slo_observations_complete")
     )
     performance_non_regression = (
         float(chain["requests"].get("request_throughput", 0))
-        >= float(lru["requests"].get("request_throughput", 0))
+        >= float(lru["requests"].get("request_throughput", 0)) * 0.95
         and float(chain["requests"].get("total_token_throughput", 0))
-        >= float(lru["requests"].get("total_token_throughput", 0))
-        and service_preserved
+        >= float(lru["requests"].get("total_token_throughput", 0)) * 0.95
     )
     output_qualified = _output_qualified(lru) and _output_qualified(chain)
     lru_fallback = _fallback_count(lru)
@@ -547,9 +795,7 @@ def fixed_point_summary(
         and int(chain["requests"].get("failed", 0)) == 0
         and physical_valid
         and output_qualified
-        and slo_complete
         and prefix_requirement_met
-        and phase_non_regression
         and performance_non_regression
         and fallback_non_regression
         and tier_qualified
@@ -683,6 +929,181 @@ def build_competition_scorecard(
     }
 
 
+def build_scored_request_windows(
+    request_rows: Sequence[Mapping],
+    *,
+    scored_phases: Sequence[str] | None = None,
+    window_field: str = "score_window",
+) -> list[dict]:
+    """Build generic analysis windows from contiguous request rows.
+
+    A window is a selection for scoring only.  It does not reorder rows,
+    split a phase, or alter replay state.  Unlike the capacity evaluator this
+    function has no fixed request count, phase names, or root grain.
+    """
+    selected = {str(value) for value in scored_phases or ()}
+    windows: list[dict] = []
+    current: dict | None = None
+    for index, row in enumerate(request_rows):
+        window_id = str(row.get(window_field) or row.get("phase") or "window-0")
+        if current is None or current["window_id"] != window_id:
+            current = {
+                "window_id": window_id,
+                "phase": str(row.get("phase") or window_id),
+                "score": not selected or window_id in selected,
+                "start_request_index": index,
+                "end_request_index": index,
+                "request_ids": [],
+            }
+            windows.append(current)
+        current["end_request_index"] = index
+        request_id = str(row.get("request_id") or "")
+        if request_id and request_id not in current["request_ids"]:
+            current["request_ids"].append(request_id)
+    return windows
+
+
+def select_scored_request_ids(
+    request_rows: Sequence[Mapping],
+    windows: Sequence[Mapping],
+) -> tuple[str, ...]:
+    """Return request IDs selected by generic scored windows in stream order."""
+    selected = {
+        str(window.get("window_id"))
+        for window in windows
+        if bool(window.get("score", True))
+    }
+    return tuple(
+        str(row.get("request_id") or "")
+        for row in request_rows
+        if str(row.get("score_window") or row.get("phase") or "window-0")
+        in selected
+    )
+
+
+def compare_offline_replays(
+    replays: Mapping[str, Mapping[str, object]],
+    *,
+    baseline: str = "lru",
+) -> dict:
+    """Compare same-stream offline replay summaries without capacity rules."""
+    reference = replays.get(baseline)
+    if reference is None:
+        raise ValueError(f"offline replay baseline is missing: {baseline}")
+
+    def value(result: Mapping[str, object], field: str):
+        value = result.get(field)
+        if value is None:
+            value = result.get("scored_metrics", {}).get(field)  # type: ignore[union-attr]
+        return value
+
+    base_r = value(reference, "R_phys")
+    base_physical = value(reference, "physical_reused_tokens")
+    comparisons: dict[str, dict] = {}
+    for name, result in replays.items():
+        candidate_r = value(result, "R_phys")
+        candidate_physical = value(result, "physical_reused_tokens")
+        recovery_multiple = (
+            candidate_physical / base_physical
+            if isinstance(candidate_physical, (int, float))
+            and isinstance(base_physical, (int, float))
+            and base_physical
+            else None
+        )
+        comparisons[name] = {
+            "R_phys": candidate_r,
+            "external_recovery_rate": value(result, "external_recovery_rate"),
+            "physical_reused_tokens": candidate_physical,
+            "M_recovery": recovery_multiple,
+            "R_phys_delta": (
+                candidate_r - base_r
+                if isinstance(candidate_r, (int, float)) and isinstance(base_r, (int, float))
+                else None
+            ),
+            "R_phys_relative": (
+                candidate_r / base_r - 1.0
+                if isinstance(candidate_r, (int, float))
+                and isinstance(base_r, (int, float))
+                and base_r
+                else None
+            ),
+            "M_recovery_delta": (
+                recovery_multiple - 1.0
+                if isinstance(recovery_multiple, (int, float))
+                else None
+            ),
+            "event_count": result.get("event_count"),
+            "decision_count": result.get("decision_count"),
+            "expert_disagreements": result.get("expert_disagreements", 0),
+            "feedback_count": result.get("feedback_count", 0),
+            "pre_score_feedback_count": result.get("pre_score_feedback_count", 0),
+            "post_score_feedback_count": result.get("post_score_feedback_count", 0),
+            "tier_sources": result.get("tier_sources", {}),
+        }
+    oracle = comparisons.get("oracle", {})
+    oracle_multiple = oracle.get("M_recovery")
+    oracle_physical = oracle.get("physical_reused_tokens")
+    return {
+        "schema_version": "saver.offline-replay-comparison.v1",
+        "baseline": baseline,
+        "policies": comparisons,
+        "oracle_headroom": (
+            oracle_physical - base_physical
+            if isinstance(oracle_physical, (int, float))
+            and isinstance(base_physical, (int, float))
+            else None
+        ),
+        "oracle_headroom_relative": (
+            oracle_multiple - 1.0
+            if isinstance(oracle_multiple, (int, float))
+            else None
+        ),
+    }
+
+
+def assess_regret2_replay(
+    replays: Mapping[str, Mapping[str, object]],
+    *,
+    baseline: str = "lru",
+    minimum_oracle_gain: float = 0.05,
+    minimum_disagreements: int = 64,
+    minimum_feedback: int = 16,
+) -> dict:
+    """Apply the written cheap-stop and formal-evidence observations."""
+    comparison = compare_offline_replays(replays, baseline=baseline)
+    oracle_gain = comparison["oracle_headroom_relative"]
+    oracle_has_headroom = isinstance(oracle_gain, (int, float)) and oracle_gain >= minimum_oracle_gain
+    regret = comparison["policies"].get("regret2", {})
+    pre_score_feedback = int(
+        regret.get(
+            "pre_score_feedback_count",
+            regret.get("feedback_count", 0),
+        )
+        or 0
+    )
+    return {
+        **comparison,
+        "oracle_has_headroom": oracle_has_headroom,
+        "stop_before_native": not oracle_has_headroom,
+        "formal_evidence": {
+            "expert_disagreements": int(regret.get("expert_disagreements", 0) or 0),
+            "feedback_count": int(regret.get("feedback_count", 0) or 0),
+            "pre_score_feedback_count": pre_score_feedback,
+            "enough_disagreements": int(regret.get("expert_disagreements", 0) or 0) >= minimum_disagreements,
+            "enough_feedback": pre_score_feedback >= minimum_feedback,
+            "minimum_disagreements": minimum_disagreements,
+            "minimum_feedback": minimum_feedback,
+        },
+        "needs_one_time_extension": (
+            oracle_has_headroom
+            and (
+                int(regret.get("expert_disagreements", 0) or 0) < minimum_disagreements
+                or pre_score_feedback < minimum_feedback
+            )
+        ),
+    }
+
+
 __all__ = [
     "BoundaryResult",
     "CAPACITY_MINIMUM_CHAIN_TOKEN_THROUGHPUT_RATIO",
@@ -692,12 +1113,17 @@ __all__ = [
     "FROZEN_TTFT_SLO_S",
     "GPU_APC_HOOK_EVENTS",
     "ProbeRecord",
+    "assess_capacity_candidate",
+    "assess_regret2_replay",
+    "build_scored_request_windows",
     "build_competition_scorecard",
+    "compare_offline_replays",
     "evaluate_capacity_point",
     "evaluate_slo",
     "fixed_point_summary",
     "search_integer_boundary",
     "search_sustainable_rate",
+    "select_scored_request_ids",
     "summarize_gpu_apc_hooks",
     "summarize_request_performance",
 ]

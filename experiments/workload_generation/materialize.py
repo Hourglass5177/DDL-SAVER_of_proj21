@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Any, Protocol
 
-from src.runtime.adaptive_trace import _fit_suffix_to_prompt, _fit_text
+from src.runtime.adaptive_trace import (
+    _fit_suffix_to_prompt,
+    _fit_text,
+    build_event_stream,
+    build_scored_windows,
+    summarize_event_stream,
+)
 
 from .model import (
     WORKLOAD_CANONICAL_SCHEMA_VERSION,
@@ -42,13 +47,17 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     )
 
 
-def _identity_seed(kind: str, namespace: str, identity: str) -> str:
-    digest = hashlib.sha256(
-        f"{kind}\0{namespace}\0{identity}".encode("utf-8")
-    ).hexdigest()
-    # Put the content-specific discriminator first. The materializer later
-    # verifies that independent roots do not share even one complete KV block.
-    return f"{digest} DDL SAVER {kind} {namespace} {identity}. "
+def _identity_seed(
+    kind: str,
+    namespace: str,
+    identity: str,
+    *,
+    ordinal: int | None = None,
+) -> str:
+    # Keep the discriminator textual and early so independent roots diverge
+    # before the first complete block without an opaque content summary.
+    prefix = f"{ordinal:04d}" if ordinal is not None else identity
+    return f"{prefix}-DDL-SAVER-{kind}-{namespace}-{identity}. "
 
 
 def _lcp(left: list[int], right: list[int]) -> int:
@@ -114,9 +123,21 @@ def materialize_canonical_rows(
         path = point.content_path(node.content_id)
         target = sum(item.block_count for item in path) * point.block_tokens
         root_id = path[0].content_id
-        seed = _identity_seed("root", node.namespace, root_id)
+        root_ordinal = next(
+            index for index, item in enumerate(nodes.values(), start=1)
+            if item.content_id == root_id
+        )
+        node_ordinal = next(
+            index for index, item in enumerate(nodes.values(), start=1)
+            if item.content_id == node.content_id
+        )
+        seed = _identity_seed(
+            "root", node.namespace, root_id, ordinal=root_ordinal
+        )
         if node.parent_id is not None:
-            seed = _identity_seed("extension", node.namespace, node.content_id)
+            seed = _identity_seed(
+                "extension", node.namespace, node.content_id, ordinal=node_ordinal
+            )
         seed += "Preserve this deterministic prefix for cache workload evaluation. "
         if node.parent_id is None:
             result = _fit_text(tokenizer, seed, target)
@@ -139,17 +160,28 @@ def materialize_canonical_rows(
     seen_validation_groups: set[str] = set()
     for request_index, request in enumerate(point.requests):
         node = nodes[request.leaf_id]
+        parent_token_ids: list[int] | None = None
         if request.parent_request_id is not None:
             try:
                 parent_prompt = prompts_by_request[request.parent_request_id]
             except KeyError as exc:
                 raise ValueError("request parent prompt was not materialized") from exc
+            parent_token_ids = tokenizer.encode(
+                parent_prompt, add_special_tokens=False
+            )
             prefix_target = (
                 sum(item.block_count for item in point.content_path(request.leaf_id))
                 * point.block_tokens
             )
             extension_seed = _identity_seed(
-                "frozen-assistant-turn", request.namespace, request.leaf_id
+                "frozen-assistant-turn",
+                request.namespace,
+                request.leaf_id,
+                ordinal=next(
+                    index
+                    for index, item in enumerate(nodes.values(), start=1)
+                    if item.content_id == request.leaf_id
+                ),
             )
             extension, prefix_tokens = _fit_suffix_to_prompt(
                 tokenizer,
@@ -161,20 +193,59 @@ def materialize_canonical_rows(
             node_text[node.content_id] = (prefix, prefix_tokens)
         else:
             prefix, prefix_tokens = materialize_node(node)
-        prompt_target = prefix_tokens + request.suffix_blocks * point.block_tokens
-        suffix_seed = (
-            f"Request {request.request_id} asks for the next deterministic action. "
+        suffix_tokens = (
+            request.suffix_tokens
+            if request.suffix_tokens is not None
+            else request.suffix_blocks * point.block_tokens
         )
-        suffix, prompt_tokens = _fit_suffix_to_prompt(
-            tokenizer,
-            prefix,
-            suffix_seed,
-            prompt_target,
-        )
+        prompt_target = prefix_tokens + suffix_tokens
+        if suffix_tokens == 0:
+            suffix = ""
+            prompt_tokens = prefix_tokens
+        elif suffix_tokens == 1:
+            prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+            suffix = ""
+            prompt_tokens = prefix_tokens
+            for boundary in ("\n", " |"):
+                prompt_ids = tokenizer.encode(
+                    prefix + boundary, add_special_tokens=False
+                )
+                if (
+                    len(prompt_ids) == prompt_target
+                    and prompt_ids[:prefix_tokens] == prefix_ids
+                ):
+                    suffix = boundary
+                    prompt_tokens = len(prompt_ids)
+                    break
+        elif request.request_id == point.output_probe_request_id:
+            anchor = (
+                " A"
+                if len(tokenizer.encode(" A", add_special_tokens=False)) == 1
+                else "A"
+            )
+            suffix = anchor * suffix_tokens
+            prompt_tokens = len(
+                tokenizer.encode(prefix + suffix, add_special_tokens=False)
+            )
+        else:
+            suffix_seed = (
+                f"Request {request.request_id} asks for the next deterministic action. "
+            )
+            suffix, prompt_tokens = _fit_suffix_to_prompt(
+                tokenizer,
+                prefix,
+                suffix_seed,
+                prompt_target,
+            )
         if prompt_tokens != prompt_target:
             raise ValueError("canonical request did not reach its target length")
         prompt = prefix + suffix
         prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        parent_lcp = (
+            _lcp(parent_token_ids, prompt_ids)
+            if parent_token_ids is not None
+            else None
+        )
         best_source_index: int | None = None
         best_lcp = 0
         content_path = tuple(
@@ -207,14 +278,14 @@ def materialize_canonical_rows(
                 "schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
                 "request_id": request.request_id,
                 "arrival_offset_ms": (
-                    request_index * 1000.0 / request_rate
+                    request.timestamp * 1000.0 / request_rate
                     if request_rate is not None
                     else request.timestamp
                 ),
                 "prompt": prompt,
                 "prompt_tokens": prompt_tokens,
                 "prefix_tokens": prefix_tokens,
-                "suffix_tokens": request.suffix_blocks * point.block_tokens,
+                "suffix_tokens": suffix_tokens,
                 "output_tokens": request.output_tokens,
                 "block_tokens": point.block_tokens,
                 "namespace": request.namespace,
@@ -238,6 +309,18 @@ def materialize_canonical_rows(
                 "eligible_reuse_tokens": (
                     best_lcp // point.block_tokens * point.block_tokens
                 ),
+                "token_lcp_tokens": best_lcp,
+                "parent_token_lcp_tokens": parent_lcp,
+                "parent_eligible_reuse_tokens": (
+                    parent_lcp // point.block_tokens * point.block_tokens
+                    if parent_lcp is not None
+                    else 0
+                ),
+                "reuse_distance_requests": (
+                    request_index - best_source_index
+                    if best_source_index is not None
+                    else None
+                ),
                 "reuse_source_request_id": (
                     rows[best_source_index]["request_id"]
                     if best_source_index is not None
@@ -247,6 +330,13 @@ def materialize_canonical_rows(
                 "validation_role": (
                     "first_observation" if first_observation else "repeat_observation"
                 ),
+                "epoch": request.epoch,
+                "score_window": request.score_window or request.phase,
+                "event_time_us": int(round(
+                    (request.timestamp * 1_000_000.0 / request_rate)
+                    if request_rate is not None
+                    else request.timestamp * 1000.0
+                )),
                 "analysis_metadata": {
                     "phase": request.phase,
                     "scenario": request.scenario,
@@ -289,14 +379,16 @@ def build_canonical_manifest(
             if phase in phases:
                 raise ValueError("workload phases must be contiguous for barriers")
             phases.append(phase)
-    trace_payload = "".join(
-        json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
-    ).encode("utf-8")
     resource_pool: dict[str, Any] = {
         "pool_id": point.resource_pool.pool_id,
         "shared_namespaces": list(point.resource_pool.shared_namespaces),
     }
     tokenized_footprint = _tokenized_footprint(rows, tokenizer, point.block_tokens)
+    event_rows = build_event_stream(
+        rows,
+        tokenizer=tokenizer,
+        block_tokens=point.block_tokens,
+    )
     if point.tier_capacity is not None:
         tier = point.tier_capacity
         resource_pool.update(
@@ -364,6 +456,9 @@ def build_canonical_manifest(
         "workload_scenario": point.point_id,
         "role": point.role,
         "description": point.description,
+        "trace_kind": point.trace_kind,
+        "session_count": point.session_count,
+        "epoch_count": point.epoch_count,
         "request_count": len(rows),
         "request_order": [row["request_id"] for row in rows],
         "block_tokens": point.block_tokens,
@@ -384,16 +479,31 @@ def build_canonical_manifest(
             "vocab_size": getattr(tokenizer, "vocab_size", None),
         },
         "tokenized_footprint": tokenized_footprint,
+        "event_stream": {
+            "path": "events.jsonl",
+            **summarize_event_stream(
+                event_rows,
+                scored_phases=(point.scored_window_phases or point.score_phases),
+            ),
+        },
+        "scored_windows": build_scored_windows(
+            rows,
+            scored_phases=(point.scored_window_phases or point.score_phases),
+            window_field="score_window",
+        ),
         "score_phases": list(point.score_phases),
         "output_probe": {
             "required": point.output_probe,
-            "comparison_mode": "measured_target_vs_salted_gpu_reference",
+            "comparison_mode": (
+                "measured_target_vs_inherited_gpu_reference"
+                if point.output_probe_expected_source == "active_cpu_stream"
+                else "measured_target_vs_same_boundary_gpu_reference"
+            ),
             "score_phases": list(point.score_phases),
             "target_request_id": point.output_probe_request_id,
             "expected_source": point.output_probe_expected_source,
         },
         "resource_pool": resource_pool,
-        "trace_sha256": hashlib.sha256(trace_payload).hexdigest(),
         "claim_boundary": {
             "analysis_only": False,
             "synthetic_chunk_identity": False,
@@ -402,11 +512,48 @@ def build_canonical_manifest(
         },
     }
     if point.capacity_experiment is not None:
+        score_phases = set(point.score_phases)
+        node_by_id = {node.content_id: node for node in point.nodes}
+        seen_roots: set[tuple[str, str]] = set()
+        score_request_ids: list[str] = []
+        score_request_ids_by_phase = {
+            phase: [] for phase in point.score_phases
+        }
+        for request in point.requests:
+            if request.phase not in score_phases:
+                continue
+            root_id = point.content_path(request.leaf_id)[0].content_id
+            score_key = (request.phase, root_id)
+            if score_key in seen_roots:
+                continue
+            seen_roots.add(score_key)
+            score_request_ids.append(request.request_id)
+            score_request_ids_by_phase[request.phase].append(request.request_id)
+        scored_roots = {
+            root_id for phase, root_id in seen_roots if phase == point.score_phases[0]
+        }
+        pressure_roots = {
+            point.content_path(request.leaf_id)[0].content_id
+            for request in point.requests
+            if request.phase == "shift"
+        }
         manifest["capacity_experiment"] = {
             "schema_version": "saver.capacity-single-variable.v1",
-            "variable": "working_set_blocks",
+            "variable": "scored_working_set_blocks",
             "value": point.capacity_experiment.value,
+            "scored_working_set_blocks": sum(
+                node_by_id[root_id].block_count for root_id in scored_roots
+            ),
+            "pressure_blocks": sum(
+                node_by_id[root_id].block_count for root_id in pressure_roots
+            ),
+            "pressure_root_count": len(pressure_roots),
+            "pressure_relationship": "equal_independent_shift_roots",
             "invariant_id": point.capacity_experiment.invariant_id,
+            "score_grain": point.capacity_experiment.score_grain,
+            "score_root_count_per_barrier": len(seen_roots) // len(score_phases),
+            "score_request_ids": score_request_ids,
+            "score_request_ids_by_phase": score_request_ids_by_phase,
         }
     return manifest
 
@@ -432,7 +579,13 @@ def write_canonical_bundle(
     output_dir.mkdir(parents=True, exist_ok=True)
     trace_path = output_dir / "requests.jsonl"
     manifest_path = output_dir / "manifest.json"
+    event_rows = build_event_stream(
+        rows,
+        tokenizer=tokenizer,
+        block_tokens=point.block_tokens,
+    )
     write_jsonl(trace_path, rows)
+    write_jsonl(output_dir / "events.jsonl", event_rows)
     write_json(manifest_path, manifest)
     return trace_path, manifest_path, manifest
 

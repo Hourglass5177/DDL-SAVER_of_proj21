@@ -8,7 +8,13 @@ from pathlib import Path
 
 from .model import WORKLOAD_SUITE_SCHEMA_VERSION
 from .materialize import write_canonical_bundle, write_json
-from .scenarios import build_capacity_point, build_native_workloads
+from .scenarios import (
+    build_active_kv_workloads,
+    build_capacity_point,
+    build_native_workloads,
+    build_regret2_point,
+    build_regret2_workloads,
+)
 
 
 def _path(value: str) -> Path:
@@ -20,7 +26,16 @@ def main() -> int:
         description="Generate policy-discriminative DDL-SAVER workloads"
     )
     parser.add_argument("--output-dir", type=_path)
-    parser.add_argument("--point", default="all")
+    parser.add_argument(
+        "--point",
+        default="all",
+        help=(
+            "workload point ID; active-kv-long, active-kv-boundary, "
+            "active-kv-capacity, active-kv-shared-branch, and "
+            "active-kv-tier-growing and regret2 mechanism/smoke/long/extension "
+            "are explicit-only, while all preserves the default native suite"
+        ),
+    )
     parser.add_argument("--format", choices=("canonical",), default="canonical")
     parser.add_argument("--model-path", type=_path)
     parser.add_argument("--request-rate", type=float)
@@ -28,10 +43,19 @@ def main() -> int:
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
 
-    available_points = (
+    default_points = (
         tuple(build_capacity_point(value) for value in args.capacity_blocks)
         if args.capacity_blocks
         else build_native_workloads()
+    )
+    available_points = (
+        default_points
+        if args.capacity_blocks
+        else (
+            *default_points,
+            *build_active_kv_workloads(),
+            *build_regret2_workloads(),
+        )
     )
     if args.list:
         print("\n".join(point.point_id for point in available_points))
@@ -42,11 +66,15 @@ def main() -> int:
         parser.error("--model-path is required")
     if args.request_rate is None or args.request_rate <= 0:
         parser.error("--request-rate must be positive")
-    selected = (
-        list(available_points)
-        if args.point == "all"
-        else [point for point in available_points if point.point_id == args.point]
-    )
+    if args.point == "all":
+        selected = list(default_points)
+    elif args.point.startswith("regret2-"):
+        try:
+            selected = [build_regret2_point(args.point)]
+        except KeyError:
+            selected = []
+    else:
+        selected = [point for point in available_points if point.point_id == args.point]
     if not selected:
         parser.error(f"unknown workload point: {args.point}")
 

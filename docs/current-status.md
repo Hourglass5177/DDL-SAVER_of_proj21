@@ -1,67 +1,63 @@
-# DDL-SAVER 当前状态
-
-> 2026-08-08。本文只保存恢复当前工作所需的事实；历史过程查看 Git。
-
-## 性能结论冻结
-
-2026-08-08 workload/runner/metric 审计发现旧固定点由等长平坦 prefix、相邻重复、跨 phase
-并发和错误复用分母主导。此前发布的 `tiered-second-touch-exchange.v1` 数字降级为诊断记录，
-不能再支持多会话增长、有效上下文扩展、渐进适应或一般命中率结论。capacity boundary 与 reuse
-rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；当前 chain 状态为 No-Go。
+# DDL-SAVER 当前状态（2026-08-12）
 
 ## 已完成且不重做
 
-- CPU primary、SSD staging、完整块 promotion、GPU APC admission/victim hook、64 项 victim 窗口和
-  selected→applied closure 均保留 vLLM allocator/refcount 所有权；SSD 整批发布、并发上限、CRC32
-  和 promotion fail-open 未退化。
-- 活跃策略只保留`lru`与`chain`。canonical suite 已恢复十个互补点及真实 parent/depends、phase
-  barrier、token LCP、model route、单变量 capacity 和 tier geometry；非 tier 历史容量只作描述。
-- 原生 runner 在启动前核对最大请求与 GPU block geometry；probe 前冻结 measured metrics，probe
-  不污染吞吐、物理 prefix、fallback、tier store 或资源统计。
-- 输出资格改为测量阶段显式 target 对比同 server salted GPU reference；物理来源只取 target 原请求，
-  不再要求探针阶段重复 SSD 命中。
-- vLLM 将 GPU`num_computed_tokens`传给 SAVER manager；promotion/direct-ready load 能把 GPU prefix
-  base 合入绝对逻辑位置，scan 外 key 保持 batch-only。云端受影响测试在`9e5ece1`为71项、在
-  `970509f`为57项通过。
-- 旧 replay、退休策略、历史 trace 和旧性能数字不恢复、不重跑；历史过程只查 Git 与保留工件。
+当前冻结候选为：
 
-## 当前任务
+`last-copy deterministic placement -> per-tier Regret2 residual learning`
 
-当前 chain 原生 tier 正确性资格为 No-Go。停止性能实验和模型重跑；下一任务只能修复已定位的
-direct-ready scan 时序，并调查同一 prompt 在 external recovery 与 GPU reference 间的首 token 差异。
+- last-copy 与 source-slot 先处理确定性的三级所有权和迁移事务。
+- Regret2 在 GPU、CPU、SSD 分别让 LRU 与 reuse-prefix 两个专家竞争，只选择释放单位相同、完整且
+  可立即终结的计划；实际应用后等待 request clean finish 提交反馈，abort 丢弃。
+- `lru` 是公平基线，`chain` 是冻结的历史学习对照。二者保持 vLLM 原生 GPU LRU。
+- `regret2` 仅在单 KV-group 模式注册有界 GPU APC hook；hybrid 模型保持原生路径。
+- active-KV 是独立数据面能力；FP8 是固定表示。两者的收益均不得计入 Regret2 策略增量。
 
-## 下一步
+旧 GPU soft-retention、observation-only chain、局部 rank、second-touch、direct SSD→GPU、各类
+active-KV 常驻/协同变体及失败的 placement 公式已经退役。原因和精确过程由 Git 保存，不重做旧矩阵，
+不靠追加 seed、rate、阈值或同一动作空间内的微调复活。
 
-1. direct CPU-ready 命中会在本 schedule 的`on_schedule_end`前进入`prepare_load`；应直接从仍活跃的
-   scan 读取已冻结 base 和 key map，不能等待 schedule-end 才发布位置。只补该时序聚焦测试。
-2. 保持 b09 为 tier 输出 target：它在最近两次原生 run 均实际包含 SSD；每次仍必须由 measured
-   completion 重新证明来源。不得退回不稳定的 b06 或动态挑选通过项。
-3. external target 与串行 GPU reference 的首 token 分别为`1`和`3`。先在相同调度边界比较输出或
-   logits，区分低精度 batch-shape 分歧与 KV payload 错误；严格输出门禁暂不放宽。
-4. 上述两项修复需新的书面 Go 后才运行一次 tier 正确性点；通过前不运行 LRU/chain A/B、容量、
-   rate、seed、heldout、goodput 或有效上下文搜索。
+## 冻结证据
 
-## 停止条件
+正式固定点为 Qwen3-4B、FP8/Triton、3 RPS、32 output tokens、16-token block、GPU/CPU/SSD=
+`160/192/224` blocks。`regret2-long-480` 含 64 个会话、10 个连续 48 请求窗口；前 2 个 warmup，
+后 8 个评分，累计完整逻辑工作集为 `768/832/1088/1344/1344 blocks`。
 
-- 最新 authority：`/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-970509f/result.json`，
-  commit`970509f`、dirty=false、Qwen3-4B、3 RPS、GPU/CPU/SSD=160/192/224、48/48请求成功。
-- tier qualification有效：45次CPU store、57次SSD store、476个CPU→SSD重叠key-block；b09 measured
-  source为`cpu_primary + ssd_promotion`。
-- 16个external completion中12个已有完整绝对位置（9 direct、3 promotion），4个即时CPU-ready请求
-  仍为`prepare_key_order/load_batch_only`，因此物理prefix保持N/A而不是推测数值。
-- b09 target和GPU reference的prompt/output token数相同、reference cached=1584，但文本首token为
-  `1`对`3`，输出资格失败。吞吐和goodput数字因此无性能结论资格。
-- 本轮已达到同失败路径的复跑上限；三个可再生528,495,744-byte SSD slab及临时vLLM wheel/source
-  已清理，原始events、requests、result和server log保留，云端验证worktree clean。
+| run | 评分窗口 continuous physical | 全 trace continuous physical | request throughput | mean/P95 TTFT |
+|---|---:|---:|---:|---:|
+| LRU | `40,960/89,088` | `44,032/95,232` | `2.997461 req/s` | `53.010/102.615 ms` |
+| frozen chain | `36,864/89,088` | `39,936/95,232` | `3.000501 req/s` | `40.295/55.346 ms` |
+| regret2 | `48,896/89,088` | `52,064/95,232` | `2.998284 req/s` | `58.564/101.962 ms` |
+| regret2 repeat | `48,864/89,088` | `52,032/95,232` | `2.998776 req/s` | `56.826/97.263 ms` |
 
-## 必须保留的正确性边界
+- repeat 相对 LRU 为 `+7,904 tokens / +19.296%`，相对 frozen chain 为
+  `+12,000 tokens / +32.552%`；全 trace 相对 LRU 为 `+18.169%`。
+- repeat 吞吐为 LRU 的 `100.044%`，mean/P95 TTFT 为 `107.198%/94.784%`，通过
+  `95%/110%/120%` guardrail。
+- 四个 run 均 `480/480` 成功，physical 与 tier 资格有效。chain 与两次 Regret2 的动态
+  `any_external` 探针证明真实 CPU/SSD 完整 load 的 192-token 边界与同服务 GPU reference 一致。
+- 首轮 Regret2 有 563 次专家分歧选择并全部应用；GPU/CPU 都实际选择过两种专家，反馈均来自 clean finish。
+- 最终 Release 为 `277 passed`，compileall 与 `git diff --check` 通过。
 
-- vLLM 拥有 allocator、ref count、free queue 和物理槽；SAVER 只选动作。
-- SSD 正命中要求完整 payload、exact key/group/length 和 CRC32 通过后一次提交 CPU。
-- store 整批成功后才发布；活跃读取槽不可复用；I/O jobs 与 bytes 有硬上限。
-- A/B 使用同一模型、trace、arrival、geometry、资源和 GPU blocks；结果记录 commit/dirty、环境、
-  完整 argv 与工件路径。
-- phase 是执行 barrier；下一 phase 的任何请求不得早于上一 phase 全部完成。
-- reuse 分母只使用 tokenizer 验证的完整 block LCP；缺少 cached detail 或 external telemetry 时 N/A。
-- tier workload 的 nominal GPU/CPU/SSD 区间只用于设计校验；正式资格还必须同时观测到完成的 SSD
-  store，以及 recall 请求对应的 `ssd_promotion`，否则结果标记为 tier pressure 不合格。
+原始工件保留在云端 `/root/autodl-tmp/regret2-formal-20260812` 的 `bundle/`、`runs/` 和 `release/`；
+它们未镜像到本 checkout。每个可交接 run 目录包含 `result.json`、`requests.jsonl`、`events/`、
+`server.log` 和必要的输出探针。
+
+## 其他已闭合能力
+
+- last-copy pairwise 192 点把全 trace 连续物理 prefix 从 `16,896` 提高到 `24,576`（`+45.45%`）；
+  这是确定性放置收益，不是在线学习收益。
+- service-qualified working-set lower bound 为 `>=378/132=2.863636x`；C576 的
+  `>=4.363636x` 未通过绝对 goodput，不得写成服务能力。
+- active-KV 在固定 footprint 下把完整 parent-chain 请求从 159 页扩到 287 页，得到
+  `>=1.805031x` lower bound；GPU oracle 的额外资源不计入候选，也不与策略收益相乘。
+- 旧 chain 六场景矩阵已有五个正确性合格点正收益或非退化；突发多租户点因输出 oracle 失败为 N/A。
+
+命中率只用物理 token counter；TTFT/E2E 是服务延迟，不冒充 KV 访问延迟。多模型、多硬件、统一官方
+benchmark 与任意最大上下文尚无证据。
+
+## 当前唯一任务、下一步与停止条件
+
+当前没有获批的性能冲刺。仓库文档与分支收敛完成后保持冻结；heldout、容量搜索、800 请求扩展、
+`M_working-set`、goodput 边界和新矩阵都必须获得新的书面 Go 才能运行。若未来启动冲刺，只选择一个
+瓶颈、一个主指标、一个固定点、一个 baseline 和一个 guardrail；无预设最小收益立即停止。

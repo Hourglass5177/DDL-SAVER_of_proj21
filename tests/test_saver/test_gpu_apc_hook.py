@@ -1,101 +1,102 @@
-"""Focused tests for the bounded GPU APC policy adapter."""
+"""Focused tests for the dormant generic vLLM GPU APC hook."""
 
 from __future__ import annotations
 
 import inspect
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
-
-from src.integration.vllm.offloading.policy import (
-    PolicySignals,
-    SAVERAdvisoryCachePolicy,
-    SAVERGPUAPCHook,
-    SAVERPolicyCoordinator,
-    Tier,
-)
-from src.saver.engine.chain_survival import ChainSurvivalEvictionGroup
 
 
 def _key(content: int, group: int = 0) -> bytes:
     return bytes([content]) * 16 + group.to_bytes(4, "big")
 
 
-def _activate_ghost_evidence(coordinator: SAVERPolicyCoordinator) -> None:
-    """Commit one exact eviction/reuse pair so chain takeover is active."""
+class _VictimHook:
+    admission_enabled = False
+    victim_selection_enabled = True
+    access_tracking_enabled = False
 
-    engine = coordinator.gpu_eviction_engine
-    assert engine is not None
-    request_id = "gpu-apc-evidence"
-    coordinator.begin_request(request_id)
-    generation = coordinator._chain_generations[request_id]
-    content = coordinator.content_id(_key(250))
-    evicted = tuple(
-        f"gpu-apc-evicted-{group}".encode()
-        for group in range(coordinator.expected_kv_groups)
+    def __init__(self, alternate_handles=None) -> None:
+        self.alternate_handles = alternate_handles
+        self.prepared = []
+        self.closed = []
+
+    def prepare_native_victims(self, request_id, candidates, native):
+        token = f"token-{request_id}"
+        self.prepared.append(
+            (request_id, tuple(candidates), tuple(native), token)
+        )
+        return token, self.alternate_handles
+
+    def close_native_victims(
+        self, request_id, token, selected, applied
+    ) -> None:
+        self.closed.append(
+            (request_id, token, tuple(selected), tuple(applied))
+        )
+
+
+class _FailVictimHook:
+    admission_enabled = False
+    victim_selection_enabled = True
+    access_tracking_enabled = False
+
+    def prepare_native_victims(self, *_args, **_kwargs):
+        raise AssertionError("native fast path called the dormant hook")
+
+    def close_native_victims(self, *_args, **_kwargs):
+        raise AssertionError("native fast path closed the dormant hook")
+
+
+class _DormantVictimHook(_FailVictimHook):
+    victim_selection_enabled = False
+
+
+def test_native_residency_probe_tracks_duplicate_blocks_until_last_evict() -> None:
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(2)
+    key = _key(31)
+    for block in blocks:
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+
+    assert pool.is_gpu_apc_resident(key) is True
+    pool.evict_blocks({blocks[0].block_id})
+    assert pool.is_gpu_apc_resident(key) is True
+    pool.evict_blocks({blocks[1].block_id})
+    assert pool.is_gpu_apc_resident(key) is False
+
+
+def test_native_residency_probe_tracks_explicit_evict_and_reset() -> None:
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(2)
+    evicted_key, reset_key = _key(32), _key(33)
+    for block, key in zip(blocks, (evicted_key, reset_key)):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+
+    pool.evict_blocks({blocks[0].block_id})
+    assert pool.is_gpu_apc_resident(evicted_key) is False
+    assert pool.is_gpu_apc_resident(reset_key) is True
+    pool.free_blocks(blocks)
+    assert pool.reset_prefix_cache() is True
+    assert pool.is_gpu_apc_resident(reset_key) is False
+
+
+def test_no_hook_uses_native_path_before_window_allocation() -> None:
+    source = inspect.getsource(BlockPool.get_new_blocks)
+    assert source.index("hook is None") < source.index("window:")
+    assert source.index("not hook.victim_selection_enabled") < source.index(
+        "window:"
     )
-    engine.stage_access(generation, content, 0, coordinator.expected_kv_groups)
-    group = ChainSurvivalEvictionGroup(
-        content,
-        evicted,
-        coordinator.expected_kv_groups,
-        coordinator.expected_kv_groups,
-        tuple(range(coordinator.expected_kv_groups)),
-    )
-    assert engine.close_eviction_decision(
-        generation,
-        (group,),
-        evicted,
-        selected_physical_keys=evicted,
-    ) == 1
-    assert engine.complete_access(generation, content, reused=False) is True
-    assert engine.finish_chain(generation, commit_allowed=True) is True
 
-
-def test_gpu_admission_keeps_complete_blocks_without_changing_cpu_frontier() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        store_admission_mode="adaptive",
-        store_probation_tokens=32,
-        store_frontier_growth_factor=2,
-    )
-    hook = SAVERGPUAPCHook(coordinator)
-    keys = (_key(1), _key(2))
-
-    first = hook.admit("first", [(0, keys[0]), (2, keys[1])])
-    assert first == (True, True)
-    cpu_first = coordinator.decide_store_prefix(keys)
-    assert (cpu_first[keys[0]].admit, cpu_first[keys[1]].admit) == (True, False)
-    hook.close_admission("first", keys, ())
-    assert coordinator.snapshot(keys[0]).gpu_resident is True
-    assert coordinator.snapshot(keys[1]).gpu_resident is True
-    coordinator.finish_request("first")
-
-    second = hook.admit("second", [(0, keys[0]), (2, keys[1])])
-    assert second == (True, True)
-    cpu_second = coordinator.decide_store_prefix(keys)
-    assert (cpu_second[keys[0]].admit, cpu_second[keys[1]].admit) == (True, True)
-
-
-def test_lru_policy_leaves_gpu_victim_choice_to_native_lru() -> None:
-    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="lru")
-
-    plan, handles, reason = coordinator.select_gpu_eviction(
-        ((0, _key(3)),),
-        signals=PolicySignals(Tier.GPU, 1.0, 1),
-    )
-
-    assert plan is None
-    assert handles == ()
-    assert reason == "gpu_apc_native_lru"
-
-
-def test_no_gpu_hook_keeps_native_lru_free_queue_order() -> None:
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     allocated = pool.get_new_blocks(3)
     pool.free_blocks(tuple(reversed(allocated)))
@@ -108,266 +109,228 @@ def test_no_gpu_hook_keeps_native_lru_free_queue_order() -> None:
     assert pool.get_new_blocks(1)[0].block_id == 3
 
 
-def test_vllm_pool_bypasses_hook_for_more_than_64_new_blocks() -> None:
-    class RecordingHook:
-        def __init__(self) -> None:
-            self.victim_calls = 0
-            self.native_closures = []
+def test_disabled_victim_selection_stays_on_native_path() -> None:
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(3)
+    keys = (_key(41), _key(42), _key(43))
+    for block, key in zip(blocks, keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    pool.set_gpu_apc_hook(_DormantVictimHook())
 
-        def admit(self, request_id, candidates):
-            del request_id, candidates
-            raise AssertionError("admission is not part of this allocation")
+    allocated = pool.get_new_blocks(2, "disabled-owner")
 
-        def close_admission(self, request_id, admitted, bypassed):
-            del request_id, admitted, bypassed
+    assert allocated == blocks[:2]
+    assert all(block.block_hash is None for block in allocated)
 
-        def stage_hits(self, request_id, candidates):
-            del request_id, candidates
 
-        def complete_access(self, request_id, completed_blocks):
-            del request_id, completed_blocks
-
-        def select_victims(self, request_id, candidates, required):
-            del request_id, candidates, required
-            self.victim_calls += 1
-            return None
-
-        def close_victims(self, token, applied):
-            del token, applied
-
-        def close_native_victims(self, request_id, selected, applied):
-            self.native_closures.append((request_id, tuple(selected), tuple(applied)))
-
-    pool = BlockPool(num_gpu_blocks=70, enable_caching=True, hash_block_size=16)
-    hook = RecordingHook()
+def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() -> None:
+    pool = BlockPool(num_gpu_blocks=6, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(4)
+    keys = (_key(45), _key(46), _key(47))
+    for block, key in zip(blocks[:3], keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    hook = _VictimHook()
     pool.set_gpu_apc_hook(hook)
+
+    allocated = pool.get_new_blocks(3, "bounded-owner")
+
+    observed = tuple(
+        (index, block.block_id, key)
+        for index, (block, key) in enumerate(zip(blocks[:3], keys))
+    )
+    candidates = observed + (
+        (3, blocks[3].block_id, None),
+        (4, pool.blocks[5].block_id, None),
+    )
+    assert allocated == blocks[:3]
+    assert hook.prepared == [
+        (
+            "bounded-owner",
+            candidates,
+            (0, 1, 2),
+            "token-bounded-owner",
+        )
+    ]
+    assert hook.closed == [
+        (
+            "bounded-owner",
+            "token-bounded-owner",
+            observed,
+            observed,
+        )
+    ]
+    assert all(block.block_hash is None for block in allocated)
+
+
+def test_hook_can_replace_native_victim_by_free_queue_handle() -> None:
+    pool = BlockPool(num_gpu_blocks=7, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(5)
+    keys = tuple(_key(content) for content in range(55, 60))
+    for block, key in zip(blocks, keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    hook = _VictimHook(alternate_handles=(0, 1, 4))
+    pool.set_gpu_apc_hook(hook)
+
+    allocated = pool.get_new_blocks(3, "alternate-owner")
+
+    candidates = tuple(
+        (index, block.block_id, key)
+        for index, (block, key) in enumerate(zip(blocks, keys))
+    ) + ((5, pool.blocks[6].block_id, None),)
+    selected = (candidates[0], candidates[1], candidates[4])
+    assert allocated == [blocks[0], blocks[1], blocks[4]]
+    assert hook.prepared == [
+        (
+            "alternate-owner",
+            candidates,
+            (0, 1, 2),
+            "token-alternate-owner",
+        )
+    ]
+    assert hook.closed == [
+        (
+            "alternate-owner",
+            "token-alternate-owner",
+            selected,
+            selected,
+        )
+    ]
+    assert blocks[2].block_hash == keys[2]
+    assert blocks[4].block_hash is None
+    assert pool.free_block_queue.get_all_free_blocks() == [
+        blocks[2],
+        blocks[3],
+        pool.blocks[6],
+    ]
+
+
+@pytest.mark.parametrize("handles", ((0, 0, 2), (-1, 1, 2), (0, 1, 9)))
+def test_invalid_alternate_handles_leave_allocator_unchanged(handles) -> None:
+    pool = BlockPool(num_gpu_blocks=6, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(4)
+    keys = tuple(_key(content) for content in range(70, 74))
+    for block, key in zip(blocks, keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    pool.set_gpu_apc_hook(_VictimHook(alternate_handles=handles))
+    before_queue = tuple(pool.free_block_queue.get_all_free_blocks())
+    before_refcounts = tuple(block.ref_cnt for block in pool.blocks)
+    before_hashes = tuple(block.block_hash for block in pool.blocks)
+    before_cache = tuple(
+        pool.cached_block_hash_to_block.get_one_block(key) for key in keys
+    )
+
+    with pytest.raises(ValueError, match="invalid victim handles"):
+        pool.get_new_blocks(3, "invalid-owner")
+
+    assert tuple(pool.free_block_queue.get_all_free_blocks()) == before_queue
+    assert tuple(block.ref_cnt for block in pool.blocks) == before_refcounts
+    assert tuple(block.block_hash for block in pool.blocks) == before_hashes
+    assert tuple(
+        pool.cached_block_hash_to_block.get_one_block(key) for key in keys
+    ) == before_cache
+
+
+def test_blank_native_batch_does_not_call_or_scan_hook_window() -> None:
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(4)
+    cached_key = _key(48)
+    blocks[2].block_hash = cached_key
+    pool.cached_block_hash_to_block.insert(cached_key, blocks[2])
+    pool.free_blocks(blocks)
+    pool.set_gpu_apc_hook(_FailVictimHook())
+    inspected_blocks = []
+    block_hash_property = KVCacheBlock.block_hash
+
+    def record_block_hash(block):
+        inspected_blocks.append(block.block_id)
+        return block_hash_property.__get__(block)
+
+    with patch.object(
+        KVCacheBlock,
+        "block_hash",
+        property(record_block_hash, block_hash_property.fset),
+    ):
+        allocated = pool.get_new_blocks(2, "blank-owner")
+
+    assert allocated == blocks[:2]
+    assert blocks[2].block_id not in inspected_blocks
+
+
+def test_more_than_64_blocks_stays_entirely_native() -> None:
+    pool = BlockPool(num_gpu_blocks=70, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(65)
+    for index, block in enumerate(blocks):
+        key = _key(index + 1)
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    pool.set_gpu_apc_hook(_FailVictimHook())
 
     allocated = pool.get_new_blocks(65, "large-owner")
 
-    assert len(allocated) == 65
-    assert hook.victim_calls == 0
-    assert hook.native_closures == [("large-owner", (), ())]
+    assert allocated == blocks
+    assert all(block.block_hash is None for block in allocated)
 
 
-def test_gpu_apc_accepts_a_complete_single_group() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=1,
-    )
-    _activate_ghost_evidence(coordinator)
-    hook = SAVERGPUAPCHook(coordinator)
+def test_selective_admission_hook_keeps_only_admitted_complete_block() -> None:
+    class AdmissionHook:
+        admission_enabled = True
+        victim_selection_enabled = False
+        access_tracking_enabled = False
 
-    coordinator.begin_request("single-owner")
-    selected = hook.select_victims("single-owner", ((7, _key(4, 0)),), 1)
-
-    assert selected is not None
-    _token, handles = selected
-    assert handles == (7,)
-
-
-def test_gpu_apc_selection_is_bounded_to_oldest_64_candidates() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=1,
-    )
-    _activate_ghost_evidence(coordinator)
-    hook = SAVERGPUAPCHook(coordinator)
-    candidates = tuple((index, _key(10 + index)) for index in range(65))
-
-    coordinator.begin_request("window-owner")
-    selected = hook.select_victims("window-owner", candidates, 64)
-
-    assert selected is not None
-    _token, handles = selected
-    assert handles == tuple(range(64))
-
-
-def test_gpu_apc_falls_back_when_required_units_exceed_64_window() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=1,
-    )
-    _activate_ghost_evidence(coordinator)
-    hook = SAVERGPUAPCHook(coordinator)
-    candidates = tuple((index, _key(80 + index)) for index in range(65))
-
-    coordinator.begin_request("oversized-owner")
-    assert hook.select_victims("oversized-owner", candidates, 65) is None
-
-
-def test_gpu_apc_prioritizes_ready_tiers_before_unbacked_blocks() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        ssd_enabled=True,
-        expected_kv_groups=1,
-    )
-    _activate_ghost_evidence(coordinator)
-    hook = SAVERGPUAPCHook(coordinator)
-    unbacked, ssd_ready, cpu_ready = (_key(140), _key(141), _key(142))
-    coordinator.observe_ssd_resident(ssd_ready)
-    coordinator.mark_cpu_resident(cpu_ready, True)
-    coordinator.begin_request("tier-owner")
-
-    selected = hook.select_victims(
-        "tier-owner",
-        ((0, unbacked), (1, ssd_ready), (2, cpu_ready)),
-        2,
-    )
-
-    assert selected is not None
-    plan, handles = selected
-    assert handles == (2, 1)
-    assert plan.selected_backing_classes == ("cpu_ready", "ssd_ready")
-
-
-def test_cpu_eviction_removes_ready_block_ownership() -> None:
-    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="chain")
-    key = _key(143)
-    coordinator.track_cpu_block(key, SimpleNamespace(is_ready=True))
-
-    coordinator.record_eviction(key)
-
-    assert key not in coordinator._cpu_blocks
-    assert coordinator.cpu_is_ready(key) is False
-
-
-def test_gpu_apc_requires_a_complete_ready_kv_group() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        ssd_enabled=True,
-        expected_kv_groups=2,
-    )
-    _activate_ghost_evidence(coordinator)
-    hook = SAVERGPUAPCHook(coordinator)
-    unbacked = (_key(150, 0), _key(150, 1))
-    cpu_ready = (_key(151, 0), _key(151, 1))
-    incomplete = _key(152, 0)
-    for key in (*cpu_ready, incomplete):
-        coordinator.mark_cpu_resident(key, True)
-    coordinator.begin_request("group-owner")
-
-    selected = hook.select_victims(
-        "group-owner",
-        (
-            (0, unbacked[0]),
-            (1, unbacked[1]),
-            (2, incomplete),
-            (3, cpu_ready[0]),
-            (4, cpu_ready[1]),
-        ),
-        2,
-    )
-
-    assert selected is not None
-    plan, handles = selected
-    assert handles == (3, 4)
-    assert plan.selected_backing_classes == ("cpu_ready", "cpu_ready")
-
-
-def test_gpu_apc_does_not_treat_pending_cpu_or_ssd_as_ready() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        ssd_enabled=True,
-        expected_kv_groups=1,
-    )
-    policy = SAVERAdvisoryCachePolicy(4, coordinator)
-    cpu_pending, ssd_pending = _key(153), _key(154)
-    block = BlockStatus(0)
-    policy.insert(cpu_pending, block)
-    coordinator.mark_ssd_pending(ssd_pending)
-
-    assert coordinator.gpu_backing_class((cpu_pending,)) == "unbacked"
-    assert coordinator.gpu_backing_class((ssd_pending,)) == "unbacked"
-
-    block.ref_cnt = 0
-    assert coordinator.gpu_backing_class((cpu_pending,)) == "cpu_ready"
-
-
-def test_gpu_apc_victim_records_absolute_logical_positions() -> None:
-    class RecordingMetrics:
         def __init__(self) -> None:
-            self.events = []
+            self.candidates = None
+            self.closed = None
+            self.staged = None
 
-        def record(self, event, **fields):
-            self.events.append((event, fields))
+        def admit(self, request_id, candidates):
+            self.candidates = (request_id, tuple(candidates))
+            return True, False
 
-    metrics = RecordingMetrics()
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        metrics=metrics,
-        expected_kv_groups=1,
+        def close_admission(self, request_id, admitted, bypassed):
+            self.closed = (request_id, tuple(admitted), tuple(bypassed))
+
+        def stage_new_blocks(self, request_id, candidates):
+            self.staged = (request_id, tuple(candidates))
+
+    pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(2)
+    block_hashes = (bytes([50]) * 16, bytes([51]) * 16)
+    keys = (_key(50), _key(51))
+    hook = AdmissionHook()
+    pool.set_gpu_apc_hook(hook)
+    request = SimpleNamespace(request_id="admission-owner", block_hashes=block_hashes)
+
+    with patch(
+        "vllm.v1.core.block_pool.make_block_hash_with_group_id",
+        side_effect=lambda block_hash, group_id: block_hash
+        + group_id.to_bytes(4, "big"),
+    ):
+        pool.cache_full_blocks(request, blocks, 0, 2, 16, 0)
+
+    assert hook.candidates == (
+        "admission-owner",
+        ((0, keys[0]), (1, keys[1])),
     )
-    hook = SAVERGPUAPCHook(coordinator)
-    key = _key(155)
-    assert hook.admit("position-owner", ((7, key),)) == (True,)
-    hook.close_admission("position-owner", (key,), ())
-    coordinator.mark_cpu_resident(key, True)
-
-    selected = hook.select_victims("position-owner", ((3, key),), 1)
-
-    assert selected is not None
-    event, fields = metrics.events[-1]
-    assert event == "gpu_apc_victim_decision"
-    assert fields["request_id"] == "position-owner"
-    assert fields["selected_logical_positions"] == (7,)
-    assert fields["position_basis"] == "absolute_prefix_block_index"
-    assert fields["cpu_ready_selected_blocks"] == 1
+    assert hook.closed == ("admission-owner", (keys[0],), (keys[1],))
+    assert hook.staged is None
+    assert tuple(block.block_hash for block in blocks) == (keys[0], None)
 
 
-def test_gpu_apc_feedback_requires_exact_selected_to_applied_closure() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=1,
-    )
-    _activate_ghost_evidence(coordinator)
-    hook = SAVERGPUAPCHook(coordinator)
-    key = _key(160)
-    coordinator.begin_request("closure-owner")
-    selected = hook.select_victims("closure-owner", ((9, key),), 1)
-    assert selected is not None
-    token, _handles = selected
+def test_hit_access_is_staged_then_completed_explicitly() -> None:
+    class AccessHook:
+        admission_enabled = False
+        victim_selection_enabled = False
+        access_tracking_enabled = True
 
-    hook.close_victims(token, ())
-    assert coordinator.gpu_eviction_engine is not None
-    assert coordinator.gpu_eviction_engine.state_summary()["ghost"]["count"] == 0
-
-    hook.close_victims(token, (key,))
-    assert coordinator.gpu_eviction_engine.state_summary()["ghost"]["count"] == 1
-
-
-def test_gpu_state_parity_tracks_admission_and_applied_victim() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=1,
-    )
-    hook = SAVERGPUAPCHook(coordinator)
-    kept, victim = _key(200), _key(201)
-    assert hook.admit("parity", [(0, kept), (1, victim)]) == (True, True)
-    hook.close_admission("parity", (kept, victim), ())
-    assert coordinator.snapshot(kept).gpu_resident is True
-    assert coordinator.snapshot(victim).gpu_resident is True
-
-    _activate_ghost_evidence(coordinator)
-    selected = hook.select_victims("parity", ((3, victim),), 1)
-    assert selected is not None
-    token, _handles = selected
-    hook.close_victims(token, (victim,))
-
-    assert coordinator.snapshot(kept).gpu_resident is True
-    assert coordinator.snapshot(victim).gpu_resident is False
-
-
-def test_gpu_hit_is_staged_at_lookup_and_completed_explicitly() -> None:
-    class RecordingHook:
         def __init__(self) -> None:
             self.staged = []
             self.completed = []
@@ -378,10 +341,10 @@ def test_gpu_hit_is_staged_at_lookup_and_completed_explicitly() -> None:
         def complete_access(self, request_id, completed_blocks):
             self.completed.append((request_id, completed_blocks))
 
-    hook = RecordingHook()
+    hook = AccessHook()
     blocks = (KVCacheBlock(1), KVCacheBlock(2))
-    blocks[0].block_hash = _key(210)
-    blocks[1].block_hash = _key(211)
+    blocks[0].block_hash = _key(52)
+    blocks[1].block_hash = _key(53)
     manager = KVCacheManager.__new__(KVCacheManager)
     manager.enable_caching = True
     manager.log_stats = False
@@ -401,137 +364,24 @@ def test_gpu_hit_is_staged_at_lookup_and_completed_explicitly() -> None:
 
     assert tokens == 32
     assert hook.staged == [
-        ("lookup-owner", ((0, _key(210)), (1, _key(211))))
+        ("lookup-owner", ((0, _key(52)), (1, _key(53))))
     ]
     assert hook.completed == []
-
     manager.complete_gpu_apc_access("lookup-owner", 2)
     assert hook.completed == [("lookup-owner", 2)]
 
 
-def test_gpu_access_completion_runs_after_confirmed_model_output() -> None:
+def test_access_completion_runs_after_confirmed_model_output() -> None:
     schedule_source = inspect.getsource(Scheduler.schedule)
     update_source = inspect.getsource(Scheduler.update_from_output)
-
     assert "complete_gpu_apc_access" not in schedule_source
     completion = update_source.index("complete_gpu_apc_access")
     assert update_source.index("request is None or request.is_finished()") < completion
-    assert update_source.index("if scheduled_spec_token_ids and generated_token_ids") < (
-        completion
-    )
+    assert update_source.index(
+        "if scheduled_spec_token_ids and generated_token_ids"
+    ) < completion
 
-
-def test_gpu_victim_uses_request_generation_not_latest_generation() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=1,
-    )
-    _activate_ghost_evidence(coordinator)
-    hook = SAVERGPUAPCHook(coordinator)
-    coordinator.begin_request("owner-a")
-    owner_a_generation = coordinator._chain_generations["owner-a"]
-    coordinator.begin_request("owner-b")
-
-    selected = hook.select_victims("owner-a", ((4, _key(220)),), 1)
-
-    assert selected is not None
-    token, _handles = selected
-    assert token.generation == owner_a_generation
-    assert token.generation != coordinator._chain_generations["owner-b"]
-
-
-def test_large_native_lru_closes_exact_selected_and_applied_keys() -> None:
-    class RecordingHook:
-        def __init__(self) -> None:
-            self.victim_calls = 0
-            self.native_closures = []
-
-        def select_victims(self, request_id, candidates, required):
-            del request_id, candidates, required
-            self.victim_calls += 1
-            return None
-
-        def close_native_victims(self, request_id, selected, applied):
-            self.native_closures.append((request_id, tuple(selected), tuple(applied)))
-
-    pool = BlockPool(num_gpu_blocks=71, enable_caching=True, hash_block_size=16)
-    cached = pool.get_new_blocks(70)
-    keys = tuple(_key(index + 1) for index in range(70))
-    for block, key in zip(cached, keys):
-        block.block_hash = key
-        pool.cached_block_hash_to_block.insert(key, block)
-    pool.free_blocks(cached)
-    original_order = tuple(
-        block.block_id for block in pool.free_block_queue.get_all_free_blocks()
-    )
-    hook = RecordingHook()
-    pool.set_gpu_apc_hook(hook)
-
-    allocated = pool.get_new_blocks(65, "native-owner")
-
-    assert tuple(block.block_id for block in allocated) == original_order[:65]
-    assert hook.victim_calls == 0
-    assert hook.native_closures == [
-        ("native-owner", keys[:65], keys[:65])
-    ]
-
-
-def test_vllm_pool_passes_request_owner_to_custom_victim() -> None:
-    class RecordingHook:
-        def __init__(self) -> None:
-            self.selection = None
-            self.closure = None
-
-        def select_victims(self, request_id, candidates, required):
-            self.selection = (request_id, tuple(candidates), required)
-            return "selection", (0,)
-
-        def close_victims(self, token, applied):
-            self.closure = (token, tuple(applied))
-
-    pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
-    cached = pool.get_new_blocks(2)
-    keys = (_key(225), _key(226))
-    for block, key in zip(cached, keys):
-        block.block_hash = key
-        pool.cached_block_hash_to_block.insert(key, block)
-    pool.free_blocks(cached)
-    hook = RecordingHook()
-    pool.set_gpu_apc_hook(hook)
-
-    allocated = pool.get_new_blocks(1, "custom-owner")
-
-    assert allocated == [cached[0]]
-    assert hook.selection == (
-        "custom-owner",
-        ((0, keys[0]), (1, keys[1])),
-        1,
-    )
-    assert hook.closure == ("selection", (keys[0],))
-
-
-def test_gpu_eviction_feedback_does_not_train_cpu_engine() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=1,
-    )
-    _activate_ghost_evidence(coordinator)
-    assert coordinator.eviction_engine is not None
-    hook = SAVERGPUAPCHook(coordinator)
-    coordinator.begin_request("gpu-only-owner")
-    cpu_before = coordinator.eviction_engine.state_summary()
-    assert coordinator.gpu_eviction_engine is not None
-    gpu_before = coordinator.gpu_eviction_engine.state_summary()
-    key = _key(230)
-    selected = hook.select_victims("gpu-only-owner", ((8, key),), 1)
-    assert selected is not None
-    token, _handles = selected
-
-    hook.close_victims(token, (key,))
-    hook.finish_request("gpu-only-owner", commit_allowed=True)
-
-    assert coordinator.eviction_engine.state_summary() == cpu_before
-    gpu_after = coordinator.gpu_eviction_engine.state_summary()
-    assert gpu_after["ghost"]["count"] == gpu_before["ghost"]["count"] + 1
+    external_source = inspect.getsource(Scheduler._update_waiting_for_remote_kv)
+    assert external_source.rindex(
+        "self.kv_cache_manager.cache_blocks"
+    ) < external_source.rindex("complete_gpu_apc_access")

@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import json
+import sys
 from collections import Counter
+from dataclasses import replace
+from types import SimpleNamespace
 
+import pytest
+
+from experiments.workload_generation.__main__ import main as workload_main
 from experiments.workload_generation.materialize import (
     build_canonical_manifest,
     materialize_canonical_rows,
 )
 from experiments.workload_generation.scenarios import (
+    build_active_kv_workloads,
     build_capacity_point,
     build_native_workloads,
 )
@@ -44,8 +52,10 @@ def test_suite_restores_growth_branch_stable_scan_and_drift_semantics():
     agent = points["agent-branching-recall"]
     scan = points["hot-cold-scan"]
     drift = points["gradual-drift"]
+    assert len(tier.requests) == 48
+    assert sum(request.parent_request_id is not None for request in tier.requests) == 42
     assert sum(node.parent_id is not None for node in tier.nodes) == 42
-    assert sum(node.parent_id is not None for node in conversation.nodes) == 31
+    assert sum(node.parent_id is not None for node in conversation.nodes) == 21
     assert sum(node.parent_id is not None for node in agent.nodes) == 6
     assert sum(node.parent_id is not None for node in scan.nodes) == 22
     assert sum(node.parent_id is not None for node in drift.nodes) == 36
@@ -113,7 +123,7 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
         parent_id = row["parent_request_id"]
         if parent_id:
             assert row["prompt"].startswith(by_id[parent_id]["prompt"])
-            assert row["eligible_reuse_tokens"] >= by_id[parent_id]["prompt_tokens"]
+            assert row["eligible_reuse_tokens"] == by_id[parent_id]["prefix_tokens"]
             assert row["depends_on_request_id"] == parent_id
     for lengths in lengths_by_session.values():
         assert lengths == sorted(lengths)
@@ -121,17 +131,398 @@ def test_growing_conversation_contains_previous_full_prompt_and_resumes_after_sh
     phases = [row["phase"] for row in rows]
     assert phases.index("shift") < phases.index("recall")
     assert rows[phases.index("recall")]["session_id"] == "session-a"
+    assert len(rows) == 24
+    assert Counter(phases) == {"learn": 14, "shift": 8, "recall": 2}
+    assert {row["suffix_tokens"] for row in rows} == {1}
+    assert all(row["prompt"].endswith(("\n", " |")) for row in rows)
+    assert max(row["prompt_tokens"] for row in rows) == 1985
+
+    manifest = build_canonical_manifest(
+        point,
+        rows,
+        _CharacterTokenizer(),
+        request_rate=3.0,
+    )
+    pressure = manifest["resource_pool"]["tier_pressure_contract"]
+    assert pressure["capacity_blocks"] == {"gpu": 160, "cpu": 192, "ssd": 224}
+    assert pressure["working_set_blocks_by_phase"] == {
+        "learn": 240,
+        "shift": 364,
+        "recall": 372,
+    }
+    assert pressure["expected_zone_by_phase"] == {
+        "learn": "cpu",
+        "shift": "ssd",
+        "recall": "ssd",
+    }
+    assert manifest["output_probe"] == {
+        "required": True,
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
+        "score_phases": ["recall"],
+        "target_request_id": "conversation-growing-recall-session-b-turn-08",
+        "expected_source": "any_reused",
+    }
+
+
+def test_agent_branching_is_bounded_independent_tier_heldout():
+    point = _points()["agent-branching-recall"]
+    tokenizer = _CharacterTokenizer()
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    by_id = {row["request_id"]: row for row in rows}
+
+    assert [
+        (request.request_id, request.parent_request_id)
+        for request in point.requests
+    ] == [
+        ("agent-branching-recall-root", None),
+        ("agent-branching-recall-search", "agent-branching-recall-root"),
+        ("agent-branching-recall-deploy", "agent-branching-recall-root"),
+        (
+            "agent-branching-recall-search-failed",
+            "agent-branching-recall-search",
+        ),
+        (
+            "agent-branching-recall-deploy-failed",
+            "agent-branching-recall-deploy",
+        ),
+        *((f"agent-branching-recall-noise-{index}", None) for index in range(4)),
+        (
+            "agent-branching-recall-search-retry",
+            "agent-branching-recall-search-failed",
+        ),
+        *((f"agent-branching-recall-noise-{index}", None) for index in range(4, 8)),
+        (
+            "agent-branching-recall-deploy-retry",
+            "agent-branching-recall-deploy-failed",
+        ),
+    ]
+    assert {
+        node.block_count
+        for node in point.nodes
+        if node.content_id.startswith("tool-noise-")
+    } == {48}
+    assert {request.suffix_blocks for request in point.requests} == {0}
+    assert {request.suffix_tokens for request in point.requests} == {1}
+    assert max(row["prefix_tokens"] for row in rows) == 1984
+    assert max(row["prompt_tokens"] for row in rows) == 1985
+    assert max(
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in rows
+    ) == 127
+    for row in rows:
+        parent_id = row["parent_request_id"]
+        if parent_id:
+            assert row["prompt"].startswith(by_id[parent_id]["prompt"])
+
+    manifest = build_canonical_manifest(point, rows, tokenizer, request_rate=3.0)
+    assert manifest["arrival_process"] == {
+        "kind": "fixed_rate",
+        "request_rate": 3.0,
+        "phase_barriers": True,
+        "phase_order": [
+            "learn",
+            "pressure-1",
+            "feedback",
+            "pressure-2",
+            "recall",
+        ],
+    }
+    pressure = manifest["resource_pool"]["tier_pressure_contract"]
+    assert pressure["capacity_blocks"] == {"gpu": 160, "cpu": 192, "ssd": 224}
+    assert pressure["working_set_blocks_by_phase"] == {
+        "learn": 152,
+        "pressure-1": 344,
+        "feedback": 360,
+        "pressure-2": 552,
+        "recall": 568,
+    }
+    assert pressure["expected_zone_by_phase"] == {
+        "learn": "gpu",
+        "pressure-1": "cpu",
+        "feedback": "ssd",
+        "pressure-2": "ssd",
+        "recall": "ssd",
+    }
+    assert manifest["output_probe"] == {
+        "required": True,
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
+        "score_phases": ["feedback", "recall"],
+        "target_request_id": "agent-branching-recall-deploy-retry",
+        "expected_source": "any_reused",
+    }
+
+
+def test_active_kv_points_materialize_exact_parent_chains_and_active_lengths():
+    tokenizer = _CharacterTokenizer()
+    points = {point.point_id: point for point in build_active_kv_workloads()}
+    long_point = points["active-kv-long"]
+    boundary_point = points["active-kv-boundary"]
+    capacity_point = points["active-kv-capacity"]
+    branch_point = points["active-kv-shared-branch"]
+
+    long_rows = materialize_canonical_rows(
+        long_point, tokenizer, request_rate=3.0
+    )
+    long_manifest = build_canonical_manifest(
+        long_point, long_rows, tokenizer, request_rate=3.0
+    )
+    assert long_manifest["output_probe"]["comparison_mode"] == (
+        "measured_target_vs_inherited_gpu_reference"
+    )
+    assert long_manifest["output_probe"]["expected_source"] == (
+        "active_cpu_stream"
+    )
+    assert [node.block_count for node in long_point.nodes] == [80, 80, 90]
+    assert [row["prefix_tokens"] for row in long_rows] == [1280, 2560, 4000]
+    assert [row["prompt_tokens"] for row in long_rows] == [1281, 2561, 4001]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in long_rows
+    ] == [83, 163, 253]
+    assert [row["eligible_reuse_tokens"] for row in long_rows] == [0, 1280, 2560]
+    assert [row["parent_request_id"] for row in long_rows] == [
+        "",
+        "active-kv-long-root",
+        "active-kv-long-middle",
+    ]
+
+    boundary_rows = materialize_canonical_rows(
+        boundary_point, tokenizer, request_rate=3.0
+    )
+    assert [node.block_count for node in boundary_point.nodes] == [80, 76]
+    assert [row["prefix_tokens"] for row in boundary_rows] == [1280, 2496]
+    assert [row["prompt_tokens"] for row in boundary_rows] == [1281, 2497]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in boundary_rows
+    ] == [83, 159]
+    assert [row["eligible_reuse_tokens"] for row in boundary_rows] == [0, 1280]
+    assert boundary_rows[1]["parent_request_id"] == "active-kv-boundary-root"
+
+    capacity_rows = materialize_canonical_rows(
+        capacity_point, tokenizer, request_rate=3.0
+    )
+    assert [node.block_count for node in capacity_point.nodes] == [100, 92, 92]
+    assert [row["prefix_tokens"] for row in capacity_rows] == [1600, 3072, 4544]
+    assert [row["prompt_tokens"] for row in capacity_rows] == [1601, 3073, 4545]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in capacity_rows
+    ] == [103, 195, 287]
+    assert [row["eligible_reuse_tokens"] for row in capacity_rows] == [
+        0,
+        1600,
+        3072,
+    ]
+    assert [row["parent_request_id"] for row in capacity_rows] == [
+        "",
+        "active-kv-capacity-root",
+        "active-kv-capacity-middle",
+    ]
+
+    assert [
+        point.resource_pool.capacity_bytes
+        for point in (long_point, boundary_point, capacity_point)
+    ] == [254, 160, 288]
+
+    branch_rows = materialize_canonical_rows(
+        branch_point, tokenizer, request_rate=3.0
+    )
+    assert [node.block_count for node in branch_point.nodes] == [156, 36, 36]
+    assert [row["prefix_tokens"] for row in branch_rows] == [2496, 3072, 3072]
+    assert [row["prompt_tokens"] for row in branch_rows] == [2497, 3073, 3073]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in branch_rows
+    ] == [159, 195, 195]
+    assert [row["eligible_reuse_tokens"] for row in branch_rows] == [
+        0,
+        2496,
+        2496,
+    ]
+    assert [row["arrival_offset_ms"] for row in branch_rows] == pytest.approx(
+        [0.0, 1000.0 / 3.0, 1000.0 / 3.0]
+    )
+    assert [row["parent_request_id"] for row in branch_rows] == [
+        "",
+        "active-kv-shared-branch-root",
+        "active-kv-shared-branch-root",
+    ]
+    assert [row["depends_on_request_id"] for row in branch_rows] == [
+        "",
+        "active-kv-shared-branch-root",
+        "active-kv-shared-branch-root",
+    ]
+    assert branch_point.resource_pool.capacity_bytes == 238
+
+    for rows in (long_rows, boundary_rows, capacity_rows, branch_rows):
+        assert {row["suffix_tokens"] for row in rows} == {1}
+        assert {row["output_tokens"] for row in rows} == {32}
+
+    for rows in (long_rows, boundary_rows, capacity_rows):
+        assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
+            [index * 1000.0 / 3.0 for index in range(len(rows))]
+        )
+        by_id = {row["request_id"]: row for row in rows}
+        for row in rows[1:]:
+            parent = by_id[row["parent_request_id"]]
+            parent_ids = tokenizer.encode(parent["prompt"])
+            child_ids = tokenizer.encode(row["prompt"])
+            lcp = next(
+                (
+                    index
+                    for index, (left, right) in enumerate(
+                        zip(parent_ids, child_ids, strict=False)
+                    )
+                    if left != right
+                ),
+                min(len(parent_ids), len(child_ids)),
+            )
+            assert lcp >= parent["prefix_tokens"]
+
+
+def test_active_kv_tier_growing_reuses_order_with_streaming_geometry():
+    baseline = _points()["tier-growing-recall"]
+    point = {
+        candidate.point_id: candidate for candidate in build_active_kv_workloads()
+    }["active-kv-tier-growing"]
+
+    assert len(point.requests) == 52
+    assert point.nodes[: len(baseline.nodes)] == baseline.nodes
+    for expected, actual in zip(baseline.requests, point.requests[4:], strict=True):
+        request_id = expected.request_id.replace(
+            baseline.point_id, point.point_id, 1
+        )
+        parent_request_id = (
+            expected.parent_request_id.replace(
+                baseline.point_id, point.point_id, 1
+            )
+            if expected.parent_request_id
+            else None
+        )
+        assert actual == replace(
+            expected,
+            request_id=request_id,
+            timestamp=expected.timestamp + 4,
+            scenario="active_kv_tier_growing",
+            parent_request_id=parent_request_id,
+        )
+
+    active_nodes = point.nodes[len(baseline.nodes) :]
+    assert [
+        sum(node.block_count for node in point.content_path(active_node.content_id))
+        for active_node in active_nodes
+    ] == [80, 156, 248]
+    assert point.resource_pool.capacity_bytes == 576
+    assert point.tier_capacity is None
+
+    rows = materialize_canonical_rows(
+        point, _CharacterTokenizer(), request_rate=3.0
+    )
+    active_rows = rows[:4]
+    assert [row["phase"] for row in rows] == ["active-context"] * 4 + [
+        request.phase for request in baseline.requests
+    ]
+    assert [row["prefix_tokens"] for row in active_rows] == [
+        1280,
+        2496,
+        2496,
+        3968,
+    ]
+    assert [row["prompt_tokens"] for row in active_rows] == [
+        1281,
+        2497,
+        2497,
+        3969,
+    ]
+    assert [
+        (row["prompt_tokens"] + row["output_tokens"] + 15) // 16
+        for row in active_rows
+    ] == [83, 159, 159, 251]
+    assert [row["depends_on_request_id"] for row in active_rows] == [
+        "",
+        "active-kv-tier-growing-active-root",
+        "active-kv-tier-growing-active-middle",
+        "active-kv-tier-growing-active-middle-repeat",
+    ]
+    target = active_rows[-1]
+    assert target["eligible_reuse_tokens"] == 2496
+    assert target["scenario"] == "active_kv_tier_growing"
+    assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
+        [index * 1000.0 / 3.0 for index in range(52)]
+    )
+
+    manifest = build_canonical_manifest(
+        point, rows, _CharacterTokenizer(), request_rate=3.0
+    )
+    assert manifest["output_probe"] == {
+        "required": True,
+        "comparison_mode": "measured_target_vs_inherited_gpu_reference",
+        "score_phases": ["active-context", "cpu-recall", "recall"],
+        "target_request_id": "active-kv-tier-growing-active-target",
+        "expected_source": "active_cpu_stream",
+    }
+
+
+def test_active_kv_point_is_explicitly_selectable_without_changing_default_suite(
+    tmp_path, monkeypatch
+):
+    class _AutoTokenizer:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            return _CharacterTokenizer()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(AutoTokenizer=_AutoTokenizer),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "workload-generation",
+            "--point",
+            "active-kv-tier-growing",
+            "--model-path",
+            str(tmp_path / "model"),
+            "--request-rate",
+            "3",
+            "--output-dir",
+            str(tmp_path / "workloads"),
+        ],
+    )
+
+    assert workload_main() == 0
+    suite = json.loads((tmp_path / "workloads" / "suite.json").read_text())
+    assert [point["point_id"] for point in suite["points"]] == [
+        "active-kv-tier-growing"
+    ]
 
 
 def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     point = _points()["tier-growing-recall"]
     rows = materialize_canonical_rows(point, _CharacterTokenizer(), request_rate=3.0)
     by_id = {row["request_id"]: row for row in rows}
+    root_blocks = {
+        node.content_id: node.block_count
+        for node in point.nodes
+        if node.parent_id is None
+    }
+    assert root_blocks == {
+        "tier-gpu-a-turn-01": 32,
+        "tier-gpu-b-turn-01": 32,
+        "tier-cpu-c-turn-01": 29,
+        "tier-cpu-d-turn-01": 29,
+        "tier-ssd-e-turn-01": 32,
+        "tier-ssd-f-turn-01": 32,
+    }
     expected_counts = {
         "gpu-fit": 10,
         "cpu-spill": 18,
+        "cpu-recall": 2,
         "ssd-spill": 12,
-        "recall": 8,
+        "recall": 6,
     }
     for phase, expected_count in expected_counts.items():
         requests = [request for request in point.requests if request.phase == phase]
@@ -146,6 +537,7 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
         if parent_id:
             assert row["prompt"].startswith(by_id[parent_id]["prompt"])
             assert row["prompt_tokens"] > by_id[parent_id]["prompt_tokens"]
+    assert by_id[point.output_probe_request_id]["prompt"].endswith("A" * 64)
 
     manifest = build_canonical_manifest(
         point,
@@ -155,24 +547,25 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     )
     pressure = manifest["resource_pool"]["tier_pressure_contract"]
     assert pressure["capacity_blocks"] == {"gpu": 160, "cpu": 192, "ssd": 224}
-    assert pressure["working_set_blocks_by_phase"] == {
-        "gpu-fit": 136,
-        "cpu-spill": 336,
-        "ssd-spill": 488,
-        "recall": 552,
-    }
+    synthetic_working_set = pressure["working_set_blocks_by_phase"]
+    assert synthetic_working_set["gpu-fit"] <= 160
+    assert 160 < synthetic_working_set["cpu-spill"] <= 352
+    assert 160 < synthetic_working_set["cpu-recall"] <= 352
+    assert 352 < synthetic_working_set["ssd-spill"] <= 576
+    assert 352 < synthetic_working_set["recall"] <= 576
     assert pressure["expected_zone_by_phase"] == {
         "gpu-fit": "gpu",
         "cpu-spill": "cpu",
+        "cpu-recall": "cpu",
         "ssd-spill": "ssd",
         "recall": "ssd",
     }
     assert manifest["output_probe"] == {
         "required": True,
-        "comparison_mode": "measured_target_vs_salted_gpu_reference",
-        "score_phases": ["recall"],
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
+        "score_phases": ["cpu-recall", "recall"],
         "target_request_id": "tier-growing-recall-tier-gpu-b-turn-09",
-        "expected_source": "ssd_promotion",
+        "expected_source": "any_reused",
     }
 
 
@@ -191,11 +584,11 @@ def test_independent_roots_do_not_share_one_complete_token_block():
 
 
 def test_capacity_family_changes_only_blocks_per_root():
-    smaller = build_capacity_point(960)
-    larger = build_capacity_point(1200)
+    smaller = build_capacity_point(480)
+    larger = build_capacity_point(960)
     assert len(smaller.nodes) == len(larger.nodes) == 12
     assert {node.block_count for node in smaller.nodes} == {80}
-    assert {node.block_count for node in larger.nodes} == {100}
+    assert {node.block_count for node in larger.nodes} == {160}
     assert len(smaller.requests) == len(larger.requests) == 60
     assert [
         (request.request_id, request.phase, request.leaf_id)
@@ -204,11 +597,59 @@ def test_capacity_family_changes_only_blocks_per_root():
         (request.request_id, request.phase, request.leaf_id)
         for request in larger.requests
     ]
-    expected = [0, 1, 0, 2, 0, 3, 1, 4, 0, 5, 1, 2]
+    expected = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]
     assert [
         int(request.leaf_id.rsplit("-", 1)[1])
         for request in smaller.requests[:12]
     ] == expected
+    sequences = {
+        phase: [
+            request.leaf_id
+            for request in smaller.requests
+            if request.phase == phase
+        ]
+        for phase in ("learn", "shift", "recall", "reshift", "rerecall")
+    }
+    assert all(
+        len(sequence) == 12 and set(Counter(sequence).values()) == {2}
+        for sequence in sequences.values()
+    )
+    assert sequences["learn"] == sequences["recall"] == sequences["rerecall"]
+    assert sequences["shift"] == sequences["reshift"]
+    native_points = build_native_workloads()
+    one_token_suffix_point_ids = {
+        "conversation-growing-recall",
+        "agent-branching-recall",
+        "low-stable-long-prefix",
+        "high-stable-hot-cold",
+        "rag-long-doc",
+        "multi-tenant-abrupt-recall",
+    }
+    assert {
+        request.suffix_blocks
+        for point in native_points
+        if point.point_id not in one_token_suffix_point_ids
+        for request in point.requests
+    } == {4}
+    one_token_suffix_points = {
+        point.point_id: point
+        for point in native_points
+        if point.point_id in one_token_suffix_point_ids
+    }
+    assert all(
+        {request.suffix_blocks for request in point.requests} == {0}
+        for point in one_token_suffix_points.values()
+    )
+    assert {
+        request.suffix_tokens
+        for point in native_points
+        if point.point_id not in one_token_suffix_points
+        for request in point.requests
+    } == {None}
+    assert all(
+        {request.suffix_tokens for request in point.requests} == {1}
+        for point in one_token_suffix_points.values()
+    )
 
     rows = materialize_canonical_rows(smaller, _CharacterTokenizer(), request_rate=3.0)
     manifest = build_canonical_manifest(
@@ -220,14 +661,97 @@ def test_capacity_family_changes_only_blocks_per_root():
     assert manifest["score_phases"] == ["recall", "rerecall"]
     assert manifest["capacity_experiment"] == {
         "schema_version": "saver.capacity-single-variable.v1",
-        "variable": "working_set_blocks",
-        "value": 960,
-        "invariant_id": "fixed-12-roots-5-phases-v1",
+        "variable": "scored_working_set_blocks",
+        "value": 480,
+        "scored_working_set_blocks": 480,
+        "pressure_blocks": 480,
+        "pressure_root_count": 6,
+        "pressure_relationship": "equal_independent_shift_roots",
+        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v4",
+        "score_grain": "first_request_per_root_per_phase",
+        "score_root_count_per_barrier": 6,
+        "score_request_ids": [
+            "canonical-capacity-0024",
+            "canonical-capacity-0025",
+            "canonical-capacity-0026",
+            "canonical-capacity-0027",
+            "canonical-capacity-0028",
+            "canonical-capacity-0029",
+            "canonical-capacity-0048",
+            "canonical-capacity-0049",
+            "canonical-capacity-0050",
+            "canonical-capacity-0051",
+            "canonical-capacity-0052",
+            "canonical-capacity-0053",
+        ],
+        "score_request_ids_by_phase": {
+            "recall": [
+                "canonical-capacity-0024",
+                "canonical-capacity-0025",
+                "canonical-capacity-0026",
+                "canonical-capacity-0027",
+                "canonical-capacity-0028",
+                "canonical-capacity-0029",
+            ],
+            "rerecall": [
+                "canonical-capacity-0048",
+                "canonical-capacity-0049",
+                "canonical-capacity-0050",
+                "canonical-capacity-0051",
+                "canonical-capacity-0052",
+                "canonical-capacity-0053",
+            ],
+        },
     }
-    assert manifest["output_probe"]["target_request_id"] == (
-        "canonical-capacity-0059"
+    assert len(rows) == 60
+    assert {request.suffix_blocks for request in smaller.requests} == {0}
+    assert {request.suffix_tokens for request in smaller.requests} == {1}
+    assert {row["suffix_tokens"] for row in rows} == {1}
+    assert all(row["prompt_tokens"] == row["prefix_tokens"] + 1 for row in rows)
+    assert {row["prompt_tokens"] for row in rows} == {
+        80 * smaller.block_tokens + 1
+    }
+    score_ids = set(manifest["capacity_experiment"]["score_request_ids"])
+    assert all(
+        row["eligible_reuse_tokens"] == row["prefix_tokens"]
+        for row in rows
+        if row["request_id"] in score_ids
     )
+    assert manifest["output_probe"]["target_request_id"] is None
     assert manifest["output_probe"]["expected_source"] == "any_reused"
+
+    assert build_capacity_point(6).nodes[0].block_count == 1
+    with pytest.raises(ValueError, match="divide evenly across 6 roots"):
+        build_capacity_point(7)
+
+
+def test_capacity_720_scores_first_request_for_each_root_after_each_barrier():
+    point = build_capacity_point(720)
+    rows = materialize_canonical_rows(point, _CharacterTokenizer(), request_rate=3.0)
+    manifest = build_canonical_manifest(
+        point,
+        rows,
+        _CharacterTokenizer(),
+        request_rate=3.0,
+    )
+
+    score_ids = manifest["capacity_experiment"]["score_request_ids"]
+    assert score_ids[:6] == [
+        "canonical-capacity-0024",
+        "canonical-capacity-0025",
+        "canonical-capacity-0026",
+        "canonical-capacity-0027",
+        "canonical-capacity-0028",
+        "canonical-capacity-0029",
+    ]
+    assert score_ids[6:] == [
+        "canonical-capacity-0048",
+        "canonical-capacity-0049",
+        "canonical-capacity-0050",
+        "canonical-capacity-0051",
+        "canonical-capacity-0052",
+        "canonical-capacity-0053",
+    ]
 
 
 def test_restored_fixed_prefix_and_model_route_coverage():
@@ -255,6 +779,63 @@ def test_restored_fixed_prefix_and_model_route_coverage():
     assert all(request.model_route == request.namespace for request in switch.requests)
 
 
+def test_fixed_guardrails_use_bounded_prompts_and_frozen_tier_pressure():
+    tokenizer = _CharacterTokenizer()
+    points = _points()
+    low = points["low-stable-long-prefix"]
+    assert [node.block_count for node in low.nodes] == [120]
+    assert len(low.requests) == 12
+    expected = {
+        "high-stable-hot-cold": {
+            "nodes": {80: 2, 24: 16},
+            "phases": {"learn": 8, "pressure": 16, "recall": 8},
+            "working_set": {"learn": 256, "pressure": 448, "recall": 544},
+            "zones": {"learn": "cpu", "pressure": "ssd", "recall": "ssd"},
+            "probe": "high-stable-hot-cold-0030",
+        },
+        "rag-long-doc": {
+            "nodes": {96: 2, 30: 12},
+            "phases": {"learn": 2, "shift": 12, "recall": 4},
+            "working_set": {"learn": 192, "shift": 552, "recall": 552},
+            "zones": {"learn": "cpu", "shift": "ssd", "recall": "ssd"},
+            "probe": "rag-long-doc-0017",
+        },
+        "multi-tenant-abrupt-recall": {
+            "nodes": {96: 4},
+            "phases": {"learn": 16, "shift": 16, "recall": 16},
+            "working_set": {"learn": 192, "shift": 384, "recall": 384},
+            "zones": {"learn": "cpu", "shift": "ssd", "recall": "ssd"},
+            "probe": "multi-tenant-abrupt-recall-0047",
+        },
+    }
+
+    for point_id in (low.point_id, *expected):
+        point = points[point_id]
+        rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+        assert point.resource_pool.capacity_bytes == 576
+        assert {(request.suffix_blocks, request.suffix_tokens) for request in point.requests} == {
+            (0, 1)
+        }
+        assert max(row["prompt_tokens"] for row in rows) < 2048
+        if point_id == low.point_id:
+            continue
+        contract = expected[point_id]
+        assert Counter(node.block_count for node in point.nodes) == contract["nodes"]
+        assert Counter(request.phase for request in point.requests) == contract["phases"]
+        manifest = build_canonical_manifest(point, rows, tokenizer, request_rate=3.0)
+        pressure = manifest["resource_pool"]["tier_pressure_contract"]
+        assert pressure["capacity_blocks"] == {
+            "gpu": 160,
+            "cpu": 192,
+            "ssd": 224,
+        }
+        assert pressure["working_set_blocks_by_phase"] == contract["working_set"]
+        assert pressure["expected_zone_by_phase"] == contract["zones"]
+        probe = manifest["output_probe"]
+        assert probe["target_request_id"] == contract["probe"]
+        assert probe["expected_source"] == "any_reused"
+
+
 def test_every_suite_point_has_an_explicit_same_server_output_probe():
     tokenizer = _CharacterTokenizer()
     for point in build_native_workloads():
@@ -265,7 +846,7 @@ def test_every_suite_point_has_an_explicit_same_server_output_probe():
         probe = manifest["output_probe"]
         assert probe["required"] is True
         assert probe["comparison_mode"] == (
-            "measured_target_vs_salted_gpu_reference"
+            "measured_target_vs_same_boundary_gpu_reference"
         )
         assert probe["target_request_id"] in {
             request.request_id for request in point.requests
@@ -279,6 +860,7 @@ def test_every_suite_point_has_an_explicit_same_server_output_probe():
         assert probe["expected_source"] in {
             "gpu_local",
             "ssd_promotion",
+            "any_external",
             "any_reused",
         }
         pool = manifest["resource_pool"]

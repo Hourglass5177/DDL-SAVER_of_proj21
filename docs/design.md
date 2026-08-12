@@ -3,11 +3,13 @@
 ## 所有权
 
 vLLM 拥有 GPU 与 CPU allocator、ref count、free queue、物理槽和真实 load/store。SAVER 不复制
-这些状态，只在三个边界参与：
+这些状态，只在两个活跃边界参与：
 
-1. GPU APC 准入或需要 victim 时，返回完整 KV group 的 `keep / demote / drop` 建议；
-2. vLLM 实际应用动作后，把 applied victims 回传给策略；
-3. CPU replacement 时，把可复用块写入 run-scoped SSD，或从 SSD 提升到 CPU/GPU。
+1. CPU replacement 时选择完整 KV group，并把可复用块写入 run-scoped SSD；
+2. CPU/SSD lookup 命中时预留完整 prefix，再由 vLLM 完成 GPU load。
+
+GPU APC 在`lru`与`chain`保持 vLLM 原生 LRU；`regret2`通过仓库保留的admission/victim窄patch
+注册动作hook。
 
 逻辑内容键使用 vLLM 已生成的 `OffloadKey`，SAVER 把它当作不透明值，不再派生新键。
 
@@ -30,23 +32,41 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 
 ## 策略
 
+稳定接口以[策略合同](policy-contract.md)为准；实际启用的候选、固定点和停止条件以
+[current-status](current-status.md)为准。失败方案与阶段性路线只保留在 Git 历史中。
+
 - `lru`：按 vLLM 的可逐出顺序选择，作为公平基线。
-- `chain`：Evidence-Gated Chain Survival 与 second-touch exchange。候选只看最旧 64 个物理项，
-  按完整 KV group 合并后对逻辑内容评分；真实 selected→applied 后才登记逐出，真实 recall 后才
-  形成反馈；request clean finish 提交，abort 丢弃。
+- `last-copy`：三级放置的确定性基础规则。SSD replacement 先保留唯一的下层副本，promotion需要换槽时
+  先完成现有source-slot事务；这些已经有确定答案的位置不交给学习器改写。
+- `chain`：冻结的历史学习对照，只处理last-copy没有确定答案的剩余CPU动作空间。CPU候选只看最旧
+  64个物理项，按完整KV group合并后对逻辑内容评分；policy map完成选中项移除后才登记逐出，真实recall
+  后才形成反馈；request clean finish提交，abort丢弃。学习器不能反转last-copy intentional skip或未完成
+  的迁移事务。
+- `regret2`：当前冻结候选，在每个tier让LRU与reuse-prefix专家竞争。它只评价完整、释放单位相同且
+  可立即终结的计划，并把选择、实际应用和clean finish反馈闭合到同一请求。
 
-策略不扫描 resident 全集，不修改 ref count，不读取未来、phase、tenant 或 request identity。
+策略不扫描allocator resident全集，不修改ref count，不读取未来、phase或tenant标签；request identity只用于
+把同一请求内的选择、实际应用和clean反馈闭合。
 
-## GPU hook
+### 冻结的生产组合
 
-vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；hook 只收到
+策略层候选为`last-copy deterministic base -> per-tier regret2 residual learning`：确定性规则先保护最后副本并完成
+source-slot事务；regret2在GPU/CPU/SSD分别让LRU与reuse-prefix专家竞争，只对完整、可立即终结且释放单位相同的
+计划学习。增量resident index保存逻辑group与tier优先级，不拥有物理slot。选择必须闭合到实际应用group，随后由
+clean request finish提交延迟反馈；promotion仍走确定性路径，不进入专家竞争。
+
+原生证据分开解释：480请求长trace两次证明regret2相对同trace LRU增加约18.2%全trace连续物理prefix，
+评分窗口增加约19.3%，吞吐与TTFT guardrail通过；旧chain只作新增学习收益对照。pairwise容量与active-KV
+有效上下文属于数据层能力，不能与策略增量相乘。heldout、容量搜索和新矩阵仍需`current-status`另行Go。
+
+## GPU hook（模式有界）
+
+vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；研究 hook 收到
 最旧 64 项内的不透明 key、临时窗口位置和容量需求，返回 admission mask 或 victim 窗口位置，随后
 接收实际 admitted/bypassed keys 与 applied victims。默认无注册 hook、单次申请超过 64 blocks 或
 无法在窗口内完整释放时保持 vLLM 原行为。首版只为单一 KV group 注册 hook；hybrid 模型仍走原生路径。
 
-SAVER adapter 让 GPU 与 CPU replacement 共享 chain coordinator，但两层 admission 分离：GPU 已计算
-的完整块全部进入 APC，CPU 继续使用 second-touch frontier 控制 staging；chain 只在 GPU 真正需要
-replacement 时选择 victim。首轮 Fast 已证明把 CPU frontier 原样用于 GPU 会过早绕过热前缀。
+`lru`与`chain` connector传入`None`；`regret2`传入有界adapter，GPU已计算的完整块仍由原生APC分配和释放。
 
 ## 指标
 

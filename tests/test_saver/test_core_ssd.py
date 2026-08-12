@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 
@@ -62,18 +63,328 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
     raise AssertionError(f"job {job_id} did not finish")
 
 
-def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
+def test_last_copy_admission_off_keeps_native_ssd_replacement(tmp_path):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    victim, incoming = _key(70), _key(71)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    coordinator.mark_cpu_resident(incoming, True)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+
+        tier.submit_store(_job(2, [incoming], [1]))
+        assert _finished(tier, 2).success
+
+        assert not tier.lookup(victim, ReqContext("victim-replaced"))
+        assert tier.lookup(incoming, ReqContext("incoming-published"))
+    finally:
+        tier.shutdown()
+
+
+def test_last_copy_admission_uses_free_slot_and_skips_native_victim(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    victim, free_incoming, skipped_incoming = (
+        _key(72),
+        _key(73),
+        _key(74),
+    )
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+        last_copy_admission_enabled=True,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+        coordinator.observe_request(
+            [free_incoming, skipped_incoming],
+            "shift-0",
+        )
+        coordinator.finish_request("shift-0")
+        coordinator.mark_cpu_resident(free_incoming, True)
+        coordinator.mark_cpu_resident(skipped_incoming, True)
+        stored: list[bytes] = []
+        real_store = tier._store_stripe
+
+        def observed_store(assignments):
+            stored.extend(key for key, _block, _slot in assignments)
+            return real_store(assignments)
+
+        monkeypatch.setattr(tier, "_store_stripe", observed_store)
+        tier.submit_store(
+            _job(2, [free_incoming, skipped_incoming], [1, 2])
+        )
+        assert _finished(tier, 2).success
+
+        assert stored == [free_incoming]
+        assert tier.lookup(victim, ReqContext("victim-preserved"))
+        assert tier.lookup(free_incoming, ReqContext("free-slot-published"))
+        assert not tier.lookup(skipped_incoming, ReqContext("incoming-skipped"))
+        state = coordinator._states[skipped_incoming]
+        assert state.ssd_backing_attempts == 0
+        assert skipped_incoming not in coordinator._inflight_backing
+        assert coordinator.ssd_is_ready(skipped_incoming) is False
+        assert tier.stats()["pending_write_bytes"] == 0
+
+        events = [
+            json.loads(line)
+            for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+        ]
+        completion = next(
+            event
+            for event in events
+            if event.get("event") == "ssd_store_complete"
+            and event.get("job_id") == 2
+        )
+        assert completion["completed_blocks"] == 1
+        assert completion["attempted_blocks"] == 1
+        assert completion["intentional_skipped_blocks"] == 1
+        assert completion["request_id"] == "request-2"
+        assert completion["intentional_skipped_owner_counts"] == {
+            "shift-0": 1
+        }
+        assert completion["resource_skipped_key_ids"] == []
+        assert ssd_module._key_text(skipped_incoming) not in completion[
+            "attempted_key_ids"
+        ]
+    finally:
+        tier.shutdown()
+
+
+def test_last_copy_admission_all_skip_is_success_without_payload_io(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    victim, incoming = _key(75), _key(76)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=slot_size,
+        coordinator=coordinator,
+        last_copy_admission_enabled=True,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+        gpu_resident = {incoming}
+        coordinator.set_gpu_residency_probe(gpu_resident.__contains__)
+        assert coordinator.gpu_is_ready(incoming) is True
+        gpu_resident.clear()
+        assert coordinator.gpu_is_ready(incoming) is False
+        gpu_resident.add(incoming)
+        monkeypatch.setattr(
+            tier._executor,
+            "submit_batch",
+            lambda *_args, **_kwargs: pytest.fail("all-skip submitted SSD I/O"),
+        )
+
+        tier.submit_store(_job(2, [incoming], [1]))
+        assert _finished(tier, 2).success
+
+        assert tier.lookup(victim, ReqContext("all-skip-victim"))
+        assert not tier.lookup(incoming, ReqContext("all-skip-incoming"))
+        assert tier.stats()["pending_jobs"] == 0
+        assert tier.stats()["pending_write_bytes"] == 0
+        assert coordinator._states[incoming].ssd_backing_attempts == 0
+        events = [
+            json.loads(line)
+            for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+        ]
+        completion = next(
+            event
+            for event in events
+            if event.get("event") == "ssd_store_complete"
+            and event.get("job_id") == 2
+        )
+        assert completion["attempted_blocks"] == 0
+        assert completion["intentional_skipped_blocks"] == 1
+        assert completion["attempted_key_ids"] == []
+    finally:
+        tier.shutdown()
+
+
+def test_last_copy_admission_never_partially_skips_complete_group(tmp_path):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    victims = [_key(77, 0), _key(77, 1)]
+    incoming = [_key(78, 0), _key(78, 1)]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        expected_kv_groups=2,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+        last_copy_admission_enabled=True,
+    )
+    try:
+        tier.submit_store(_job(1, victims, [0, 1]))
+        assert _finished(tier, 1).success
+        coordinator.mark_cpu_resident(incoming[0], True)
+
+        tier.submit_store(_job(2, incoming, [2, 3]))
+        assert _finished(tier, 2).success
+
+        assert all(
+            not tier.lookup(key, ReqContext("group-victim")) for key in victims
+        )
+        assert all(
+            tier.lookup(key, ReqContext("group-incoming")) for key in incoming
+        )
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("failure", "commit_allowed"),
+    (("submit", True), ("worker", False), ("cancel", True)),
+)
+def test_regret2_commits_actual_ssd_eviction_before_store_terminal(
+    tmp_path,
+    monkeypatch,
+    failure,
+    commit_allowed,
+):
+    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
+    lru_victim, value_victim, incoming = _key(79), _key(80), _key(81)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    release = threading.Event()
+    try:
+        tier.submit_store(_job(1, [lru_victim, value_victim], [0, 1]))
+        assert _finished(tier, 1).success
+        coordinator._state(lru_victim).reuse_count = 1
+        coordinator.refresh_resident("ssd", lru_victim)
+        coordinator.observe_request([incoming], "request-2")
+
+        if failure == "submit":
+            monkeypatch.setattr(
+                tier._executor,
+                "submit_batch",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    RuntimeError("submit")
+                ),
+            )
+        elif failure == "worker":
+            monkeypatch.setattr(
+                tier,
+                "_store_stripe",
+                lambda assignments: ssd_module._Outcome(
+                    False,
+                    len(assignments),
+                    failure_code="injected",
+                ),
+            )
+        else:
+            entered = (threading.Event(), threading.Event())
+
+            def occupy_worker(index):
+                entered[index].set()
+                release.wait(2)
+
+            tier._executor.submit("load", occupy_worker, 0)
+            tier._executor.submit("load", occupy_worker, 1)
+            assert all(event.wait(1) for event in entered)
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        summary = coordinator.regret2_engine.state_summary()
+        assert summary["applied"] == 1
+        assert summary["selected_pending"] == 0
+        assert summary["applied_pending_clean"] == 1
+
+        if failure == "cancel":
+            assert tier._executor.cancel(2) == CancelDisposition.QUEUED_CANCELED
+            release.set()
+        _finished(tier, 2)
+
+        assert not tier.lookup(lru_victim, ReqContext("regret2-evicted"))
+        assert tier.lookup(value_victim, ReqContext("regret2-retained"))
+        assert not tier.lookup(incoming, ReqContext("store-failed"))
+        summary = coordinator.regret2_engine.state_summary()
+        assert summary["applied"] == 1
+        assert summary["selected_pending"] == 0
+        assert summary["applied_pending_clean"] == 1
+
+        coordinator.finish_request(
+            "request-2",
+            commit_allowed=commit_allowed,
+        )
+        summary = coordinator.regret2_engine.state_summary()
+        assert summary["applied_pending_clean"] == 0
+        assert summary["open_decisions"] == int(commit_allowed)
+        assert summary["clean_commits"] == int(commit_allowed)
+        assert summary["aborts"] == int(not commit_allowed)
+    finally:
+        release.set()
+        tier.shutdown()
+
+
+def test_promotion_load_reads_directly_into_reserved_primary_rows(
+    tmp_path, monkeypatch
+):
     rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
     expected = rows[:2].copy()
     keys = [_key(1), _key(2)]
     tier = _tier(tmp_path, rows, io_stripe_bytes=1)
     slab_path = tier._slab_path
+    real_load = tier._load_stripe
+    staging_targets: list[bytearray | None] = []
+
+    def observed_load(items, staging, cancel_event):
+        staging_targets.append(staging)
+        return real_load(items, staging, cancel_event)
+
+    monkeypatch.setattr(tier, "_load_stripe", observed_load)
     try:
         tier.submit_store(_job(1, keys, [0, 1]))
         assert _finished(tier, 1).success
         rows[4:6].fill(0)
         tier.submit_load(_job(2, keys, [4, 5], load=True))
         assert _finished(tier, 2).success
+        assert staging_targets and all(target is None for target in staging_targets)
         np.testing.assert_array_equal(rows[4:6], expected)
         assert tier.stats()["blocks"] == 2
     finally:
@@ -85,6 +396,60 @@ def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
         assert not fresh.lookup(keys[0], ReqContext("fresh-run"))
     finally:
         fresh.shutdown()
+
+
+def test_read_path_preserves_recency_until_explicit_touch(tmp_path):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    keys = [_key(seed) for seed in (61, 62, 63)]
+    tier = _tier(tmp_path, rows)
+    context = ReqContext("recency")
+    try:
+        tier.submit_store(_job(1, keys, [0, 1, 2]))
+        assert _finished(tier, 1).success
+        expected = [ssd_module._key_text(key) for key in keys]
+        assert list(tier._catalog) == expected
+
+        assert tier.lookup(keys[0], context)
+        assert tier.lookup_for_plan(keys[1], context)
+        assert list(tier._catalog) == expected
+
+        tier.submit_load(_job(2, [keys[0]], [4], load=True))
+        assert list(tier._catalog) == expected
+        assert _finished(tier, 2).success
+        assert list(tier._catalog) == expected
+
+        assert tier.touch([keys[0]], context) == 1
+        assert list(tier._catalog) == [expected[1], expected[2], expected[0]]
+    finally:
+        tier.shutdown()
+
+
+def test_same_size_decode_result_is_committed(tmp_path):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    key = _key(70)
+    tier = _tier(tmp_path, rows)
+
+    class ReturningCodec:
+        @staticmethod
+        def encode(payload):
+            return payload
+
+        @staticmethod
+        def decode(payload, *, logical_size):
+            assert len(payload) == logical_size
+            return bytes(byte ^ 0xFF for byte in payload)
+
+    tier._codec = ReturningCodec()
+    expected = rows[0] ^ 0xFF
+    try:
+        tier.submit_store(_job(1, [key], [0]))
+        assert _finished(tier, 1).success
+        rows[2].fill(0)
+        tier.submit_load(_job(2, [key], [2], load=True))
+        assert _finished(tier, 2).success
+        np.testing.assert_array_equal(rows[2], expected)
+    finally:
+        tier.shutdown()
 
 
 def test_failed_batch_store_publishes_nothing(tmp_path, monkeypatch):
@@ -150,7 +515,7 @@ def test_contiguous_multiblock_io_uses_one_vector_call_per_direction(
         tier.shutdown()
 
 
-def test_crc_failure_keeps_multiblock_destination_unmodified(tmp_path):
+def test_nonpromotion_crc_failure_keeps_multiblock_destination_unmodified(tmp_path):
     rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
     keys = [_key(5), _key(6)]
     tier = _tier(tmp_path, rows, io_stripe_bytes=1)
@@ -166,7 +531,7 @@ def test_crc_failure_keeps_multiblock_destination_unmodified(tmp_path):
 
         rows[4:6].fill(0)
         before = rows[4:6].copy()
-        tier.submit_load(_job(2, keys, [4, 5], load=True))
+        tier.submit_load(_job(2, keys, [4, 5]))
         assert not _finished(tier, 2).success
         np.testing.assert_array_equal(rows[4:6], before)
         assert not tier.lookup(keys[1], ReqContext("corrupt"))
@@ -174,7 +539,421 @@ def test_crc_failure_keeps_multiblock_destination_unmodified(tmp_path):
         tier.shutdown()
 
 
-def test_cancel_after_read_never_commits_staging(tmp_path, monkeypatch):
+def test_promotion_direct_load_reports_crc_failure(tmp_path, monkeypatch):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    key = _key(58)
+    tier = _tier(tmp_path, rows)
+    real_load = tier._load_stripe
+    staging_targets: list[bytearray | None] = []
+
+    def observed_load(items, staging, cancel_event):
+        staging_targets.append(staging)
+        return real_load(items, staging, cancel_event)
+
+    monkeypatch.setattr(tier, "_load_stripe", observed_load)
+    try:
+        tier.submit_store(_job(1, [key], [0]))
+        assert _finished(tier, 1).success
+        entry = tier._catalog[ssd_module._key_text(key)]
+        payload_offset = entry.slot * tier._slot_size + ssd_module._SLOT_HEADER.size
+        byte = ssd_module.os.pread(tier._slab_fd, 1, payload_offset)
+        assert ssd_module.os.pwrite(
+            tier._slab_fd, bytes([byte[0] ^ 1]), payload_offset
+        ) == 1
+
+        tier.submit_load(_job(2, [key], [2], load=True))
+        assert not _finished(tier, 2).success
+        assert staging_targets == [None]
+        assert not tier.lookup(key, ReqContext("corrupt-promotion"))
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("failure", ("read", "crc", "submission"))
+def test_source_slot_exchange_prepublication_failure_does_not_publish(
+    tmp_path,
+    monkeypatch,
+    failure,
+):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    incoming, victim = _key(92), _key(93)
+    tier = _tier(tmp_path, rows)
+    try:
+        tier.submit_store(_job(1, [incoming], [0]))
+        assert _finished(tier, 1).success
+        if failure == "read":
+            monkeypatch.setattr(
+                ssd_module.os,
+                "preadv",
+                lambda *_args: (_ for _ in ()).throw(OSError("read")),
+            )
+        elif failure == "crc":
+            entry = tier._catalog[ssd_module._key_text(incoming)]
+            payload_offset = (
+                entry.slot * tier._slot_size + ssd_module._SLOT_HEADER.size
+            )
+            byte = ssd_module.os.pread(tier._slab_fd, 1, payload_offset)
+            ssd_module.os.pwrite(
+                tier._slab_fd,
+                bytes([byte[0] ^ 1]),
+                payload_offset,
+            )
+        else:
+            monkeypatch.setattr(
+                tier._executor,
+                "submit_batch",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    RuntimeError("submission")
+                ),
+            )
+
+        tier.submit_source_slot_exchange(
+            _job(2, [incoming], [], load=True),
+            [victim],
+            [1],
+        )
+        assert not _finished(tier, 2).success
+        assert tier.lookup(incoming, ReqContext("incoming-check")) is (
+            failure != "crc"
+        )
+        assert not tier.lookup(victim, ReqContext("victim-not-published"))
+        tier.rollback_source_slot_exchange(2)
+    finally:
+        tier.shutdown()
+
+
+def test_source_slot_exchange_rejects_active_deferred_backing_victim(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    incoming, victim = _key(100), _key(101)
+    tier = _tier(tmp_path, rows)
+    entered, release = threading.Event(), threading.Event()
+    try:
+        tier.submit_store(_job(1, [incoming], [0]))
+        assert _finished(tier, 1).success
+        real_store = tier._store_stripe
+
+        def paused_store(assignments):
+            entered.set()
+            release.wait(2)
+            return real_store(assignments)
+
+        monkeypatch.setattr(tier, "_store_stripe", paused_store)
+        tier.submit_store(_job(2, [victim], [1]))
+        assert entered.wait(1)
+        tier.submit_source_slot_exchange(
+            _job(3, [incoming], [], load=True),
+            [victim],
+            [1],
+        )
+
+        assert not _finished(tier, 3).success
+        assert tier.source_slot_exchange_status(3)["failure_code"] == "victim_active"
+        assert tier.lookup(incoming, ReqContext("source-preserved"))
+        tier.rollback_source_slot_exchange(3)
+        release.set()
+        assert _finished(tier, 2).success
+    finally:
+        release.set()
+        tier.shutdown()
+
+
+def test_source_slot_exchange_holds_backed_victim_against_store_pressure(tmp_path):
+    rows = np.arange(7 * 96, dtype=np.uint8).reshape(7, 96)
+    incoming, backed, exchange, pressure = (
+        _key(102),
+        _key(103),
+        _key(104),
+        _key(105),
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(tmp_path, rows, capacity_bytes=2 * slot_size)
+    try:
+        tier.submit_store(_job(1, [incoming, backed], [0, 1]))
+        assert _finished(tier, 1).success
+        slots_before = {entry.slot for entry in tier._catalog.values()}
+        tier.submit_source_slot_exchange(
+            _job(2, [incoming], [], load=True),
+            [backed, exchange],
+            [1, 2],
+        )
+        assert _finished(tier, 2).success
+
+        tier.submit_store(_job(3, [pressure], [3]))
+        assert _finished(tier, 3).success
+        assert not tier.lookup(pressure, ReqContext("pressure-skipped"))
+        assert tier.lookup(backed, ReqContext("backed-held"))
+        assert tier.lookup(exchange, ReqContext("exchange-held"))
+        assert {entry.slot for entry in tier._catalog.values()} == slots_before
+        tier.complete_source_slot_exchange(2, [4])
+        assert tier.stats()["active_key_ref_count"] == 0
+    finally:
+        tier.shutdown()
+
+
+def test_source_slot_exchange_selects_deepest_complete_interleaved_group(tmp_path):
+    rows = np.arange(10 * 96, dtype=np.uint8).reshape(10, 96)
+    shallow = [_key(106, group) for group in (0, 1)]
+    deep = [_key(107, group) for group in (0, 1)]
+    victims = [_key(108, group) for group in (0, 1)]
+    incoming = [shallow[0], deep[0], shallow[1], deep[1]]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="lru",
+    )
+    tier = _tier(tmp_path, rows, coordinator=coordinator)
+    try:
+        expected = rows[:4].copy()
+        tier.submit_store(_job(1, incoming, [0, 1, 2, 3]))
+        assert _finished(tier, 1).success
+        deep_slots = {
+            tier._catalog[ssd_module._key_text(key)].slot for key in deep
+        }
+        tier.submit_source_slot_exchange(
+            _job(2, incoming, [], load=True),
+            victims,
+            [4, 5],
+        )
+        assert _finished(tier, 2).success
+
+        assert all(tier.lookup(key, ReqContext("shallow")) for key in shallow)
+        assert all(not tier.lookup(key, ReqContext("deep")) for key in deep)
+        assert all(tier.lookup(key, ReqContext("victim")) for key in victims)
+        assert {
+            tier._catalog[ssd_module._key_text(key)].slot for key in victims
+        } == deep_slots
+        assert tier.touch(incoming, ReqContext("recency")) == 2
+        tier.complete_source_slot_exchange(2, [6, 7, 8, 9])
+        np.testing.assert_array_equal(rows[6:10], expected)
+        assert tier.stats()["active_key_ref_count"] == 0
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("terminal", ("commit", "rollback"))
+def test_finished_source_slot_staging_holds_read_budget_until_terminal(
+    tmp_path, terminal
+):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    incoming, victim = _key(109), _key(110)
+    tier = _tier(tmp_path, rows, max_pending_read_jobs=1)
+    try:
+        tier.submit_store(_job(1, [incoming], [0]))
+        assert _finished(tier, 1).success
+        tier.submit_source_slot_exchange(
+            _job(2, [incoming], [], load=True),
+            [victim],
+            [1],
+        )
+        assert _finished(tier, 2).success
+        stats = tier.stats()
+        assert stats["pending_read_jobs"] == 1
+        assert stats["pending_read_bytes"] == rows.shape[1]
+
+        tier.submit_load(_job(3, [victim], [3], load=True))
+        assert not _finished(tier, 3).success
+        if terminal == "commit":
+            tier.complete_source_slot_exchange(2, [4])
+        else:
+            tier.rollback_source_slot_exchange(2)
+        assert tier.stats()["pending_read_jobs"] == 0
+        assert tier.stats()["pending_read_bytes"] == 0
+        assert tier.stats()["pending_write_bytes"] == 0
+    finally:
+        tier.shutdown()
+
+
+def test_store_and_load_latency_update_independent_ewmas(tmp_path):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(111)
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="lru")
+    tier = _tier(tmp_path, rows, coordinator=coordinator)
+    try:
+        tier.submit_store(_job(1, [key], [0]))
+        assert _finished(tier, 1).success
+        store_cost = coordinator._ssd_store_cost_us
+        assert store_cost is not None
+        assert coordinator._ssd_load_cost_us is None
+        tier.submit_load(_job(2, [key], [2], load=True))
+        assert _finished(tier, 2).success
+        assert coordinator._ssd_load_cost_us is not None
+        assert coordinator._ssd_store_cost_us == store_cost
+    finally:
+        tier.shutdown()
+
+
+def test_partial_source_slot_rewrite_restores_all_incoming(tmp_path, monkeypatch):
+    rows = np.arange(8 * 96, dtype=np.uint8).reshape(8, 96)
+    incoming = [_key(94), _key(95)]
+    victims = [_key(96), _key(97)]
+    tier = _tier(tmp_path, rows, io_stripe_bytes=1)
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1]))
+        assert _finished(tier, 1).success
+        slots = {
+            key: tier._catalog[ssd_module._key_text(key)].slot for key in incoming
+        }
+        real_store = tier._store_stripe
+        calls = 0
+
+        def fail_second(assignments):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                return ssd_module._Outcome(
+                    False,
+                    len(assignments),
+                    failure_code="injected",
+                )
+            return real_store(assignments)
+
+        monkeypatch.setattr(tier, "_store_stripe", fail_second)
+        tier.submit_source_slot_exchange(
+            _job(2, incoming, [], load=True),
+            victims,
+            [2, 3],
+        )
+        assert not _finished(tier, 2).success
+        assert tier.source_slot_exchange_status(2)["failure_code"] == (
+            "rewrite_injected"
+        )
+        assert all(tier.lookup(key, ReqContext("restored")) for key in incoming)
+        assert all(not tier.lookup(key, ReqContext("absent")) for key in victims)
+        assert {
+            key: tier._catalog[ssd_module._key_text(key)].slot for key in incoming
+        } == slots
+        tier.rollback_source_slot_exchange(2)
+    finally:
+        tier.shutdown()
+
+
+def test_concurrent_source_slot_rewrites_finish_without_pool_deadlock(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(12 * 96, dtype=np.uint8).reshape(12, 96)
+    incoming = [_key(seed) for seed in (112, 113, 114, 115)]
+    victims = [_key(seed) for seed in (116, 117, 118, 119)]
+    tier = _tier(
+        tmp_path,
+        rows,
+        io_stripe_bytes=1,
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    both_continued = threading.Event()
+    continue_lock = threading.Lock()
+    continue_count = 0
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1, 2, 3]))
+        assert _finished(tier, 1).success
+
+        def catalog_slots(keys):
+            return [
+                tier._catalog[ssd_module._key_text(key)].slot for key in keys
+            ]
+
+        source_slots = catalog_slots(incoming)
+        real_continue = tier._continue_source_slot_exchange
+
+        def synchronized_continue(results, exchange, cancel_event):
+            nonlocal continue_count
+            with continue_lock:
+                continue_count += 1
+                if continue_count == 2:
+                    both_continued.set()
+            assert both_continued.wait(2)
+            return real_continue(results, exchange, cancel_event)
+
+        monkeypatch.setattr(
+            tier,
+            "_continue_source_slot_exchange",
+            synchronized_continue,
+        )
+        tier.submit_source_slot_exchange(
+            _job(2, incoming[:2], [], load=True),
+            victims[:2],
+            [2, 3],
+        )
+        tier.submit_source_slot_exchange(
+            _job(3, incoming[2:], [], load=True),
+            victims[2:],
+            [4, 5],
+        )
+
+        finished: list[tuple[int, bool]] = []
+        deadline = time.monotonic() + 3
+        while len(finished) < 2 and time.monotonic() < deadline:
+            finished.extend(
+                (result.job_id, result.success)
+                for result in tier.get_finished_jobs()
+                if result.job_id in (2, 3)
+            )
+            time.sleep(0.005)
+        assert sorted(finished) == [(2, True), (3, True)]
+        assert continue_count == 2
+        assert all(
+            ssd_module._key_text(key) not in tier._catalog for key in incoming
+        )
+        assert catalog_slots(victims) == source_slots
+
+        tier.complete_source_slot_exchange(2, [8, 9])
+        tier.rollback_source_slot_exchange(3)
+        retained = victims[:2] + incoming[2:]
+        removed = incoming[:2] + victims[2:]
+        assert catalog_slots(retained) == source_slots
+        assert all(
+            ssd_module._key_text(key) not in tier._catalog for key in removed
+        )
+        stats = tier.stats()
+        assert stats["pending_read_bytes"] == 0
+        assert stats["pending_write_bytes"] == 0
+        assert stats["active_key_ref_count"] == 0
+    finally:
+        both_continued.set()
+        tier.shutdown()
+
+
+def test_failed_source_restoration_retires_incoming_catalog(tmp_path, monkeypatch):
+    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
+    incoming, victim = _key(98), _key(99)
+    tier = _tier(tmp_path, rows)
+    try:
+        tier.submit_store(_job(1, [incoming], [0]))
+        assert _finished(tier, 1).success
+        monkeypatch.setattr(
+            tier,
+            "_store_stripe",
+            lambda assignments: ssd_module._Outcome(
+                False, len(assignments), failure_code="rewrite"
+            ),
+        )
+        monkeypatch.setattr(
+            tier,
+            "_store_staging_stripe",
+            lambda assignments, _staging: ssd_module._Outcome(
+                False, len(assignments), failure_code="restore"
+            ),
+        )
+
+        tier.submit_source_slot_exchange(
+            _job(2, [incoming], [], load=True),
+            [victim],
+            [1],
+        )
+        assert not _finished(tier, 2).success
+        assert tier.source_slot_exchange_status(2)["failure_code"] == "restore_failed"
+        assert not tier.lookup(incoming, ReqContext("retired"))
+        assert not tier.lookup(victim, ReqContext("not-published"))
+        tier.rollback_source_slot_exchange(2)
+    finally:
+        tier.shutdown()
+
+
+def test_nonpromotion_cancel_after_read_never_commits_staging(
+    tmp_path, monkeypatch
+):
     rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
     key = _key(7)
     tier = _tier(tmp_path, rows)
@@ -194,7 +973,7 @@ def test_cancel_after_read_never_commits_staging(tmp_path, monkeypatch):
         assert _finished(tier, 1).success
         rows[3].fill(0)
         before = rows[3].copy()
-        tier.submit_load(_job(2, [key], [3], load=True))
+        tier.submit_load(_job(2, [key], [3]))
         assert entered.wait(1)
         assert tier.cancel_load(2) == CancelDisposition.RUNNING_MARKED
         release.set()

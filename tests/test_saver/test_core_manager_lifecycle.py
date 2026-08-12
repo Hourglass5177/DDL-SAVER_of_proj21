@@ -9,17 +9,28 @@ import numpy as np
 import pytest
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 from vllm.v1.kv_offload.tiering.base import JobResult
+from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
+    SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
+    _ExternalGpuLoadAttribution,
     _PromotionScan,
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
-from src.integration.vllm.offloading.policy import SAVERDecision, Tier
+from src.integration.vllm.offloading.policy import (
+    PromotionSourceSlotOffer,
+    SAVERAdvisoryCachePolicy,
+    SAVERDecision,
+    SAVERPolicyCoordinator,
+    Tier,
+)
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
+from src.saver.engine.chain_survival import ChainSurvivalEvictionGroup
 
 
 def _key(seed: int, group: int = 0) -> bytes:
@@ -37,6 +48,173 @@ class _Metrics:
 
     def flush(self):
         return None
+
+
+def _admission_manager() -> SAVERPrimaryTierOffloadingManager:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+        store_admission_mode="adaptive",
+    )
+    manager = object.__new__(SAVERPrimaryTierOffloadingManager)
+    manager._hash_block_size = 16
+    manager._policy_mode = "chain"
+    manager._admission_enabled = False
+    manager._coordinator = coordinator
+    manager._policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    manager._metrics = _Metrics()
+    manager._num_blocks = 2
+    manager._num_allocated_blocks = 2
+    manager._free_list = []
+    manager.counts = None
+    manager.events = None
+    manager.medium = CPULoadStoreSpec.medium()
+    manager._recent_store_blocks = 0
+    manager._backing_burst_ewma = 0.0
+    manager._backing_group_defer_signature = None
+    manager._promotion_source_slot_offer = None
+    return manager
+
+
+def test_hybrid_regret2_keeps_gpu_hook_dormant() -> None:
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="regret2",
+    )
+    assert manager.gpu_apc_hook is None
+
+
+def _activate_admission_chain(manager: SAVERPrimaryTierOffloadingManager) -> None:
+    engine = manager._coordinator.eviction_engine
+    assert engine is not None
+    content = b"admission-recalled"
+    physical = (b"admission-evicted-0", b"admission-evicted-1")
+    engine.begin_chain(0)
+    engine.stage_access(0, content, 0, 2)
+    assert engine.close_eviction_decision(
+        0,
+        (
+            ChainSurvivalEvictionGroup(
+                content,
+                physical,
+                2,
+                2,
+                (0, 1),
+            ),
+        ),
+        physical,
+    ) == 1
+    assert engine.complete_access(0, content, reused=False)
+    assert engine.finish_chain(0, commit_allowed=True)
+
+
+def _seed_admission_resident(
+    manager: SAVERPrimaryTierOffloadingManager,
+) -> tuple[bytes, bytes]:
+    resident = (_key(70, 0), _key(70, 1))
+    for index, key in enumerate(resident):
+        block = BlockStatus(index)
+        block.ref_cnt = 0
+        manager._policy.insert(key, block)
+        manager._coordinator.mark_ssd_result(key, success=True)
+    return resident
+
+
+@pytest.mark.parametrize("incoming_priority", ((1.0, 0), (2.0, 0)))
+def test_equal_or_hotter_chain_overflow_keeps_base_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    incoming_priority: tuple[float, int],
+) -> None:
+    manager = _admission_manager()
+    resident = _seed_admission_resident(manager)
+    incoming = (_key(71, 0), _key(71, 1))
+    _activate_admission_chain(manager)
+    priorities = {
+        manager._coordinator.content_id(resident[0]): (1.0, 0),
+        manager._coordinator.content_id(incoming[0]): incoming_priority,
+    }
+    monkeypatch.setattr(
+        manager._coordinator,
+        "placement_priority",
+        lambda key, *, req_id: priorities[manager._coordinator.content_id(key)],
+    )
+
+    result = manager.prepare_store(incoming, ReqContext("warm-overflow"))
+
+    assert result is not None
+    assert tuple(result.keys_to_store) == incoming
+    assert tuple(result.evicted_keys) == resident
+    assert not any(
+        event == "chain_admission_veto"
+        for event, _fields in manager._metrics.events
+    )
+
+
+def test_inactive_chain_overflow_keeps_base_admission() -> None:
+    manager = _admission_manager()
+    resident = _seed_admission_resident(manager)
+    incoming = (_key(72, 0), _key(72, 1))
+
+    result = manager.prepare_store(incoming, ReqContext("inactive-overflow"))
+
+    assert result is not None
+    assert tuple(result.keys_to_store) == incoming
+    assert tuple(result.evicted_keys) == resident
+    assert not any(
+        event == "chain_admission_veto"
+        for event, _fields in manager._metrics.events
+    )
+
+
+def test_strictly_colder_overflow_vetoes_complete_new_tail_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _admission_manager()
+    resident = _seed_admission_resident(manager)
+    first = (_key(73, 0), _key(73, 1))
+    second = (_key(74, 0), _key(74, 1))
+    incoming = (first[0], second[0], first[1], second[1])
+    _activate_admission_chain(manager)
+    priorities = {
+        manager._coordinator.content_id(resident[0]): (1.0, 0),
+        manager._coordinator.content_id(first[0]): (0.5, 0),
+    }
+    monkeypatch.setattr(
+        manager._coordinator,
+        "placement_priority",
+        lambda key, *, req_id: priorities[manager._coordinator.content_id(key)],
+    )
+    engine = manager._coordinator.eviction_engine
+    assert engine is not None
+    ghost_before = engine.state_summary()["ghost"].copy()
+
+    result = manager.prepare_store(incoming, ReqContext("cold-overflow"))
+
+    assert result is not None
+    assert result.keys_to_store == []
+    assert result.evicted_keys == []
+    assert tuple(manager._policy.blocks) == resident
+    ghost_after = engine.state_summary()["ghost"]
+    assert ghost_after == ghost_before
+    vetoes = [
+        fields
+        for event, fields in manager._metrics.events
+        if event == "chain_admission_veto"
+    ]
+    assert vetoes == [
+        {
+            "request_id": "cold-overflow",
+            "comparisons": 1,
+            "incoming_rejections": 1,
+            "rejected_blocks": 4,
+            "rejected_groups": 2,
+        }
+    ]
 
 
 class _Coordinator:
@@ -58,6 +236,15 @@ class _Primary:
         self.state = {}
         self.pins = defaultdict(int)
         self.prepare_write_calls = []
+        self.touch_calls = []
+        self.exact_reserve_success = True
+        self.exact_reserve_calls = []
+        self.reserve_promotion_success = True
+        self.reserve_promotion_calls = []
+        self.reserve_promotion_evicted_keys = []
+        self.next_promotion_source_slot_offer = None
+        self.promotion_source_slot_offer = None
+        self.pop_promotion_source_slot_offer_calls = 0
 
     def lookup(self, key, _context):
         return self.state.get(key, False)
@@ -80,11 +267,55 @@ class _Primary:
             else:
                 self.state.pop(key, None)
 
+    def reserve_promotion_exact(self, keys, context, offer):
+        keys = list(keys)
+        self.exact_reserve_calls.append((keys, context.req_id, offer))
+        if not self.exact_reserve_success:
+            return None
+        for key in offer.victim_keys:
+            self.state.pop(key, None)
+        for key in keys:
+            self.state[key] = None
+        return PrepareStoreOutput(
+            keys_to_store=keys,
+            store_spec=CPULoadStoreSpec(np.arange(200, 200 + len(keys))),
+            evicted_keys=list(offer.victim_keys),
+        )
+
+    def reserve_promotion(self, keys, context):
+        keys = list(keys)
+        self.reserve_promotion_calls.append((keys, context.req_id))
+        if not self.reserve_promotion_success:
+            self.promotion_source_slot_offer = (
+                self.next_promotion_source_slot_offer
+            )
+            return None
+        for key in self.reserve_promotion_evicted_keys:
+            self.state.pop(key, None)
+        for key in keys:
+            self.state[key] = None
+        return PrepareStoreOutput(
+            keys_to_store=keys,
+            store_spec=CPULoadStoreSpec(np.arange(300, 300 + len(keys))),
+            evicted_keys=list(self.reserve_promotion_evicted_keys),
+        )
+
+    def pop_promotion_source_slot_offer(self):
+        self.pop_promotion_source_slot_offer_calls += 1
+        offer = self.promotion_source_slot_offer
+        self.promotion_source_slot_offer = None
+        return offer
+
     complete_store = complete_write
 
     @property
     def capacity_blocks(self):
         return self._capacity_blocks
+
+    def has_inflight_blocks(self):
+        return any(count > 0 for count in self.pins.values()) or any(
+            value is None for value in self.state.values()
+        )
 
     def prepare_read(self, keys, _context):
         keys = list(keys)
@@ -98,6 +329,9 @@ class _Primary:
             assert self.pins[key] > 0
             self.pins[key] -= 1
 
+    def touch(self, keys, context):
+        self.touch_calls.append((list(keys), context.req_id))
+
     def shutdown(self):
         return None
 
@@ -110,6 +344,12 @@ class _Secondary:
         self.jobs = []
         self.finished = []
         self.canceled = []
+        self.touch_calls = []
+        self.source_exchange_submissions = []
+        self.source_exchange_completed = []
+        self.source_exchange_rollbacks = []
+        self.source_exchange_success = True
+        self.source_exchange_failure_code = ""
 
     def lookup(self, key, _context):
         return key in self.resident
@@ -118,6 +358,25 @@ class _Secondary:
 
     def submit_load(self, metadata):
         self.jobs.append(metadata)
+
+    def submit_source_slot_exchange(self, metadata, victim_keys, victim_block_ids):
+        self.jobs.append(metadata)
+        self.source_exchange_submissions.append(
+            (metadata, tuple(victim_keys), tuple(victim_block_ids))
+        )
+        return len(tuple(victim_keys))
+
+    def source_slot_exchange_status(self, _job_id):
+        return {
+            "success": self.source_exchange_success,
+            "failure_code": self.source_exchange_failure_code,
+        }
+
+    def complete_source_slot_exchange(self, job_id, block_ids):
+        self.source_exchange_completed.append((job_id, tuple(block_ids)))
+
+    def rollback_source_slot_exchange(self, job_id):
+        self.source_exchange_rollbacks.append(job_id)
 
     def get_finished_jobs(self):
         result, self.finished = self.finished, []
@@ -129,6 +388,11 @@ class _Secondary:
 
     def cancel_load(self, job_id):
         self.canceled.append(job_id)
+
+    def touch(self, keys, context):
+        applied = [key for key in keys if key in self.resident]
+        self.touch_calls.append((applied, context.req_id))
+        return len(applied)
 
     def stats(self):
         return {
@@ -196,8 +460,21 @@ def test_cache_geometry_and_cpu_store_completion_are_exact():
     assert geometry["gpu_logical_blocks"] == 4
     assert geometry["cpu_logical_blocks"] == 3
     assert geometry["ssd_logical_blocks"] == 4
+    assert geometry["physical_key_block_bytes"] == 10
+    assert geometry["logical_block_bytes"] == 20
     assert completion["completed_blocks"] == 2
     assert completion["expected_kv_groups"] == 2
+
+
+def test_preliminary_touch_updates_primary_only():
+    keys = [_key(1, 0), _key(1, 1)]
+    primary, tier = _Primary(2), _Secondary(keys)
+    manager = _manager(primary, tier)
+
+    manager.touch(keys, ReqContext("preliminary"))
+
+    assert primary.touch_calls == [(keys, "preliminary")]
+    assert tier.touch_calls == []
 
 
 def _scan(request_id, keys, base=0):
@@ -230,6 +507,7 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
     manager = Manager()
 
     class Scheduler:
+        active_kv_streaming = False
         config = SimpleNamespace(
             kv_group_configs=(SimpleNamespace(offloaded_block_size=32),)
         )
@@ -246,6 +524,156 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
     request = SimpleNamespace(request_id="base-owner")
 
     assert connector.get_num_new_matched_tokens(request, 96) == (64, True)
+
+
+def test_connector_passes_terminal_disposition_to_cpu_policy():
+    calls = []
+    manager = SimpleNamespace(
+        finish_request_policy=lambda req_id, *, commit_allowed: calls.append(
+            (req_id, commit_allowed)
+        )
+    )
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(manager=manager)
+
+    connector._finish_policy(
+        SimpleNamespace(
+            request_id="clean",
+            status=RequestStatus.FINISHED_STOPPED,
+        )
+    )
+    connector._finish_policy(
+        SimpleNamespace(
+            request_id="abort",
+            status=RequestStatus.FINISHED_ABORTED,
+        )
+    )
+
+    assert calls == [
+        ("clean", True),
+        ("abort", False),
+    ]
+
+
+def test_connector_records_geometry_and_disables_production_gpu_hook():
+    calls = []
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(
+        active_kv_streaming=False,
+        manager=SimpleNamespace(
+            ssd_last_copy_admission_enabled=False,
+            record_cache_geometry=lambda blocks: calls.append(
+                ("geometry", blocks)
+            )
+        )
+    )
+    pool = SimpleNamespace(
+        num_gpu_blocks=727,
+        set_gpu_apc_hook=lambda hook: calls.append(("hook", hook)),
+    )
+
+    connector.bind_gpu_block_pool(pool)
+
+    assert calls == [("geometry", 727), ("hook", None)]
+
+
+def test_connector_registers_last_copy_residency_probe_without_gpu_hook():
+    hooks = []
+    probes = []
+    residency_probe = lambda _key: True
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(
+        active_kv_streaming=False,
+        manager=SimpleNamespace(
+            ssd_last_copy_admission_enabled=True,
+            record_cache_geometry=lambda _blocks: None,
+            set_gpu_residency_probe=probes.append,
+        )
+    )
+    pool = SimpleNamespace(
+        num_gpu_blocks=160,
+        set_gpu_apc_hook=hooks.append,
+        is_gpu_apc_resident=residency_probe,
+    )
+
+    connector.bind_gpu_block_pool(pool)
+
+    assert hooks == [None]
+    assert probes == [residency_probe]
+
+
+@pytest.mark.parametrize(
+    ("pressure", "pressure_active"),
+    ((0.1, True), (0.6, False)),
+)
+def test_deferred_backing_idle_path_skips_tier_and_reserve_scans(
+    pressure,
+    pressure_active,
+):
+    def unexpected_call(*_args, **_kwargs):
+        pytest.fail("idle deferred backing scanned cold state")
+
+    primary = object.__new__(offloading_manager.SAVERPrimaryTierOffloadingManager)
+    primary.cpu_pressure = lambda: pressure
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._backing_mode = "deferred"
+    manager.secondary_tiers = [SimpleNamespace(stats=unexpected_call)]
+    manager.primary_tier = primary
+    manager._promotion_plans = {}
+    manager._coordinator = SimpleNamespace(
+        urgent_backing_keys=lambda: (),
+        active_request_count=unexpected_call,
+        backing_reserve_counts=unexpected_call,
+    )
+    manager._backing_low_watermark = 0.2
+    manager._backing_high_watermark = 0.8
+    manager._backing_pressure_active = pressure_active
+    manager._backing_pressure_credit_blocks = 5
+    manager._backing_pressure_initial_deficit = 5
+    manager._backing_pressure_best_deficit = 4
+
+    manager._submit_deferred_backing()
+
+    if pressure <= manager._backing_low_watermark:
+        assert not manager._backing_pressure_active
+        assert manager._backing_pressure_credit_blocks == 0
+        assert manager._backing_pressure_initial_deficit == 0
+        assert manager._backing_pressure_best_deficit == 0
+
+
+def test_deferred_backing_foreground_budget_skips_tier_stats():
+    def unexpected_call(*_args, **_kwargs):
+        pytest.fail("foreground request budget read tier state")
+
+    primary = object.__new__(offloading_manager.SAVERPrimaryTierOffloadingManager)
+    primary.cpu_pressure = lambda: 0.9
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._backing_mode = "deferred"
+    manager.secondary_tiers = [SimpleNamespace(stats=unexpected_call)]
+    manager.primary_tier = primary
+    manager._promotion_plans = {}
+    manager._coordinator = SimpleNamespace(
+        urgent_backing_keys=lambda: (),
+        active_request_count=lambda: 2,
+        backing_reserve_counts=unexpected_call,
+    )
+    manager._backing_low_watermark = 0.2
+    manager._backing_high_watermark = 0.8
+    manager._backing_max_active_requests = 1
+    manager._backing_pressure_active = False
+    deferred = []
+    manager._record_backing_deferred = lambda reason, **fields: deferred.append(
+        (reason, fields)
+    )
+
+    manager._submit_deferred_backing()
+
+    assert deferred == [
+        (
+            "foreground_request_budget",
+            {"active_requests": 2, "limit": 1},
+        )
+    ]
 
 
 def test_complete_prefix_reserves_loads_pins_and_releases():
@@ -290,6 +718,118 @@ def test_owner_limit_bypasses_without_second_reservation_or_io():
     assert len(tier.jobs) == 1
     assert "second" in manager._promotion_bypass
     manager._release_promotion_plan("first", "test_cleanup")
+
+
+def test_cpu_reserve_unavailable_retries_while_promotion_plan_is_active():
+    active_key = _key(33)
+    ready_key = _key(34)
+    retry_key = _key(35)
+    overflow_key = _key(38)
+    primary, tier = _Primary(4), _Secondary(
+        [active_key, retry_key, overflow_key]
+    )
+    primary.state[ready_key] = True
+    manager = _manager(primary, tier)
+
+    assert manager._reserve_scan(_scan("active", [active_key]))
+    retry_scan = _scan("retry", [ready_key, retry_key])
+    manager._promotion_scans["retry"] = retry_scan
+    manager._promotion_scans["overflow"] = _scan("overflow", [overflow_key])
+    prepare_write = primary.prepare_write
+    primary.prepare_write = lambda _keys, _context: None
+
+    manager._finalize_promotion_scans()
+
+    assert manager._promotion_scans == {"retry": retry_scan}
+    assert "retry" not in manager._promotion_bypass
+    assert "overflow" in manager._promotion_bypass
+    assert (
+        len(manager._promotion_plans) + len(manager._promotion_scans)
+        == manager._promotion_max_owners
+    )
+    assert primary.pins[ready_key] == 0
+
+    tier.finish(True)
+    manager._process_finished_jobs()
+    manager._release_promotion_plan("active", "gpu_load_prepared")
+    primary.prepare_write = prepare_write
+    manager._finalize_promotion_scans()
+
+    assert manager._promotion_scans == {}
+    assert "retry" in manager._promotion_plans
+    assert "retry" not in manager._promotion_bypass
+    assert primary.pins[ready_key] == 1
+
+
+def test_cpu_reserve_unavailable_retries_while_gpu_load_is_active(monkeypatch):
+    load_key = _key(39)
+    ready_key = _key(40)
+    retry_key = _key(41)
+    primary, tier = _Primary(3), _Secondary([load_key, retry_key])
+    primary.state[ready_key] = True
+    manager = _manager(primary, tier)
+    load_context = ReqContext("loading")
+
+    assert manager._reserve_scan(_scan(load_context.req_id, [load_key]))
+    tier.finish(True)
+    manager._process_finished_jobs()
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda _manager, keys, context: primary.prepare_read(keys, context),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda _manager, keys, context: primary.complete_read(keys, context),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "on_request_finished",
+        lambda *_args: None,
+    )
+    manager.prepare_load([load_key], load_context)
+    manager.on_request_finished(load_context)
+
+    assert manager._promotion_plans == {}
+    assert manager._external_gpu_load_attributions == {}
+    assert primary.pins[load_key] == 1
+
+    retry_scan = _scan("retry", [ready_key, retry_key])
+    manager._promotion_scans["retry"] = retry_scan
+    primary.prepare_write = lambda _keys, _context: None
+    manager._finalize_promotion_scans()
+
+    assert manager._promotion_scans == {"retry": retry_scan}
+    assert "retry" not in manager._promotion_bypass
+    assert primary.pins[ready_key] == 0
+
+    manager.complete_load([load_key], load_context)
+    assert primary.pins[load_key] == 0
+    manager._finalize_promotion_scans()
+
+    assert manager._external_gpu_load_attributions == {}
+    assert manager._promotion_scans == {}
+    assert "retry" in manager._promotion_bypass
+    assert primary.pins[ready_key] == 0
+
+
+def test_cpu_reserve_unavailable_without_active_plan_bypasses_immediately():
+    ready_key = _key(36)
+    missing_key = _key(37)
+    primary, tier = _Primary(2), _Secondary([missing_key])
+    primary.state[ready_key] = True
+    primary.prepare_write = lambda _keys, _context: None
+    manager = _manager(primary, tier)
+    manager._promotion_scans["no-active"] = _scan(
+        "no-active", [ready_key, missing_key]
+    )
+
+    manager._finalize_promotion_scans()
+
+    assert manager._promotion_scans == {}
+    assert "no-active" in manager._promotion_bypass
+    assert primary.pins[ready_key] == 0
 
 
 def test_stalled_promotion_fails_open(monkeypatch):
@@ -352,6 +892,164 @@ def test_cancel_one_shared_consumer_keeps_flight_for_other():
     _assert_empty(manager)
 
 
+def _start_exchange(manager, tier, request_id, incoming, victims):
+    context = ReqContext(request_id)
+    offer = PromotionSourceSlotOffer(
+        victim_keys=tuple(victims),
+        exchange_keys=tuple(victims),
+        initial_safe_blocks=0,
+    )
+    manager._start_source_slot_exchange(
+        _scan(request_id, incoming),
+        prefix_keys=set(incoming),
+        ready_keys=[],
+        load_keys=list(incoming),
+        missing_by_tier={tier: list(incoming)},
+        dependencies={},
+        offer=offer,
+        now_ns=100,
+    )
+    return context, offer
+
+
+def test_source_slot_exchange_shared_cancel_keeps_flight_and_exact_publish():
+    incoming = [_key(90, group) for group in (0, 1)]
+    victims = [_key(91, group) for group in (0, 1)]
+    primary, tier = _Primary(4), _Secondary(incoming)
+    primary.state.update({key: True for key in victims})
+    manager = _manager(primary, tier)
+    producer, offer = _start_exchange(
+        manager,
+        tier,
+        "exchange-producer",
+        incoming,
+        victims,
+    )
+
+    assert manager._reserve_scan(_scan("exchange-consumer", incoming))
+    manager._release_promotion_plan(producer.req_id, "request_finished")
+    token = next(iter(manager._promotion_job_tokens.values()))
+    assert token.consumers == {"exchange-consumer"}
+    assert tier.canceled == []
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    assert primary.exact_reserve_calls == [
+        (incoming, producer.req_id, offer)
+    ]
+    assert all(primary.pins[key] == 0 for key in victims)
+    assert all(primary.state[key] is True for key in incoming)
+    assert len(tier.source_exchange_completed) == 1
+    assert tier.source_exchange_rollbacks == []
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_source_slot_exchange"
+    )
+    assert event == {
+        "request_id": producer.req_id,
+        "required_evictions": 2,
+        "initial_safe_blocks": 0,
+        "exchange_blocks": 2,
+        "incoming_ssd_blocks": 2,
+        "actual_evicted_blocks": 2,
+        "read_bytes": 20,
+        "rewrite_bytes": 20,
+        "success": True,
+        "failure_code": "",
+        "cpu_reserve_path": "exact",
+    }
+    assert primary.reserve_promotion_calls == []
+    manager._release_promotion_plan("exchange-consumer", "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_source_slot_exchange_safe_retry_commits_without_fallback():
+    incoming = [_key(92, group) for group in (0, 1)]
+    victims = [_key(93, group) for group in (0, 1)]
+    safe_victim = _key(94)
+    primary, tier = _Primary(6), _Secondary(incoming)
+    primary.state.update({key: True for key in [*victims, safe_victim]})
+    primary.exact_reserve_success = False
+    primary.reserve_promotion_evicted_keys = [safe_victim]
+    manager = _manager(primary, tier)
+    context, offer = _start_exchange(
+        manager,
+        tier,
+        "exchange-safe-retry",
+        incoming,
+        victims,
+    )
+
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    assert primary.exact_reserve_calls == [(incoming, context.req_id, offer)]
+    assert primary.reserve_promotion_calls == [(incoming, context.req_id)]
+    assert all(primary.state[key] is True for key in victims)
+    assert safe_victim not in primary.state
+    assert all(primary.state[key] is True for key in incoming)
+    assert tier.source_exchange_completed == [
+        (tier.jobs[0].job_id, (300, 301))
+    ]
+    assert tier.source_exchange_rollbacks == []
+    assert context.req_id not in manager._promotion_bypass
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_source_slot_exchange"
+    )
+    assert event["success"] is True
+    assert event["actual_evicted_blocks"] == 1
+    assert event["cpu_reserve_path"] == "safe_retry"
+    manager._release_promotion_plan(context.req_id, "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_source_slot_exchange_cpu_reserve_failure_restores_ssd_sources():
+    incoming = [_key(95, group) for group in (0, 1)]
+    victims = [_key(96, group) for group in (0, 1)]
+    primary, tier = _Primary(4), _Secondary(incoming)
+    primary.state.update({key: True for key in victims})
+    primary.exact_reserve_success = False
+    primary.reserve_promotion_success = False
+    primary.next_promotion_source_slot_offer = PromotionSourceSlotOffer(
+        victim_keys=(_key(97),),
+        exchange_keys=(_key(97),),
+        initial_safe_blocks=0,
+    )
+    manager = _manager(primary, tier)
+    context, _offer = _start_exchange(
+        manager,
+        tier,
+        "exchange-rollback",
+        incoming,
+        victims,
+    )
+
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    assert all(primary.pins[key] == 0 for key in victims)
+    assert all(primary.state[key] is True for key in victims)
+    assert set(incoming) <= tier.resident
+    assert tier.source_exchange_completed == []
+    assert tier.source_exchange_rollbacks == [tier.jobs[0].job_id]
+    assert primary.pop_promotion_source_slot_offer_calls == 1
+    assert primary.promotion_source_slot_offer is None
+    assert context.req_id in manager._promotion_bypass
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_source_slot_exchange"
+    )
+    assert event["success"] is False
+    assert event["failure_code"] == "cpu_reserve_failed"
+    assert event["actual_evicted_blocks"] == 0
+    assert event["cpu_reserve_path"] == "safe_retry"
+    _assert_empty(manager)
+
+
 def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
     cpu_keys = [_key(7, group) for group in (0, 1)]
     ssd_keys = [_key(8, group) for group in (0, 1)]
@@ -394,6 +1092,117 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
     ]
 
 
+def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(
+    monkeypatch,
+):
+    shallow = [_key(50, group) for group in (0, 1)]
+    deep = [_key(51, group) for group in (0, 1)]
+    cpu = [_key(52, group) for group in (0, 1)]
+    incomplete = [_key(53, 0)]
+    keys = [
+        deep[1],
+        cpu[0],
+        shallow[1],
+        incomplete[0],
+        deep[0],
+        cpu[1],
+        shallow[0],
+    ]
+    primary, tier = _Primary(len(keys)), _Secondary([*deep, *incomplete])
+    manager = _manager(primary, tier)
+    context = ReqContext("recency-owner")
+    positions = {
+        **{key: 2 for key in shallow},
+        **{key: 9 for key in deep},
+        **{key: 7 for key in cpu},
+        incomplete[0]: 5,
+    }
+    sources = {
+        **{
+            key: {
+                "source": "ssd_promotion",
+                "job_id": 10,
+                "flight_generation": 1,
+            }
+            for key in shallow
+        },
+        **{
+            key: {
+                "source": "ssd_promotion",
+                "job_id": 11,
+                "flight_generation": 2,
+            }
+            for key in deep
+        },
+        **{key: {"source": "cpu_primary"} for key in cpu},
+        incomplete[0]: {
+            "source": "ssd_promotion",
+            "job_id": 12,
+            "flight_generation": 3,
+        },
+    }
+    manager._external_gpu_load_attributions[context.req_id] = (
+        _ExternalGpuLoadAttribution(sources, positions, "promotion_plan_prefix")
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.complete_load(keys, context)
+
+    assert tier.touch_calls == [
+        ([deep[0], deep[1]], context.req_id)
+    ]
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "ssd_recency_committed"
+    )
+    assert event == {
+        "success": True,
+        "request_id": context.req_id,
+        "blocks": 2,
+        "logical_blocks": 1,
+    }
+
+
+def test_failed_gpu_load_does_not_commit_ssd_recency(monkeypatch):
+    keys = [_key(54, group) for group in (0, 1)]
+    primary, tier = _Primary(2), _Secondary(keys)
+    manager = _manager(primary, tier)
+    context = ReqContext("failed-recency")
+    manager._external_gpu_load_attributions[context.req_id] = (
+        _ExternalGpuLoadAttribution(
+            {
+                key: {
+                    "source": "ssd_promotion",
+                    "job_id": 13,
+                    "flight_generation": 4,
+                }
+                for key in keys
+            },
+            {key: 3 for key in keys},
+            "promotion_plan_prefix",
+        )
+    )
+
+    def fail_complete(*_args):
+        raise RuntimeError("GPU load failed")
+
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        fail_complete,
+    )
+
+    with pytest.raises(RuntimeError, match="GPU load failed"):
+        manager.complete_load(keys, context)
+
+    assert tier.touch_calls == []
+
+
 def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
     cpu_keys = [_key(37, group) for group in (0, 1)]
     ssd_keys = [_key(38, group) for group in (0, 1)]
@@ -434,7 +1243,7 @@ def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
     }
 
 
-def test_all_cpu_ready_subset_uses_gpu_based_lookup_positions(monkeypatch):
+def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):
     first = [_key(40, group) for group in (0, 1)]
     second = [_key(41, group) for group in (0, 1)]
     scan_keys = [*first, *second]
@@ -450,7 +1259,7 @@ def test_all_cpu_ready_subset_uses_gpu_based_lookup_positions(monkeypatch):
         manager._append_scan_key(scan, key)
     manager.set_external_lookup_position_base(context.req_id, 9)
     assert scan.logical_position_base == 8
-    manager._finalize_promotion_scans()
+    assert manager._promotion_scans == {context.req_id: scan}
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "prepare_load",
@@ -498,6 +1307,8 @@ def test_all_cpu_ready_subset_uses_gpu_based_lookup_positions(monkeypatch):
     )
     assert metric["valid"] is True
     assert metric["continuous_reused_tokens"] == 144
+    assert manager._promotion_scans == {}
+    manager._finalize_promotion_scans()
     assert manager._direct_ready_prefix_positions == {}
 
 
@@ -513,7 +1324,9 @@ def test_scan_external_key_remains_batch_local(monkeypatch):
     manager = _manager(primary, tier)
     context = ReqContext("direct-partial")
 
-    manager._reserve_scan(_scan(context.req_id, scan_keys, base=7))
+    manager._promotion_scans[context.req_id] = _scan(
+        context.req_id, scan_keys, base=7
+    )
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "prepare_load",
@@ -537,11 +1350,13 @@ def test_scan_external_key_remains_batch_local(monkeypatch):
         "completed_request_signatures"
     ][0]
     assert signature["position_scope"] == "load_batch_only"
+    assert manager._promotion_scans == {}
 
 
 def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     primary, tier = _Primary(2), _Secondary([])
     manager = _manager(primary, tier)
+    manager._promotion_scans["terminal"] = _scan("terminal", [_key(44)])
     manager._external_lookup_position_bases["terminal"] = 2
     manager._direct_ready_prefix_positions["terminal"] = {_key(45): 0}
     monkeypatch.setattr(
@@ -551,12 +1366,15 @@ def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     )
 
     manager.on_request_finished(ReqContext("terminal"))
+    assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
 
+    manager._promotion_scans["shutdown"] = _scan("shutdown", [_key(45)])
     manager._external_lookup_position_bases["shutdown"] = 3
     manager._direct_ready_prefix_positions["shutdown"] = {_key(46): 0}
     manager.shutdown()
+    assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
 

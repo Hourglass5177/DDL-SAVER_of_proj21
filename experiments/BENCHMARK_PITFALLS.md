@@ -6,13 +6,17 @@
   再把完整KV group且已完成GPU load的CPU/SSD位置接回连续前缀。
 - 文件存在、catalog命中、lookup positive和策略decision都不是物理命中。
 - arrival按canonical offset调度。吞吐比较同时查看最大dispatch lag，避免把客户端排队误判为服务收益。
-- LRU与chain只改变`policy_mode`。模型、trace、request rate、GPU blocks、CPU/SSD容量、block size和
-  concurrency必须一致。
-- chain使用LRU的`requests.jsonl`做逐请求文本比较；任何请求错误或文本不一致都会使该请求失败。
+- policy A/B（包括Regret2）只改变`policy_mode`。模型、trace、request rate、GPU blocks、CPU/SSD容量、
+  block size、last-copy和concurrency必须一致。
+- 候选使用LRU的`requests.jsonl`做逐请求文本诊断；请求执行错误才是请求失败，跨server文本差异不改写
+  goodput。同server、同cached boundary的恢复探针才是输出正确性资格。
 - 进程清理只针对当前runner直接启动的独立进程组，不使用全局进程匹配。
 
 ## Workload与trace语义易漏项
 
+- 文本parent关系不等于token parent关系。BPE可能在child追加文本时重分词父prompt末尾，使字符串仍为前缀、
+  token LCP却少一个完整KV block；增长链必须在真实模型tokenizer下逐edge核对完整块LCP。当前显式1-token
+  suffix只使用不改写已有prefix token IDs的固定边界，不能再用任意截断词片段代替。
 - **接口支持不等于正式场景覆盖。** `parent_id`、LCP materializer或micro test存在，不能证明活跃
   workload真的包含增长链或branch。审计时直接统计正式场景的parent edge、每session长度序列、branch、
   root数、请求数和访问顺序；不能只读数据模型与测试工具。
@@ -37,14 +41,20 @@
 
 - 物理复用的eligible范围来自tokenizer验证后的完整block LCP，不是整个prompt长度。cold请求、独立
   suffix和不足一个block的LCP不能进入可复用分母。
+- child prompt若包含父请求已经生成并冻结的continuation，该部分也属于真实物化依赖边界；eligible reducer
+  必须按执行顺序纳入，不能只看静态输入prompt，也不能截断或伪造API cached tokens。
 - 输出reference必须与候选保持同trace、arrival rate和执行边界。不同rate或不同batch shape的独立
-  server可能产生低精度数值路径差异，不能复用第一个LRU run作为全部chain rate的reference。
+  server可能产生低精度数值路径差异，不能复用第一个LRU run作为其他rate候选的reference。
 - runner子进程失败时不能读取目录里的旧结果；先看本次return code，再读取本次新输出目录。继承LRU
   时直接核对关键argv与trace/resource配置，不用文件存在代替同边界证据。
 - request goodput和token throughput要区分成功完成与尝试流量；失败请求的token不能制造吞吐提升。
   高rate边界同时看dispatch lag，不能把客户端semaphore排队藏在TTFT计时之前。
 - `cached_tokens`细节或external完成事件缺失时，物理来源是`N/A`，不是0，也不能默认归为GPU-local。
   同一请求发生多次external load时要合并所有完整KV group，不能只保留最后一次完成事件。
+- exact-text输出探针不能使用top1候选精确同分的退化尾巴；纯GPU同cached boundary也会因argmax平局
+  翻转。探针suffix应先证明稳定margin，并保持prompt长度、parent LCP和working set不变。
+- output target只能要求策略无关的物理来源类别（如任一external完整恢复）；不能硬编码CPU或SSD，
+  具体tier命中由独立tier qualification证明，否则会把不同replacement结果误判为正确性失败。
 - scorecard只使用已确认的边界和实际存在的service指标；实现中的`>`/`>=`、source改善条件必须与
   当前冲刺书面口径一致，避免代码与结论使用两套通过标准。
 
