@@ -749,3 +749,18 @@ def test_resident_index_plan_is_repeatable_and_non_destructive():
     assert index.plan("cpu", "lru", 0, legal).candidates == ()
     assert index.plan("cpu", "lru", -1, legal) is None
     assert examined == []
+
+
+def test_resident_index_skips_value_plan_when_lru_is_impossible(monkeypatch):
+    index = ResidentCandidateIndex()
+    calls = []
+
+    def plan(tier, expert, required_units, legal):
+        del tier, required_units, legal
+        calls.append(expert)
+        return None
+
+    monkeypatch.setattr(index, "plan", plan)
+
+    assert index.plans("cpu", 1, lambda _candidate: True) is None
+    assert calls == ["lru"]

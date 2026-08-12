@@ -417,8 +417,10 @@ class ResidentCandidateIndex:
         legal: Callable[[ResidentCandidate], bool],
     ) -> tuple[ResidentCandidatePlan, ResidentCandidatePlan] | None:
         lru = self.plan(tier, "lru", required_units, legal)
+        if lru is None:
+            return None
         value = self.plan(tier, "reuse_prefix", required_units, legal)
-        if lru is None or value is None:
+        if value is None:
             return None
         return lru, value
 
