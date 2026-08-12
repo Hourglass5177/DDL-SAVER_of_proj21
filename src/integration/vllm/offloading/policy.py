@@ -362,17 +362,12 @@ class SAVERPolicyCoordinator:
             if isinstance(tier, Tier)
             else str(tier).lower()
         )
-        self.resident_candidates.refresh_and_touch(
-            tier_name,
-            (
-                (
-                    self.content_id(key),
-                    int(get_offload_group_idx(key)),
-                    self._resident_value(key),
-                )
-                for key in keys
-            ),
-        )
+        contents: OrderedDict[bytes, None] = OrderedDict()
+        for key in keys:
+            self.refresh_resident(tier_name, key)
+            contents.setdefault(self.content_id(key), None)
+        for content_id in contents:
+            self.resident_candidates.touch(tier_name, content_id)
 
     def resident_epoch(self, tier: str, key: OffloadKey) -> int | None:
         del tier
