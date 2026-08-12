@@ -449,6 +449,15 @@ class SAVERPolicyCoordinator:
         fallback_cache: dict[bytes, tuple[str, float | None]],
     ) -> Regret2Plan:
         items = tuple(candidates)
+        if (
+            self.regret2_engine is not None
+            and not self.regret2_engine.cost_feedback_enabled
+        ):
+            return Regret2Plan(
+                expert,
+                tuple(content for content, _keys, _units, _epoch in items),
+                tuple(units for _content, _keys, units, _epoch in items),
+            )
         fallback_list: list[tuple[str, float | None]] = []
         for content, keys, _units, _epoch in items:
             fallback = fallback_cache.get(content)
@@ -786,6 +795,13 @@ class SAVERPolicyCoordinator:
             source = next(iter(sources))
             if source not in {"cpu_primary", "ssd_promotion"}:
                 continue
+            if not self.regret2_engine.cost_feedback_enabled:
+                staged += self.regret2_engine.observe_recall(
+                    request_id,
+                    group.content_id,
+                    source=str(source),
+                )
+                continue
             raw_costs = tuple(
                 source_by_key[key].get("recovery_cost_us")
                 for key in group.keys
@@ -935,12 +951,18 @@ class SAVERPolicyCoordinator:
         request_id: str,
         candidates: Sequence[tuple[int, OffloadKey]],
     ) -> None:
-        self._recompute_started_ns.setdefault(request_id, time.perf_counter_ns())
-        for group in self._complete_regret2_groups(
-            key for _position, key in candidates
-        ):
-            self._content_epoch_sequence += 1
-            self._content_epochs[group.content_id] = self._content_epoch_sequence
+        engine = self.regret2_engine
+        if engine is not None and engine.cost_feedback_enabled:
+            self._recompute_started_ns.setdefault(
+                request_id, time.perf_counter_ns()
+            )
+            for group in self._complete_regret2_groups(
+                key for _position, key in candidates
+            ):
+                self._content_epoch_sequence += 1
+                self._content_epochs[group.content_id] = (
+                    self._content_epoch_sequence
+                )
         self._stage_gpu_access(request_id, candidates, recomputed=True)
 
     def complete_access(self, request_id: str, completed_blocks: int) -> None:
@@ -964,6 +986,19 @@ class SAVERPolicyCoordinator:
                 if staged[key][1]
             )
             recomputed_groups = self._complete_regret2_groups(recomputed)
+            if not self.regret2_engine.cost_feedback_enabled:
+                for group in recomputed_groups:
+                    if self.regret2_engine.tracks(group.content_id):
+                        self.regret2_engine.observe_recall(
+                            request_id,
+                            group.content_id,
+                            source="recompute",
+                        )
+                for key in completed:
+                    staged.pop(key, None)
+                if not staged:
+                    self._gpu_access_staged.pop(request_id, None)
+                return
             started_ns = self._recompute_started_ns.get(request_id)
             if recomputed_groups and started_ns is not None:
                 per_group_us = (

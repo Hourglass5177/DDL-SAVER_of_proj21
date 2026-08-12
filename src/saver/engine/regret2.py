@@ -20,7 +20,7 @@ REGRET2_DECAY = 63.0 / 64.0
 REGRET2_PENDING_CAPACITY = 4096
 
 _UNSET_COST = object()
-_SELECTION_SEMANTICS = ("v2", "legacy_v1")
+_SELECTION_SEMANTICS = ("v2", "legacy_v1", "legacy_only")
 _SOURCE_TIER = {
     "gpu": "gpu",
     "gpu_primary": "gpu",
@@ -162,7 +162,9 @@ class Regret2Engine:
     ) -> None:
         selection_semantics = str(selection_semantics)
         if selection_semantics not in _SELECTION_SEMANTICS:
-            raise ValueError("selection_semantics must be 'v2' or 'legacy_v1'")
+            raise ValueError(
+                "selection_semantics must be v2, legacy_v1 or legacy_only"
+            )
         self._pending_capacity = int(pending_capacity)
         self._selection_semantics = selection_semantics
         expert_count = len(REGRET2_EXPERTS)
@@ -175,7 +177,7 @@ class Regret2Engine:
             for tier in ("gpu", "cpu", "ssd")
         }
         self._selection_tiers = self._tiers
-        if selection_semantics == "legacy_v1":
+        if selection_semantics in {"legacy_v1", "legacy_only"}:
             self._selection_tiers = {
                 tier: _TierState(
                     [0.0] * expert_count,
@@ -218,6 +220,10 @@ class Regret2Engine:
         self._feedback_aborts_rearmed = 0
         self._feedback_delays: list[int] = []
         self._cost_emas: dict[str, float] = {}
+
+    @property
+    def cost_feedback_enabled(self) -> bool:
+        return self._selection_semantics != "legacy_only"
 
     @staticmethod
     def _same_units(plans: tuple[Regret2Plan, ...]) -> bool:
@@ -580,19 +586,23 @@ class Regret2Engine:
             legacy_result = None
             if legacy:
                 result = self._legacy_losses(action, candidate, source=source)
-                if self._selection_semantics == "legacy_v1":
+                if self._selection_semantics in {"legacy_v1", "legacy_only"}:
                     legacy_result = result
                     result = None
             else:
-                result = self._v2_losses(
-                    action,
-                    candidate,
-                    source=source,
-                    cost=cost,
-                    epoch=epoch,
-                    access_tier=access_tier,
+                result = (
+                    None
+                    if self._selection_semantics == "legacy_only"
+                    else self._v2_losses(
+                        action,
+                        candidate,
+                        source=source,
+                        cost=cost,
+                        epoch=epoch,
+                        access_tier=access_tier,
+                    )
                 )
-                if self._selection_semantics == "legacy_v1":
+                if self._selection_semantics in {"legacy_v1", "legacy_only"}:
                     legacy_result = self._legacy_losses(
                         action, candidate, source=source
                     )

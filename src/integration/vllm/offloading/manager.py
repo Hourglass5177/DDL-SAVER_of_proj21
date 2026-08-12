@@ -1735,6 +1735,13 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             positions = {key: direct_positions[key] for key in key_list}
             position_basis = "direct_ready_lookup_prefix"
         source_by_key: dict[OffloadKey, dict[str, Any]] = {}
+        cost_feedback_enabled = bool(
+            getattr(
+                getattr(self._coordinator, "regret2_engine", None),
+                "cost_feedback_enabled",
+                False,
+            )
+        )
         for key in key_list:
             if plan is not None and key in plan.secondary_keys:
                 source = plan.ready_source_jobs.get(key)
@@ -1743,24 +1750,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         "source": "ssd_promotion",
                         "job_id": source[0],
                         "flight_generation": source[1],
-                        "residency_epoch": self._coordinator.resident_epoch(
-                            "ssd", key
-                        ),
                     }
+                    if cost_feedback_enabled:
+                        source_by_key[key]["residency_epoch"] = (
+                            self._coordinator.resident_epoch("ssd", key)
+                        )
             else:
-                source_by_key[key] = {
-                    "source": "cpu_primary",
-                    "residency_epoch": self._coordinator.resident_epoch(
-                        "cpu", key
-                    ),
-                }
+                source_by_key[key] = {"source": "cpu_primary"}
+                if cost_feedback_enabled:
+                    source_by_key[key]["residency_epoch"] = (
+                        self._coordinator.resident_epoch("cpu", key)
+                    )
         if key_list:
             self._external_gpu_load_attributions[req_context.req_id] = (
                 _ExternalGpuLoadAttribution(
                     source_by_key=source_by_key,
                     logical_position_by_key=positions,
                     position_basis=position_basis,
-                    prepared_ns=time.perf_counter_ns(),
+                    prepared_ns=(
+                        time.perf_counter_ns() if cost_feedback_enabled else 0
+                    ),
                 )
             )
         self._release_promotion_plan(req_context.req_id, "gpu_load_prepared")
@@ -1839,7 +1848,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         attribution = self._external_gpu_load_attributions.pop(
             req_context.req_id, None
         )
-        if attribution is not None and attribution.prepared_ns and key_list:
+        cost_feedback_enabled = bool(
+            getattr(
+                getattr(self._coordinator, "regret2_engine", None),
+                "cost_feedback_enabled",
+                False,
+            )
+        )
+        if (
+            cost_feedback_enabled
+            and attribution is not None
+            and attribution.prepared_ns
+            and key_list
+        ):
             transfer_us = (
                 (time.perf_counter_ns() - attribution.prepared_ns)
                 / 1_000.0

@@ -449,3 +449,23 @@ def test_default_selection_semantics_remains_v2() -> None:
     assert summary["tiers"] == summary["selection_tiers"]
     assert summary["selection_tiers"] == summary["shadow_v2_tiers"]
     assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.25, 0.0))
+
+
+def test_legacy_only_commits_legacy_feedback_without_v2_shadow() -> None:
+    engine = Regret2Engine(selection_semantics="legacy_only")
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.8)),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+    assert engine.observe_recall(
+        "feedback", b"chosen", source="cpu_primary"
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert not engine.cost_feedback_enabled
+    assert summary["selection_tiers"]["gpu"]["scores"] == (-1.0, 0.0)
+    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert summary["attribution_modes"]["legacy"] == 1

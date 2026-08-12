@@ -1826,7 +1826,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--regret2-selection-semantics",
-        choices=("v2", "legacy_v1"),
+        choices=("v2", "legacy_v1", "legacy_only"),
         default="v2",
     )
     parser.add_argument("--reference-result", type=Path)
