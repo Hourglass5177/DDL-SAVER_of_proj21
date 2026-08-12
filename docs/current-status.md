@@ -78,6 +78,11 @@ benchmark 与任意最大上下文尚无证据。
 - 修复消融与冻结 v1 的 CPU/SSD 恢复为 `27,264/24,288` 对 `28,704/22,912 tokens`，仍有约
   `1,376 tokens` 下沉到 SSD；GPU 专家选择为 LRU/reuse-prefix `170/234`，冻结 v1 为 `77/371`。
   因此剩余根因优先定位事务 candidate 生命周期和 supersession 语义，不再把 v2 成本计时视为唯一热路径根因。
+- 独立 exact-v1 ledger 进一步闭合了该偏差：只在消融模式复现 v1 的 clean 后发布、多 candidate ref、
+  无 same-tier supersession 与 request/tier 更新时钟。原生 scored/full physical 恢复为
+  `48,864/52,032`，GPU 选择 `77/371`、CPU 选择 `18/89`，均与冻结 v1 完全一致；CPU/SSD 来源仅差
+  `32 tokens`，goodput 为 `2.99840 req/s`。mean/P95 TTFT 仍为 `61.28/100.08 ms`，相对冻结 v1
+  `+7.84%/+2.89%`。因此剩余延迟是当前公共实现或跨 commit 环境差异，不再归因于策略动作和层级位置。
 - 当前原生非退化门槛：代表性输出正确且真实完成 CPU/SSD load；评分 continuous physical 不低于冻结
   v1 repeat 的 `99%`（`>=48,376`）；请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、
   P95 TTFT `<=120%` LRU。只运行一次固定点；若失败，先定位确切根因并只允许一次修复后重跑。
@@ -106,8 +111,8 @@ benchmark 与任意最大上下文尚无证据。
 - 三个新 480 请求长场景及活跃语义测试已经保留，供未来新的结构性策略使用；它们不构成本轮
   performance qualification。
 
-下一步只对账并修复事务 candidate 生命周期与冻结 v1 的非漏洞语义差异；v2 通过原生资格后实现第三专家
-shadow，不直接上线。
+下一步在同一当前 commit 上定位公共热路径开销，并修正 v2 cost-aware 轨迹造成的 CPU→SSD 下沉；
+v2 通过原生资格后实现第三专家 shadow，不直接上线。
 四场景在线矩阵、heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 与 goodput 边界
 仍未获批。冻结 v1 的正式性能证据继续有效。云端独立 worktree
 在 `9b0e599` 上完成受影响数据面 `134 passed`，最终 Release 为 `299 passed`，compileall 与
