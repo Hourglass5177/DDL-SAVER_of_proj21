@@ -8,6 +8,7 @@ state such as references and protected keys.
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -165,6 +166,21 @@ class _PriorityQueue:
         item = self._heap[0]
         self.remove(item[2])
         return item
+
+    def iter_ordered(self) -> Iterable[tuple[Any, int, Hashable]]:
+        """Yield entries in pop order without modifying the queue."""
+        if not self._heap:
+            return
+        frontier = [(self._heap[0], 0)]
+        while frontier:
+            item, index = heapq.heappop(frontier)
+            yield item
+            left = index * 2 + 1
+            right = left + 1
+            if left < len(self._heap):
+                heapq.heappush(frontier, (self._heap[left], left))
+            if right < len(self._heap):
+                heapq.heappush(frontier, (self._heap[right], right))
 
 
 class ResidentCandidateIndex:
@@ -362,12 +378,11 @@ class ResidentCandidateIndex:
             if expert == "lru"
             else self._value_heaps[tier]
         )
-        examined: list[tuple[Any, int, Hashable]] = []
         selected: list[ResidentCandidate] = []
         released = 0
-        while len(heap) and released < required_units:
-            item = heap.pop()
-            assert item is not None
+        for item in heap.iter_ordered():
+            if released >= required_units:
+                break
             logical_content_id = item[2]
             version = item[1]
             group = self._groups[tier].get(logical_content_id)
@@ -384,7 +399,6 @@ class ResidentCandidateIndex:
             )
             if item[0] != expected_priority:
                 continue
-            examined.append(item)
             candidate = self._snapshot(tier, logical_content_id, group)
             if released + candidate.release_units > required_units:
                 continue
@@ -392,8 +406,6 @@ class ResidentCandidateIndex:
                 continue
             selected.append(candidate)
             released += candidate.release_units
-        for item in examined:
-            heap.set(item[2], item[0], item[1])
         if released != required_units:
             return None
         return ResidentCandidatePlan(str(expert), tuple(selected))

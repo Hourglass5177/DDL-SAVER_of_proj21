@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 from collections import Counter
 from pathlib import Path
 
@@ -46,6 +47,7 @@ from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
 from src.saver.engine.resident_index import (
     ResidentCandidateIndex,
     ResidentValue,
+    _PriorityQueue,
 )
 
 
@@ -631,3 +633,119 @@ def test_resident_index_reaches_complete_groups_beyond_oldest_64():
         "lru_queue_entries": 96,
         "value_queue_entries": 96,
     }
+
+
+def test_priority_queue_ordered_iteration_matches_repeated_pop():
+    randomizer = random.Random(17)
+    insertion_order = list(range(192))
+    randomizer.shuffle(insertion_order)
+    queue = _PriorityQueue()
+    pop_queue = _PriorityQueue()
+    for ordinal in insertion_order:
+        item = (
+            f"content-{ordinal:03d}",
+            (randomizer.randrange(12), randomizer.randrange(12)),
+            randomizer.randrange(24),
+        )
+        for target in (queue, pop_queue):
+            target.set(*item)
+
+    heap_before = list(queue._heap)
+    positions_before = dict(queue._positions)
+    expected = []
+    while len(pop_queue):
+        expected.append(pop_queue.pop())
+
+    assert list(queue.iter_ordered()) == expected
+    assert queue._heap == heap_before
+    assert queue._positions == positions_before
+
+
+def test_resident_index_plan_is_repeatable_and_non_destructive():
+    index = ResidentCandidateIndex()
+    for group_index in range(2):
+        index.publish_member(
+            "cpu",
+            "oversize",
+            group_index,
+            f"oversize-key-{group_index}",
+            2,
+            ResidentValue(),
+        )
+    for logical_content_id in ("illegal", "selected"):
+        index.publish_member(
+            "cpu",
+            logical_content_id,
+            0,
+            f"{logical_content_id}-key",
+            1,
+            ResidentValue(),
+        )
+
+    def queue_state():
+        return {
+            expert: (list(queue._heap), dict(queue._positions))
+            for expert, queue in (
+                ("lru", index._lru_heaps["cpu"]),
+                ("reuse_prefix", index._value_heaps["cpu"]),
+            )
+        }
+
+    state_before = queue_state()
+    clocks_before = (
+        index._event_sequence,
+        index._residency_epoch_sequence,
+        {
+            logical_content_id: (
+                group.version,
+                group.lru_event,
+                group.residency_epoch,
+            )
+            for logical_content_id, group in index._groups["cpu"].items()
+        },
+    )
+    examined = []
+
+    def legal(candidate):
+        examined.append(candidate.logical_content_id)
+        return candidate.logical_content_id != "illegal"
+
+    first = index.plan("cpu", "lru", 1, legal)
+    first_examined = list(examined)
+    examined.clear()
+    second = index.plan("cpu", "lru", 1, legal)
+
+    assert first is not None
+    assert first.logical_content_ids == ("selected",)
+    assert second == first
+    assert first_examined == ["illegal", "selected"]
+    assert examined == first_examined
+    assert queue_state() == state_before
+    assert (
+        index._event_sequence,
+        index._residency_epoch_sequence,
+        {
+            logical_content_id: (
+                group.version,
+                group.lru_event,
+                group.residency_epoch,
+            )
+            for logical_content_id, group in index._groups["cpu"].items()
+        },
+    ) == clocks_before
+
+    examined.clear()
+    exact = index.plan("cpu", "lru", 2, legal)
+    assert exact is not None
+    assert exact.logical_content_ids == ("oversize",)
+    assert examined == ["oversize"]
+
+    examined.clear()
+    assert index.plan("cpu", "lru", 4, legal) is None
+    assert examined == ["oversize", "illegal", "selected"]
+    assert queue_state() == state_before
+
+    examined.clear()
+    assert index.plan("cpu", "lru", 0, legal).candidates == ()
+    assert index.plan("cpu", "lru", -1, legal) is None
+    assert examined == []
