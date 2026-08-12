@@ -195,6 +195,8 @@ class Regret2Engine:
         self._candidate_index: dict[bytes, list[int]] = {}
         self._feedback_by_request: dict[str, list[_AttributionEvent]] = {}
         self._events_by_action: dict[int, list[_AttributionEvent]] = {}
+        self._legacy_clean_requests: OrderedDict[str, None] = OrderedDict()
+        self._legacy_pending_losses: dict[str, dict[str, list[float]]] = {}
         self._terminal_requests: OrderedDict[str, bool] = OrderedDict()
         self._arbitrations = 0
         self._disagreements = 0
@@ -701,7 +703,6 @@ class Regret2Engine:
 
     def _commit_events(self, events: tuple[_AttributionEvent, ...]) -> int:
         committed: list[tuple[_AttributionEvent, _AppliedDecision]] = []
-        legacy_losses: dict[tuple[str, str], list[float]] = {}
         for event in events:
             action = self._actions.get(event.token)
             if action is None or not action.committed:
@@ -715,18 +716,13 @@ class Regret2Engine:
                     )
                 state.feedback_updates += 1
             if event.legacy_losses is not None:
-                totals = legacy_losses.setdefault(
-                    (event.request_id, action.tier),
-                    [0.0] * len(REGRET2_EXPERTS),
+                totals = self._legacy_pending_losses.setdefault(
+                    event.request_id, {}
+                ).setdefault(
+                    action.tier, [0.0] * len(REGRET2_EXPERTS)
                 )
                 for expert, loss in enumerate(event.legacy_losses):
                     totals[expert] += loss
-
-        for (_request_id, tier), losses in legacy_losses.items():
-            state = self._selection_tiers[tier]
-            for expert, loss in enumerate(losses):
-                state.scores[expert] = state.scores[expert] * self.decay - loss
-            state.feedback_updates += 1
 
         for event, action in committed:
             self._attribution_events += 1
@@ -749,6 +745,24 @@ class Regret2Engine:
             self._remove_event_from_action(event)
             self._maybe_remove_action(event.token)
         return len(committed)
+
+    def _drain_legacy_requests(self) -> None:
+        while self._legacy_clean_requests:
+            request_id = next(iter(self._legacy_clean_requests))
+            if request_id in self._feedback_by_request:
+                return
+            losses_by_tier = self._legacy_pending_losses.pop(request_id, {})
+            for tier, state in self._selection_tiers.items():
+                losses = losses_by_tier.get(
+                    tier, [0.0] * len(REGRET2_EXPERTS)
+                )
+                for expert, loss in enumerate(losses):
+                    state.scores[expert] = (
+                        state.scores[expert] * self.decay - loss
+                    )
+                if any(losses):
+                    state.feedback_updates += 1
+            self._legacy_clean_requests.pop(request_id)
 
     def _commit_action(self, token: int) -> tuple[int, int]:
         action = self._actions.get(int(token))
@@ -792,6 +806,7 @@ class Regret2Engine:
                     if request_id not in self._selected_by_request
                     and request_id not in self._actions_by_request
                     and request_id not in self._feedback_by_request
+                    and request_id not in self._legacy_clean_requests
                 ),
                 None,
             )
@@ -812,11 +827,14 @@ class Regret2Engine:
         published = 0
         updates = 0
         if commit_allowed:
+            if self._selection_semantics in {"legacy_v1", "legacy_only"}:
+                self._legacy_clean_requests[request_id] = None
             for token in tuple(self._actions_by_request.get(request_id, ())):
                 action_published, action_updates = self._commit_action(token)
                 published += action_published
                 updates += action_updates
             updates += self._clean_feedback(request_id)
+            self._drain_legacy_requests()
             self._clean_commits += 1
         else:
             for token in tuple(self._actions_by_request.get(request_id, ())):
@@ -824,6 +842,7 @@ class Regret2Engine:
             self._abort_feedback(request_id)
             for token in tuple(self._selected_by_request.get(request_id, ())):
                 self._drop_selected(token)
+            self._drain_legacy_requests()
             self._aborts += 1
         self._trim_terminal_requests()
         return Regret2Commit(bool(commit_allowed), published, updates)

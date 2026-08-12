@@ -394,7 +394,13 @@ def test_legacy_v1_complete_access_stages_distinct_selection_and_v2_losses(
     summary = engine.state_summary()
     assert summary["selection_semantics"] == "legacy_v1"
     assert summary["tiers"] == summary["selection_tiers"]
-    assert summary["selection_tiers"]["gpu"]["scores"] == (-0.5, 0.0)
+    expected_legacy = -0.5
+    if clean_order == "feedback_first":
+        expected_legacy *= engine.decay
+    assert summary["selection_tiers"]["gpu"]["scores"] == (
+        expected_legacy,
+        0.0,
+    )
     assert summary["shadow_v2_tiers"]["gpu"]["scores"] == pytest.approx(
         (-0.1, 0.0)
     )
@@ -472,10 +478,18 @@ def test_legacy_v1_keeps_early_clean_feedback_requests_distinct() -> None:
         "action", commit_allowed=True
     ).feedback_updates == 2
     summary = engine.state_summary()
+    before_empty = (-0.5 * engine.decay - 0.5) * engine.decay
     assert summary["selection_tiers"]["gpu"]["scores"] == pytest.approx(
-        (-0.5 * engine.decay - 0.5, 0.0)
+        (before_empty, 0.0)
     )
     assert summary["selection_tiers"]["gpu"]["feedback_updates"] == 2
+
+    engine.finish_request("empty", commit_allowed=True)
+    decayed = engine.state_summary()["selection_tiers"]["gpu"]
+    assert decayed["scores"] == pytest.approx(
+        (before_empty * engine.decay, 0.0)
+    )
+    assert decayed["feedback_updates"] == 2
 
 
 @pytest.mark.parametrize("abort_side", ("action", "feedback"))
