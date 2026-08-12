@@ -25,8 +25,10 @@ def _select_and_close(
     engine: Regret2Engine,
     request_id: str,
     plans: tuple[Regret2Plan, Regret2Plan],
+    *,
+    tier: str = "gpu",
 ):
-    decision = engine.select("gpu", request_id, plans)
+    decision = engine.select(tier, request_id, plans)
     assert decision is not None
     assert engine.close_applied(
         decision.token,
@@ -560,3 +562,123 @@ def test_legacy_only_commits_legacy_feedback_without_v2_shadow() -> None:
     assert summary["selection_tiers"]["gpu"]["scores"] == (-1.0, 0.0)
     assert summary["shadow_v2_tiers"]["gpu"]["scores"] == (0.0, 0.0)
     assert summary["attribution_modes"]["legacy"] == 1
+
+
+def test_legacy_only_does_not_publish_candidates_before_action_clean() -> None:
+    engine = Regret2Engine(selection_semantics="legacy_only")
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.8)),
+    )
+    _select_and_close(engine, "action", plans)
+
+    assert not engine.tracks(b"chosen")
+    assert engine.observe_recall(
+        "feedback", b"chosen", source="cpu_primary"
+    ) == 0
+    committed = engine.finish_request("action", commit_allowed=True)
+    assert committed.published_decisions == 1
+    assert engine.tracks(b"chosen")
+
+    assert engine.observe_recall(
+        "feedback", b"chosen", source="cpu_primary"
+    ) == 1
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 1
+
+
+def test_legacy_only_trains_all_same_tier_candidate_refs() -> None:
+    engine = Regret2Engine(selection_semantics="legacy_only")
+    for index in range(2):
+        plans = (
+            _plan(
+                "lru",
+                (b"shared", index * 4 + 1, "cpu_primary", 0.2),
+                (f"lru-{index}".encode(), index * 4 + 2, "cpu_primary", 0.2),
+            ),
+            _plan(
+                "reuse_prefix",
+                (b"shared", index * 4 + 1, "cpu_primary", 0.2),
+                (
+                    f"reuse-{index}".encode(),
+                    index * 4 + 3,
+                    "recompute",
+                    0.8,
+                ),
+            ),
+        )
+        _select_and_close(engine, f"action-{index}", plans)
+        engine.finish_request(f"action-{index}", commit_allowed=True)
+
+    assert engine.observe_recall(
+        "feedback", b"shared", source="cpu_primary"
+    ) == 4
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 1
+
+    tier = engine.state_summary()["selection_tiers"]["gpu"]
+    assert tier["scores"] == (-1.0, -1.0)
+    assert tier["feedback_updates"] == 1
+
+
+def test_legacy_only_empty_clean_request_decays_every_tier_once() -> None:
+    engine = Regret2Engine(selection_semantics="legacy_only")
+    for tier, source in (
+        ("gpu", "cpu_primary"),
+        ("cpu", "ssd_promotion"),
+        ("ssd", "recompute"),
+    ):
+        plans = (
+            _plan("lru", (f"{tier}-chosen".encode(), 1, source, 0.2)),
+            _plan("reuse_prefix", (f"{tier}-other".encode(), 2, source, 0.8)),
+        )
+        _select_and_close(engine, f"{tier}-action", plans, tier=tier)
+        engine.finish_request(f"{tier}-action", commit_allowed=True)
+        assert engine.observe_recall(
+            "feedback", f"{tier}-chosen".encode(), source=source
+        ) == 1
+
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 3
+    before = engine.state_summary()["selection_tiers"]
+    assert all(state["scores"] == (-1.0, 0.0) for state in before.values())
+
+    assert engine.finish_request("empty", commit_allowed=True).feedback_updates == 0
+    after = engine.state_summary()["selection_tiers"]
+    for state in after.values():
+        assert state["scores"] == (-engine.decay, 0.0)
+        assert state["feedback_updates"] == 1
+
+
+@pytest.mark.parametrize("abort_side", ("action", "feedback"))
+def test_legacy_only_abort_neither_publishes_nor_trains(abort_side: str) -> None:
+    engine = Regret2Engine(selection_semantics="legacy_only")
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.8)),
+    )
+    _select_and_close(engine, "action", plans)
+
+    if abort_side == "action":
+        aborted = engine.finish_request("action", commit_allowed=False)
+        assert aborted.published_decisions == 0
+        assert not engine.tracks(b"chosen")
+        assert engine.observe_recall(
+            "feedback", b"chosen", source="cpu_primary"
+        ) == 0
+    else:
+        engine.finish_request("action", commit_allowed=True)
+        assert engine.observe_recall(
+            "feedback", b"chosen", source="cpu_primary"
+        ) == 1
+        engine.finish_request("feedback", commit_allowed=False)
+        assert engine.observe_recall(
+            "later-feedback", b"chosen", source="cpu_primary"
+        ) == 0
+
+    summary = engine.state_summary()
+    assert summary["selection_tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert summary["attribution_events"] == 0

@@ -147,6 +147,34 @@ class _AttributionEvent:
     clean: bool = False
 
 
+@dataclass
+class _LegacyAppliedDecision:
+    tier: str
+    plans: tuple[Regret2Plan, ...]
+    remaining: tuple[set[bytes], ...]
+    applied_seq: int
+
+
+@dataclass(frozen=True)
+class _LegacyCandidateRef:
+    token: int
+    expert: int
+    share: float
+
+
+@dataclass(frozen=True)
+class _LegacyFeedbackEvent:
+    source: str
+    share: float
+    delay: int
+
+
+@dataclass
+class _LegacyFeedback:
+    losses_by_tier: dict[str, list[float]]
+    events: list[_LegacyFeedbackEvent]
+
+
 class Regret2Engine:
     """Per-tier regret with transactional causal feedback."""
 
@@ -197,6 +225,14 @@ class Regret2Engine:
         self._events_by_action: dict[int, list[_AttributionEvent]] = {}
         self._legacy_clean_requests: OrderedDict[str, None] = OrderedDict()
         self._legacy_pending_losses: dict[str, dict[str, list[float]]] = {}
+        self._legacy_applied_by_request: dict[
+            str, list[tuple[int, _LegacyAppliedDecision]]
+        ] = {}
+        self._legacy_open: OrderedDict[int, _LegacyAppliedDecision] = OrderedDict()
+        self._legacy_candidate_index: dict[
+            bytes, list[_LegacyCandidateRef]
+        ] = {}
+        self._legacy_feedback_by_request: dict[str, _LegacyFeedback] = {}
         self._terminal_requests: OrderedDict[str, bool] = OrderedDict()
         self._arbitrations = 0
         self._disagreements = 0
@@ -422,6 +458,20 @@ class Regret2Engine:
         self._applied += 1
         if terminal is False:
             return True
+        if self._selection_semantics == "legacy_only":
+            action = _LegacyAppliedDecision(
+                selected.tier,
+                selected.plans,
+                tuple(set(plan.logical_content_ids) for plan in selected.plans),
+                self._sequence,
+            )
+            if terminal is True:
+                self._publish_legacy_action(int(token), action)
+            else:
+                self._legacy_applied_by_request.setdefault(
+                    selected.request_id, []
+                ).append((int(token), action))
+            return True
         candidates = self._action_candidates(selected.plans)
         action = _AppliedDecision(
             selected.request_id,
@@ -440,6 +490,40 @@ class Regret2Engine:
         for content_id in action.remaining:
             self._index_candidate(int(token), content_id)
         return True
+
+    def _remove_legacy_action(self, token: int) -> None:
+        action = self._legacy_open.pop(int(token), None)
+        if action is None:
+            return
+        for expert, plan in enumerate(action.plans):
+            for content_id in plan.logical_content_ids:
+                refs = self._legacy_candidate_index.get(content_id)
+                if refs is None:
+                    continue
+                kept = [
+                    ref
+                    for ref in refs
+                    if ref.token != int(token) or ref.expert != expert
+                ]
+                if kept:
+                    self._legacy_candidate_index[content_id] = kept
+                else:
+                    self._legacy_candidate_index.pop(content_id, None)
+
+    def _publish_legacy_action(
+        self, token: int, action: _LegacyAppliedDecision
+    ) -> None:
+        self._legacy_open[int(token)] = action
+        for expert, plan in enumerate(action.plans):
+            total = float(plan.total_release_units)
+            for content_id, units in zip(
+                plan.logical_content_ids, plan.release_units
+            ):
+                self._legacy_candidate_index.setdefault(content_id, []).append(
+                    _LegacyCandidateRef(int(token), expert, units / total)
+                )
+        while len(self._legacy_open) > self._pending_capacity:
+            self._remove_legacy_action(next(iter(self._legacy_open)))
 
     def _remove_event_from_request(self, event: _AttributionEvent) -> None:
         events = self._feedback_by_request.get(event.request_id)
@@ -668,7 +752,64 @@ class Regret2Engine:
         )
 
     def tracks(self, logical_content_id: bytes) -> bool:
+        if self._selection_semantics == "legacy_only":
+            return bytes(logical_content_id) in self._legacy_candidate_index
         return bytes(logical_content_id) in self._candidate_index
+
+    def _observe_legacy_recall(
+        self,
+        request_id: str,
+        logical_content_id: bytes,
+        *,
+        source: str,
+    ) -> int:
+        logical_content_id = bytes(logical_content_id)
+        refs = self._legacy_candidate_index.pop(logical_content_id, ())
+        source_depth = {
+            "cpu_primary": 1,
+            "ssd_promotion": 2,
+            "recompute": 3,
+        }.get(str(source), 0)
+        retained: list[_LegacyCandidateRef] = []
+        staged = 0
+        for ref in refs:
+            action = self._legacy_open.get(ref.token)
+            if (
+                action is None
+                or logical_content_id not in action.remaining[ref.expert]
+            ):
+                continue
+            if source_depth <= _TIER_DEPTH[action.tier]:
+                retained.append(ref)
+                continue
+            action.remaining[ref.expert].remove(logical_content_id)
+            feedback = self._legacy_feedback_by_request.setdefault(
+                str(request_id), _LegacyFeedback({}, [])
+            )
+            losses = feedback.losses_by_tier.setdefault(
+                action.tier, [0.0] * len(REGRET2_EXPERTS)
+            )
+            losses[ref.expert] += ref.share
+            self._sequence += 1
+            feedback.events.append(
+                _LegacyFeedbackEvent(
+                    str(source), ref.share, self._sequence - action.applied_seq
+                )
+            )
+            staged += 1
+            if not any(action.remaining):
+                self._remove_legacy_action(ref.token)
+        retained = [
+            ref
+            for ref in retained
+            if (
+                (action := self._legacy_open.get(ref.token)) is not None
+                and logical_content_id in action.remaining[ref.expert]
+            )
+        ]
+        if retained:
+            self._legacy_candidate_index[logical_content_id] = retained
+        return staged
 
     def observe_recall(
         self,
@@ -683,6 +824,12 @@ class Regret2Engine:
         """Compatibility entry point; explicit ``cost`` selects v2 semantics."""
 
         if cost is _UNSET_COST:
+            if self._selection_semantics == "legacy_only":
+                return self._observe_legacy_recall(
+                    str(request_id),
+                    logical_content_id,
+                    source=str(source),
+                )
             return self._stage_access(
                 str(request_id),
                 logical_content_id,
@@ -797,6 +944,52 @@ class Regret2Engine:
             event.clean = True
         return self._commit_events(events)
 
+    def _finish_legacy_request(
+        self, request_id: str, *, commit_allowed: bool
+    ) -> Regret2Commit:
+        feedback = self._legacy_feedback_by_request.pop(
+            request_id, _LegacyFeedback({}, [])
+        )
+        published = 0
+        updates = 0
+        if commit_allowed:
+            for tier, state in self._selection_tiers.items():
+                losses = feedback.losses_by_tier.get(
+                    tier, [0.0] * len(REGRET2_EXPERTS)
+                )
+                for expert, loss in enumerate(losses):
+                    state.scores[expert] = (
+                        state.scores[expert] * self.decay - loss
+                    )
+                if any(losses):
+                    state.feedback_updates += 1
+                    updates += 1
+            for event in feedback.events:
+                self._attribution_events += 1
+                self._attribution_modes["legacy"] += 1
+                self._attribution_sources[event.source] = (
+                    self._attribution_sources.get(event.source, 0) + 1
+                )
+                self._feedback_delays.append(event.delay)
+                prior_cost = self._cost_emas.get(event.source)
+                self._cost_emas[event.source] = (
+                    event.share
+                    if prior_cost is None
+                    else 0.8 * prior_cost + 0.2 * event.share
+                )
+            for token, action in self._legacy_applied_by_request.pop(
+                request_id, ()
+            ):
+                self._publish_legacy_action(token, action)
+                published += 1
+            self._clean_commits += 1
+        else:
+            self._legacy_applied_by_request.pop(request_id, None)
+            for token in tuple(self._selected_by_request.get(request_id, ())):
+                self._drop_selected(token)
+            self._aborts += 1
+        return Regret2Commit(bool(commit_allowed), published, updates)
+
     def _trim_terminal_requests(self) -> None:
         while len(self._terminal_requests) > self._pending_capacity:
             expired = next(
@@ -807,6 +1000,8 @@ class Regret2Engine:
                     and request_id not in self._actions_by_request
                     and request_id not in self._feedback_by_request
                     and request_id not in self._legacy_clean_requests
+                    and request_id not in self._legacy_applied_by_request
+                    and request_id not in self._legacy_feedback_by_request
                 ),
                 None,
             )
@@ -823,6 +1018,13 @@ class Regret2Engine:
         if prior is not None:
             return Regret2Commit(prior, 0, 0)
         self._terminal_requests[request_id] = bool(commit_allowed)
+
+        if self._selection_semantics == "legacy_only":
+            result = self._finish_legacy_request(
+                request_id, commit_allowed=bool(commit_allowed)
+            )
+            self._trim_terminal_requests()
+            return result
 
         published = 0
         updates = 0
@@ -848,11 +1050,25 @@ class Regret2Engine:
         return Regret2Commit(bool(commit_allowed), published, updates)
 
     def reset(self) -> None:
+        if self._selection_semantics == "legacy_only":
+            pending_actions = sum(
+                len(actions)
+                for actions in self._legacy_applied_by_request.values()
+            ) + len(self._legacy_open)
+            pending_feedback = sum(
+                len(feedback.events)
+                for feedback in self._legacy_feedback_by_request.values()
+            )
+        else:
+            pending_actions = len(self._actions)
+            pending_feedback = sum(
+                len(events) for events in self._feedback_by_request.values()
+            )
         reset_censors = (
             self._censors["reset"]
             + len(self._selected)
-            + len(self._actions)
-            + sum(len(events) for events in self._feedback_by_request.values())
+            + pending_actions
+            + pending_feedback
         )
         pending_capacity = self._pending_capacity
         selection_semantics = self._selection_semantics
@@ -877,12 +1093,28 @@ class Regret2Engine:
         }
 
     def state_summary(self) -> dict[str, Any]:
-        provisional_actions = sum(
-            not action.committed for action in self._actions.values()
-        )
-        pending_feedback = sum(
-            len(events) for events in self._feedback_by_request.values()
-        )
+        if self._selection_semantics == "legacy_only":
+            provisional_actions = sum(
+                len(actions)
+                for actions in self._legacy_applied_by_request.values()
+            )
+            committed_actions = len(self._legacy_open)
+            open_decisions = len(self._legacy_open)
+            candidate_index = self._legacy_candidate_index
+            pending_feedback = sum(
+                len(feedback.events)
+                for feedback in self._legacy_feedback_by_request.values()
+            )
+        else:
+            provisional_actions = sum(
+                not action.committed for action in self._actions.values()
+            )
+            committed_actions = len(self._actions) - provisional_actions
+            open_decisions = len(self._actions)
+            candidate_index = self._candidate_index
+            pending_feedback = sum(
+                len(events) for events in self._feedback_by_request.values()
+            )
         delay_count = len(self._feedback_delays)
         selection_tiers = self._tier_summary(self._selection_tiers)
         shadow_v2_tiers = self._tier_summary(self._tiers)
@@ -927,11 +1159,11 @@ class Regret2Engine:
             "selected_pending": len(self._selected),
             "applied_pending_clean": provisional_actions,
             "provisional_actions": provisional_actions,
-            "committed_actions": len(self._actions) - provisional_actions,
-            "open_decisions": len(self._actions),
-            "candidate_index_entries": len(self._candidate_index),
+            "committed_actions": committed_actions,
+            "open_decisions": open_decisions,
+            "candidate_index_entries": len(candidate_index),
             "candidate_refs": sum(
-                len(refs) for refs in self._candidate_index.values()
+                len(refs) for refs in candidate_index.values()
             ),
             "feedback_pending": pending_feedback,
         }
