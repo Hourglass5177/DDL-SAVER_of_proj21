@@ -75,8 +75,9 @@ benchmark 与任意最大上下文尚无证据。
   v1 repeat 的 `99%`（`>=48,376`）；请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、
   P95 TTFT `<=120%` LRU。只运行一次固定点；若失败，先定位确切根因并只允许一次修复后重跑。
 - 最短根因路径固定为两项：先由 v1 负责选择、v2 只做 shadow feedback，隔离新增事务/计时热路径开销；
-  再修正动作本身 demotion destination 的 hypothetical fallback，并报告 GPU-local/CPU/SSD 分层来源后运行
-  v2 选择。不得用总 physical 单项代替分层恢复和 TTFT。
+  再报告 GPU-local/CPU/SSD 分层来源后运行 v2 选择。源码审计已确认当前 GPU/CPU/SSD Regret2 eviction
+  都是 `evict_only`，动作本身不创建下层副本；source-slot 才会交换副本且明确绕过 Regret2，因此普通
+  fallback 只能使用动作前既存副本，不得虚构 GPU→CPU demotion。不得用总 physical 单项代替分层恢复和 TTFT。
 - v2 通过原生资格后，立即影子评估 expected-recovery-cost 专家；它必须在两个开发 trace
   上具备足够分歧与覆盖且归一化损失比最佳现有单专家低 `>=5%`，才进入在线固定点。在线增量还需
   相对修复后的两专家 feedback-v2 `>=3%` 且 `>=1,024 tokens`，否则删除在线路径。

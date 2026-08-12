@@ -20,6 +20,7 @@ REGRET2_DECAY = 63.0 / 64.0
 REGRET2_PENDING_CAPACITY = 4096
 
 _UNSET_COST = object()
+_SELECTION_SEMANTICS = ("v2", "legacy_v1")
 _SOURCE_TIER = {
     "gpu": "gpu",
     "gpu_primary": "gpu",
@@ -138,7 +139,8 @@ class _AttributionEvent:
     request_id: str
     token: int
     logical_content_id: bytes
-    losses: tuple[float, ...]
+    v2_losses: tuple[float, ...] | None
+    legacy_losses: tuple[float, ...] | None
     source: str
     mode: str
     observed_seq: int
@@ -152,8 +154,17 @@ class Regret2Engine:
     eta = REGRET2_ETA
     decay = REGRET2_DECAY
 
-    def __init__(self, *, pending_capacity: int = REGRET2_PENDING_CAPACITY) -> None:
+    def __init__(
+        self,
+        *,
+        pending_capacity: int = REGRET2_PENDING_CAPACITY,
+        selection_semantics: str = "v2",
+    ) -> None:
+        selection_semantics = str(selection_semantics)
+        if selection_semantics not in _SELECTION_SEMANTICS:
+            raise ValueError("selection_semantics must be 'v2' or 'legacy_v1'")
         self._pending_capacity = int(pending_capacity)
+        self._selection_semantics = selection_semantics
         expert_count = len(REGRET2_EXPERTS)
         self._tiers = {
             tier: _TierState(
@@ -163,6 +174,16 @@ class Regret2Engine:
             )
             for tier in ("gpu", "cpu", "ssd")
         }
+        self._selection_tiers = self._tiers
+        if selection_semantics == "legacy_v1":
+            self._selection_tiers = {
+                tier: _TierState(
+                    [0.0] * expert_count,
+                    [0.0] * expert_count,
+                    [0] * expert_count,
+                )
+                for tier in ("gpu", "cpu", "ssd")
+            }
         self._next_token = 0
         self._sequence = 0
         self._selected: OrderedDict[int, _SelectedDecision] = OrderedDict()
@@ -209,13 +230,18 @@ class Regret2Engine:
             )
         )
 
-    def _weights(self, tier: str) -> tuple[float, ...]:
-        scores = self._tiers[tier].scores
+    def _weights(
+        self,
+        tier: str,
+        tiers: dict[str, _TierState] | None = None,
+    ) -> tuple[float, ...]:
+        states = self._selection_tiers if tiers is None else tiers
+        scores = states[tier].scores
         best = max(scores)
         return tuple(math.exp(self.eta * (score - best)) for score in scores)
 
     def _smooth_weighted_choice(self, tier: str) -> int:
-        state = self._tiers[tier]
+        state = self._selection_tiers[tier]
         weights = self._weights(tier)
         for expert, weight in enumerate(weights):
             state.currents[expert] += weight
@@ -551,10 +577,14 @@ class Regret2Engine:
                 self._index_candidate(token, logical_content_id)
                 continue
             candidate = action.candidates[logical_content_id]
-            result = (
-                self._legacy_losses(action, candidate, source=source)
-                if legacy
-                else self._v2_losses(
+            legacy_result = None
+            if legacy:
+                result = self._legacy_losses(action, candidate, source=source)
+                if self._selection_semantics == "legacy_v1":
+                    legacy_result = result
+                    result = None
+            else:
+                result = self._v2_losses(
                     action,
                     candidate,
                     source=source,
@@ -562,24 +592,37 @@ class Regret2Engine:
                     epoch=epoch,
                     access_tier=access_tier,
                 )
-            )
-            if result is None:
+                if self._selection_semantics == "legacy_v1":
+                    legacy_result = self._legacy_losses(
+                        action, candidate, source=source
+                    )
+
+            if isinstance(result, str):
+                self._censors[result] += 1
+                result = None
+                censored = True
+            else:
+                censored = False
+
+            if result is None and legacy_result is None and not censored:
                 self._index_candidate(token, logical_content_id)
                 continue
 
             action.remaining.remove(logical_content_id)
-            if isinstance(result, str):
-                self._censors[result] += 1
+            if result is None and legacy_result is None:
                 self._maybe_remove_action(token)
                 continue
 
-            losses, attributed_source, mode = result
+            attribution = result or legacy_result
+            assert attribution is not None
+            _, attributed_source, mode = attribution
             self._sequence += 1
             event = _AttributionEvent(
                 str(request_id),
                 token,
                 logical_content_id,
-                losses,
+                result[0] if result is not None else None,
+                legacy_result[0] if legacy_result is not None else None,
                 attributed_source,
                 mode,
                 self._sequence,
@@ -650,17 +693,25 @@ class Regret2Engine:
         action = self._actions.get(event.token)
         if action is None or not action.committed:
             return 0
-        state = self._tiers[action.tier]
-        for expert, loss in enumerate(event.losses):
-            state.scores[expert] = state.scores[expert] * self.decay - loss
-        state.feedback_updates += 1
+        if event.v2_losses is not None:
+            state = self._tiers[action.tier]
+            for expert, loss in enumerate(event.v2_losses):
+                state.scores[expert] = state.scores[expert] * self.decay - loss
+            state.feedback_updates += 1
+        if event.legacy_losses is not None:
+            state = self._selection_tiers[action.tier]
+            for expert, loss in enumerate(event.legacy_losses):
+                state.scores[expert] = state.scores[expert] * self.decay - loss
+            state.feedback_updates += 1
         self._attribution_events += 1
         self._attribution_modes[event.mode] += 1
         self._attribution_sources[event.source] = (
             self._attribution_sources.get(event.source, 0) + 1
         )
         self._feedback_delays.append(event.observed_seq - action.applied_seq)
-        event_cost = max(event.losses)
+        losses = event.v2_losses or event.legacy_losses
+        assert losses is not None
+        event_cost = max(losses)
         prior_cost = self._cost_emas.get(event.source)
         self._cost_emas[event.source] = (
             event_cost
@@ -758,8 +809,26 @@ class Regret2Engine:
             + sum(len(events) for events in self._feedback_by_request.values())
         )
         pending_capacity = self._pending_capacity
-        self.__init__(pending_capacity=pending_capacity)
+        selection_semantics = self._selection_semantics
+        self.__init__(
+            pending_capacity=pending_capacity,
+            selection_semantics=selection_semantics,
+        )
         self._censors["reset"] = reset_censors
+
+    def _tier_summary(
+        self, tiers: dict[str, _TierState]
+    ) -> dict[str, dict[str, Any]]:
+        return {
+            tier: {
+                "scores": tuple(state.scores),
+                "weights": self._weights(tier, tiers),
+                "currents": tuple(state.currents),
+                "selections": tuple(state.selections),
+                "feedback_updates": state.feedback_updates,
+            }
+            for tier, state in tiers.items()
+        }
 
     def state_summary(self) -> dict[str, Any]:
         provisional_actions = sum(
@@ -769,26 +838,22 @@ class Regret2Engine:
             len(events) for events in self._feedback_by_request.values()
         )
         delay_count = len(self._feedback_delays)
+        selection_tiers = self._tier_summary(self._selection_tiers)
+        shadow_v2_tiers = self._tier_summary(self._tiers)
         return {
             "policy_id": self.policy_id,
             "eta": self.eta,
             "decay": self.decay,
             "experts": REGRET2_EXPERTS,
             "feedback_semantics": "transactional-cost-aware-v2",
+            "selection_semantics": self._selection_semantics,
             "experts_by_tier": {
                 tier: REGRET2_EXPERTS for tier in self._tiers
             },
             "pending_capacity": self._pending_capacity,
-            "tiers": {
-                tier: {
-                    "scores": tuple(state.scores),
-                    "weights": self._weights(tier),
-                    "currents": tuple(state.currents),
-                    "selections": tuple(state.selections),
-                    "feedback_updates": state.feedback_updates,
-                }
-                for tier, state in self._tiers.items()
-            },
+            "tiers": selection_tiers,
+            "selection_tiers": selection_tiers,
+            "shadow_v2_tiers": shadow_v2_tiers,
             "arbitrations": self._arbitrations,
             "disagreements": self._disagreements,
             "applied": self._applied,

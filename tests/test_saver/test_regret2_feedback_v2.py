@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
@@ -324,3 +326,126 @@ def test_reset_censors_pending_action() -> None:
     summary = engine.state_summary()
     assert summary["reset_censors"] == 1
     assert summary["open_decisions"] == 0
+
+
+def test_legacy_v1_selection_uses_legacy_scores_and_scheduler_state() -> None:
+    engine = Regret2Engine(selection_semantics="legacy_v1")
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.0)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.0)),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+    assert engine.observe_access(
+        "feedback", b"chosen", source="cpu_primary", cost=0.0, epoch=1
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    second = engine.select("gpu", "second", plans)
+    assert second is not None
+    assert engine.discard(second.token)
+    third = engine.select("gpu", "third", plans)
+    assert third is not None
+
+    summary = engine.state_summary()
+    selection = summary["selection_tiers"]["gpu"]
+    shadow = summary["shadow_v2_tiers"]["gpu"]
+    assert third.expert == "reuse_prefix"
+    assert selection["scores"] == (-1.0, 0.0)
+    assert selection["weights"] == pytest.approx((math.exp(-0.5), 1.0))
+    assert selection["selections"] == (1, 2)
+    assert shadow["scores"] == (0.0, 0.0)
+    assert shadow["weights"] == (1.0, 1.0)
+    assert shadow["selections"] == (0, 0)
+
+
+@pytest.mark.parametrize("clean_order", ("action_first", "feedback_first"))
+def test_legacy_v1_complete_access_stages_distinct_selection_and_v2_losses(
+    clean_order: str,
+) -> None:
+    engine = Regret2Engine(selection_semantics="legacy_v1")
+    plans = (
+        _plan(
+            "lru",
+            (b"chosen", 1, "cpu_primary", 0.2),
+            (b"chosen-peer", 2, "cpu_primary", 0.2),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"other", 3, "recompute", 0.8),
+            (b"other-peer", 4, "recompute", 0.8),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    if clean_order == "action_first":
+        engine.finish_request("action", commit_allowed=True)
+    assert engine.observe_access(
+        "feedback", b"chosen", source="cpu_primary", cost=0.2, epoch=1
+    ) == 1
+    feedback = engine.finish_request("feedback", commit_allowed=True)
+    if clean_order == "feedback_first":
+        assert feedback.feedback_updates == 0
+        assert engine.finish_request(
+            "action", commit_allowed=True
+        ).feedback_updates == 1
+    else:
+        assert feedback.feedback_updates == 1
+
+    summary = engine.state_summary()
+    assert summary["selection_semantics"] == "legacy_v1"
+    assert summary["tiers"] == summary["selection_tiers"]
+    assert summary["selection_tiers"]["gpu"]["scores"] == (-0.5, 0.0)
+    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == pytest.approx(
+        (-0.1, 0.0)
+    )
+    assert summary["attribution_modes"]["factual"] == 1
+
+
+@pytest.mark.parametrize("abort_side", ("action", "feedback"))
+def test_legacy_v1_abort_discards_selection_and_shadow_losses(
+    abort_side: str,
+) -> None:
+    engine = Regret2Engine(selection_semantics="legacy_v1")
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+    if abort_side == "feedback":
+        engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback", b"chosen", source="cpu_primary", cost=0.25, epoch=1
+    ) == 1
+    if abort_side == "action":
+        assert engine.finish_request(
+            "feedback", commit_allowed=True
+        ).feedback_updates == 0
+        engine.finish_request("action", commit_allowed=False)
+    else:
+        engine.finish_request("feedback", commit_allowed=False)
+
+    summary = engine.state_summary()
+    assert summary["selection_tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert summary["attribution_events"] == 0
+
+
+def test_default_selection_semantics_remains_v2() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+    engine.observe_access(
+        "feedback", b"chosen", source="cpu_primary", cost=0.25, epoch=1
+    )
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["selection_semantics"] == "v2"
+    assert summary["tiers"] == summary["selection_tiers"]
+    assert summary["selection_tiers"] == summary["shadow_v2_tiers"]
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.25, 0.0))

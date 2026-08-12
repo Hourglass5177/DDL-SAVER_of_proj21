@@ -96,6 +96,7 @@ def build_server_command(
         "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
         "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
+        "regret2_selection_semantics": args.regret2_selection_semantics,
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -1822,6 +1823,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--policy", choices=("lru", "chain", "regret2"), required=True
+    )
+    parser.add_argument(
+        "--regret2-selection-semantics",
+        choices=("v2", "legacy_v1"),
+        default="v2",
     )
     parser.add_argument("--reference-result", type=Path)
     parser.add_argument("--output-oracle-dir", type=Path)

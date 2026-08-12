@@ -137,6 +137,7 @@ class SAVERPolicyCoordinator:
         expected_kv_groups: int = 1,
         max_entries: int = 64_000,
         policy_mode: str = "chain",
+        regret2_selection_semantics: str = "v2",
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -177,7 +178,9 @@ class SAVERPolicyCoordinator:
             else None
         )
         self.regret2_engine = (
-            Regret2Engine() if self.policy_mode == "regret2" else None
+            Regret2Engine(selection_semantics=regret2_selection_semantics)
+            if self.policy_mode == "regret2"
+            else None
         )
         self.resident_candidates = ResidentCandidateIndex(("cpu", "ssd"))
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()

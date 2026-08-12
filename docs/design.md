@@ -16,10 +16,11 @@ GPU APC 在`lru`与`chain`保持 vLLM 原生 LRU；`regret2`通过仓库保留�
 ## 数据路径
 
 ```text
-GPU APC --demote--> CPU primary --pressure--> SSD slab
-   ^                     ^                       |
-   |                     +------ promotion ------+
-   +---------------- vLLM GPU load
+GPU APC --independent cached copy
+CPU primary --backing/store--> SSD slab
+   ^                 ^             |
+   |                 +--promotion--+
+   +----------- vLLM GPU load
 ```
 
 CPU primary 是 `SharedOffloadRegion`。SSD 只支持当前服务内的固定槽 slab：每槽记录原生 key、
