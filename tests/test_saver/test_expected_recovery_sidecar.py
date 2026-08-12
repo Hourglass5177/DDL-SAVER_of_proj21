@@ -391,6 +391,179 @@ def test_complete_access_terminal_clean_age_abort_and_external_none_cost() -> No
     assert [item["clean_serial"] for item in terminals] == [1, 2, 2, 3, 4, 4]
 
 
+@pytest.mark.parametrize(
+    ("source", "access_tier"),
+    (("cpu_primary", "cpu"), ("ssd_promotion", "ssd")),
+)
+def test_external_factual_access_supersedes_staged_recompute(
+    source: str, access_tier: str
+) -> None:
+    metrics = _Metrics()
+    coordinator = _coordinator(metrics=metrics, groups=2)
+    keys = (_key(43, 0), _key(43, 1))
+    request_id = f"external-{access_tier}"
+    content_id = coordinator.content_id(keys[0])
+    coordinator._recompute_cost_us = 100.0
+
+    coordinator.stage_new_blocks(
+        request_id, ((0, keys[0]), (0, keys[1]))
+    )
+    coordinator.observe_external_load_feedback(
+        keys,
+        request_id,
+        {
+            key: {
+                "source": source,
+                "recovery_cost_us": 10.0,
+                "residency_epoch": 17,
+            }
+            for key in keys
+        },
+    )
+    coordinator.complete_access(request_id, 1)
+
+    accesses = [
+        item
+        for item in metrics.named("expected_recovery_access")
+        if item["request_id"] == request_id
+    ]
+    assert len(accesses) == 1
+    assert accesses[0]["source"] == source
+    assert accesses[0]["access_tier"] == access_tier
+    assert accesses[0]["cost"] == pytest.approx(0.2)
+    assert accesses[0]["epoch"] == 17
+    assert coordinator._expected_recovery_request_complete_contents[
+        request_id
+    ] == {content_id}
+    assert coordinator._expected_recovery_request_external_contents[
+        request_id
+    ] == {content_id}
+
+    coordinator.finish_request(request_id)
+
+    assert request_id not in (
+        coordinator._expected_recovery_request_external_contents
+    )
+    terminal = metrics.named("expected_recovery_request_terminal")[-1]
+    assert terminal["complete_content_ids_hex"] == [content_id.hex()]
+
+
+def test_pure_recompute_still_records_gpu_access() -> None:
+    metrics = _Metrics()
+    coordinator = _coordinator(metrics=metrics, groups=2)
+    keys = (_key(44, 0), _key(44, 1))
+
+    coordinator.stage_new_blocks(
+        "recompute", ((0, keys[0]), (0, keys[1]))
+    )
+    coordinator.complete_access("recompute", 1)
+
+    accesses = metrics.named("expected_recovery_access")
+    assert len(accesses) == 1
+    assert accesses[0]["request_id"] == "recompute"
+    assert accesses[0]["source"] == "recompute"
+    assert accesses[0]["access_tier"] == "gpu"
+    assert accesses[0]["cost"] == 1.0
+    assert accesses[0]["epoch"] == 1
+
+
+def test_external_factual_state_clears_on_abort_rollback_and_reset() -> None:
+    coordinator = _coordinator(groups=2)
+    keys = (_key(45, 0), _key(45, 1))
+    source_by_key = {
+        key: {"source": "cpu_primary", "residency_epoch": 5}
+        for key in keys
+    }
+
+    coordinator.begin_request("abort")
+    coordinator.observe_external_load_feedback(
+        keys, "abort", source_by_key
+    )
+    coordinator.finish_request("abort", commit_allowed=False)
+    assert "abort" not in coordinator._expected_recovery_request_external_contents
+
+    created = coordinator.begin_request("rollback")
+    coordinator.observe_external_load_feedback(
+        keys, "rollback", source_by_key
+    )
+    coordinator.rollback_request_start("rollback", created=created)
+    assert "rollback" not in (
+        coordinator._expected_recovery_request_external_contents
+    )
+
+    coordinator.begin_request("reset")
+    coordinator.observe_external_load_feedback(
+        keys, "reset", source_by_key
+    )
+    assert coordinator._expected_recovery_request_external_contents
+    coordinator.reset()
+    assert coordinator._expected_recovery_request_external_contents == {}
+
+
+def test_shadow_does_not_change_v2_online_external_or_gpu_observe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def observed_calls(
+        enabled: bool,
+    ) -> list[tuple[str, float | None, int | None, str]]:
+        coordinator = SAVERPolicyCoordinator(
+            block_tokens=16,
+            policy_mode="regret2",
+            regret2_selection_semantics="v2",
+            expected_kv_groups=2,
+            expected_recovery_shadow=enabled,
+        )
+        engine = coordinator.regret2_engine
+        assert engine is not None
+        calls: list[tuple[str, float | None, int | None, str]] = []
+        monkeypatch.setattr(engine, "tracks", lambda _content_id: True)
+
+        def observe_access(
+            _request_id: str,
+            _content_id: bytes,
+            *,
+            source: str,
+            cost: float | None,
+            epoch: int | None = None,
+            access_tier: str | None = None,
+        ) -> int:
+            assert access_tier is not None
+            calls.append((source, cost, epoch, access_tier))
+            return 0
+
+        monkeypatch.setattr(engine, "observe_access", observe_access)
+        keys = (_key(46, 0), _key(46, 1))
+        coordinator._recompute_cost_us = 100.0
+        coordinator.stage_new_blocks(
+            "online", ((0, keys[0]), (0, keys[1]))
+        )
+        coordinator.observe_external_load_feedback(
+            keys,
+            "online",
+            {
+                key: {
+                    "source": "cpu_primary",
+                    "recovery_cost_us": 10.0,
+                    "residency_epoch": 23,
+                }
+                for key in keys
+            },
+        )
+        coordinator.complete_access("online", 1)
+        if not enabled:
+            assert coordinator._expected_recovery_request_external_contents == {}
+        return calls
+
+    disabled_calls = observed_calls(False)
+    enabled_calls = observed_calls(True)
+
+    assert disabled_calls == enabled_calls
+    assert disabled_calls == [
+        ("cpu_primary", pytest.approx(0.2), 23, "cpu"),
+        ("recompute", 1.0, 1, "gpu"),
+    ]
+
+
 def test_inexact_action_discards_pending_and_terminal_discards_unapplied() -> None:
     metrics = _Metrics()
     coordinator = _coordinator(metrics=metrics)
@@ -584,6 +757,7 @@ def test_reset_clears_all_sidecar_state() -> None:
     assert coordinator._expected_recovery_clean_reuse == {}
     assert coordinator._expected_recovery_last_clean_access_serial == {}
     assert coordinator._expected_recovery_request_complete_contents == {}
+    assert coordinator._expected_recovery_request_external_contents == {}
     assert coordinator._expected_recovery_pending_snapshots == {}
 
     new_keys = (_key(71), _key(72))

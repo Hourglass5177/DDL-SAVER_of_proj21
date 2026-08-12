@@ -469,17 +469,23 @@ def _evaluate_action(
     )
 
     for serial in range(action.clean_serial, min(deadline, trace_end) + 1):
-        if any(
-            (
+        converged = tuple(
+            content
+            for content in pending
+            if (
                 serial > action.clean_serial
                 or mutation_max_sequence.get((action.tier, serial, content), -1)
                 > action_mutation_sequence
             )
             and (action.tier, serial, content) in mutation_max_sequence
-            for content in pending
-        ):
-            return None, "superseded"
+        )
+        for content in converged:
+            attributed[content] = 0.0
+            modes[content] = "converged_zero"
+            pending.remove(content)
 
+        if not pending:
+            break
         if serial == action.clean_serial:
             continue
         serial_observations = sorted(
@@ -499,8 +505,6 @@ def _evaluate_action(
             candidate = union[content]
             if observed.epoch != candidate.epoch:
                 return None, "epoch_mismatch"
-            if observed.access_tier != action.tier:
-                return None, "wrong_tier"
             if content in baseline_ids:
                 if observed.source is None:
                     return None, "missing_source"
@@ -510,6 +514,8 @@ def _evaluate_action(
                 modes[content] = "overlap" if memberships[content] > 1 else "factual"
                 pending.remove(content)
             else:
+                if observed.access_tier != action.tier:
+                    return None, "wrong_tier"
                 if candidate.fallback_source is None:
                     return None, "missing_source"
                 if candidate.fallback_cost is None:
@@ -779,9 +785,22 @@ def _sequence_errors(
     return int(duplicate), int(gap)
 
 
+@dataclass(frozen=True)
+class _ParsedSnapshot:
+    existing_plans: tuple[ExpectedRecoveryPlan, ...]
+    erc_plan: ExpectedRecoveryPlan | None
+    baseline_expert: str
+
+    @property
+    def plans(self) -> tuple[ExpectedRecoveryPlan, ...] | None:
+        if self.erc_plan is None:
+            return None
+        return (*self.existing_plans, self.erc_plan)
+
+
 def _parse_snapshot_plans(
     snapshot: Mapping[str, Any],
-) -> tuple[tuple[ExpectedRecoveryPlan, ...], str]:
+) -> _ParsedSnapshot:
     candidates = tuple(
         CandidateSnapshot(
             content_id=_name(candidate["content_id_hex"], "content_id_hex"),
@@ -798,6 +817,8 @@ def _parse_snapshot_plans(
         for candidate in snapshot["candidates"]
     )
     by_content = {candidate.content_id: candidate for candidate in candidates}
+    if len(by_content) != len(candidates):
+        raise ValueError("snapshot candidates must be unique")
     recorded_plans = tuple(snapshot["current_plans"])
     existing_plans = tuple(
         ExpectedRecoveryPlan(
@@ -809,24 +830,37 @@ def _parse_snapshot_plans(
         )
         for plan in recorded_plans
     )
-    erc_plan = ExpectedRecoveryPlanner().plan(
-        "expected_recovery_cost",
-        candidates,
-        snapshot["required_units"],
-    )
+    planner = ExpectedRecoveryPlanner()
+    valid_set = planner._valid_set(candidates, snapshot["required_units"])
+    if valid_set is None:
+        raise ValueError("snapshot candidate set is unavailable")
+    required_units, _count = valid_set
+    baseline_expert = _name(snapshot["baseline_expert"], "baseline_expert")
     if (
-        erc_plan is None
-        or tuple(plan.expert for plan in existing_plans) != _EXPERTS[:2]
+        tuple(plan.expert for plan in existing_plans) != _EXPERTS[:2]
         or len(recorded_plans) != 2
+        or baseline_expert not in _EXPERTS[:2]
         or any(
             list(plan.release_units) != list(recorded["release_units"])
             for plan, recorded in zip(existing_plans, recorded_plans)
         )
+        or any(plan.total_release_units != required_units for plan in existing_plans)
     ):
         raise ValueError("snapshot plans are unavailable")
-    return (
-        (*existing_plans, erc_plan),
-        _name(snapshot["baseline_expert"], "baseline_expert"),
+
+    erc_plan = planner.plan(
+        "expected_recovery_cost",
+        candidates,
+        required_units,
+    )
+    if erc_plan is None and not any(
+        candidate.fallback_cost is None for candidate in candidates
+    ):
+        raise ValueError("snapshot plans are unavailable")
+    return _ParsedSnapshot(
+        existing_plans=existing_plans,
+        erc_plan=erc_plan,
+        baseline_expert=baseline_expert,
     )
 
 
@@ -882,16 +916,38 @@ def _reduce_expected_recovery_stream(
                 errors["invalid_terminal"] += 1
             continue
         request_id = request_id_value
-        key = (request_id, request_generation[request_id])
-        row_request_key[index] = key
-        if event != "expected_recovery_request_terminal":
+        generation = request_generation[request_id]
+        if event == "expected_recovery_access":
+            key = (request_id, generation)
+            row_request_key[index] = key
             request_active[request_id] = True
             continue
+        if event != "expected_recovery_request_terminal":
+            if request_active[request_id] or request_id not in last_terminal:
+                key = (request_id, generation)
+                request_active[request_id] = True
+            else:
+                # A deferred physical action can be emitted after its clean
+                # request terminal.  Snapshot/action rows alone do not prove a
+                # reused request id; keep them on the most recently closed
+                # request instance until a new access establishes one.
+                key = (request_id, generation - 1)
+            row_request_key[index] = key
+            continue
+
         valid = (
             isinstance(row.get("commit_allowed"), bool)
             and _is_int(row.get("clean_serial"))
         )
-        if not request_active[request_id] and request_id in last_terminal:
+        if request_active[request_id] or request_id not in last_terminal:
+            key = (request_id, generation)
+        else:
+            key = (request_id, generation - 1)
+        row_request_key[index] = key
+        repeated_terminal = (
+            not request_active[request_id] and request_id in last_terminal
+        )
+        if repeated_terminal:
             current = (
                 (bool(row["commit_allowed"]), int(row["clean_serial"]))
                 if valid
@@ -903,14 +959,15 @@ def _reduce_expected_recovery_stream(
                 errors["conflicting_terminal"] += 1
         if not valid:
             errors["invalid_terminal"] += 1
-        else:
+        elif not repeated_terminal:
             fact = (bool(row["commit_allowed"]), int(row["clean_serial"]))
             last_terminal[request_id] = fact
             if fact[0]:
                 terminal_serials.append(fact[1])
-        terminals[key] = (row, valid)
-        request_generation[request_id] += 1
-        request_active[request_id] = False
+        if not repeated_terminal:
+            terminals[key] = (row, valid)
+            request_generation[request_id] += 1
+            request_active[request_id] = False
 
     snapshots: dict[int, tuple[int, Mapping[str, Any]]] = {}
     duplicate_snapshot_ids: set[int] = set()
@@ -1040,9 +1097,10 @@ def _reduce_expected_recovery_stream(
         physical_mutations[mutation.mutation_sequence] = mutation
         mutation_by_row[index] = mutation
 
-    parsed_snapshots: dict[int, tuple[tuple[ExpectedRecoveryPlan, ...], str]] = {}
+    parsed_snapshots: dict[int, _ParsedSnapshot] = {}
     invalid_parsed_snapshots: set[int] = set()
     actions: list[ShadowAction] = []
+    missing_cost_action_count = 0
     extracted_action_count = 0
     committed_action_event_count = 0
     used_action_sequences: set[int] = set()
@@ -1111,8 +1169,29 @@ def _reduce_expected_recovery_stream(
         terminal, _terminal_valid = terminal_fact
         if terminal.get("commit_allowed") is not True:
             continue
-        plans, baseline_expert = parsed_snapshots[int(snapshot_id)]
+        parsed_snapshot = parsed_snapshots[int(snapshot_id)]
         mutation = mutation_by_row[index]
+        plans = parsed_snapshot.plans
+        if plans is None:
+            try:
+                baseline = next(
+                    plan
+                    for plan in parsed_snapshot.existing_plans
+                    if plan.expert == parsed_snapshot.baseline_expert
+                )
+                if (
+                    parsed_snapshot.baseline_expert not in _EXPERTS[:2]
+                    or mutation.applied_content_ids != baseline.content_ids
+                    or mutation.applied_release_units != baseline.release_units
+                ):
+                    raise ValueError("invalid missing-cost action")
+            except (StopIteration, TypeError, ValueError):
+                errors["invalid_action"] += 1
+                extracted_action_count -= 1
+            else:
+                missing_cost_action_count += 1
+            continue
+
         try:
             actions.append(
                 ShadowAction(
@@ -1120,7 +1199,7 @@ def _reduce_expected_recovery_stream(
                     clean_serial=mutation.clean_serial,
                     request_id=mutation.request_id,
                     tier=mutation.tier,
-                    selected_expert=baseline_expert,
+                    selected_expert=parsed_snapshot.baseline_expert,
                     plans=plans,
                     applied_content_ids=mutation.applied_content_ids,
                     applied_release_units=mutation.applied_release_units,
@@ -1156,6 +1235,19 @@ def _reduce_expected_recovery_stream(
         mutations=extra_mutations,
         trace_end_clean_serial=trace_end,
     )
+    if missing_cost_action_count:
+        result["action_count"] += missing_cost_action_count
+        result["censors"]["missing_cost"] += missing_cost_action_count
+        result["coverage"] = result["paired_count"] / result["action_count"]
+        result["censor_rate"] = (
+            sum(result["censors"].values()) / result["action_count"]
+        )
+        checks = _gate_checks(result)
+        result["gate"] = {
+            "passes": all(checks.values()),
+            "checks": checks,
+            "failures": tuple(name for name, passed in checks.items() if not passed),
+        }
     metadata = {
         "snapshot_count": len(snapshots),
         "discarded_snapshot_count": len(discarded),

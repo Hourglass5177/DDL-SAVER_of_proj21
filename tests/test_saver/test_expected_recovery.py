@@ -68,6 +68,7 @@ def _action(
     tier: str = "gpu",
     selected: str = "lru",
     committed: bool = True,
+    mutation_sequence: int | None = None,
 ) -> ShadowAction:
     baseline = next(plan for plan in plans if plan.expert == selected)
     return ShadowAction(
@@ -80,6 +81,7 @@ def _action(
         applied_content_ids=baseline.content_ids,
         applied_release_units=baseline.release_units,
         committed_clean=committed,
+        mutation_sequence=mutation_sequence,
     )
 
 
@@ -293,9 +295,39 @@ def test_epoch_or_necessary_missing_data_censors_whole_action(
     assert sum(summary["censors"].values()) == 1
 
 
-def test_wrong_tier_observation_censors_instead_of_maturing_to_zero() -> None:
-    candidate = _candidate("wrong-tier")
-    action = _action(1, 1, _plans((candidate,), (candidate,), (candidate,)))
+def test_baseline_cross_tier_observation_uses_factual_cost() -> None:
+    factual = _candidate("factual")
+    reuse = _candidate("reuse")
+    erc = _candidate("erc", cost=0.1)
+    action = _action(1, 1, _plans((factual,), (reuse,), (erc,)))
+
+    summary = evaluate_expected_recovery(
+        (action,),
+        (_access(2, "factual", source="cpu_primary", cost=0.4, tier="cpu"),),
+        trace_end_clean_serial=65,
+    )
+
+    assert summary["paired_count"] == 1
+    assert summary["loss_by_expert"] == pytest.approx(
+        {"lru": 0.4, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0}
+    )
+    factual_attribution = next(
+        item
+        for item in summary["paired_actions"][0]["attributions"]
+        if item["content_id"] == "factual"
+    )
+    assert factual_attribution == {
+        "content_id": "factual",
+        "mode": "factual",
+        "cost": 0.4,
+    }
+
+
+def test_nonbaseline_cross_tier_observation_censors_wrong_tier() -> None:
+    baseline = _candidate("baseline")
+    wrong_tier = _candidate("wrong-tier")
+    erc = _candidate("erc", cost=0.1)
+    action = _action(1, 1, _plans((baseline,), (wrong_tier,), (erc,)))
 
     summary = evaluate_expected_recovery(
         (action,),
@@ -325,7 +357,7 @@ def test_censored_action_does_not_contribute_independence_evidence() -> None:
     assert summary["weighted_d_min"] is None
 
 
-def test_supersession_censors_whole_old_action_without_double_charge() -> None:
+def test_later_action_mutation_converges_one_content_without_losing_pair() -> None:
     old = _action(
         1,
         1,
@@ -346,6 +378,7 @@ def test_supersession_censors_whole_old_action_without_double_charge() -> None:
     )
     observations = (
         _access(2, "old-factual", cost=1.0),
+        _access(4, "old-erc", cost=0.9),
         _access(4, "shared", cost=0.7),
         _access(4, "new-reuse", cost=0.9),
         _access(4, "new-erc", cost=0.9),
@@ -354,15 +387,21 @@ def test_supersession_censors_whole_old_action_without_double_charge() -> None:
     summary = evaluate_expected_recovery((old, new), observations)
 
     assert summary["action_count"] == 2
-    assert summary["paired_count"] == 1
-    assert summary["censors"]["superseded"] == 1
+    assert summary["paired_count"] == 2
+    assert summary["censors"]["superseded"] == 0
     assert summary["loss_by_expert"] == pytest.approx(
-        {"lru": 0.7, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
+        {"lru": 0.85, "reuse_prefix": 0.3, "expected_recovery_cost": 0.15}
     )
-    assert summary["paired_actions"][0]["action_sequence"] == 2
+    old_result = summary["paired_actions"][0]
+    assert old_result["action_sequence"] == 1
+    assert next(
+        item
+        for item in old_result["attributions"]
+        if item["content_id"] == "shared"
+    ) == {"content_id": "shared", "mode": "converged_zero", "cost": 0.0}
 
 
-def test_aborted_action_mutation_still_supersedes_old_sample() -> None:
+def test_aborted_action_mutation_converges_old_sample() -> None:
     candidate = _candidate("shared")
     plans = _plans((candidate,), (candidate,), (candidate,))
     old = _action(1, 1, plans)
@@ -373,11 +412,14 @@ def test_aborted_action_mutation_still_supersedes_old_sample() -> None:
     )
 
     assert summary["action_count"] == 1
-    assert summary["paired_count"] == 0
-    assert summary["censors"]["superseded"] == 1
+    assert summary["paired_count"] == 1
+    assert summary["censors"]["superseded"] == 0
+    assert summary["paired_actions"][0]["attributions"] == (
+        {"content_id": "shared", "mode": "converged_zero", "cost": 0.0},
+    )
 
 
-def test_generic_mutation_supersedes_old_sample() -> None:
+def test_generic_mutation_converges_old_sample() -> None:
     candidate = _candidate("shared")
     action = _action(1, 1, _plans((candidate,), (candidate,), (candidate,)))
     mutation = ExpectedRecoveryMutation(
@@ -394,8 +436,64 @@ def test_generic_mutation_supersedes_old_sample() -> None:
         (action,), (), mutations=(mutation,), trace_end_clean_serial=65
     )
 
-    assert summary["paired_count"] == 0
-    assert summary["censors"]["superseded"] == 1
+    assert summary["paired_count"] == 1
+    assert summary["censors"]["superseded"] == 0
+    assert summary["paired_actions"][0]["attributions"] == (
+        {"content_id": "shared", "mode": "converged_zero", "cost": 0.0},
+    )
+
+
+def test_reuse_before_mutation_keeps_factual_attribution() -> None:
+    candidate = _candidate("shared")
+    action = _action(1, 1, _plans((candidate,), (candidate,), (candidate,)))
+    mutation = ExpectedRecoveryMutation(
+        mutation_sequence=2,
+        clean_serial=3,
+        request_id="physical",
+        tier="gpu",
+        path="native",
+        applied_content_ids=("shared",),
+        applied_release_units=(1,),
+    )
+
+    summary = evaluate_expected_recovery(
+        (action,), (_access(2, "shared", cost=0.4),), mutations=(mutation,)
+    )
+
+    assert summary["paired_actions"][0]["attributions"] == (
+        {"content_id": "shared", "mode": "overlap", "cost": 0.4},
+    )
+
+
+def test_same_serial_mutation_converges_only_when_sequence_is_later() -> None:
+    candidate = _candidate("shared")
+    action = _action(
+        10,
+        1,
+        _plans((candidate,), (candidate,), (candidate,)),
+        mutation_sequence=20,
+    )
+
+    def mutation(sequence: int) -> ExpectedRecoveryMutation:
+        return ExpectedRecoveryMutation(
+            mutation_sequence=sequence,
+            clean_serial=1,
+            request_id=f"mutation-{sequence}",
+            tier="gpu",
+            path="native",
+            applied_content_ids=("shared",),
+            applied_release_units=(1,),
+        )
+
+    before = evaluate_expected_recovery(
+        (action,), (), mutations=(mutation(19),), trace_end_clean_serial=65
+    )
+    after = evaluate_expected_recovery(
+        (action,), (), mutations=(mutation(21),), trace_end_clean_serial=65
+    )
+
+    assert before["paired_actions"][0]["attributions"][0]["mode"] == "matured_zero"
+    assert after["paired_actions"][0]["attributions"][0]["mode"] == "converged_zero"
 
 
 def test_actions_are_statistical_samples_and_losses_are_unit_weighted() -> None:
@@ -519,8 +617,14 @@ def test_10k_overlapping_actions_do_not_regress_to_quadratic_runtime() -> None:
     )
     elapsed = time.perf_counter() - started
 
-    assert summary["censors"]["superseded"] == 9_999
-    assert summary["paired_count"] == 1
+    assert summary["censors"]["superseded"] == 0
+    assert summary["paired_count"] == 10_000
+    assert summary["paired_actions"][0]["attributions"][0]["mode"] == (
+        "converged_zero"
+    )
+    assert summary["paired_actions"][-1]["attributions"][0]["mode"] == (
+        "matured_zero"
+    )
     assert elapsed < 8.0
 
 
@@ -729,7 +833,7 @@ def test_missing_action_terminal_is_an_explicit_extraction_error() -> None:
     assert result["gate"]["passes"] is False
 
 
-def test_generic_mutation_event_supersedes_scoring_action() -> None:
+def test_generic_mutation_event_converges_affected_content() -> None:
     rows = _sidecar_fixture()
     action_index = next(
         index
@@ -755,8 +859,105 @@ def test_generic_mutation_event_supersedes_scoring_action() -> None:
 
     result = evaluate_expected_recovery_events(rows)
 
+    assert result["paired_count"] == 1
+    assert result["censors"]["superseded"] == 0
+    assert result["loss_by_expert"] == pytest.approx(
+        {"lru": 0.0, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
+    )
+    assert next(
+        item
+        for item in result["paired_actions"][0]["attributions"]
+        if item["content_id"] == "aa"
+    ) == {"content_id": "aa", "mode": "converged_zero", "cost": 0.0}
+
+
+def test_missing_candidate_cost_is_scoring_censor_not_extraction_error() -> None:
+    rows = _sidecar_fixture()
+    snapshot = next(
+        row for row in rows if row["event"] == "expected_recovery_snapshot"
+    )
+    snapshot["candidates"][1]["cost"] = None
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["action_count"] == 1
     assert result["paired_count"] == 0
-    assert result["censors"]["superseded"] == 1
+    assert result["censors"]["missing_cost"] == 1
+    assert result["sidecar"]["extracted_action_count"] == 1
+    assert result["sidecar"]["extraction_coverage"] == 1.0
+    assert result["sidecar"]["extraction_errors"]["plan_unavailable"] == 0
+    assert result["sidecar"]["ready"] is True
+    assert result["gate"]["checks"]["censor_rate<=0.01"] is False
+
+
+def test_missing_cost_warmup_actions_remain_within_original_gate() -> None:
+    rows = []
+    for index in range(548):
+        stream = _sidecar_fixture()
+        for row in stream:
+            row["pid"] = 1_000 + index
+        if index < 2:
+            snapshot = next(
+                row
+                for row in stream
+                if row["event"] == "expected_recovery_snapshot"
+            )
+            snapshot["candidates"][1]["cost"] = None
+        rows.extend(stream)
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["action_count"] == 548
+    assert result["paired_count"] == 546
+    assert result["censors"]["missing_cost"] == 2
+    assert result["coverage"] == pytest.approx(546 / 548)
+    assert result["censor_rate"] == pytest.approx(2 / 548)
+    assert not any(result["sidecar"]["extraction_errors"].values())
+    assert result["gate"]["checks"]["censor_rate<=0.01"] is True
+    assert result["gate"]["passes"] is True
+
+
+def test_structurally_unavailable_plan_remains_extraction_error() -> None:
+    rows = _sidecar_fixture()
+    snapshot = next(
+        row for row in rows if row["event"] == "expected_recovery_snapshot"
+    )
+    snapshot["current_plans"][0]["release_units"] = [2]
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["action_count"] == 0
+    assert result["sidecar"]["extracted_action_count"] == 0
+    assert result["sidecar"]["extraction_errors"]["plan_unavailable"] == 1
+
+
+def test_post_terminal_deferred_action_reuses_closed_request_instance() -> None:
+    rows = _sidecar_fixture()
+    snapshot = next(
+        row for row in rows if row["event"] == "expected_recovery_snapshot"
+    )
+    action = next(row for row in rows if row["event"] == "expected_recovery_action")
+    rows.remove(snapshot)
+    rows.remove(action)
+    terminal_index = next(
+        index
+        for index, row in enumerate(rows)
+        if row["event"] == "expected_recovery_request_terminal"
+        and row["request_id"] == "action"
+    )
+    snapshot["clean_serial"] = 5
+    snapshot["path"] = "ssd_reservation"
+    action["clean_serial"] = 5
+    action["path"] = "ssd_reservation"
+    rows[terminal_index + 1 : terminal_index + 1] = [snapshot, action]
+    rows[-1]["clean_serial"] = 69
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["action_count"] == 1
+    assert result["paired_count"] == 1
+    assert result["paired_actions"][0]["clean_serial"] == 5
+    assert result["sidecar"]["extraction_errors"]["missing_terminal"] == 0
 
 
 def test_same_local_ids_are_isolated_across_producers() -> None:

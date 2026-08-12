@@ -206,6 +206,9 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_request_complete_contents: dict[
             str, set[bytes]
         ] = {}
+        self._expected_recovery_request_external_contents: dict[
+            str, set[bytes]
+        ] = {}
         self._expected_recovery_pending_snapshots: dict[
             tuple[str, str, tuple[bytes, ...]], int
         ] = {}
@@ -690,6 +693,9 @@ class SAVERPolicyCoordinator:
     ) -> None:
         if not self.expected_recovery_shadow:
             return
+        self._expected_recovery_request_external_contents.pop(
+            request_id, None
+        )
         complete_contents = (
             self._expected_recovery_request_complete_contents.pop(
                 request_id, set()
@@ -1381,6 +1387,9 @@ class SAVERPolicyCoordinator:
                         "cpu" if source == "cpu_primary" else "ssd"
                     ),
                 )
+                self._expected_recovery_request_external_contents.setdefault(
+                    request_id, set()
+                ).add(group.content_id)
             if engine is None or not engine.tracks(group.content_id):
                 continue
             if not engine.cost_feedback_enabled:
@@ -1736,7 +1745,14 @@ class SAVERPolicyCoordinator:
             request_contents.update(
                 group.content_id for group in complete_groups
             )
+            external_contents = (
+                self._expected_recovery_request_external_contents.get(
+                    request_id, set()
+                )
+            )
             for group in complete_groups:
+                if group.content_id in external_contents:
+                    continue
                 sources = {
                     "recompute" if staged[key][1] else "gpu_primary"
                     for key in group.keys
@@ -2000,6 +2016,8 @@ class SAVERPolicyCoordinator:
             self._finish_expected_recovery_request(
                 req_id, commit_allowed=commit_allowed
             )
+        elif self.expected_recovery_shadow:
+            self._expected_recovery_request_external_contents.pop(req_id, None)
         feedback_done_ns = time.perf_counter_ns() if profile is not None else 0
         if profile is not None:
             _accumulate_hot_path(
@@ -2058,6 +2076,9 @@ class SAVERPolicyCoordinator:
             self._recompute_started_ns.pop(req_id, None)
             if self.expected_recovery_shadow:
                 self._expected_recovery_request_complete_contents.pop(
+                    req_id, None
+                )
+                self._expected_recovery_request_external_contents.pop(
                     req_id, None
                 )
                 for pending_key in tuple(
@@ -2576,6 +2597,7 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_clean_reuse.clear()
         self._expected_recovery_last_clean_access_serial.clear()
         self._expected_recovery_request_complete_contents.clear()
+        self._expected_recovery_request_external_contents.clear()
         self._expected_recovery_pending_snapshots.clear()
         self._cpu_load_cost_us = None
         self._recompute_cost_us = None
