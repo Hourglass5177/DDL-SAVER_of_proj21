@@ -1,4 +1,4 @@
-# DDL-SAVER 当前状态（2026-08-12）
+# DDL-SAVER 当前状态（2026-08-13）
 
 ## 已完成且不重做
 
@@ -58,19 +58,20 @@ benchmark 与任意最大上下文尚无证据。
 
 ## 当前唯一任务、下一步与停止条件
 
-当前书面 Go 批准 **feedback-v2 原生根因消融**。v1 把未执行专家的驻留内容误作零损失、
-把 CPU/SSD/recompute 恢复代价压成同一单位，并在 feedback request abort 后丢失可学习引用；v2 已修复
-这些反馈漏洞。反馈修复自身不承担增加命中率的职责，离线主指标持平不能否决后续新专家。
+feedback-v2 的反馈正确性和原生非退化资格已经闭合，不再重跑旧消融。当前唯一任务切换为
+**expected-recovery-cost 第三专家 shadow 评估**：先证明它相对 LRU/reuse-prefix 具有动作独立性和更低的
+归一化反馈损失，再决定是否进入在线选择；shadow 不改变现有两专家动作和原生数据面。
 
 - 固定点：现有 `regret2-long-480`，Qwen3-4B、FP8/Triton、3 RPS、32 output tokens、16-token block、
   GPU/CPU/SSD=`160/192/224` blocks；前 2 个窗口 warmup，后 8 个窗口评分。
-- baseline：冻结 v1 repeat 的评分窗口 continuous physical `48,864/89,088` tokens；公平 LRU 为
-  `40,960/89,088`。主指标只使用评分窗口 continuous physical tokens。
+- 两专家 feedback-v2 新 baseline：评分/full continuous physical `48,672/51,744`，GPU-local/external
+  来源 `224/48,448`；公平冻结 LRU 评分为 `40,960`。后续第三专家在线增量只与该修复后 baseline 比较。
 - 已完成离线语义资格：两个开发 trace 的 cost attribution coverage 为 `99.774%/100%`，censor rate
   `0.226%/0%`；v2/v1 评分 physical 均持平。它证明反馈基础可信，不是性能 No-Go。
-- 首次原生结果为 scored physical `48,672`（v1 `48,864`）、吞吐 `2.99849 req/s`，但 mean/P95 TTFT
-  `63.53/107.32 ms`，相对 v1 增加 `11.79%/10.34%`。它证明当前实现不能直接视为合格；总 physical
-  持平也不能掩盖 GPU-local 向 CPU/SSD 深层恢复迁移。
+- feedback-v2 的首次原生实现虽保持 scored physical `48,672`，但 mean/P95 TTFT 为
+  `63.53/107.32 ms`，因此当时不能视为合格。request×tier 聚合修复将反馈更新从每 content event
+  收敛为每 clean request、每 tier 一次，并保留事务、反事实成本与 abort rearm，mean TTFT 恢复到
+  `61.24 ms`，但仍未通过冻结 LRU guardrail。
 - 根因消融确认最初的 `legacy_v1` shadow 并未复现冻结 v1：它把 selection loss 按 content event
   衰减，冻结 v1 则按每个 clean request、每 tier 聚合并衰减一次。修复 request-grain 与 clean-order
   后，`legacy_only` 原生 scored physical 为 `48,848`，相对冻结 v1 仅 `-16 tokens`；mean/P95 TTFT
@@ -82,15 +83,11 @@ benchmark 与任意最大上下文尚无证据。
   无 same-tier supersession 与 request/tier 更新时钟。原生 scored/full physical 恢复为
   `48,864/52,032`，GPU 选择 `77/371`、CPU 选择 `18/89`，均与冻结 v1 完全一致；CPU/SSD 来源仅差
   `32 tokens`，goodput 为 `2.99840 req/s`。mean/P95 TTFT 仍为 `61.28/100.08 ms`，相对冻结 v1
-  `+7.84%/+2.89%`。因此剩余延迟是当前公共实现或跨 commit 环境差异，不再归因于策略动作和层级位置。
-- 当前原生非退化门槛：代表性输出正确且真实完成 CPU/SSD load；评分 continuous physical 不低于冻结
-  v1 repeat 的 `99%`（`>=48,376`）；请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、
-  P95 TTFT `<=120%` LRU。只运行一次固定点；若失败，先定位确切根因并只允许一次修复后重跑。
-- 最短根因路径固定为两项：先由 v1 负责选择、v2 只做 shadow feedback，隔离新增事务/计时热路径开销；
-  再报告 GPU-local/CPU/SSD 分层来源后运行 v2 选择。源码审计已确认当前 GPU/CPU/SSD Regret2 eviction
-  都是 `evict_only`，动作本身不创建下层副本；source-slot 才会交换副本且明确绕过 Regret2，因此普通
-  fallback 只能使用动作前既存副本，不得虚构 GPU→CPU demotion。不得用总 physical 单项代替分层恢复和 TTFT。
-- v2 通过原生资格后，立即影子评估 expected-recovery-cost 专家；它必须在两个开发 trace
+  `+7.84%/+2.89%`。该消融当时已排除策略动作和层级位置；后续 diagnostic-only 计时进一步把剩余延迟
+  定位为 resident-index 的重复破坏式遍历，并已由下述等价快路修复。
+- 原生非退化门槛保持：代表性输出正确且真实完成 CPU/SSD load；评分 continuous physical
+  `>=48,376`；请求/Token 吞吐均 `>=95%` LRU；mean/P95 TTFT 分别 `<=110%/120%` 冻结 LRU。
+- expected-recovery-cost shadow 必须在两个开发 trace
   上具备足够分歧与覆盖且归一化损失比最佳现有单专家低 `>=5%`，才进入在线固定点。在线增量还需
   相对修复后的两专家 feedback-v2 `>=3%` 且 `>=1,024 tokens`，否则删除在线路径。
 - 最终候选才逐步运行四个独立 480 请求长场景；至少 3/4 相对各自 LRU 同时提升 `>=5%` 且
@@ -104,6 +101,18 @@ benchmark 与任意最大上下文尚无证据。
   事实或动作时 fallback 成本归因；空请求不衰减，缺失/失配显式 censor。
 - source cost 使用 complete access 路径的 CPU transfer、SSD worker EWMA 与 recompute EWMA，并按
   recompute cost 归一化；逻辑重计算世代跨三级迁移保持不变，不依赖物理 block ID。
+- 按 request×tier 聚合反馈后，原生 scored/full physical 为 `48,672/51,744`，相对冻结 v1 仅
+  `-0.393%/-0.554%`；来源固定为 GPU-local/external `224/48,448`，后续热路径优化未改变任何动作或来源。
+- diagnostic-only 分段计时定位到真实根因：CPU resident-index 规划被调用 `5,998` 次，累计
+  `39.25 s`，但只有 `74` 次进入专家选择。旧 `plan()` 通过破坏/恢复可变堆读取候选，并且 LRU 已失败时
+  仍完整扫描 value 堆。非破坏式 heap frontier 保持 pop 顺序、heap、positions、版本和策略时钟不变；
+  LRU impossible fast-fail 再跳过不可能改变结论的第二次扫描。
+- 最终原生 fixed point 为 `480/480` 成功，输出与 tier 资格有效；scored/full physical
+  `48,672/51,744`，吞吐/goodput `2.99877 req/s`，mean/P95 TTFT `55.33/95.80 ms`，mean/P95 E2E
+  `341.15/385.59 ms`。相对冻结 LRU，physical `+18.83%`、吞吐 `100.04%`、mean/P95 TTFT
+  `104.37%/93.35%`，全部通过门槛；相对修复前 v2，mean/P95 TTFT 改善 `9.66%/3.74%`。
+- 单 KV-group GPU selector 快路经动作等价验证后原生无可信收益，已撤回；此前跳过二次 observe 和批量
+  resident touch 均改变策略时钟并显著恶化，保持撤回，不再复活。
 - 唯一一次根因修复后，同一离线 `2x2` 复跑中：`regret2-long-480` v2/v1 评分 physical 为
   `64,832/64,832`，`regret2-scan-drift-480` 为 `50,560/50,560`，两者增量均为 `0% < 3%`。
   long 的 coverage/censor 为 `99.774%/0.226%`，scan-drift 为 `100%/0%`；capacity censor 均为 0，
@@ -111,9 +120,7 @@ benchmark 与任意最大上下文尚无证据。
 - 三个新 480 请求长场景及活跃语义测试已经保留，供未来新的结构性策略使用；它们不构成本轮
   performance qualification。
 
-下一步在同一当前 commit 上定位公共热路径开销，并修正 v2 cost-aware 轨迹造成的 CPU→SSD 下沉；
-v2 通过原生资格后实现第三专家 shadow，不直接上线。
+下一步实现 expected-recovery-cost 第三专家 shadow，复用现有 action-time fallback source/cost 与在线复用
+信号，不改变当前两专家选择。先做两个开发 trace 的离线 shadow；达到 `>=5%` 反馈优势才进入原生在线候选。
 四场景在线矩阵、heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 与 goodput 边界
-仍未获批。冻结 v1 的正式性能证据继续有效。云端独立 worktree
-在 `9b0e599` 上完成受影响数据面 `134 passed`，最终 Release 为 `299 passed`，compileall 与
-`git diff --check` 通过；验证 worktree 已删除，原云端 checkout 保持干净且未改写。
+仍不运行。冻结 v1 与修复后 v2 的正式性能证据继续有效。
