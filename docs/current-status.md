@@ -95,4 +95,6 @@ benchmark 与任意最大上下文尚无证据。
 
 停止结论：不把 feedback-v2 宣称为性能候选，不运行 native candidate、第三专家、四场景矩阵、
 heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 或 goodput 边界。当前只允许完成
-受影响正确性/Release 验证、稳定文档和仓库整理；冻结 v1 的正式性能证据继续有效。
+受影响正确性/Release 验证、稳定文档和仓库整理；冻结 v1 的正式性能证据继续有效。云端独立 worktree
+在 `9b0e599` 上完成受影响数据面 `134 passed`，最终 Release 为 `299 passed`，compileall 与
+`git diff --check` 通过；验证 worktree 已删除，原云端 checkout 保持干净且未改写。
