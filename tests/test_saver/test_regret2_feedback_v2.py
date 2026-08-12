@@ -401,6 +401,83 @@ def test_legacy_v1_complete_access_stages_distinct_selection_and_v2_losses(
     assert summary["attribution_modes"]["factual"] == 1
 
 
+def test_legacy_v1_aggregates_one_request_tier_before_decay() -> None:
+    engine = Regret2Engine(selection_semantics="legacy_v1")
+    plans = (
+        _plan(
+            "lru",
+            (b"chosen-1", 1, "cpu_primary", 0.2),
+            (b"chosen-2", 2, "cpu_primary", 0.2),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"other-1", 3, "recompute", 0.8),
+            (b"other-2", 4, "recompute", 0.8),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+    for content, epoch in ((b"chosen-1", 1), (b"chosen-2", 2)):
+        assert engine.observe_access(
+            "feedback",
+            content,
+            source="cpu_primary",
+            cost=0.2,
+            epoch=epoch,
+        ) == 1
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 2
+
+    summary = engine.state_summary()
+    assert summary["selection_tiers"]["gpu"]["scores"] == (-1.0, 0.0)
+    assert summary["selection_tiers"]["gpu"]["feedback_updates"] == 1
+    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == pytest.approx(
+        (-0.1 * engine.decay - 0.1, 0.0)
+    )
+    assert summary["shadow_v2_tiers"]["gpu"]["feedback_updates"] == 2
+
+
+def test_legacy_v1_keeps_early_clean_feedback_requests_distinct() -> None:
+    engine = Regret2Engine(selection_semantics="legacy_v1")
+    plans = (
+        _plan(
+            "lru",
+            (b"chosen-1", 1, "cpu_primary", 0.2),
+            (b"chosen-2", 2, "cpu_primary", 0.2),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"other-1", 3, "recompute", 0.8),
+            (b"other-2", 4, "recompute", 0.8),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    for request_id, content, epoch in (
+        ("feedback-1", b"chosen-1", 1),
+        ("feedback-2", b"chosen-2", 2),
+    ):
+        engine.observe_access(
+            request_id,
+            content,
+            source="cpu_primary",
+            cost=0.2,
+            epoch=epoch,
+        )
+        assert engine.finish_request(
+            request_id, commit_allowed=True
+        ).feedback_updates == 0
+
+    assert engine.finish_request(
+        "action", commit_allowed=True
+    ).feedback_updates == 2
+    summary = engine.state_summary()
+    assert summary["selection_tiers"]["gpu"]["scores"] == pytest.approx(
+        (-0.5 * engine.decay - 0.5, 0.0)
+    )
+    assert summary["selection_tiers"]["gpu"]["feedback_updates"] == 2
+
+
 @pytest.mark.parametrize("abort_side", ("action", "feedback"))
 def test_legacy_v1_abort_discards_selection_and_shadow_losses(
     abort_side: str,
