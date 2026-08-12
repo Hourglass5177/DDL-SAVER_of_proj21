@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -199,6 +200,11 @@ class SAVERPolicyCoordinator:
         self._cpu_pressure: float | None = None
         self._ssd_load_cost_us: float | None = None
         self._ssd_store_cost_us: float | None = None
+        self._cpu_load_cost_us: float | None = None
+        self._recompute_cost_us: float | None = None
+        self._recompute_started_ns: dict[str, int] = {}
+        self._content_epochs: dict[bytes, int] = {}
+        self._content_epoch_sequence = 0
         self._gpu_residency_probe: Callable[[OffloadKey], bool] | None = None
         self._gpu_access_staged: dict[
             str, OrderedDict[OffloadKey, tuple[int, bool]]
@@ -360,6 +366,98 @@ class SAVERPolicyCoordinator:
         for content_id in contents:
             self.resident_candidates.touch(tier_name, content_id)
 
+    def resident_epoch(self, tier: str, key: OffloadKey) -> int | None:
+        del tier
+        return self._content_epochs.get(self.content_id(key))
+
+    def _normalized_recovery_cost(
+        self, source: str, release_units: int, request_id: str
+    ) -> float | None:
+        if source in {"gpu", "gpu_primary"}:
+            return 0.0
+        if source == "recompute":
+            return 1.0
+        recompute_us = self._recompute_cost_us
+        if recompute_us is None:
+            recompute_us = self.estimate_recompute_cost_us(
+                request_id, self.block_tokens
+            )
+        if recompute_us is None:
+            return None
+        if source == "cpu_primary":
+            recovery_us = self._cpu_load_cost_us
+        else:
+            recovery_us = (
+                None
+                if self._ssd_load_cost_us is None
+                else self._ssd_load_cost_us
+                + (self._cpu_load_cost_us or 0.0)
+            )
+        if recovery_us is None:
+            return None
+        return min(1.0, recovery_us * release_units / recompute_us)
+
+    def _fallback_snapshot(
+        self,
+        tier: str,
+        keys: tuple[OffloadKey, ...],
+        request_id: str,
+    ) -> tuple[str, float | None]:
+        if tier == "gpu":
+            source = (
+                "cpu_primary"
+                if all(self.cpu_is_ready(key) for key in keys)
+                else (
+                    "ssd_promotion"
+                    if all(self.ssd_is_ready(key) for key in keys)
+                    else "recompute"
+                )
+            )
+        elif tier == "cpu":
+            source = (
+                "gpu_primary"
+                if all(self.gpu_is_ready(key) for key in keys)
+                else (
+                    "ssd_promotion"
+                    if all(self.ssd_is_ready(key) for key in keys)
+                    else "recompute"
+                )
+            )
+        else:
+            source = (
+                "gpu_primary"
+                if all(self.gpu_is_ready(key) for key in keys)
+                else (
+                    "cpu_primary"
+                    if all(self.cpu_is_ready(key) for key in keys)
+                    else "recompute"
+                )
+            )
+        return source, self._normalized_recovery_cost(
+            source, len(keys), request_id
+        )
+
+    def _regret2_plan(
+        self,
+        expert: str,
+        tier: str,
+        request_id: str,
+        candidates: Iterable[tuple[bytes, tuple[OffloadKey, ...], int, int | None]],
+    ) -> Regret2Plan:
+        items = tuple(candidates)
+        fallbacks = tuple(
+            self._fallback_snapshot(tier, keys, request_id)
+            for _content, keys, _units, _epoch in items
+        )
+        return Regret2Plan(
+            expert,
+            tuple(content for content, _keys, _units, _epoch in items),
+            tuple(units for _content, _keys, units, _epoch in items),
+            tuple(epoch for _content, _keys, _units, epoch in items),
+            tuple(source for source, _cost in fallbacks),
+            tuple(cost for _source, cost in fallbacks),
+        )
+
     def select_indexed_regret2_eviction(
         self,
         required_units: int,
@@ -393,15 +491,37 @@ class SAVERPolicyCoordinator:
                 "regret2_experts_agree",
             )
         plans = (
-            Regret2Plan(
+            self._regret2_plan(
                 REGRET2_EXPERTS[0],
-                cast(tuple[bytes, ...], lru.logical_content_ids),
-                tuple(candidate.release_units for candidate in lru.candidates),
+                tier_name,
+                request_id,
+                (
+                    (
+                        cast(bytes, candidate.logical_content_id),
+                        cast(tuple[OffloadKey, ...], candidate.physical_keys),
+                        candidate.release_units,
+                        self._content_epochs.get(
+                            cast(bytes, candidate.logical_content_id)
+                        ),
+                    )
+                    for candidate in lru.candidates
+                ),
             ),
-            Regret2Plan(
+            self._regret2_plan(
                 REGRET2_EXPERTS[1],
-                cast(tuple[bytes, ...], value.logical_content_ids),
-                tuple(candidate.release_units for candidate in value.candidates),
+                tier_name,
+                request_id,
+                (
+                    (
+                        cast(bytes, candidate.logical_content_id),
+                        cast(tuple[OffloadKey, ...], candidate.physical_keys),
+                        candidate.release_units,
+                        self._content_epochs.get(
+                            cast(bytes, candidate.logical_content_id)
+                        ),
+                    )
+                    for candidate in value.candidates
+                ),
             ),
         )
         decision = engine.select(tier_name, request_id, plans)
@@ -537,15 +657,33 @@ class SAVERPolicyCoordinator:
         if value_groups is None:
             return None
         plans = (
-            Regret2Plan(
+            self._regret2_plan(
                 REGRET2_EXPERTS[0],
-                tuple(group.content_id for group in lru_groups),
-                tuple(group.release_units for group in lru_groups),
+                tier_name,
+                request_id,
+                (
+                    (
+                        group.content_id,
+                        group.keys,
+                        group.release_units,
+                        self._content_epochs.get(group.content_id),
+                    )
+                    for group in lru_groups
+                ),
             ),
-            Regret2Plan(
+            self._regret2_plan(
                 REGRET2_EXPERTS[1],
-                tuple(group.content_id for group in value_groups),
-                tuple(group.release_units for group in value_groups),
+                tier_name,
+                request_id,
+                (
+                    (
+                        group.content_id,
+                        group.keys,
+                        group.release_units,
+                        self._content_epochs.get(group.content_id),
+                    )
+                    for group in value_groups
+                ),
             ),
         )
         if frozenset(plans[0].logical_content_ids) == frozenset(
@@ -632,10 +770,33 @@ class SAVERPolicyCoordinator:
             source = next(iter(sources))
             if source not in {"cpu_primary", "ssd_promotion"}:
                 continue
-            staged += self.regret2_engine.observe_recall(
+            raw_costs = tuple(
+                source_by_key[key].get("recovery_cost_us")
+                for key in group.keys
+            )
+            recompute_us = self._recompute_cost_us
+            if recompute_us is None:
+                recompute_us = self.estimate_recompute_cost_us(
+                    request_id, self.block_tokens
+                )
+            cost = (
+                None
+                if recompute_us is None
+                or any(not isinstance(value, (int, float)) for value in raw_costs)
+                else min(1.0, sum(cast(float, value) for value in raw_costs) / recompute_us)
+            )
+            epochs = {
+                source_by_key[key].get("residency_epoch")
+                for key in group.keys
+            }
+            epoch = next(iter(epochs)) if len(epochs) == 1 else None
+            staged += self.regret2_engine.observe_access(
                 request_id,
                 group.content_id,
                 source=str(source),
+                cost=cost,
+                epoch=cast(int | None, epoch),
+                access_tier="cpu" if source == "cpu_primary" else "ssd",
             )
         return staged
 
@@ -758,6 +919,12 @@ class SAVERPolicyCoordinator:
         request_id: str,
         candidates: Sequence[tuple[int, OffloadKey]],
     ) -> None:
+        self._recompute_started_ns.setdefault(request_id, time.perf_counter_ns())
+        for group in self._complete_regret2_groups(
+            key for _position, key in candidates
+        ):
+            self._content_epoch_sequence += 1
+            self._content_epochs[group.content_id] = self._content_epoch_sequence
         self._stage_gpu_access(request_id, candidates, recomputed=True)
 
     def complete_access(self, request_id: str, completed_blocks: int) -> None:
@@ -780,16 +947,37 @@ class SAVERPolicyCoordinator:
                 for key in completed
                 if staged[key][1]
             )
-            for group in self._complete_regret2_groups(recomputed):
-                self.regret2_engine.observe_recall(
+            recomputed_groups = self._complete_regret2_groups(recomputed)
+            started_ns = self._recompute_started_ns.get(request_id)
+            if recomputed_groups and started_ns is not None:
+                per_group_us = (
+                    (time.perf_counter_ns() - started_ns)
+                    / 1_000.0
+                    / len(recomputed_groups)
+                )
+                self._recompute_cost_us = (
+                    per_group_us
+                    if self._recompute_cost_us is None
+                    else 0.8 * self._recompute_cost_us + 0.2 * per_group_us
+                )
+            recomputed_contents = {
+                group.content_id for group in recomputed_groups
+            }
+            for group in self._complete_regret2_groups(completed):
+                recomputed_access = group.content_id in recomputed_contents
+                self.regret2_engine.observe_access(
                     request_id,
                     group.content_id,
-                    source="recompute",
+                    source="recompute" if recomputed_access else "gpu_primary",
+                    cost=1.0 if recomputed_access else 0.0,
+                    epoch=self._content_epochs.get(group.content_id),
+                    access_tier="gpu",
                 )
         for key in completed:
             staged.pop(key, None)
         if not staged:
             self._gpu_access_staged.pop(request_id, None)
+            self._recompute_started_ns.pop(request_id, None)
 
     def begin_request(self, req_id: str) -> bool:
         created = req_id not in self._active_request_ids
@@ -939,6 +1127,7 @@ class SAVERPolicyCoordinator:
                     feedback_updates=commit.feedback_updates,
                 )
         self._gpu_access_staged.pop(req_id, None)
+        self._recompute_started_ns.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
         self._trim_states()
 
@@ -965,6 +1154,7 @@ class SAVERPolicyCoordinator:
             self._ready_groups.pop(req_id, None)
             self._request_reused.pop(req_id, None)
             self._gpu_access_staged.pop(req_id, None)
+            self._recompute_started_ns.pop(req_id, None)
             if self.regret2_engine is not None:
                 self.regret2_engine.finish_request(
                     req_id,
@@ -1012,6 +1202,19 @@ class SAVERPolicyCoordinator:
         if self._ssd_load_cost_us is None or block_count <= 0:
             return None
         return self._ssd_load_cost_us * block_count
+
+    def record_external_gpu_load_cost(
+        self, source: str, transfer_us: float
+    ) -> float:
+        transfer_us = float(transfer_us)
+        self._cpu_load_cost_us = (
+            transfer_us
+            if self._cpu_load_cost_us is None
+            else 0.8 * self._cpu_load_cost_us + 0.2 * transfer_us
+        )
+        if source == "ssd_promotion" and self._ssd_load_cost_us is not None:
+            return transfer_us + self._ssd_load_cost_us
+        return transfer_us
 
     def snapshot(
         self, key: OffloadKey, *, ref_count: int = 0, **_unused: Any
@@ -1436,9 +1639,14 @@ class SAVERPolicyCoordinator:
         self._request_reused.clear()
         self._chain_generations.clear()
         self._gpu_access_staged.clear()
+        self._recompute_started_ns.clear()
         self._urgent_backing.clear()
         self._inflight_backing.clear()
         self._recompute_profiles.clear()
+        self._content_epochs.clear()
+        self._content_epoch_sequence = 0
+        self._cpu_load_cost_us = None
+        self._recompute_cost_us = None
         self.resident_candidates.clear()
         if self.eviction_engine is not None:
             self.eviction_engine.reset()
@@ -1446,7 +1654,19 @@ class SAVERPolicyCoordinator:
             self.regret2_engine.reset()
 
     def emit_feature_summary(self) -> None:
-        return
+        if self.regret2_engine is None or self.metrics is None:
+            return
+        summary = self.regret2_engine.state_summary()
+        self.metrics.record(
+            "regret2_policy_summary",
+            success=True,
+            state=summary,
+            observed_cost_us={
+                "cpu_load_per_block": self._cpu_load_cost_us,
+                "ssd_load_per_block": self._ssd_load_cost_us,
+                "recompute_per_logical_group": self._recompute_cost_us,
+            },
+        )
 
 
 class SAVERAdvisoryCachePolicy(CachePolicy):

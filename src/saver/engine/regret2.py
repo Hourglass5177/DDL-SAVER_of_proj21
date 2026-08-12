@@ -1,4 +1,4 @@
-"""Deterministic two-expert regret arbitration for complete tier plans.
+"""Transactional two-expert regret arbitration for complete tier plans.
 
 The engine owns logical policy state only.  Callers generate legal complete
 plans, execute them, and report exact terminal application.  No allocator slot
@@ -9,24 +9,52 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 
-REGRET2_POLICY_ID = "tiered-two-expert-regret2.v1"
+REGRET2_POLICY_ID = "tiered-two-expert-regret2.v2"
 REGRET2_EXPERTS = ("lru", "reuse_prefix")
 REGRET2_ETA = 0.5
 REGRET2_DECAY = 63.0 / 64.0
 REGRET2_PENDING_CAPACITY = 4096
 
+_UNSET_COST = object()
+_SOURCE_TIER = {
+    "gpu": "gpu",
+    "gpu_primary": "gpu",
+    "cpu": "cpu",
+    "cpu_primary": "cpu",
+    "ssd": "ssd",
+    "ssd_promotion": "ssd",
+}
+_SOURCE_DEPTH = {
+    "gpu": 0,
+    "gpu_primary": 0,
+    "cpu": 1,
+    "cpu_primary": 1,
+    "ssd": 2,
+    "ssd_promotion": 2,
+    "recompute": 3,
+}
+_TIER_DEPTH = {"gpu": 0, "cpu": 1, "ssd": 2}
+
 
 @dataclass(frozen=True)
 class Regret2Plan:
-    """One expert's complete logical eviction plan."""
+    """One expert's complete logical eviction plan and causal snapshots.
+
+    Snapshot tuples are positional with ``logical_content_ids``.  Empty tuples
+    preserve the v1 construction API.  A fallback cost of ``None`` is missing,
+    rather than a zero-cost counterfactual.
+    """
 
     expert: str
     logical_content_ids: tuple[bytes, ...]
     release_units: tuple[int, ...]
+    residency_epochs: tuple[int | None, ...] = ()
+    fallback_sources: tuple[str | None, ...] = ()
+    fallback_costs: tuple[float | None, ...] = ()
 
     @property
     def total_release_units(self) -> int:
@@ -34,12 +62,20 @@ class Regret2Plan:
 
     @property
     def complete(self) -> bool:
+        item_count = len(self.logical_content_ids)
         return bool(
             self.logical_content_ids
-            and len(self.logical_content_ids) == len(self.release_units)
-            and len(set(self.logical_content_ids))
-            == len(self.logical_content_ids)
+            and item_count == len(self.release_units)
+            and len(set(self.logical_content_ids)) == item_count
             and all(units > 0 for units in self.release_units)
+            and all(
+                not values or len(values) == item_count
+                for values in (
+                    self.residency_epochs,
+                    self.fallback_sources,
+                    self.fallback_costs,
+                )
+            )
         )
 
 
@@ -61,9 +97,9 @@ class Regret2Commit:
 
 @dataclass
 class _TierState:
-    scores: list[float] = field(default_factory=lambda: [0.0, 0.0])
-    currents: list[float] = field(default_factory=lambda: [0.0, 0.0])
-    selections: list[int] = field(default_factory=lambda: [0, 0])
+    scores: list[float]
+    currents: list[float]
+    selections: list[int]
     feedback_updates: int = 0
 
 
@@ -71,26 +107,46 @@ class _TierState:
 class _SelectedDecision:
     request_id: str
     tier: str
-    plans: tuple[Regret2Plan, Regret2Plan]
+    plans: tuple[Regret2Plan, ...]
     selected_expert: int
+
+
+@dataclass(frozen=True)
+class _ActionCandidate:
+    experts: tuple[int, ...]
+    shares: tuple[float | None, ...]
+    epochs: tuple[int | None, ...]
+    fallback_sources: tuple[str | None, ...]
+    fallback_costs: tuple[float | None, ...]
 
 
 @dataclass
 class _AppliedDecision:
+    request_id: str
     tier: str
-    plans: tuple[Regret2Plan, Regret2Plan]
-    remaining: tuple[set[bytes], set[bytes]]
+    plans: tuple[Regret2Plan, ...]
+    selected_expert: int
+    candidates: dict[bytes, _ActionCandidate]
+    remaining: set[bytes]
+    applied_seq: int
+    committed: bool = False
+    pending_events: int = 0
 
 
-@dataclass(frozen=True)
-class _CandidateRef:
+@dataclass
+class _AttributionEvent:
+    request_id: str
     token: int
-    expert: int
-    penalty: float
+    logical_content_id: bytes
+    losses: tuple[float, ...]
+    source: str
+    mode: str
+    observed_seq: int
+    clean: bool = False
 
 
 class Regret2Engine:
-    """Per-tier full-information regret with deterministic smooth WRR."""
+    """Per-tier regret with transactional causal feedback."""
 
     policy_id = REGRET2_POLICY_ID
     eta = REGRET2_ETA
@@ -98,46 +154,76 @@ class Regret2Engine:
 
     def __init__(self, *, pending_capacity: int = REGRET2_PENDING_CAPACITY) -> None:
         self._pending_capacity = int(pending_capacity)
+        expert_count = len(REGRET2_EXPERTS)
         self._tiers = {
-            tier: _TierState() for tier in ("gpu", "cpu", "ssd")
+            tier: _TierState(
+                [0.0] * expert_count,
+                [0.0] * expert_count,
+                [0] * expert_count,
+            )
+            for tier in ("gpu", "cpu", "ssd")
         }
         self._next_token = 0
+        self._sequence = 0
         self._selected: OrderedDict[int, _SelectedDecision] = OrderedDict()
         self._selected_by_request: dict[str, set[int]] = {}
-        self._applied_by_request: dict[str, list[tuple[int, _AppliedDecision]]] = {}
-        self._open: OrderedDict[int, _AppliedDecision] = OrderedDict()
-        self._candidate_index: dict[bytes, list[_CandidateRef]] = {}
-        self._feedback_by_request: dict[str, dict[str, list[float]]] = {}
+        self._actions: OrderedDict[int, _AppliedDecision] = OrderedDict()
+        self._actions_by_request: dict[str, set[int]] = {}
+        self._candidate_index: dict[bytes, list[int]] = {}
+        self._feedback_by_request: dict[str, list[_AttributionEvent]] = {}
+        self._events_by_action: dict[int, list[_AttributionEvent]] = {}
         self._terminal_requests: OrderedDict[str, bool] = OrderedDict()
         self._arbitrations = 0
         self._disagreements = 0
         self._applied = 0
         self._clean_commits = 0
         self._aborts = 0
+        self._attribution_events = 0
+        self._attribution_modes = {
+            "factual": 0,
+            "counterfactual": 0,
+            "overlap": 0,
+            "legacy": 0,
+        }
+        self._attribution_sources: dict[str, int] = {}
+        self._censors = {
+            "missing_cost": 0,
+            "missing_source": 0,
+            "epoch_mismatch": 0,
+            "capacity": 0,
+            "reset": 0,
+        }
+        self._terminal_capacity_evictions = 0
+        self._feedback_aborts_rearmed = 0
+        self._feedback_delays: list[int] = []
+        self._cost_emas: dict[str, float] = {}
 
     @staticmethod
-    def _same_units(plans: tuple[Regret2Plan, Regret2Plan]) -> bool:
+    def _same_units(plans: tuple[Regret2Plan, ...]) -> bool:
         return bool(
-            all(plan.complete for plan in plans)
-            and plans[0].total_release_units
-            == plans[1].total_release_units
+            len(plans) == len(REGRET2_EXPERTS)
+            and all(plan.complete for plan in plans)
+            and all(
+                plan.total_release_units == plans[0].total_release_units
+                for plan in plans[1:]
+            )
         )
 
-    def _weights(self, tier: str) -> tuple[float, float]:
+    def _weights(self, tier: str) -> tuple[float, ...]:
         scores = self._tiers[tier].scores
         best = max(scores)
-        return (
-            math.exp(self.eta * (scores[0] - best)),
-            math.exp(self.eta * (scores[1] - best)),
-        )
+        return tuple(math.exp(self.eta * (score - best)) for score in scores)
 
     def _smooth_weighted_choice(self, tier: str) -> int:
         state = self._tiers[tier]
         weights = self._weights(tier)
-        state.currents[0] += weights[0]
-        state.currents[1] += weights[1]
-        selected = 0 if state.currents[0] >= state.currents[1] else 1
-        state.currents[selected] -= weights[0] + weights[1]
+        for expert, weight in enumerate(weights):
+            state.currents[expert] += weight
+        selected = max(
+            range(len(weights)),
+            key=lambda expert: (state.currents[expert], -expert),
+        )
+        state.currents[selected] -= sum(weights)
         state.selections[selected] += 1
         return selected
 
@@ -145,7 +231,7 @@ class Regret2Engine:
         self,
         tier: str,
         request_id: str,
-        plans: tuple[Regret2Plan, Regret2Plan],
+        plans: tuple[Regret2Plan, ...],
     ) -> Regret2Decision | None:
         tier = str(tier).lower()
         if tier not in self._tiers or not self._same_units(plans):
@@ -156,21 +242,29 @@ class Regret2Engine:
             plans[1].logical_content_ids
         ):
             return None
+        if len(self._selected) + len(self._actions) >= self._pending_capacity:
+            expired = next(
+                (
+                    token
+                    for token, action in self._actions.items()
+                    if action.committed and action.pending_events == 0
+                ),
+                None,
+            )
+            self._censors["capacity"] += 1
+            if expired is None:
+                return None
+            self._remove_action(expired)
+
         selected_expert = self._smooth_weighted_choice(tier)
         self._next_token += 1
         token = self._next_token
+        request_id = str(request_id)
         selected = _SelectedDecision(
-            str(request_id), tier, plans, selected_expert
+            request_id, tier, tuple(plans), selected_expert
         )
         self._selected[token] = selected
-        self._selected_by_request.setdefault(str(request_id), set()).add(token)
-        while len(self._selected) > self._pending_capacity:
-            expired, decision = self._selected.popitem(last=False)
-            request_tokens = self._selected_by_request.get(decision.request_id)
-            if request_tokens is not None:
-                request_tokens.discard(expired)
-                if not request_tokens:
-                    self._selected_by_request.pop(decision.request_id, None)
+        self._selected_by_request.setdefault(request_id, set()).add(token)
         disagreement = plans[0].logical_content_ids != plans[1].logical_content_ids
         self._arbitrations += 1
         self._disagreements += int(disagreement)
@@ -196,6 +290,82 @@ class Regret2Engine:
     def discard(self, token: int | None) -> bool:
         return token is not None and self._drop_selected(token) is not None
 
+    @staticmethod
+    def _plan_value(values: tuple[Any, ...], index: int) -> Any | None:
+        return values[index] if values else None
+
+    def _action_candidates(
+        self, plans: tuple[Regret2Plan, ...]
+    ) -> dict[bytes, _ActionCandidate]:
+        expert_count = len(REGRET2_EXPERTS)
+        staged: dict[bytes, dict[str, list[Any]]] = {}
+        for expert, plan in enumerate(plans):
+            total = float(plan.total_release_units)
+            for index, (content_id, units) in enumerate(
+                zip(plan.logical_content_ids, plan.release_units)
+            ):
+                values = staged.setdefault(
+                    content_id,
+                    {
+                        "shares": [None] * expert_count,
+                        "epochs": [None] * expert_count,
+                        "fallback_sources": [None] * expert_count,
+                        "fallback_costs": [None] * expert_count,
+                    },
+                )
+                values["shares"][expert] = units / total
+                values["epochs"][expert] = self._plan_value(
+                    plan.residency_epochs, index
+                )
+                values["fallback_sources"][expert] = self._plan_value(
+                    plan.fallback_sources, index
+                )
+                values["fallback_costs"][expert] = self._plan_value(
+                    plan.fallback_costs, index
+                )
+        return {
+            content_id: _ActionCandidate(
+                tuple(
+                    expert
+                    for expert, share in enumerate(values["shares"])
+                    if share is not None
+                ),
+                tuple(values["shares"]),
+                tuple(values["epochs"]),
+                tuple(values["fallback_sources"]),
+                tuple(values["fallback_costs"]),
+            )
+            for content_id, values in staged.items()
+        }
+
+    def _index_candidate(self, token: int, logical_content_id: bytes) -> None:
+        refs = self._candidate_index.setdefault(logical_content_id, [])
+        action = self._actions.get(token)
+        if action is not None:
+            for prior_token in tuple(refs):
+                prior = self._actions.get(prior_token)
+                if prior is None or prior.tier != action.tier:
+                    continue
+                if prior_token > token:
+                    action.remaining.discard(logical_content_id)
+                    self._maybe_remove_action(token)
+                    return
+                prior.remaining.discard(logical_content_id)
+                self._maybe_remove_action(prior_token)
+            refs = self._candidate_index.setdefault(logical_content_id, [])
+        if token not in refs:
+            refs.append(token)
+
+    def _unindex_candidate(self, token: int, logical_content_id: bytes) -> None:
+        refs = self._candidate_index.get(logical_content_id)
+        if refs is None:
+            return
+        kept = [candidate_token for candidate_token in refs if candidate_token != token]
+        if kept:
+            self._candidate_index[logical_content_id] = kept
+        else:
+            self._candidate_index.pop(logical_content_id, None)
+
     def close_applied(
         self,
         token: int,
@@ -211,57 +381,236 @@ class Regret2Engine:
             or chosen.release_units != tuple(release_units)
         ):
             return False
+
         self._drop_selected(token)
-        applied = _AppliedDecision(
+        self._sequence += 1
+        terminal = self._terminal_requests.get(selected.request_id)
+        self._applied += 1
+        if terminal is False:
+            return True
+        candidates = self._action_candidates(selected.plans)
+        action = _AppliedDecision(
+            selected.request_id,
             selected.tier,
             selected.plans,
-            (
-                set(selected.plans[0].logical_content_ids),
-                set(selected.plans[1].logical_content_ids),
-            ),
+            selected.selected_expert,
+            candidates,
+            set(candidates),
+            self._sequence,
+            committed=terminal is True,
         )
-        terminal = self._terminal_requests.get(selected.request_id)
-        if terminal is True:
-            self._publish(int(token), applied)
-        elif terminal is None:
-            self._applied_by_request.setdefault(selected.request_id, []).append(
-                (int(token), applied)
-            )
-        self._applied += 1
+        self._actions[int(token)] = action
+        self._actions_by_request.setdefault(selected.request_id, set()).add(
+            int(token)
+        )
+        for content_id in action.remaining:
+            self._index_candidate(int(token), content_id)
         return True
 
-    def _remove_open(self, token: int) -> None:
-        decision = self._open.pop(token, None)
-        if decision is None:
+    def _remove_event_from_request(self, event: _AttributionEvent) -> None:
+        events = self._feedback_by_request.get(event.request_id)
+        if events is None:
             return
-        for expert, plan in enumerate(decision.plans):
-            for content_id in plan.logical_content_ids:
-                refs = self._candidate_index.get(content_id)
-                if refs is None:
-                    continue
-                kept = [
-                    ref
-                    for ref in refs
-                    if ref.token != token or ref.expert != expert
-                ]
-                if kept:
-                    self._candidate_index[content_id] = kept
-                else:
-                    self._candidate_index.pop(content_id, None)
+        kept = [candidate for candidate in events if candidate is not event]
+        if kept:
+            self._feedback_by_request[event.request_id] = kept
+        else:
+            self._feedback_by_request.pop(event.request_id, None)
 
-    def _publish(self, token: int, decision: _AppliedDecision) -> None:
-        self._open[token] = decision
-        for expert, plan in enumerate(decision.plans):
-            total = float(plan.total_release_units)
-            for content_id, units in zip(
-                plan.logical_content_ids, plan.release_units
-            ):
-                self._candidate_index.setdefault(content_id, []).append(
-                    _CandidateRef(token, expert, units / total)
+    def _remove_event_from_action(self, event: _AttributionEvent) -> None:
+        events = self._events_by_action.get(event.token)
+        if events is None:
+            return
+        kept = [candidate for candidate in events if candidate is not event]
+        if kept:
+            self._events_by_action[event.token] = kept
+        else:
+            self._events_by_action.pop(event.token, None)
+
+    def _remove_action(self, token: int) -> None:
+        action = self._actions.pop(int(token), None)
+        if action is None:
+            return
+        for content_id in tuple(action.remaining):
+            self._unindex_candidate(int(token), content_id)
+        for event in tuple(self._events_by_action.pop(int(token), ())):
+            self._remove_event_from_request(event)
+        request_tokens = self._actions_by_request.get(action.request_id)
+        if request_tokens is not None:
+            request_tokens.discard(int(token))
+            if not request_tokens:
+                self._actions_by_request.pop(action.request_id, None)
+
+    def _maybe_remove_action(self, token: int) -> None:
+        action = self._actions.get(int(token))
+        if (
+            action is not None
+            and action.committed
+            and not action.remaining
+            and action.pending_events == 0
+        ):
+            self._remove_action(int(token))
+
+    @staticmethod
+    def _epoch_matches(
+        candidate: _ActionCandidate, epoch: int | None
+    ) -> bool:
+        return all(
+            expected is None or expected == epoch
+            for expert, expected in enumerate(candidate.epochs)
+            if expert in candidate.experts
+        )
+
+    def _v2_losses(
+        self,
+        action: _AppliedDecision,
+        candidate: _ActionCandidate,
+        *,
+        source: str,
+        cost: float | None,
+        epoch: int | None,
+        access_tier: str | None,
+    ) -> tuple[tuple[float, ...], str, str] | str | None:
+        if not self._epoch_matches(candidate, epoch):
+            return "epoch_mismatch"
+
+        losses = [0.0] * len(REGRET2_EXPERTS)
+        selected_in_plan = action.selected_expert in candidate.experts
+        if selected_in_plan:
+            if cost is None:
+                return "missing_cost"
+            for expert in candidate.experts:
+                share = candidate.shares[expert]
+                assert share is not None
+                losses[expert] = float(cost) * share
+            mode = "overlap" if len(candidate.experts) > 1 else "factual"
+            return tuple(losses), str(source), mode
+
+        observed_tier = (
+            str(access_tier).lower()
+            if access_tier is not None
+            else _SOURCE_TIER.get(str(source))
+        )
+        if observed_tier != action.tier:
+            return None
+        fallback_sources = {
+            candidate.fallback_sources[expert]
+            for expert in candidate.experts
+        }
+        if None in fallback_sources:
+            return "missing_source"
+        fallback_costs = {
+            candidate.fallback_costs[expert]
+            for expert in candidate.experts
+        }
+        if None in fallback_costs:
+            return "missing_cost"
+        for expert in candidate.experts:
+            fallback_cost = candidate.fallback_costs[expert]
+            share = candidate.shares[expert]
+            assert fallback_cost is not None
+            assert share is not None
+            losses[expert] = float(fallback_cost) * share
+        return tuple(losses), str(next(iter(fallback_sources))), "counterfactual"
+
+    def _legacy_losses(
+        self,
+        action: _AppliedDecision,
+        candidate: _ActionCandidate,
+        *,
+        source: str,
+    ) -> tuple[tuple[float, ...], str, str] | None:
+        if _SOURCE_DEPTH.get(str(source), 0) <= _TIER_DEPTH[action.tier]:
+            return None
+        losses = [0.0] * len(REGRET2_EXPERTS)
+        for expert in candidate.experts:
+            share = candidate.shares[expert]
+            assert share is not None
+            losses[expert] = share
+        return tuple(losses), str(source), "legacy"
+
+    def _stage_access(
+        self,
+        request_id: str,
+        logical_content_id: bytes,
+        *,
+        source: str,
+        cost: float | None,
+        epoch: int | None,
+        access_tier: str | None,
+        legacy: bool,
+    ) -> int:
+        logical_content_id = bytes(logical_content_id)
+        tokens = tuple(self._candidate_index.pop(logical_content_id, ()))
+        staged = 0
+        for token in tokens:
+            action = self._actions.get(token)
+            if action is None or logical_content_id not in action.remaining:
+                continue
+            if action.request_id == str(request_id):
+                self._index_candidate(token, logical_content_id)
+                continue
+            candidate = action.candidates[logical_content_id]
+            result = (
+                self._legacy_losses(action, candidate, source=source)
+                if legacy
+                else self._v2_losses(
+                    action,
+                    candidate,
+                    source=source,
+                    cost=cost,
+                    epoch=epoch,
+                    access_tier=access_tier,
                 )
-        while len(self._open) > self._pending_capacity:
-            expired = next(iter(self._open))
-            self._remove_open(expired)
+            )
+            if result is None:
+                self._index_candidate(token, logical_content_id)
+                continue
+
+            action.remaining.remove(logical_content_id)
+            if isinstance(result, str):
+                self._censors[result] += 1
+                self._maybe_remove_action(token)
+                continue
+
+            losses, attributed_source, mode = result
+            self._sequence += 1
+            event = _AttributionEvent(
+                str(request_id),
+                token,
+                logical_content_id,
+                losses,
+                attributed_source,
+                mode,
+                self._sequence,
+            )
+            self._feedback_by_request.setdefault(str(request_id), []).append(event)
+            self._events_by_action.setdefault(token, []).append(event)
+            action.pending_events += 1
+            staged += 1
+        return staged
+
+    def observe_access(
+        self,
+        request_id: str,
+        logical_content_id: bytes,
+        *,
+        source: str,
+        cost: float | None,
+        epoch: int | None = None,
+        access_tier: str | None = None,
+    ) -> int:
+        """Stage one complete-access attribution under feedback-v2 semantics."""
+
+        return self._stage_access(
+            str(request_id),
+            logical_content_id,
+            source=str(source),
+            cost=cost,
+            epoch=epoch,
+            access_tier=access_tier,
+            legacy=False,
+        )
 
     def observe_recall(
         self,
@@ -269,45 +618,106 @@ class Regret2Engine:
         logical_content_id: bytes,
         *,
         source: str,
+        cost: float | None | object = _UNSET_COST,
+        epoch: int | None = None,
+        access_tier: str | None = None,
     ) -> int:
-        refs = self._candidate_index.pop(logical_content_id, ())
-        source_depth = {
-            "cpu_primary": 1,
-            "ssd_promotion": 2,
-            "recompute": 3,
-        }.get(str(source), 0)
-        tier_depth = {"gpu": 0, "cpu": 1, "ssd": 2}
-        retained: list[_CandidateRef] = []
-        staged = 0
-        for ref in refs:
-            decision = self._open.get(ref.token)
-            if (
-                decision is None
-                or logical_content_id not in decision.remaining[ref.expert]
-            ):
-                continue
-            if source_depth <= tier_depth[decision.tier]:
-                retained.append(ref)
-                continue
-            decision.remaining[ref.expert].remove(logical_content_id)
-            tier_feedback = self._feedback_by_request.setdefault(
-                str(request_id), {}
-            ).setdefault(decision.tier, [0.0, 0.0])
-            tier_feedback[ref.expert] += ref.penalty
-            staged += 1
-            if not decision.remaining[0] and not decision.remaining[1]:
-                self._remove_open(ref.token)
-        retained = [
-            ref
-            for ref in retained
-            if (
-                (decision := self._open.get(ref.token)) is not None
-                and logical_content_id in decision.remaining[ref.expert]
+        """Compatibility entry point; explicit ``cost`` selects v2 semantics."""
+
+        if cost is _UNSET_COST:
+            return self._stage_access(
+                str(request_id),
+                logical_content_id,
+                source=str(source),
+                cost=None,
+                epoch=epoch,
+                access_tier=access_tier,
+                legacy=True,
             )
-        ]
-        if retained:
-            self._candidate_index[logical_content_id] = retained
-        return staged
+        return self.observe_access(
+            str(request_id),
+            logical_content_id,
+            source=str(source),
+            cost=cost if cost is None else float(cost),
+            epoch=epoch,
+            access_tier=access_tier,
+        )
+
+    def _commit_event(self, event: _AttributionEvent) -> int:
+        action = self._actions.get(event.token)
+        if action is None or not action.committed:
+            return 0
+        state = self._tiers[action.tier]
+        for expert, loss in enumerate(event.losses):
+            state.scores[expert] = state.scores[expert] * self.decay - loss
+        state.feedback_updates += 1
+        self._attribution_events += 1
+        self._attribution_modes[event.mode] += 1
+        self._attribution_sources[event.source] = (
+            self._attribution_sources.get(event.source, 0) + 1
+        )
+        self._feedback_delays.append(event.observed_seq - action.applied_seq)
+        event_cost = max(event.losses)
+        prior_cost = self._cost_emas.get(event.source)
+        self._cost_emas[event.source] = (
+            event_cost
+            if prior_cost is None
+            else 0.8 * prior_cost + 0.2 * event_cost
+        )
+        action.pending_events -= 1
+        self._remove_event_from_request(event)
+        self._remove_event_from_action(event)
+        self._maybe_remove_action(event.token)
+        return 1
+
+    def _commit_action(self, token: int) -> tuple[int, int]:
+        action = self._actions.get(int(token))
+        if action is None or action.committed:
+            return 0, 0
+        action.committed = True
+        updates = sum(
+            self._commit_event(event)
+            for event in tuple(self._events_by_action.get(int(token), ()))
+            if event.clean
+        )
+        self._maybe_remove_action(int(token))
+        return 1, updates
+
+    def _abort_feedback(self, request_id: str) -> None:
+        events = tuple(self._feedback_by_request.pop(request_id, ()))
+        self._feedback_aborts_rearmed += len(events)
+        for event in events:
+            action = self._actions.get(event.token)
+            self._remove_event_from_action(event)
+            if action is None:
+                continue
+            action.pending_events -= 1
+            action.remaining.add(event.logical_content_id)
+            self._index_candidate(event.token, event.logical_content_id)
+
+    def _clean_feedback(self, request_id: str) -> int:
+        updates = 0
+        for event in tuple(self._feedback_by_request.get(request_id, ())):
+            event.clean = True
+            updates += self._commit_event(event)
+        return updates
+
+    def _trim_terminal_requests(self) -> None:
+        while len(self._terminal_requests) > self._pending_capacity:
+            expired = next(
+                (
+                    request_id
+                    for request_id in self._terminal_requests
+                    if request_id not in self._selected_by_request
+                    and request_id not in self._actions_by_request
+                    and request_id not in self._feedback_by_request
+                ),
+                None,
+            )
+            if expired is None:
+                return
+            self._terminal_requests.pop(expired, None)
+            self._terminal_capacity_evictions += 1
 
     def finish_request(
         self, request_id: str, *, commit_allowed: bool
@@ -317,40 +727,55 @@ class Regret2Engine:
         if prior is not None:
             return Regret2Commit(prior, 0, 0)
         self._terminal_requests[request_id] = bool(commit_allowed)
-        while len(self._terminal_requests) > self._pending_capacity:
-            self._terminal_requests.popitem(last=False)
 
-        feedback = self._feedback_by_request.pop(request_id, {})
         published = 0
         updates = 0
         if commit_allowed:
-            for tier, state in self._tiers.items():
-                losses = feedback.get(tier, (0.0, 0.0))
-                state.scores[0] = state.scores[0] * self.decay - losses[0]
-                state.scores[1] = state.scores[1] * self.decay - losses[1]
-                if losses[0] or losses[1]:
-                    state.feedback_updates += 1
-                    updates += 1
-            for token, decision in self._applied_by_request.pop(request_id, ()):
-                self._publish(token, decision)
-                published += 1
+            for token in tuple(self._actions_by_request.get(request_id, ())):
+                action_published, action_updates = self._commit_action(token)
+                published += action_published
+                updates += action_updates
+            updates += self._clean_feedback(request_id)
             self._clean_commits += 1
         else:
-            self._applied_by_request.pop(request_id, None)
+            for token in tuple(self._actions_by_request.get(request_id, ())):
+                self._remove_action(token)
+            self._abort_feedback(request_id)
             for token in tuple(self._selected_by_request.get(request_id, ())):
                 self._drop_selected(token)
             self._aborts += 1
+        self._trim_terminal_requests()
         return Regret2Commit(bool(commit_allowed), published, updates)
 
     def reset(self) -> None:
-        self.__init__(pending_capacity=self._pending_capacity)
+        reset_censors = (
+            self._censors["reset"]
+            + len(self._selected)
+            + len(self._actions)
+            + sum(len(events) for events in self._feedback_by_request.values())
+        )
+        pending_capacity = self._pending_capacity
+        self.__init__(pending_capacity=pending_capacity)
+        self._censors["reset"] = reset_censors
 
     def state_summary(self) -> dict[str, Any]:
+        provisional_actions = sum(
+            not action.committed for action in self._actions.values()
+        )
+        pending_feedback = sum(
+            len(events) for events in self._feedback_by_request.values()
+        )
+        delay_count = len(self._feedback_delays)
         return {
             "policy_id": self.policy_id,
             "eta": self.eta,
             "decay": self.decay,
             "experts": REGRET2_EXPERTS,
+            "feedback_semantics": "transactional-cost-aware-v2",
+            "experts_by_tier": {
+                tier: REGRET2_EXPERTS for tier in self._tiers
+            },
+            "pending_capacity": self._pending_capacity,
             "tiers": {
                 tier: {
                     "scores": tuple(state.scores),
@@ -366,12 +791,35 @@ class Regret2Engine:
             "applied": self._applied,
             "clean_commits": self._clean_commits,
             "aborts": self._aborts,
+            "attribution_events": self._attribution_events,
+            "attribution_modes": dict(self._attribution_modes),
+            "attribution_sources": dict(self._attribution_sources),
+            "feedback_aborts_rearmed": self._feedback_aborts_rearmed,
+            "feedback_delay": {
+                "count": delay_count,
+                "mean": (
+                    sum(self._feedback_delays) / delay_count
+                    if delay_count
+                    else None
+                ),
+                "max": max(self._feedback_delays) if delay_count else None,
+            },
+            "normalized_cost_emas": dict(self._cost_emas),
+            "censors": dict(self._censors),
+            "censored_attributions": sum(self._censors.values()),
+            "capacity_censors": self._censors["capacity"],
+            "reset_censors": self._censors["reset"],
+            "terminal_capacity_evictions": self._terminal_capacity_evictions,
             "selected_pending": len(self._selected),
-            "applied_pending_clean": sum(
-                len(decisions) for decisions in self._applied_by_request.values()
-            ),
-            "open_decisions": len(self._open),
+            "applied_pending_clean": provisional_actions,
+            "provisional_actions": provisional_actions,
+            "committed_actions": len(self._actions) - provisional_actions,
+            "open_decisions": len(self._actions),
             "candidate_index_entries": len(self._candidate_index),
+            "candidate_refs": sum(
+                len(refs) for refs in self._candidate_index.values()
+            ),
+            "feedback_pending": pending_feedback,
         }
 
 

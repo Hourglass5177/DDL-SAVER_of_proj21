@@ -42,18 +42,20 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
   64个物理项，按完整KV group合并后对逻辑内容评分；policy map完成选中项移除后才登记逐出，真实recall
   后才形成反馈；request clean finish提交，abort丢弃。学习器不能反转last-copy intentional skip或未完成
   的迁移事务。
-- `regret2`：当前冻结候选，在每个tier让LRU与reuse-prefix专家竞争。它只评价完整、释放单位相同且
-  可立即终结的计划，并把选择、实际应用和clean finish反馈闭合到同一请求。
+- `regret2`：在每个tier让LRU与reuse-prefix专家竞争。它只评价完整、释放单位相同且可立即终结的计划。
+  当前代码使用事务性 cost-aware feedback-v2：exact applied 后即可观察其他请求的完整 access，动作与反馈请求分别
+  clean/abort；chosen 使用事实恢复成本，未选计划使用动作时 fallback counterfactual。该反馈修复未通过性能晋级门槛。
 
 策略不扫描allocator resident全集，不修改ref count，不读取未来、phase或tenant标签；request identity只用于
 把同一请求内的选择、实际应用和clean反馈闭合。
 
 ### 冻结的生产组合
 
-策略层候选为`last-copy deterministic base -> per-tier regret2 residual learning`：确定性规则先保护最后副本并完成
+冻结 v1 性能证据对应`last-copy deterministic base -> per-tier regret2 residual learning`：确定性规则先保护最后副本并完成
 source-slot事务；regret2在GPU/CPU/SSD分别让LRU与reuse-prefix专家竞争，只对完整、可立即终结且释放单位相同的
 计划学习。增量resident index保存逻辑group与tier优先级，不拥有物理slot。选择必须闭合到实际应用group，随后由
-clean request finish提交延迟反馈；promotion仍走确定性路径，不进入专家竞争。
+反馈；promotion仍走确定性路径，不进入专家竞争。当前 feedback-v2 实现保留这些边界，但因离线 v1/v2 主指标增量为
+0%，不具备新的原生性能候选资格；第三专家未实现。
 
 原生证据分开解释：480请求长trace两次证明regret2相对同trace LRU增加约18.2%全trace连续物理prefix，
 评分窗口增加约19.3%，吞吐与TTFT guardrail通过；旧chain只作新增学习收益对照。pairwise容量与active-KV

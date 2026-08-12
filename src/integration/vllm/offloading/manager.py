@@ -68,6 +68,7 @@ class _ExternalGpuLoadAttribution:
     source_by_key: dict[OffloadKey, dict[str, Any]]
     logical_position_by_key: dict[OffloadKey, int]
     position_basis: str
+    prepared_ns: int = 0
 
 
 @dataclass
@@ -1742,15 +1743,24 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         "source": "ssd_promotion",
                         "job_id": source[0],
                         "flight_generation": source[1],
+                        "residency_epoch": self._coordinator.resident_epoch(
+                            "ssd", key
+                        ),
                     }
             else:
-                source_by_key[key] = {"source": "cpu_primary"}
+                source_by_key[key] = {
+                    "source": "cpu_primary",
+                    "residency_epoch": self._coordinator.resident_epoch(
+                        "cpu", key
+                    ),
+                }
         if key_list:
             self._external_gpu_load_attributions[req_context.req_id] = (
                 _ExternalGpuLoadAttribution(
                     source_by_key=source_by_key,
                     logical_position_by_key=positions,
                     position_basis=position_basis,
+                    prepared_ns=time.perf_counter_ns(),
                 )
             )
         self._release_promotion_plan(req_context.req_id, "gpu_load_prepared")
@@ -1829,6 +1839,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         attribution = self._external_gpu_load_attributions.pop(
             req_context.req_id, None
         )
+        if attribution is not None and attribution.prepared_ns and key_list:
+            transfer_us = (
+                (time.perf_counter_ns() - attribution.prepared_ns)
+                / 1_000.0
+                / len(key_list)
+            )
+            for source in attribution.source_by_key.values():
+                source_name = str(source.get("source", ""))
+                source["recovery_cost_us"] = (
+                    self._coordinator.record_external_gpu_load_cost(
+                        source_name, transfer_us
+                    )
+                )
         if attribution is not None:
             self._commit_completed_ssd_recency(
                 key_list,

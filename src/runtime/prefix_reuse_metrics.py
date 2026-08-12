@@ -200,6 +200,7 @@ class OfflineReplayConfig:
     ssd_blocks: int = 224
     block_tokens: int = 16
     capacity_blocks: int | None = None
+    regret2_feedback_semantics: str = "v2"
 
     def capacities(self) -> dict[str, int]:
         if self.capacity_blocks is not None:
@@ -397,6 +398,29 @@ def replay_event_stream(
     finished_owners: dict[str, int] = defaultdict(int)
     token_start: dict[str, int] = {}
     last_access_step: dict[str, int] = {}
+    content_epoch: dict[str, int] = {}
+    next_content_epoch = 0
+
+    def fallback_snapshot(tier: str) -> tuple[str, float]:
+        if tier == "gpu" and capacities["cpu"] > 0:
+            return "cpu_primary", 0.25
+        if tier in {"gpu", "cpu"} and capacities["ssd"] > 0:
+            return "ssd_promotion", 0.65
+        return "recompute", 1.0
+
+    def replay_plan(
+        expert: str, tier: str, plan: Any
+    ) -> Regret2Plan:
+        logical_ids = tuple(str(item) for item in plan.logical_content_ids)
+        source, cost = fallback_snapshot(tier)
+        return Regret2Plan(
+            expert,
+            tuple(content_bytes(content_id) for content_id in logical_ids),
+            tuple(candidate.release_units for candidate in plan.candidates),
+            tuple(content_epoch.get(content_id) for content_id in logical_ids),
+            tuple(source for _content_id in logical_ids),
+            tuple(cost for _content_id in logical_ids),
+        )
 
     def content_bytes(content_id: str) -> bytes:
         return content_id.encode("utf-8")
@@ -482,28 +506,8 @@ def replay_event_stream(
                     False,
                 )
             plans = (
-                Regret2Plan(
-                    REGRET2_EXPERTS[0],
-                    tuple(
-                        content_bytes(str(content_id))
-                        for content_id in lru.logical_content_ids
-                    ),
-                    tuple(
-                        candidate.release_units
-                        for candidate in lru.candidates
-                    ),
-                ),
-                Regret2Plan(
-                    REGRET2_EXPERTS[1],
-                    tuple(
-                        content_bytes(str(content_id))
-                        for content_id in reuse_prefix.logical_content_ids
-                    ),
-                    tuple(
-                        candidate.release_units
-                        for candidate in reuse_prefix.candidates
-                    ),
-                ),
+                replay_plan(REGRET2_EXPERTS[0], tier, lru),
+                replay_plan(REGRET2_EXPERTS[1], tier, reuse_prefix),
             )
             decision = regret2_engine.select(tier, request_id, plans)
             return (
@@ -682,17 +686,34 @@ def replay_event_stream(
         source = location.get(content_id)
         if policy_name == "regret2":
             feedback_source = {
+                "gpu": "gpu_primary",
                 "cpu": "cpu_primary",
                 "ssd": "ssd_promotion",
                 None: "recompute",
-            }.get(source)
-            if feedback_source is not None:
+            }[source]
+            if config.regret2_feedback_semantics == "v1":
                 regret2_engine.observe_recall(
                     request_id,
                     content_bytes(content_id),
                     source=feedback_source,
                 )
+            else:
+                regret2_engine.observe_access(
+                    request_id,
+                    content_bytes(content_id),
+                    source=feedback_source,
+                    cost={
+                        "gpu_primary": 0.0,
+                        "cpu_primary": 0.25,
+                        "ssd_promotion": 0.65,
+                        "recompute": 1.0,
+                    }[feedback_source],
+                    epoch=content_epoch.get(content_id),
+                    access_tier=source or "gpu",
+                )
         if source is None:
+            next_content_epoch += 1
+            content_epoch[content_id] = next_content_epoch
             logical_misses += 1
             all_recompute_tokens += tokens
             if score_by_window.get(window_id, True):
@@ -835,6 +856,17 @@ def replay_event_stream(
             else {"last-copy": 1.0, "current-chain": 1.0}
         ),
         "regret2_state": regret2_summary,
+        "regret2_feedback_semantics": (
+            config.regret2_feedback_semantics
+            if policy_name == "regret2"
+            else None
+        ),
+        "regret2_cost_model": (
+            "offline-fixed-gpu0-cpu0.25-ssd0.65-recompute1"
+            if policy_name == "regret2"
+            and config.regret2_feedback_semantics == "v2"
+            else None
+        ),
         "oracle": policy_name == "oracle",
     }
 

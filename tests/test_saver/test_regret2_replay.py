@@ -338,14 +338,20 @@ def test_offline_regret2_closes_exact_application_then_feedback_on_clean_finish(
         "applied_logical_ids"
     ]
     assert arbitration["regret2_applied"] is True
-    assert result["pre_score_feedback_count"] == 0
+    assert result["pre_score_feedback_count"] == 1
     assert result["post_score_feedback_count"] == 1
     assert result["regret2_state"]["applied"] == 1
     assert result["regret2_state"]["selected_pending"] == 0
     assert result["regret2_state"]["applied_pending_clean"] == 0
     assert result["regret2_state"]["tiers"]["gpu"][
         "feedback_updates"
-    ] == 1
+    ] == 2
+    assert result["regret2_state"]["attribution_modes"] == {
+        "factual": 1,
+        "counterfactual": 1,
+        "overlap": 0,
+        "legacy": 0,
+    }
 
 
 def test_offline_regret2_is_per_tier_and_agreement_does_not_arbitrate():

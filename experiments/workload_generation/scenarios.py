@@ -1326,6 +1326,380 @@ def build_regret2_long_trace_point() -> WorkloadPointSpec:
     )
 
 
+def _build_regret2_windowed_point(
+    point_id: str,
+    *,
+    phase_order: tuple[str, ...],
+    nodes: list[ContentNode],
+    requests: list[RequestSpec],
+    session_count: int,
+    description: str,
+) -> WorkloadPointSpec:
+    """Finish a deterministic ten-window regret2 qualification trace."""
+    if len(phase_order) != 10:
+        raise ValueError("regret2 qualification traces need ten windows")
+    phase_counts = {
+        phase: sum(request.phase == phase for request in requests)
+        for phase in phase_order
+    }
+    if phase_counts != {phase: 48 for phase in phase_order}:
+        raise ValueError("each regret2 qualification window needs 48 requests")
+    if list(dict.fromkeys(request.phase for request in requests)) != list(phase_order):
+        raise ValueError("regret2 qualification windows must remain contiguous")
+
+    node_by_id = {node.content_id: node for node in nodes}
+    seen_nodes: set[str] = set()
+    working_set_by_phase: dict[str, int] = {}
+    for request in requests:
+        current = request.leaf_id
+        while current:
+            seen_nodes.add(current)
+            current = node_by_id[current].parent_id or ""
+        working_set_by_phase[request.phase] = sum(
+            node_by_id[node_id].block_count for node_id in seen_nodes
+        )
+
+    def zone(blocks: int) -> str:
+        if blocks <= 160:
+            return "gpu"
+        if blocks <= 352:
+            return "cpu"
+        if blocks <= 576:
+            return "ssd"
+        return "overflow"
+
+    tier_capacity = TierCapacitySpec(
+        gpu_blocks=160,
+        cpu_blocks=192,
+        ssd_blocks=224,
+        expected_zone_by_phase=tuple(
+            (phase, zone(working_set_by_phase[phase])) for phase in phase_order
+        ),
+    )
+    return _point(
+        point_id,
+        "adaptability",
+        point_id.removeprefix("regret2-").removesuffix("-480").replace("-", "_"),
+        tuple(nodes),
+        tuple(requests),
+        description,
+        capacity_blocks=576,
+        tier_capacity=tier_capacity,
+        score_phases=phase_order[2:],
+        output_probe=False,
+        output_probe_expected_source=None,
+        trace_kind="regret2",
+        session_count=session_count,
+        epoch_count=len(phase_order),
+        scored_window_phases=phase_order[2:],
+    )
+
+
+def build_regret2_scan_drift_point() -> WorkloadPointSpec:
+    point_id = "regret2-scan-drift-480"
+    phase_order = (
+        "old-hot-warm",
+        "pressure",
+        "old-recall",
+        "scan-a",
+        "old-new-36-12",
+        "scan-b",
+        "old-new-12-36",
+        "new-stable",
+        "return-36-12",
+        "old-rerecall",
+    )
+    nodes: list[ContentNode] = []
+    leaves: dict[tuple[str, int], str] = {}
+
+    def add_roots(kind: str, count: int, blocks: int) -> None:
+        for index in range(count):
+            leaf = f"{point_id}-{kind}-{index:03d}"
+            nodes.append(ContentNode(leaf, None, blocks))
+            leaves[(kind, index)] = leaf
+
+    add_roots("old", 16, 12)
+    add_roots("new", 16, 12)
+    add_roots("pressure", 48, 8)
+    add_roots("scan-a", 48, 8)
+    add_roots("scan-b", 48, 8)
+    requests: list[RequestSpec] = []
+
+    def append(phase_index: int, kind: str, index: int) -> None:
+        phase = phase_order[phase_index]
+        tenant_kind = kind if kind in {"old", "new"} else "old"
+        tenant_index = index if kind in {"old", "new"} else index % 16
+        requests.append(
+            RequestSpec(
+                request_id=f"{point_id}-w{phase_index:02d}-{len(requests) % 48:02d}",
+                timestamp=float(len(requests)),
+                leaf_id=leaves[(kind, index)],
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase=phase,
+                scenario=phase,
+                tenant_id=f"{tenant_kind}-{tenant_index:03d}",
+                epoch=phase_index,
+                score_window=phase,
+            )
+        )
+
+    for repeat in range(3):
+        for index in range(16):
+            append(0, "old", index)
+    for index in range(48):
+        append(1, "pressure", index)
+    for repeat in range(3):
+        for index in range(16):
+            append(2, "old", index)
+    for index in range(48):
+        append(3, "scan-a", index)
+    for group in range(12):
+        for offset in range(3):
+            append(4, "old", (group * 3 + offset) % 16)
+        append(4, "new", group)
+    for index in range(48):
+        append(5, "scan-b", index)
+    for group in range(12):
+        append(6, "old", group)
+        for offset in range(3):
+            append(6, "new", (group * 3 + offset) % 16)
+    for repeat in range(3):
+        for index in range(16):
+            append(7, "new", index)
+    for group in range(12):
+        for offset in range(3):
+            append(8, "old", (group * 3 + offset) % 16)
+        append(8, "new", group)
+    for repeat in range(3):
+        for index in range(16):
+            append(9, "old", index)
+
+    return _build_regret2_windowed_point(
+        point_id,
+        phase_order=phase_order,
+        nodes=nodes,
+        requests=requests,
+        session_count=32,
+        description=(
+            "Fixed-order old/new drift separated by independent pressure and scan roots."
+        ),
+    )
+
+
+def build_regret2_branch_tier_point() -> WorkloadPointSpec:
+    point_id = "regret2-branch-tier-480"
+    phase_order = (
+        "agent-root-warmup",
+        "tier-pressure",
+        "branch-a",
+        "branch-b-failure",
+        "branch-a-recall",
+        "ssd-pressure",
+        "branch-b-retry",
+        "tool-scan",
+        "branch-a-return",
+        "branch-b-return",
+    )
+    nodes: list[ContentNode] = []
+    leaves: dict[tuple[str, int], str] = {}
+
+    def add_node(kind: str, index: int, blocks: int, parent: str | None = None) -> None:
+        leaf = f"{point_id}-{kind}-{index:03d}"
+        nodes.append(ContentNode(leaf, parent, blocks))
+        leaves[(kind, index)] = leaf
+
+    for index in range(16):
+        add_node("agent-root", index, 12)
+        add_node("branch-a", index, 4, leaves[("agent-root", index)])
+        add_node("branch-b", index, 4, leaves[("agent-root", index)])
+        add_node("branch-b-failure", index, 8, leaves[("branch-b", index)])
+        add_node("branch-b-retry", index, 8, leaves[("branch-b-failure", index)])
+    for kind in ("tier-pressure", "ssd-pressure", "tool-scan"):
+        for index in range(48):
+            add_node(kind, index, 8)
+
+    requests: list[RequestSpec] = []
+    latest_request_by_leaf: dict[str, str] = {}
+
+    def append(
+        phase_index: int,
+        kind: str,
+        index: int,
+        *,
+        parent_kind: str | None = None,
+    ) -> None:
+        phase = phase_order[phase_index]
+        leaf = leaves[(kind, index)]
+        parent_request_id = (
+            latest_request_by_leaf[leaves[(parent_kind, index)]]
+            if parent_kind is not None
+            else None
+        )
+        request_id = f"{point_id}-w{phase_index:02d}-{len(requests) % 48:02d}"
+        requests.append(
+            RequestSpec(
+                request_id=request_id,
+                timestamp=float(len(requests)),
+                leaf_id=leaf,
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase=phase,
+                scenario=phase,
+                tenant_id=f"agent-{index % 16:03d}",
+                parent_request_id=parent_request_id,
+                epoch=phase_index,
+                score_window=phase,
+            )
+        )
+        latest_request_by_leaf[leaf] = request_id
+
+    for repeat in range(3):
+        for index in range(16):
+            append(0, "agent-root", index)
+    for index in range(48):
+        append(1, "tier-pressure", index)
+    for repeat in range(3):
+        for index in range(16):
+            append(
+                2,
+                "branch-a",
+                index,
+                parent_kind="agent-root" if repeat == 0 else None,
+            )
+    for index in range(16):
+        append(3, "branch-b", index, parent_kind="agent-root")
+        append(3, "branch-b-failure", index, parent_kind="branch-b")
+        append(3, "branch-b-failure", index)
+    for repeat in range(3):
+        for index in range(16):
+            append(4, "branch-a", index)
+    for index in range(48):
+        append(5, "ssd-pressure", index)
+    for repeat in range(3):
+        for index in range(16):
+            append(
+                6,
+                "branch-b-retry",
+                index,
+                parent_kind="branch-b-failure" if repeat == 0 else None,
+            )
+    for index in range(48):
+        append(7, "tool-scan", index)
+    for repeat in range(3):
+        for index in range(16):
+            append(8, "branch-a", index)
+    for repeat in range(3):
+        for index in range(16):
+            append(9, "branch-b-retry", index)
+
+    return _build_regret2_windowed_point(
+        point_id,
+        phase_order=phase_order,
+        nodes=nodes,
+        requests=requests,
+        session_count=16,
+        description=(
+            "Growing agent branches with real request parents across tier and tool pressure."
+        ),
+    )
+
+
+def build_regret2_stable_rag_point() -> WorkloadPointSpec:
+    point_id = "regret2-stable-rag-480"
+    phase_order = (
+        "stable-hot-warmup",
+        "cold-doc-pressure",
+        "hot-recall",
+        "retrieval-scan-a",
+        "secondary-stable",
+        "retrieval-scan-b",
+        "hot-secondary-mix",
+        "retrieval-scan-c",
+        "hot-return",
+        "hot-rerecall",
+    )
+    nodes: list[ContentNode] = []
+    leaves: dict[tuple[str, int], str] = {}
+
+    def add_roots(kind: str, count: int, blocks: int) -> None:
+        for index in range(count):
+            leaf = f"{point_id}-{kind}-{index:03d}"
+            nodes.append(ContentNode(leaf, None, blocks))
+            leaves[(kind, index)] = leaf
+
+    add_roots("hot", 8, 12)
+    add_roots("secondary", 8, 12)
+    for kind in ("cold-doc", "retrieval-a", "retrieval-b", "retrieval-c"):
+        add_roots(kind, 48, 8)
+    requests: list[RequestSpec] = []
+
+    def append(phase_index: int, kind: str, index: int) -> None:
+        phase = phase_order[phase_index]
+        if kind == "hot":
+            tenant_index = index
+        elif kind == "secondary":
+            tenant_index = index + 8
+        else:
+            tenant_index = index % 16
+        requests.append(
+            RequestSpec(
+                request_id=f"{point_id}-w{phase_index:02d}-{len(requests) % 48:02d}",
+                timestamp=float(len(requests)),
+                leaf_id=leaves[(kind, index)],
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase=phase,
+                scenario=phase,
+                tenant_id=f"stable-{tenant_index:03d}",
+                epoch=phase_index,
+                score_window=phase,
+            )
+        )
+
+    for repeat in range(6):
+        for index in range(8):
+            append(0, "hot", index)
+    for index in range(48):
+        append(1, "cold-doc", index)
+    for repeat in range(6):
+        for index in range(8):
+            append(2, "hot", index)
+    for index in range(48):
+        append(3, "retrieval-a", index)
+    for repeat in range(6):
+        for index in range(8):
+            append(4, "secondary", index)
+    for index in range(48):
+        append(5, "retrieval-b", index)
+    for repeat in range(3):
+        for index in range(8):
+            append(6, "hot", index)
+            append(6, "secondary", index)
+    for index in range(48):
+        append(7, "retrieval-c", index)
+    for repeat in range(6):
+        for index in range(8):
+            append(8, "hot", index)
+    for repeat in range(6):
+        for index in range(8):
+            append(9, "hot", index)
+
+    return _build_regret2_windowed_point(
+        point_id,
+        phase_order=phase_order,
+        nodes=nodes,
+        requests=requests,
+        session_count=16,
+        description=(
+            "Stable hot and secondary roots separated by one-shot RAG retrieval scans."
+        ),
+    )
+
+
 def build_regret2_extension_point() -> WorkloadPointSpec:
     return _build_regret2_point(
         "regret2-extension-800",
@@ -1344,6 +1718,9 @@ def build_regret2_workloads() -> tuple[WorkloadPointSpec, ...]:
         build_regret2_mechanism_point(),
         build_regret2_smoke_point(),
         build_regret2_long_trace_point(),
+        build_regret2_scan_drift_point(),
+        build_regret2_branch_tier_point(),
+        build_regret2_stable_rag_point(),
         build_regret2_extension_point(),
     )
 
@@ -1354,6 +1731,9 @@ def build_regret2_point(point_id: str) -> WorkloadPointSpec:
         "regret2-mechanism": "regret2-mechanism-16",
         "regret2-smoke": "regret2-smoke-64",
         "regret2-long": "regret2-long-480",
+        "regret2-scan-drift": "regret2-scan-drift-480",
+        "regret2-branch-tier": "regret2-branch-tier-480",
+        "regret2-stable-rag": "regret2-stable-rag-480",
         "regret2-extension": "regret2-extension-800",
     }
     return points[aliases.get(point_id, point_id)]
@@ -1387,12 +1767,15 @@ __all__ = [
     "build_high_stable_hot_cold_point",
     "build_multi_tenant_abrupt_recall_point",
     "build_native_workloads",
+    "build_regret2_branch_tier_point",
     "build_regret2_extension_point",
     "build_regret2_long_trace",
     "build_regret2_long_trace_point",
     "build_regret2_mechanism_point",
     "build_regret2_point",
+    "build_regret2_scan_drift_point",
     "build_regret2_smoke_point",
+    "build_regret2_stable_rag_point",
     "build_regret2_workloads",
     "build_rag_long_doc_point",
 ]

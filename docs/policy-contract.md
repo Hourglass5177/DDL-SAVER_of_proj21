@@ -23,7 +23,9 @@ allocator 和 manager 执行动作。只有候选已从policy map移除后才改
 
 `regret2` 为每个tier维护LRU与reuse-prefix两个专家。策略拥有增量resident index，但index只记录逻辑内容、
 完整group、LRU/value优先级和tier，不记录物理slot或block ID。两个专家只有形成相同释放单位的完整终态计划时才进入
-选择；manager返回的实际应用逻辑group必须与选择闭合，request clean finish才提交延迟反馈，abort丢弃。
+选择；manager返回的实际应用逻辑group必须与选择闭合。exact applied 后立即建立 provisional action；action request
+clean 才允许提交、abort 删除动作。其他 request 的完整 access 形成 factual 或动作时 fallback counterfactual，feedback
+request clean 提交、abort rearm。恢复成本相对 recompute 归一化，缺失成本和逻辑重计算世代失配只 censor，不写成零损失。
 CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给出的有界victim集合内排序。
 
 策略不得使用 phase、scenario、tenant、未来访问、物理 slot ID 或 resident 全表扫描；不得直接修改

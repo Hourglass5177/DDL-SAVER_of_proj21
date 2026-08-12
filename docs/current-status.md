@@ -58,6 +58,41 @@ benchmark 与任意最大上下文尚无证据。
 
 ## 当前唯一任务、下一步与停止条件
 
-当前没有获批的性能冲刺。仓库文档与分支收敛完成后保持冻结；heldout、容量搜索、800 请求扩展、
-`M_working-set`、goodput 边界和新矩阵都必须获得新的书面 Go 才能运行。若未来启动冲刺，只选择一个
-瓶颈、一个主指标、一个固定点、一个 baseline 和一个 guardrail；无预设最小收益立即停止。
+本轮 **Regret2 feedback-v2 单点冲刺已经停止，不再拥有性能 Go**。唯一瓶颈是 v1 把未执行专家的驻留内容误作
+零损失、把 CPU/SSD/recompute 恢复代价压成同一单位，并在 feedback request abort 后丢失可学习引用，
+导致在线反馈存在语义偏差。本轮已实现事务性、cost-aware 反馈质量修复，但离线主指标未达到晋级
+门槛，因此不把第三专家加入在线动作空间，也不运行原生性能固定点或四场景矩阵。
+
+- 固定点：现有 `regret2-long-480`，Qwen3-4B、FP8/Triton、3 RPS、32 output tokens、16-token block、
+  GPU/CPU/SSD=`160/192/224` blocks；前 2 个窗口 warmup，后 8 个窗口评分。
+- baseline：冻结 v1 repeat 的评分窗口 continuous physical `48,864/89,088` tokens；公平 LRU 为
+  `40,960/89,088`。主指标只使用评分窗口 continuous physical tokens。
+- 最便宜证伪：共享语义回放先要求 feedback-v2 相对 v1 `>=3%`；同时 cost attribution coverage
+  `>=90%`、censor rate `<=10%`。失败时只允许一次由证据指向的根因修复，仍失败即停止该方向。
+- 原生 Candidate 门槛：feedback-v2 单独达到 `>=50,330` scored continuous physical tokens
+  （相对 v1 repeat `>=3%`），请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、P95 TTFT
+  `<=120%` LRU，并通过代表性输出与真实 CPU/SSD load 资格。失败时同样只允许一次根因修复和一次重跑。
+- 只有 feedback-v2 通过后，才可影子评估一个 expected-recovery-cost 专家；它必须在两个开发 trace
+  上具备足够分歧与覆盖且归一化损失比最佳现有单专家低 `>=5%`，才进入在线固定点。在线增量还需
+  相对修复后的两专家 feedback-v2 `>=3%` 且 `>=1,024 tokens`，否则删除在线路径。
+- 最终候选才逐步运行四个独立 480 请求长场景；至少 3/4 相对各自 LRU 同时提升 `>=5%` 且
+  `>=1,024 tokens`，第四个不低于 `-1%`，并继续满足吞吐与 TTFT guardrail。主固定点只重复一次，
+  两次候选结果差异 `<=1%` 且均达标。若中途已经不可能满足 3/4，立即停止剩余矩阵。
+
+实现结果：
+
+- feedback-v2 已将 exact applied action 立即登记为 provisional ledger；action/feedback request 分别执行
+  clean/abort，feedback abort 会 rearm；同请求动作不自反馈；chosen、counterfactual 和 overlap 分别按
+  事实或动作时 fallback 成本归因；空请求不衰减，缺失/失配显式 censor。
+- source cost 使用 complete access 路径的 CPU transfer、SSD worker EWMA 与 recompute EWMA，并按
+  recompute cost 归一化；逻辑重计算世代跨三级迁移保持不变，不依赖物理 block ID。
+- 唯一一次根因修复后，同一离线 `2x2` 复跑中：`regret2-long-480` v2/v1 评分 physical 为
+  `64,832/64,832`，`regret2-scan-drift-480` 为 `50,560/50,560`，两者增量均为 `0% < 3%`。
+  long 的 coverage/censor 为 `99.774%/0.226%`，scan-drift 为 `100%/0%`；capacity censor 均为 0，
+  epoch mismatch 从 `1,436/87` 降至 `19/0`。反馈质量门槛通过，但收益门槛失败。
+- 三个新 480 请求长场景及活跃语义测试已经保留，供未来新的结构性策略使用；它们不构成本轮
+  performance qualification。
+
+停止结论：不把 feedback-v2 宣称为性能候选，不运行 native candidate、第三专家、四场景矩阵、
+heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 或 goodput 边界。当前只允许完成
+受影响正确性/Release 验证、稳定文档和仓库整理；冻结 v1 的正式性能证据继续有效。

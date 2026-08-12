@@ -30,6 +30,7 @@ class ResidentCandidate:
     lru_event: int
     value: ResidentValue
     event_sequence: int
+    residency_epoch: int
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class _ResidentGroup:
     values: dict[int, ResidentValue] = field(default_factory=dict)
     lru_event: int = 0
     version: int = 0
+    residency_epoch: int = 0
 
     @property
     def complete(self) -> bool:
@@ -180,6 +182,7 @@ class ResidentCandidateIndex:
             tier: _PriorityQueue() for tier in tier_names
         }
         self._event_sequence = 0
+        self._residency_epoch_sequence = 0
 
     @property
     def event_sequence(self) -> int:
@@ -247,6 +250,8 @@ class ResidentCandidateIndex:
         event = self._next_event()
         if not was_complete and group.complete:
             group.lru_event = event
+            self._residency_epoch_sequence += 1
+            group.residency_epoch = self._residency_epoch_sequence
         group.version = event
         self._publish_priority(tier, logical_content_id, group)
         return event
@@ -315,6 +320,15 @@ class ResidentCandidateIndex:
             )
         )
 
+    def residency_epoch(
+        self, tier: str, logical_content_id: Hashable
+    ) -> int | None:
+        tier = self._tier(tier)
+        group = self._groups[tier].get(logical_content_id)
+        if group is None or not group.complete:
+            return None
+        return group.residency_epoch
+
     def _snapshot(
         self,
         tier: str,
@@ -332,6 +346,7 @@ class ResidentCandidateIndex:
             lru_event=group.lru_event,
             value=group.value(),
             event_sequence=group.version,
+            residency_epoch=group.residency_epoch,
         )
 
     def plan(
@@ -402,6 +417,7 @@ class ResidentCandidateIndex:
     def state_summary(self) -> dict[str, Any]:
         return {
             "event_sequence": self._event_sequence,
+            "residency_epoch_sequence": self._residency_epoch_sequence,
             "tiers": {
                 tier: {
                     "member_groups": len(groups),

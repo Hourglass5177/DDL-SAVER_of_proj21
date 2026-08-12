@@ -17,6 +17,8 @@ from experiments.workload_generation.scenarios import (
     build_active_kv_workloads,
     build_capacity_point,
     build_native_workloads,
+    build_regret2_point,
+    build_regret2_workloads,
 )
 
 
@@ -31,6 +33,23 @@ class _CharacterTokenizer:
 
 def _points():
     return {point.point_id: point for point in build_native_workloads()}
+
+
+def _phase_requests(point, phase: str):
+    return [request for request in point.requests if request.phase == phase]
+
+
+def _token_lcp(left: list[int], right: list[int]) -> int:
+    return next(
+        (
+            index
+            for index, (left_token, right_token) in enumerate(
+                zip(left, right, strict=False)
+            )
+            if left_token != right_token
+        ),
+        min(len(left), len(right)),
+    )
 
 
 def test_suite_restores_growth_branch_stable_scan_and_drift_semantics():
@@ -873,3 +892,234 @@ def test_every_suite_point_has_an_explicit_same_server_output_probe():
         else:
             assert pool["binding"] == "native_tier_geometry_required"
             assert pool["enforced_by_runner"] is True
+
+
+def test_regret2_qualification_workloads_are_registered_as_fixed_10x48_windows(
+    monkeypatch, capsys
+):
+    expected_phases = {
+        "regret2-scan-drift-480": (
+            "old-hot-warm",
+            "pressure",
+            "old-recall",
+            "scan-a",
+            "old-new-36-12",
+            "scan-b",
+            "old-new-12-36",
+            "new-stable",
+            "return-36-12",
+            "old-rerecall",
+        ),
+        "regret2-branch-tier-480": (
+            "agent-root-warmup",
+            "tier-pressure",
+            "branch-a",
+            "branch-b-failure",
+            "branch-a-recall",
+            "ssd-pressure",
+            "branch-b-retry",
+            "tool-scan",
+            "branch-a-return",
+            "branch-b-return",
+        ),
+        "regret2-stable-rag-480": (
+            "stable-hot-warmup",
+            "cold-doc-pressure",
+            "hot-recall",
+            "retrieval-scan-a",
+            "secondary-stable",
+            "retrieval-scan-b",
+            "hot-secondary-mix",
+            "retrieval-scan-c",
+            "hot-return",
+            "hot-rerecall",
+        ),
+    }
+    registered = {point.point_id: point for point in build_regret2_workloads()}
+    assert "regret2-long-480" in registered
+
+    for point_id, phase_order in expected_phases.items():
+        point = build_regret2_point(point_id)
+        assert registered[point_id] == point
+        assert len(point.requests) == 480
+        assert list(dict.fromkeys(request.phase for request in point.requests)) == list(
+            phase_order
+        )
+        assert Counter(request.phase for request in point.requests) == {
+            phase: 48 for phase in phase_order
+        }
+        assert tuple(request.score_window for request in point.requests) == tuple(
+            request.phase for request in point.requests
+        )
+        assert point.score_phases == phase_order[2:]
+        assert point.scored_window_phases == phase_order[2:]
+        rebuilt = build_regret2_point(point_id)
+        assert rebuilt.nodes == point.nodes
+        assert rebuilt.requests == point.requests
+
+    monkeypatch.setattr(sys, "argv", ["workload-generation", "--list"])
+    assert workload_main() == 0
+    listed = set(capsys.readouterr().out.splitlines())
+    assert set(expected_phases) <= listed
+
+
+def test_regret2_scan_drift_materializes_fixed_recall_and_mix_accesses():
+    point = build_regret2_point("regret2-scan-drift-480")
+    tokenizer = _CharacterTokenizer()
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    assert len({row["session_id"] for row in rows}) == point.session_count == 32
+
+    def leaves(phase: str) -> list[str]:
+        return [request.leaf_id for request in _phase_requests(point, phase)]
+
+    assert leaves("old-hot-warm") == leaves("old-recall") == leaves("old-rerecall")
+    expected_mix = {
+        "old-new-36-12": (36, 12),
+        "old-new-12-36": (12, 36),
+        "return-36-12": (36, 12),
+    }
+    for phase, counts in expected_mix.items():
+        phase_leaves = leaves(phase)
+        old_count = sum("-old-" in leaf for leaf in phase_leaves)
+        assert (old_count, len(phase_leaves) - old_count) == counts
+    assert leaves("old-new-36-12") == leaves("return-36-12")
+
+    assert {
+        node.block_count
+        for node in point.nodes
+        if "-old-" in node.content_id or "-new-" in node.content_id
+    } == {12}
+    scan_leaves = {
+        request.leaf_id
+        for phase in ("pressure", "scan-a", "scan-b")
+        for request in _phase_requests(point, phase)
+    }
+    assert len(scan_leaves) == 144
+    assert {point.node_map()[leaf].block_count for leaf in scan_leaves} == {8}
+
+    materialized_by_phase = {
+        phase: [row for row in rows if row["phase"] == phase]
+        for phase in ("old-hot-warm", "pressure", "scan-a", "scan-b")
+    }
+    assert all(
+        row["eligible_reuse_tokens"] == 192
+        for row in materialized_by_phase["old-hot-warm"][16:]
+    )
+    assert all(
+        row["eligible_reuse_tokens"] == 0
+        for phase in ("pressure", "scan-a", "scan-b")
+        for row in materialized_by_phase[phase]
+    )
+
+
+def test_regret2_branch_tier_has_real_growth_edges_and_materialized_parent_lcp():
+    point = build_regret2_point("regret2-branch-tier-480")
+    tokenizer = _CharacterTokenizer()
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    by_id = {row["request_id"]: row for row in rows}
+    assert len({row["session_id"] for row in rows}) == point.session_count == 16
+
+    assert sum(node.parent_id is not None for node in point.nodes) == 64
+    parent_rows = [row for row in rows if row["parent_request_id"]]
+    assert len(parent_rows) == 64
+    expected_prefix_tokens = {
+        "branch-a": 256,
+        "branch-b": 256,
+        "branch-b-failure": 384,
+        "branch-b-retry": 512,
+    }
+    for row in parent_rows:
+        parent = by_id[row["parent_request_id"]]
+        parent_ids = tokenizer.encode(parent["prompt"])
+        child_ids = tokenizer.encode(row["prompt"])
+        assert child_ids[: len(parent_ids)] == parent_ids
+        assert row["parent_token_lcp_tokens"] == len(parent_ids)
+        assert _token_lcp(parent_ids, child_ids) == len(parent_ids)
+        kind = next(
+            kind
+            for kind in sorted(expected_prefix_tokens, key=len, reverse=True)
+            if f"-{kind}-" in row["prefix_group"]
+        )
+        assert row["prefix_tokens"] == expected_prefix_tokens[kind]
+        assert row["prompt_tokens"] == expected_prefix_tokens[kind] + 1
+
+    agent_zero = [
+        row
+        for row in rows
+        if row["session_id"] == "agent-000"
+        and row["prefix_group"].removeprefix(f"{point.point_id}-").startswith(
+            ("agent-root-", "branch-")
+        )
+    ]
+    assert sorted(set(row["prefix_tokens"] for row in agent_zero)) == [
+        192,
+        256,
+        384,
+        512,
+    ]
+    assert [
+        request.leaf_id for request in _phase_requests(point, "branch-a")
+    ] == [
+        request.leaf_id for request in _phase_requests(point, "branch-a-recall")
+    ] == [
+        request.leaf_id for request in _phase_requests(point, "branch-a-return")
+    ]
+    assert [
+        request.leaf_id for request in _phase_requests(point, "branch-b-retry")
+    ] == [
+        request.leaf_id for request in _phase_requests(point, "branch-b-return")
+    ]
+    for phase in ("tier-pressure", "ssd-pressure", "tool-scan"):
+        phase_requests = _phase_requests(point, phase)
+        assert len({request.leaf_id for request in phase_requests}) == 48
+        assert {
+            point.node_map()[request.leaf_id].block_count for request in phase_requests
+        } == {8}
+
+
+def test_regret2_stable_rag_replays_stable_roots_and_keeps_retrieval_one_shot():
+    point = build_regret2_point("regret2-stable-rag-480")
+    tokenizer = _CharacterTokenizer()
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    assert len({row["session_id"] for row in rows}) == point.session_count == 16
+
+    assert Counter(node.block_count for node in point.nodes) == {12: 16, 8: 192}
+
+    def leaves(phase: str) -> list[str]:
+        return [request.leaf_id for request in _phase_requests(point, phase)]
+
+    assert (
+        leaves("stable-hot-warmup")
+        == leaves("hot-recall")
+        == leaves("hot-return")
+        == leaves("hot-rerecall")
+    )
+    mixed = leaves("hot-secondary-mix")
+    assert sum("-hot-" in leaf for leaf in mixed) == 24
+    assert sum("-secondary-" in leaf for leaf in mixed) == 24
+
+    retrieval_phases = (
+        "cold-doc-pressure",
+        "retrieval-scan-a",
+        "retrieval-scan-b",
+        "retrieval-scan-c",
+    )
+    retrieval_requests = [
+        request
+        for phase in retrieval_phases
+        for request in _phase_requests(point, phase)
+    ]
+    assert len({request.leaf_id for request in retrieval_requests}) == 192
+    assert all(
+        point.node_map()[request.leaf_id].block_count == 8
+        for request in retrieval_requests
+    )
+
+    retrieval_ids = {request.request_id for request in retrieval_requests}
+    assert all(
+        row["eligible_reuse_tokens"] == 0
+        for row in rows
+        if row["request_id"] in retrieval_ids
+    )
+    hot_warm_rows = [row for row in rows if row["phase"] == "stable-hot-warmup"]
+    assert all(row["eligible_reuse_tokens"] == 192 for row in hot_warm_rows[8:])

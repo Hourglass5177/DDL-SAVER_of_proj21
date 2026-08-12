@@ -13,8 +13,8 @@ python -m experiments.workload_generation \
   --output-dir tmp/workloads
 ```
 
-`--list` 共列出 19 个点。默认 `--point all` 只物化下面 10 个 native 场景；5 个 active-KV 点和
-4 个 Regret2 点必须显式选择。
+`--list` 共列出 22 个点。默认 `--point all` 只物化下面 10 个 native 场景；5 个 active-KV 点和
+7 个 Regret2 点必须显式选择。
 
 | 默认点 | 设计语义 |
 |---|---|
@@ -31,7 +31,8 @@ python -m experiments.workload_generation \
 
 显式点为 `active-kv-long`、`active-kv-boundary`、`active-kv-capacity`、`active-kv-shared-branch`、
 `active-kv-tier-growing`，以及 `regret2-mechanism-16`、`regret2-smoke-64`、`regret2-long-480`、
-`regret2-extension-800`。小点用于机制与退化检查；正式 Regret2 特色由长 trace 判断。
+`regret2-scan-drift-480`、`regret2-branch-tier-480`、`regret2-stable-rag-480`、`regret2-extension-800`。
+小点用于机制与退化检查；三个新增 480 请求点覆盖 scan/drift、branch/tier 和 stable/RAG 长期适应语义。
 
 输出是 canonical v2 `requests.jsonl` 与 `manifest.json`。parent/depends-on edge 等待父请求终态；同 phase
 无依赖请求保持并发；phase 之间有完成 barrier。物化器使用目标 tokenizer 核对增长 edge 的完整块 LCP，

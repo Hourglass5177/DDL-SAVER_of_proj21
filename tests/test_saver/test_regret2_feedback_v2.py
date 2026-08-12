@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import pytest
+
+from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
+
+
+def _plan(
+    expert: str,
+    *entries: tuple[bytes, int, str, float | None],
+) -> Regret2Plan:
+    return Regret2Plan(
+        expert,
+        tuple(entry[0] for entry in entries),
+        tuple(1 for _entry in entries),
+        tuple(entry[1] for entry in entries),
+        tuple(entry[2] for entry in entries),
+        tuple(entry[3] for entry in entries),
+    )
+
+
+def _select_and_close(
+    engine: Regret2Engine,
+    request_id: str,
+    plans: tuple[Regret2Plan, Regret2Plan],
+):
+    decision = engine.select("gpu", request_id, plans)
+    assert decision is not None
+    assert engine.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    return decision
+
+
+def test_chosen_only_uses_factual_source_and_cost() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+    assert engine.finish_request("action", commit_allowed=True).published_decisions == 1
+
+    assert engine.observe_access(
+        "feedback",
+        b"chosen",
+        source="cpu_primary",
+        cost=0.25,
+        epoch=1,
+    ) == 1
+    assert engine.finish_request("feedback", commit_allowed=True).feedback_updates == 1
+
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.25, 0.0))
+    assert summary["attribution_modes"]["factual"] == 1
+    assert summary["attribution_sources"] == {"cpu_primary": 1}
+
+
+def test_unchosen_same_tier_access_uses_action_snapshot_counterfactual() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"retained", 2, "recompute", 0.8)),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback",
+        b"retained",
+        source="gpu",
+        cost=0.0,
+        epoch=2,
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((0.0, -0.8))
+    assert summary["attribution_modes"]["counterfactual"] == 1
+    assert summary["attribution_sources"] == {"recompute": 1}
+
+
+def test_overlap_assigns_the_same_factual_cost_to_both_experts() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"overlap", 3, "cpu_primary", 0.4),
+            (b"chosen", 4, "cpu_primary", 0.4),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"overlap", 3, "cpu_primary", 0.4),
+            (b"other", 5, "recompute", 0.9),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback",
+        b"overlap",
+        source="cpu_primary",
+        cost=0.35,
+        epoch=3,
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.175, -0.175))
+    assert summary["attribution_modes"]["overlap"] == 1
+
+
+def test_action_abort_deletes_provisional_action_and_feedback() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+    assert engine.observe_access(
+        "feedback", b"chosen", source="cpu_primary", cost=0.3, epoch=1
+    ) == 1
+
+    engine.finish_request("action", commit_allowed=False)
+    feedback = engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert feedback.feedback_updates == 0
+    assert summary["open_decisions"] == 0
+    assert summary["feedback_pending"] == 0
+    assert summary["tiers"]["gpu"]["scores"] == (0.0, 0.0)
+
+
+def test_feedback_abort_rearms_the_causal_reference() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "aborted", b"chosen", source="cpu_primary", cost=0.2, epoch=1
+    ) == 1
+    engine.finish_request("aborted", commit_allowed=False)
+    assert engine.state_summary()["candidate_refs"] == 2
+
+    assert engine.observe_access(
+        "clean", b"chosen", source="ssd_promotion", cost=0.6, epoch=1
+    ) == 1
+    assert engine.finish_request("clean", commit_allowed=True).feedback_updates == 1
+    assert engine.state_summary()["tiers"]["gpu"]["scores"] == pytest.approx(
+        (-0.6, 0.0)
+    )
+
+
+def test_feedback_clean_can_precede_action_clean() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+    assert engine.observe_access(
+        "feedback", b"chosen", source="cpu_primary", cost=0.45, epoch=1
+    ) == 1
+
+    early = engine.finish_request("feedback", commit_allowed=True)
+    assert early.feedback_updates == 0
+    assert engine.state_summary()["feedback_pending"] == 1
+
+    action = engine.finish_request("action", commit_allowed=True)
+    assert action.published_decisions == 1
+    assert action.feedback_updates == 1
+    assert engine.state_summary()["tiers"]["gpu"]["scores"] == pytest.approx(
+        (-0.45, 0.0)
+    )
+
+
+def test_action_request_does_not_train_on_its_own_eviction() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+
+    assert engine.observe_access(
+        "action", b"chosen", source="cpu_primary", cost=0.3, epoch=1
+    ) == 0
+    commit = engine.finish_request("action", commit_allowed=True)
+
+    assert commit.feedback_updates == 0
+    assert engine.state_summary()["candidate_refs"] == 2
+
+
+def test_missing_cost_and_epoch_mismatch_are_censored() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"missing", 1, "cpu_primary", 0.4),
+            (b"stale", 2, "cpu_primary", 0.4),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"other-1", 3, "recompute", 0.9),
+            (b"other-2", 4, "recompute", 0.9),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "missing", b"missing", source="cpu_primary", cost=None, epoch=1
+    ) == 0
+    assert engine.observe_access(
+        "stale", b"stale", source="cpu_primary", cost=0.4, epoch=99
+    ) == 0
+    engine.finish_request("missing", commit_allowed=True)
+    engine.finish_request("stale", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["censors"]["missing_cost"] == 1
+    assert summary["censors"]["epoch_mismatch"] == 1
+    assert summary["tiers"]["gpu"]["scores"] == (0.0, 0.0)
+
+
+def test_new_same_tier_action_supersedes_old_content_reference() -> None:
+    engine = Regret2Engine()
+    first = (
+        _plan("lru", (b"shared", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"old-other", 1, "recompute", 0.9)),
+    )
+    second = (
+        _plan("lru", (b"shared", 2, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"new-other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "first-action", first)
+    engine.finish_request("first-action", commit_allowed=True)
+    _select_and_close(engine, "second-action", second)
+    engine.finish_request("second-action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback", b"shared", source="gpu_primary", cost=0.0, epoch=2
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["censors"]["epoch_mismatch"] == 0
+    assert summary["attribution_events"] == 1
+
+
+def test_feedback_decays_per_event_and_empty_request_does_not_decay() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"chosen-1", 1, "cpu_primary", 0.4),
+            (b"chosen-2", 2, "cpu_primary", 0.4),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"other-1", 3, "recompute", 0.9),
+            (b"other-2", 4, "recompute", 0.9),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+    engine.observe_access(
+        "feedback", b"chosen-1", source="cpu_primary", cost=0.5, epoch=1
+    )
+    engine.observe_access(
+        "feedback", b"chosen-2", source="cpu_primary", cost=0.25, epoch=2
+    )
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 2
+    before = engine.state_summary()["tiers"]["gpu"]["scores"]
+    assert before == pytest.approx((-0.25 * engine.decay - 0.125, 0.0))
+
+    assert engine.finish_request("empty", commit_allowed=True).feedback_updates == 0
+    after = engine.state_summary()["tiers"]["gpu"]["scores"]
+    assert after == before
+
+
+def test_capacity_rejects_new_work_without_dropping_selected_or_open_action() -> None:
+    engine = Regret2Engine(pending_capacity=1)
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    first = engine.select("gpu", "first", plans)
+    assert first is not None
+    assert engine.select("gpu", "blocked-selected", plans) is None
+    assert engine.state_summary()["selected_pending"] == 1
+
+    assert engine.close_applied(
+        first.token,
+        first.plan.logical_content_ids,
+        first.plan.release_units,
+    )
+    assert engine.select("gpu", "blocked-open", plans) is None
+    summary = engine.state_summary()
+    assert summary["open_decisions"] == 1
+    assert summary["candidate_refs"] == 2
+    assert summary["capacity_censors"] == 2
+
+
+def test_reset_censors_pending_action() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    _select_and_close(engine, "action", plans)
+
+    engine.reset()
+
+    summary = engine.state_summary()
+    assert summary["reset_censors"] == 1
+    assert summary["open_decisions"] == 0
