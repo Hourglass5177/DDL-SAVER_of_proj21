@@ -58,7 +58,7 @@ benchmark 与任意最大上下文尚无证据。
 
 ## 当前唯一任务、下一步与停止条件
 
-当前书面 Go 批准 **feedback-v2 原生正确性/非退化固定点**。v1 把未执行专家的驻留内容误作零损失、
+当前书面 Go 批准 **feedback-v2 原生根因消融**。v1 把未执行专家的驻留内容误作零损失、
 把 CPU/SSD/recompute 恢复代价压成同一单位，并在 feedback request abort 后丢失可学习引用；v2 已修复
 这些反馈漏洞。反馈修复自身不承担增加命中率的职责，离线主指标持平不能否决后续新专家。
 
@@ -68,9 +68,15 @@ benchmark 与任意最大上下文尚无证据。
   `40,960/89,088`。主指标只使用评分窗口 continuous physical tokens。
 - 已完成离线语义资格：两个开发 trace 的 cost attribution coverage 为 `99.774%/100%`，censor rate
   `0.226%/0%`；v2/v1 评分 physical 均持平。它证明反馈基础可信，不是性能 No-Go。
+- 首次原生结果为 scored physical `48,672`（v1 `48,864`）、吞吐 `2.99849 req/s`，但 mean/P95 TTFT
+  `63.53/107.32 ms`，相对 v1 增加 `11.79%/10.34%`。它证明当前实现不能直接视为合格；总 physical
+  持平也不能掩盖 GPU-local 向 CPU/SSD 深层恢复迁移。
 - 当前原生非退化门槛：代表性输出正确且真实完成 CPU/SSD load；评分 continuous physical 不低于冻结
   v1 repeat 的 `99%`（`>=48,376`）；请求/Token 吞吐均 `>=95%` LRU，mean TTFT `<=110%` LRU、
   P95 TTFT `<=120%` LRU。只运行一次固定点；若失败，先定位确切根因并只允许一次修复后重跑。
+- 最短根因路径固定为两项：先由 v1 负责选择、v2 只做 shadow feedback，隔离新增事务/计时热路径开销；
+  再修正动作本身 demotion destination 的 hypothetical fallback，并报告 GPU-local/CPU/SSD 分层来源后运行
+  v2 选择。不得用总 physical 单项代替分层恢复和 TTFT。
 - v2 通过原生资格后，立即影子评估 expected-recovery-cost 专家；它必须在两个开发 trace
   上具备足够分歧与覆盖且归一化损失比最佳现有单专家低 `>=5%`，才进入在线固定点。在线增量还需
   相对修复后的两专家 feedback-v2 `>=3%` 且 `>=1,024 tokens`，否则删除在线路径。
@@ -92,7 +98,7 @@ benchmark 与任意最大上下文尚无证据。
 - 三个新 480 请求长场景及活跃语义测试已经保留，供未来新的结构性策略使用；它们不构成本轮
   performance qualification。
 
-下一步只运行 feedback-v2 原生正确性/非退化固定点；通过后实现第三专家 shadow，不直接上线。
+下一步只运行上述两项固定点根因消融；通过后实现第三专家 shadow，不直接上线。
 四场景在线矩阵、heldout、容量搜索、800 请求扩展、额外 seed/rate、`M_working-set` 与 goodput 边界
 仍未获批。冻结 v1 的正式性能证据继续有效。云端独立 worktree
 在 `9b0e599` 上完成受影响数据面 `134 passed`，最终 Release 为 `299 passed`，compileall 与

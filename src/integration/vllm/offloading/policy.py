@@ -276,14 +276,6 @@ class SAVERPolicyCoordinator:
     def _complete_regret2_groups(
         self, keys: Iterable[OffloadKey]
     ) -> tuple[_Regret2CandidateGroup, ...]:
-        if self.expected_kv_groups == 1:
-            return tuple(
-                _Regret2CandidateGroup(
-                    self.content_id(key), (key,), 1, order
-                )
-                for order, key in enumerate(keys)
-                if int(get_offload_group_idx(key)) == 0
-            )
         grouped: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
         for key in keys:
             grouped.setdefault(self.content_id(key), []).append(key)
