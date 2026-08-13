@@ -12,7 +12,10 @@ _EXPERTS = ("lru", "reuse_prefix", "expected_recovery_cost")
 _HORIZON = 64
 RISK_BUDGET_MAX_CANDIDATES = 256
 RISK_BUDGET_MAX_STATES = 20_000
-RISK_BUDGET_GREEDY_MAX_CANDIDATES = 32
+# Incremental pair evaluation no longer rebuilds a full plan per pair.  Match
+# the pure planner safety envelope so large actions can retain both feasible
+# baselines without spuriously failing the historical Q=32 limit.
+RISK_BUDGET_GREEDY_MAX_CANDIDATES = RISK_BUDGET_MAX_CANDIDATES
 
 
 def _integer(value: Any, name: str, *, minimum: int | None = None) -> int:

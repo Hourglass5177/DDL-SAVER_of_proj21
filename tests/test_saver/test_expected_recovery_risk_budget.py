@@ -525,3 +525,34 @@ def test_greedy_risk_budget_seed_evidence_fails_closed(failure: str) -> None:
         if failure == "missing_cost"
         else "seed_not_in_frontier"
     )
+
+
+def test_greedy_accepts_large_baseline_union_within_planner_limit() -> None:
+    planner = ExpectedRecoveryPlanner()
+    candidates = tuple(
+        _candidate(
+            f"large-{ordinal}",
+            reuse=ordinal % 3,
+            seen=4,
+            age=ordinal,
+            cost=0.1 + (ordinal % 5) * 0.1,
+        )
+        for ordinal in range(96)
+    )
+    lru = ExpectedRecoveryPlan("lru", candidates[:40])
+    reuse = ExpectedRecoveryPlan("reuse_prefix", candidates[40:80])
+    diagnostics: dict[str, object] = {}
+
+    result = planner.plan_risk_budget_greedy(
+        candidates,
+        40,
+        lru,
+        reuse,
+        0.05,
+        diagnostics=diagnostics,
+    )
+
+    assert result is not None
+    assert result.total_release_units == 40
+    assert diagnostics["candidate_count"] == 96
+    assert diagnostics["risk"] <= diagnostics["budget"]  # type: ignore[operator]
