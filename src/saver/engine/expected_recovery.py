@@ -273,6 +273,7 @@ class ShadowAction:
     online_erc_backing_safe: bool | None = None
     online_erc_fallback_sources: tuple[str, ...] | None = None
     online_erc_delta_source_safe: bool | None = None
+    online_erc_selected_delta_safe: bool | None = None
 
     def __post_init__(self) -> None:
         sequence = _integer(self.action_sequence, "action_sequence", minimum=0)
@@ -307,6 +308,7 @@ class ShadowAction:
                 any(flag is not None for flag in online_flags)
                 or self.online_erc_fallback_sources is not None
                 or self.online_erc_delta_source_safe is not None
+                or self.online_erc_selected_delta_safe is not None
             ):
                 raise ValueError("online ERC flags require an online ERC plan")
         else:
@@ -543,6 +545,7 @@ def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
                 "backing_safe": action.online_erc_backing_safe,
                 "online_fallback_sources": action.online_erc_fallback_sources,
                 "delta_source_safe": action.online_erc_delta_source_safe,
+                "selected_delta_safe": action.online_erc_selected_delta_safe,
                 "online_support": action.online_support,
             }
         )
@@ -922,7 +925,7 @@ def evaluate_expected_recovery(
         result
         for result in paired
         if result.get("clean_online_consistent") is True
-        and result.get("delta_source_safe") is True
+        and result.get("selected_delta_safe") is True
     )
     backing_units = sum(result["release_units"] for result in backing_support_paired)
     backing_losses = {
@@ -982,7 +985,7 @@ def evaluate_expected_recovery(
         "best_existing_loss": best_existing,
         "erc_improvement_vs_best_existing": improvement,
         "online_support_cohort": online_support_cohort,
-        "delta_support_cohort": delta_support_cohort,
+        "selected_delta_support_cohort": delta_support_cohort,
         "gate": {
             "passes": all(checks.values()),
             "checks": checks,
@@ -1052,6 +1055,7 @@ class _ParsedSnapshot:
     online_erc_backing_safe: bool | None = None
     online_erc_fallback_sources: tuple[str, ...] | None = None
     online_erc_delta_source_safe: bool | None = None
+    online_erc_selected_delta_safe: bool | None = None
 
     @property
     def plans(self) -> tuple[ExpectedRecoveryPlan, ...] | None:
@@ -1070,6 +1074,7 @@ def _parsed_online_output_fields(snapshot: _ParsedSnapshot) -> dict[str, Any]:
         "backing_safe": snapshot.online_erc_backing_safe,
         "online_fallback_sources": snapshot.online_erc_fallback_sources,
         "delta_source_safe": snapshot.online_erc_delta_source_safe,
+        "selected_delta_safe": snapshot.online_erc_selected_delta_safe,
         "online_support": (
             snapshot.clean_erc_matches_online_erc is True
             and snapshot.online_erc_source_safe is True
@@ -1149,6 +1154,7 @@ def _parse_snapshot_plans(
     online_erc_backing_safe = None
     online_erc_fallback_sources = None
     online_erc_delta_source_safe = None
+    online_erc_selected_delta_safe = None
     if (
         "online_candidates" in snapshot
         and _name(snapshot["tier"], "tier").lower() == "gpu"
@@ -1217,6 +1223,14 @@ def _parse_snapshot_plans(
                 )
                 for existing in existing_plans
             )
+            selected_baseline = next(
+                plan for plan in existing_plans
+                if plan.expert == baseline_expert
+            )
+            online_erc_selected_delta_safe = all(
+                sources_by_content[content_id] == "cpu_primary"
+                for content_id in online_ids - set(selected_baseline.content_ids)
+            )
     return _ParsedSnapshot(
         existing_plans=existing_plans,
         erc_plan=erc_plan,
@@ -1227,6 +1241,7 @@ def _parse_snapshot_plans(
         online_erc_backing_safe=online_erc_backing_safe,
         online_erc_fallback_sources=online_erc_fallback_sources,
         online_erc_delta_source_safe=online_erc_delta_source_safe,
+        online_erc_selected_delta_safe=online_erc_selected_delta_safe,
     )
 
 
@@ -1612,6 +1627,9 @@ def _reduce_expected_recovery_stream(
                     online_erc_delta_source_safe=(
                         parsed_snapshot.online_erc_delta_source_safe
                     ),
+                    online_erc_selected_delta_safe=(
+                        parsed_snapshot.online_erc_selected_delta_safe
+                    ),
                 )
             )
         except (TypeError, ValueError):
@@ -1912,7 +1930,7 @@ def _evaluate_expected_recovery_events(
                     )
             if not (
                 action.get("clean_online_consistent") is True
-                and action.get("delta_source_safe") is True
+                and action.get("selected_delta_safe") is True
             ):
                 continue
             backing_support_count += 1
@@ -1921,14 +1939,14 @@ def _evaluate_expected_recovery_events(
                 backing_support_loss_numerators[expert] += (
                     action["loss_by_expert"][expert] * action["release_units"]
                 )
-        backing_support_request_count += result["delta_support_cohort"][
+        backing_support_request_count += result["selected_delta_support_cohort"][
             "paired_request_count"
         ]
-        backing_support_strict_new_count += result["delta_support_cohort"][
+        backing_support_strict_new_count += result["selected_delta_support_cohort"][
             "strict_new_count"
         ]
         backing_support_strict_new_request_count += result[
-            "delta_support_cohort"
+            "selected_delta_support_cohort"
         ]["strict_new_request_count"]
         for name in sidecar_totals:
             sidecar_totals[name] += metadata[name]
@@ -2025,7 +2043,7 @@ def _evaluate_expected_recovery_events(
             "best_existing_loss": online_best_existing,
             "erc_improvement_vs_best_existing": online_improvement,
         },
-        "delta_support_cohort": {
+        "selected_delta_support_cohort": {
             "paired_action_count": backing_support_count,
             "paired_request_count": backing_support_request_count,
             "strict_new_count": backing_support_strict_new_count,
