@@ -101,7 +101,7 @@ def test_v3_factual_formula_for_four_sources(
     assert summary["recovery_cost_loss"] == pytest.approx(expected_recovery)
 
 
-def test_v3_action_lambda_scales_below_five_percent() -> None:
+def test_v3_action_lambda_is_not_double_normalized_for_large_actions() -> None:
     engine = _v3_engine()
     plans = (
         _plan("lru", (b"chosen", 20, 1, "cpu_primary", 0.2)),
@@ -119,7 +119,7 @@ def test_v3_action_lambda_scales_below_five_percent() -> None:
     engine.finish_request("feedback", commit_allowed=True)
 
     assert engine.state_summary()["tiers"]["gpu"]["scores"] == pytest.approx(
-        (-0.01, 0.0)
+        (-0.02, 0.0)
     )
 
 

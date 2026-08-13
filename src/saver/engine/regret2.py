@@ -845,10 +845,12 @@ class Regret2Engine:
         losses = [0.0] * len(self._experts)
         physical_miss_losses = [0.0] * len(self._experts)
         recovery_cost_losses = [0.0] * len(self._experts)
-        action_lambda = min(
-            0.05,
-            0.5 / float(action.plans[0].total_release_units),
-        )
+        # Candidate shares already sum to one across every complete action.
+        # Scaling the tier-cost term by total_release_units a second time made
+        # the recovery signal vanish for the large evictions that dominate
+        # long-context traces.  Keep a bounded five-percent action-level cost
+        # budget and let ``share`` distribute it among candidates.
+        action_lambda = 0.05
         selected_in_plan = action.selected_expert in candidate.experts
         if selected_in_plan:
             sources = (normalized_source,) * len(candidate.experts)
