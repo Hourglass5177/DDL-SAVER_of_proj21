@@ -3491,7 +3491,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         if (
             exact_plan is None
             and self.coordinator.policy_mode == "regret2"
-            and (not promotion or destructive_promotion)
         ):
 
             def legal(candidate: ResidentCandidate) -> bool:
@@ -3515,7 +3514,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 request_id=request_id,
                 legal=legal,
             )
-            if indexed_regret2 is None:
+            if indexed_regret2 is None and not promotion:
                 return None
         physical_window = (
             ()

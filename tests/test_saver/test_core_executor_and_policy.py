@@ -516,6 +516,36 @@ def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
     assert policy.pop_eviction_shortfall() is None
 
 
+def test_regret2_promotion_uses_global_indexed_safe_candidate() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(
+        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
+        coordinator,
+    )
+    unsafe = tuple(
+        _key(128 + index)
+        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW)
+    )
+    safe_outside_window = _key(250)
+    for index, key in enumerate((*unsafe, safe_outside_window)):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(unsafe)
+    policy.stage_eviction_once("regret2-promotion", promotion=True)
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [safe_outside_window]
+    assert all(key in policy.blocks for key in unsafe)
+    assert policy.pop_promotion_source_slot_offer() is None
+    assert policy.pop_eviction_shortfall() is None
+
+
 def test_active_chain_promotion_offers_lru_victim_without_ranking_unsafe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

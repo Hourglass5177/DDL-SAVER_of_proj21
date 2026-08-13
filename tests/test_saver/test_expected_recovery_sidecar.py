@@ -229,7 +229,7 @@ def test_cpu_snapshot_contains_full_legal_universe_and_closes_after_apply() -> N
 @pytest.mark.parametrize(
     ("policy_mode", "promotion", "path"),
     (
-        ("regret2", True, "cpu_promotion"),
+        ("lru", True, "cpu_promotion"),
         ("lru", False, "cpu_eviction"),
     ),
 )
