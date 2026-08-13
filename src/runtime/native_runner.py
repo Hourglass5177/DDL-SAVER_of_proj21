@@ -1991,6 +1991,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "--expected-recovery-mode"
             )
         args.expected_recovery_mode = "shadow"
+    if (args.cpu_gb > 0 or args.ssd_gb > 0) and any(
+        value in {
+            "--kv-cache-dtype=fp8_per_token_head",
+            "--kv-cache-dtype=int8_per_token_head",
+        }
+        for value in args.server_arg
+    ):
+        parser.error(
+            "per-token-head KV cache dtypes are not qualified with vLLM "
+            "0.23.0 CPU/SSD KV transfer; use --kv-cache-dtype=fp8 or auto"
+        )
     return args
 
 

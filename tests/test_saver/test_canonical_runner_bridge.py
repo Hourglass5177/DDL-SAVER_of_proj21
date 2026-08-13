@@ -222,6 +222,47 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
     assert contract["ssd_last_copy_admission"] is True
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    ("fp8_per_token_head", "int8_per_token_head"),
+)
+def test_native_runner_rejects_unqualified_per_token_head_transfer_dtype(
+    tmp_path, dtype
+):
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                "--model-path",
+                "model",
+                "--trace",
+                "requests.jsonl",
+                "--output-dir",
+                str(tmp_path),
+                "--policy",
+                "regret2",
+                f"--server-arg=--kv-cache-dtype={dtype}",
+            ]
+        )
+
+
+def test_native_runner_allows_qualified_fp8_transfer_dtype(tmp_path):
+    args = parse_args(
+        [
+            "--model-path",
+            "model",
+            "--trace",
+            "requests.jsonl",
+            "--output-dir",
+            str(tmp_path),
+            "--policy",
+            "regret2",
+            "--server-arg=--kv-cache-dtype=fp8",
+        ]
+    )
+
+    assert args.server_arg == ["--kv-cache-dtype=fp8"]
+
+
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
     args = parse_args(
         [

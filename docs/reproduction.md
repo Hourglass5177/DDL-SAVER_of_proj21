@@ -51,9 +51,11 @@ python -m src.runtime.native_runner \
   --request-rate 3 \
   --max-model-len 2048 \
   --ssd-last-copy-admission \
-  --server-arg=--kv-cache-dtype=fp8_per_token_head \
+  --server-arg=--kv-cache-dtype=fp8 \
   --server-arg=--attention-backend=TRITON_ATTN
 ```
+
+在锁定的 vLLM 0.23.0 + Triton + CPU/SSD KV transfer 组合下，`fp8_per_token_head` 已由原生运行证实会静默破坏外部恢复输出；标准 `fp8` 已通过 544-request output qualification。该结论不外推到其他 vLLM 版本。
 
 复制同一命令运行候选，只改以下参数：
 
