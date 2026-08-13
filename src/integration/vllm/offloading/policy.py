@@ -3553,7 +3553,14 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 self._capture_eviction_shortfall(n, protected)
                 return None
         elif indexed_regret2 is not None:
-            indexed_selected, regret2_token, _reason = indexed_regret2
+            indexed_selected, regret2_token, indexed_reason = indexed_regret2
+            if (
+                destructive_promotion
+                and indexed_reason != "regret2_experts_agree"
+            ):
+                self.coordinator.discard_regret2_selection(regret2_token)
+                self._capture_eviction_shortfall(n, protected)
+                return None
             selected = list(indexed_selected)
         else:
             selected: list[OffloadKey] | None = None

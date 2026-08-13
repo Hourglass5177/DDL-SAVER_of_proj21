@@ -1593,9 +1593,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             destructive = bool(
                 offer is not None
                 and self._promotion_destructive_threshold_blocks
-                and len(missing_keys)
-                >= self._promotion_destructive_threshold_blocks
                 and offer.initial_safe_blocks == 0
+                and len(offer.exchange_keys) > 0
+                and len(offer.exchange_keys) == offer.required_victims
             )
             if destructive:
                 reserve = self.primary_tier.reserve_promotion_destructive(
@@ -1609,6 +1609,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         request_id=req_id,
                         incoming_ssd_blocks=len(missing_keys),
                         evicted_cpu_blocks=len(reserve.evicted_keys),
+                        required_victims=offer.required_victims,
+                        exchange_blocks_avoided=len(offer.exchange_keys),
+                        base_experts_agree=True,
                         threshold_blocks=(
                             self._promotion_destructive_threshold_blocks
                         ),

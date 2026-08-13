@@ -1031,9 +1031,47 @@ def test_large_promotion_can_drop_last_copy_without_source_slot_exchange(
         "request_id": "destructive",
         "incoming_ssd_blocks": 2,
         "evicted_cpu_blocks": 2,
+        "required_victims": 2,
+        "exchange_blocks_avoided": 2,
+        "base_experts_agree": True,
         "threshold_blocks": 2,
     }
     manager._release_promotion_plan("destructive", "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_partial_source_slot_exchange_does_not_enable_destructive_promotion(
+    monkeypatch,
+):
+    incoming = [_key(112, group) for group in (0, 1)]
+    victims = [_key(113, group) for group in (0, 1)]
+    offer = PromotionSourceSlotOffer(
+        victim_keys=tuple(victims),
+        exchange_keys=(victims[0],),
+        initial_safe_blocks=0,
+    )
+    primary, tier = _Primary(4), _Secondary(incoming)
+    primary.state.update({key: True for key in victims})
+    primary.reserve_promotion_success = False
+    primary.next_promotion_source_slot_offer = offer
+    primary.destructive_victims = victims
+    manager = _manager(primary, tier)
+    manager._promotion_destructive_threshold_blocks = 1
+    monkeypatch.setattr(
+        offloading_manager,
+        "SAVERPrimaryTierOffloadingManager",
+        _Primary,
+    )
+
+    assert manager._reserve_scan(_scan("partial-exchange", incoming))
+
+    assert primary.destructive_reserve_calls == []
+    assert len(tier.source_exchange_submissions) == 1
+    tier.finish(True)
+    manager._process_finished_jobs()
+    manager._release_promotion_plan(
+        "partial-exchange", "gpu_load_prepared"
+    )
     _assert_empty(manager)
 
 

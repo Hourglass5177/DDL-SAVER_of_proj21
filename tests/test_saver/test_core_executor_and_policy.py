@@ -546,6 +546,45 @@ def test_regret2_promotion_uses_global_indexed_safe_candidate() -> None:
     assert policy.pop_eviction_shortfall() is None
 
 
+def test_destructive_promotion_rejects_regret2_expert_disagreement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    victims = (_key(251), _key(252))
+    for index, key in enumerate(victims):
+        policy.insert(key, _block(index))
+    discarded: list[int | None] = []
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        lambda *_args, **_kwargs: (
+            victims,
+            17,
+            "regret2_indexed_expert",
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "discard_regret2_selection",
+        lambda token: discarded.append(token) or True,
+    )
+    policy.stage_eviction_once(
+        "destructive-disagreement",
+        promotion=True,
+        destructive_promotion=True,
+    )
+
+    assert policy.evict(2, set()) is None
+    assert tuple(policy.blocks) == victims
+    assert discarded == [17]
+
+
 def test_active_chain_promotion_offers_lru_victim_without_ranking_unsafe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
