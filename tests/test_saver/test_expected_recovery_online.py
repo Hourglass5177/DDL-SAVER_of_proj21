@@ -403,6 +403,75 @@ def test_direct_missing_cost_matches_two_expert_fallback() -> None:
     )]["available"] == 0
 
 
+def test_online_deep_source_guard_is_hysteretic_and_resettable() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+    )
+    coordinator._observe_expected_recovery_source_mix(
+        ssd_groups=0, total_groups=1
+    )
+    for _ in range(7):
+        coordinator._observe_expected_recovery_source_mix(
+            ssd_groups=1, total_groups=1
+        )
+
+    assert coordinator._expected_recovery_ssd_share_ewma == pytest.approx(
+        0.5217031
+    )
+    assert coordinator._expected_recovery_deep_guard_active is True
+
+    for _ in range(4):
+        coordinator._observe_expected_recovery_source_mix(
+            ssd_groups=0, total_groups=1
+        )
+    assert coordinator._expected_recovery_ssd_share_ewma == pytest.approx(
+        0.34228940391
+    )
+    assert coordinator._expected_recovery_deep_guard_active is False
+
+    coordinator.reset()
+    assert coordinator._expected_recovery_ssd_share_ewma is None
+    assert coordinator._expected_recovery_deep_guard_active is False
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_reason"),
+    (
+        ("online", "regret2_indexed_expert"),
+        ("direct", "expected_recovery_direct"),
+    ),
+)
+def test_deep_source_guard_only_limits_online_recovery(
+    mode: str, expected_reason: str
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode=mode,
+    )
+    first, recovery, value = _key(50), _key(51), _key(52)
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator.set_gpu_residency_probe(lambda key: key == recovery)
+    for token_start, key in enumerate((first, recovery, value)):
+        coordinator._state(key).token_start = token_start * 16
+        coordinator.mark_ssd_result(key, success=True)
+    coordinator._expected_recovery_deep_guard_active = True
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.SSD,
+        request_id="deep-source-guard",
+        legal=lambda _candidate: True,
+    )
+
+    assert result is not None
+    assert result[2] == expected_reason
+    assert result[0] == ((first,) if mode == "online" else (recovery,))
+
+
 @pytest.mark.parametrize("mode", ("online", "direct"))
 def test_online_gpu_plan_preserves_last_copy_partition_quota(
     mode: str,

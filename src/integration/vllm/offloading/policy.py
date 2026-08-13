@@ -265,6 +265,8 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_plan_stats: dict[
             tuple[str, str], dict[str, int]
         ] = {}
+        self._expected_recovery_ssd_share_ewma: float | None = None
+        self._expected_recovery_deep_guard_active = False
         self.resident_candidates = ResidentCandidateIndex(
             ("cpu", "ssd"),
             enable_expected_recovery=self.expected_recovery_mode
@@ -811,6 +813,22 @@ class SAVERPolicyCoordinator:
             selected_direct and strict_new
         )
 
+    def _observe_expected_recovery_source_mix(
+        self, *, ssd_groups: int, total_groups: int
+    ) -> None:
+        if self.expected_recovery_mode != "online" or total_groups <= 0:
+            return
+        share = ssd_groups / total_groups
+        current = self._expected_recovery_ssd_share_ewma
+        self._expected_recovery_ssd_share_ewma = (
+            share if current is None else 0.9 * current + 0.1 * share
+        )
+        if self._expected_recovery_deep_guard_active:
+            if self._expected_recovery_ssd_share_ewma <= 0.35:
+                self._expected_recovery_deep_guard_active = False
+        elif self._expected_recovery_ssd_share_ewma >= 0.5:
+            self._expected_recovery_deep_guard_active = True
+
     def _record_expected_recovery_event(
         self, event: str, **fields: Any
     ) -> None:
@@ -1203,6 +1221,7 @@ class SAVERPolicyCoordinator:
                 or (
                     self.expected_recovery_mode == "online"
                     and tier_name != "cpu"
+                    and not self._expected_recovery_deep_guard_active
                 )
             )
             and recovery is not None
@@ -1563,6 +1582,12 @@ class SAVERPolicyCoordinator:
         if (
             contextual_recovery
             and self.expected_recovery_mode == "online"
+            and self._expected_recovery_deep_guard_active
+        ):
+            contextual_recovery = False
+        if (
+            contextual_recovery
+            and self.expected_recovery_mode == "online"
             and recovery_plan is not None
             and any(
                 source != "cpu_primary"
@@ -1872,6 +1897,8 @@ class SAVERPolicyCoordinator:
         if engine is None and not self.expected_recovery_tracking_enabled:
             return 0
         staged = 0
+        ssd_groups = 0
+        external_groups = 0
         for group in self._complete_regret2_groups(keys):
             if self.expected_recovery_tracking_enabled:
                 self._expected_recovery_request_complete_contents.setdefault(
@@ -1883,6 +1910,8 @@ class SAVERPolicyCoordinator:
             source = next(iter(sources))
             if source not in {"cpu_primary", "ssd_promotion"}:
                 continue
+            external_groups += 1
+            ssd_groups += int(source == "ssd_promotion")
             cost: float | None = None
             epoch: int | None = None
             if self.expected_recovery_tracking_enabled or (
@@ -1947,6 +1976,10 @@ class SAVERPolicyCoordinator:
                 epoch=epoch,
                 access_tier="cpu" if source == "cpu_primary" else "ssd",
             )
+        self._observe_expected_recovery_source_mix(
+            ssd_groups=ssd_groups,
+            total_groups=external_groups,
+        )
         return staged
 
     def latest_request_id(self, keys: Iterable[OffloadKey]) -> str:
@@ -3149,6 +3182,8 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_request_external_contents.clear()
         self._expected_recovery_pending_snapshots.clear()
         self._expected_recovery_plan_stats.clear()
+        self._expected_recovery_ssd_share_ewma = None
+        self._expected_recovery_deep_guard_active = False
         self._cpu_load_cost_us = None
         self._ssd_load_cost_us = None
         self._ssd_store_cost_us = None
@@ -3181,6 +3216,10 @@ class SAVERPolicyCoordinator:
                 "cpu_load_per_block": self._cpu_load_cost_us,
                 "ssd_load_per_block": self._ssd_load_cost_us,
                 "recompute_per_logical_group": self._recompute_cost_us,
+            },
+            expected_recovery_source_guard={
+                "ssd_share_ewma": self._expected_recovery_ssd_share_ewma,
+                "deep_guard_active": self._expected_recovery_deep_guard_active,
             },
         )
 
