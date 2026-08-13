@@ -503,7 +503,16 @@ def _evaluate_action(
             if _request_key(observed) == _request_key(action) or content not in pending:
                 continue
             candidate = union[content]
-            if observed.epoch != candidate.epoch:
+            baseline_recompute = (
+                content in baseline_ids
+                and observed.source == "recompute"
+                and observed.access_tier == "gpu"
+                and observed.normalized_cost == 1.0
+                and candidate.epoch is not None
+                and observed.epoch is not None
+                and observed.epoch > candidate.epoch
+            )
+            if observed.epoch != candidate.epoch and not baseline_recompute:
                 return None, "epoch_mismatch"
             if content in baseline_ids:
                 if observed.source is None:
@@ -511,7 +520,15 @@ def _evaluate_action(
                 if observed.normalized_cost is None:
                     return None, "missing_cost"
                 attributed[content] = observed.normalized_cost
-                modes[content] = "overlap" if memberships[content] > 1 else "factual"
+                modes[content] = (
+                    "overlap"
+                    if memberships[content] > 1
+                    else (
+                        "factual_recompute"
+                        if baseline_recompute
+                        else "factual"
+                    )
+                )
                 pending.remove(content)
             else:
                 if observed.access_tier != action.tier:

@@ -323,6 +323,72 @@ def test_baseline_cross_tier_observation_uses_factual_cost() -> None:
     }
 
 
+def test_baseline_recompute_accepts_proven_advanced_epoch() -> None:
+    factual = _candidate("factual", epoch=7)
+    reuse = _candidate("reuse", epoch=7)
+    erc = _candidate("erc", epoch=7, cost=0.1)
+    action = _action(1, 1, _plans((factual,), (reuse,), (erc,)))
+
+    summary = evaluate_expected_recovery(
+        (action,),
+        (
+            _access(
+                2,
+                "factual",
+                source="recompute",
+                cost=1.0,
+                epoch=8,
+                tier="gpu",
+            ),
+        ),
+        trace_end_clean_serial=65,
+    )
+
+    assert summary["paired_count"] == 1
+    assert summary["loss_by_expert"] == pytest.approx(
+        {"lru": 1.0, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0}
+    )
+    attribution = next(
+        item
+        for item in summary["paired_actions"][0]["attributions"]
+        if item["content_id"] == "factual"
+    )
+    assert attribution == {
+        "content_id": "factual",
+        "mode": "factual_recompute",
+        "cost": 1.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "observation",
+    (
+        _access(2, "factual", source="recompute", cost=0.9, epoch=8),
+        _access(2, "factual", source="recompute", cost=1.0, epoch=6),
+        _access(
+            2,
+            "factual",
+            source="cpu_primary",
+            cost=1.0,
+            epoch=8,
+            tier="cpu",
+        ),
+    ),
+)
+def test_baseline_epoch_exception_requires_proven_full_recompute(
+    observation: AccessObservation,
+) -> None:
+    factual = _candidate("factual", epoch=7)
+    action = _action(1, 1, _plans((factual,), (factual,), (factual,)))
+
+    summary = evaluate_expected_recovery(
+        (action,), (observation,), trace_end_clean_serial=65
+    )
+
+    assert summary["paired_count"] == 0
+    assert summary["censors"]["epoch_mismatch"] == 1
+
+
 def test_nonbaseline_cross_tier_observation_censors_wrong_tier() -> None:
     baseline = _candidate("baseline")
     wrong_tier = _candidate("wrong-tier")
