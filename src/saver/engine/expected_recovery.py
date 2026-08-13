@@ -10,6 +10,8 @@ from typing import Any
 
 _EXPERTS = ("lru", "reuse_prefix", "expected_recovery_cost")
 _HORIZON = 64
+RISK_BUDGET_MAX_CANDIDATES = 256
+RISK_BUDGET_MAX_STATES = 20_000
 
 
 def _integer(value: Any, name: str, *, minimum: int | None = None) -> int:
@@ -133,6 +135,19 @@ class ExpectedRecoveryPlan:
         return sum(self.release_units)
 
 
+@dataclass(frozen=True)
+class _RiskBudgetState:
+    risk: float
+    loss: float
+    candidates: tuple[CandidateSnapshot, ...]
+
+    @property
+    def stable_ids(self) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            _stable_id(candidate.content_id) for candidate in self.candidates
+        )
+
+
 class ExpectedRecoveryPlanner:
     """Build the three deterministic plans from one homogeneous snapshot."""
 
@@ -151,6 +166,25 @@ class ExpectedRecoveryPlanner:
         if candidate.fallback_cost is None:
             return None
         return cls.p(candidate) * candidate.fallback_cost
+
+    @classmethod
+    def risk(cls, candidates: Iterable[CandidateSnapshot]) -> float:
+        return sum(
+            cls.p(candidate) * candidate.release_units
+            for candidate in candidates
+        )
+
+    @classmethod
+    def loss(cls, candidates: Iterable[CandidateSnapshot]) -> float | None:
+        values = tuple(candidates)
+        if any(candidate.fallback_cost is None for candidate in values):
+            return None
+        return sum(
+            cls.p(candidate)
+            * float(candidate.fallback_cost)
+            * candidate.release_units
+            for candidate in values
+        )
 
     @classmethod
     def priority(cls, expert: str, candidate: CandidateSnapshot) -> tuple[Any, ...]:
@@ -243,6 +277,208 @@ class ExpectedRecoveryPlanner:
         if any(plan is None for plan in result):
             return None
         return result  # type: ignore[return-value]
+
+    @staticmethod
+    def _prune_risk_budget_states(
+        states: Iterable[_RiskBudgetState],
+    ) -> tuple[_RiskBudgetState, ...]:
+        """Keep the deterministic, strictly non-dominated risk/loss frontier."""
+
+        ordered = sorted(
+            states,
+            key=lambda state: (state.risk, state.loss, state.stable_ids),
+        )
+        result: list[_RiskBudgetState] = []
+        best_loss = math.inf
+        for state in ordered:
+            # A prior state has no greater risk.  A strictly smaller loss
+            # dominates this state; equal objectives use the stable-id order.
+            if state.loss >= best_loss:
+                continue
+            result.append(state)
+            best_loss = state.loss
+        return tuple(result)
+
+    def plan_risk_budget(
+        self,
+        candidates: Iterable[CandidateSnapshot],
+        required_units: int,
+        lru_plan: ExpectedRecoveryPlan,
+        reuse_plan: ExpectedRecoveryPlan,
+        epsilon: float,
+        *,
+        max_states: int = RISK_BUDGET_MAX_STATES,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> ExpectedRecoveryPlan | None:
+        """Minimize recovery loss under the two baseline experts' risk budget.
+
+        This planner is deterministic and has no resident or scheduler state.
+        Candidates must release one homogeneous unit size, so exact release is
+        equivalent to selecting a fixed count.  Missing-cost candidates remain
+        valid baseline evidence but are never selectable by the new expert.
+        """
+
+        details = diagnostics if diagnostics is not None else {}
+        details.clear()
+
+        def fail(reason: str) -> None:
+            details["fail_reason"] = reason
+
+        values = tuple(candidates)
+        valid = self._valid_set(values, required_units)
+        if valid is None:
+            fail("invalid_candidates")
+            return None
+        if len(values) > RISK_BUDGET_MAX_CANDIDATES:
+            fail("candidate_limit")
+            return None
+        if (
+            isinstance(max_states, bool)
+            or not isinstance(max_states, int)
+            or max_states < 1
+        ):
+            fail("invalid_state_limit")
+            return None
+        if (
+            isinstance(epsilon, bool)
+            or not isinstance(epsilon, (int, float))
+            or not math.isfinite(float(epsilon))
+            or not 0.0 <= float(epsilon) <= 0.25
+        ):
+            fail("invalid_epsilon")
+            return None
+        if (
+            not isinstance(lru_plan, ExpectedRecoveryPlan)
+            or lru_plan.expert != "lru"
+            or not isinstance(reuse_plan, ExpectedRecoveryPlan)
+            or reuse_plan.expert != "reuse_prefix"
+            or lru_plan.total_release_units != required_units
+            or reuse_plan.total_release_units != required_units
+        ):
+            fail("invalid_baseline")
+            return None
+
+        unit = values[0].release_units
+        if any(
+            candidate.release_units != unit
+            for plan in (lru_plan, reuse_plan)
+            for candidate in plan.candidates
+        ):
+            fail("heterogeneous_baseline")
+            return None
+        candidate_features = {
+            candidate.content_id: (
+                candidate.release_units,
+                candidate.reuse_count,
+                candidate.clean_seen_count,
+                candidate.clean_age,
+            )
+            for candidate in values
+        }
+        if any(
+            candidate.content_id in candidate_features
+            and candidate_features[candidate.content_id]
+            != (
+                candidate.release_units,
+                candidate.reuse_count,
+                candidate.clean_seen_count,
+                candidate.clean_age,
+            )
+            for plan in (lru_plan, reuse_plan)
+            for candidate in plan.candidates
+        ):
+            fail("inconsistent_baseline_features")
+            return None
+
+        _required, selected_count = valid
+        lru_risk = self.risk(lru_plan.candidates)
+        reuse_risk = self.risk(reuse_plan.candidates)
+        budget = (
+            min(lru_risk, reuse_risk) + float(epsilon) * required_units
+        )
+        details.update(
+            {
+                "budget": budget,
+                "lru_risk": lru_risk,
+                "reuse_risk": reuse_risk,
+                "lru_loss": self.loss(lru_plan.candidates),
+                "reuse_loss": self.loss(reuse_plan.candidates),
+                "candidate_count": len(values),
+                "select_count": selected_count,
+                "frontier_nodes": 1,
+            }
+        )
+
+        eligible = tuple(
+            sorted(
+                (
+                    candidate
+                    for candidate in values
+                    if candidate.fallback_cost is not None
+                ),
+                key=lambda candidate: _stable_id(candidate.content_id),
+            )
+        )
+        details["costed_candidate_count"] = len(eligible)
+        if len(eligible) < selected_count:
+            fail("insufficient_costed_candidates")
+            return None
+
+        frontiers: list[tuple[_RiskBudgetState, ...]] = [
+            (_RiskBudgetState(0.0, 0.0, ()),),
+            *(() for _ in range(selected_count)),
+        ]
+        peak_nodes = 1
+        for position, candidate in enumerate(eligible, start=1):
+            candidate_risk = self.p(candidate) * candidate.release_units
+            candidate_loss = candidate_risk * float(candidate.fallback_cost)
+            upper = min(position, selected_count)
+            for count in range(upper, 0, -1):
+                taken = (
+                    _RiskBudgetState(
+                        state.risk + candidate_risk,
+                        state.loss + candidate_loss,
+                        (*state.candidates, candidate),
+                    )
+                    for state in frontiers[count - 1]
+                    if state.risk + candidate_risk <= budget
+                )
+                frontiers[count] = self._prune_risk_budget_states(
+                    (*frontiers[count], *taken)
+                )
+            node_count = sum(len(frontier) for frontier in frontiers)
+            peak_nodes = max(peak_nodes, node_count)
+            details["frontier_nodes"] = peak_nodes
+            if node_count > max_states:
+                fail("state_limit")
+                return None
+
+        feasible = frontiers[selected_count]
+        if not feasible:
+            fail("budget_infeasible")
+            return None
+        best = min(
+            feasible,
+            key=lambda state: (state.loss, state.risk, state.stable_ids),
+        )
+        result = ExpectedRecoveryPlan(
+            "expected_recovery_cost", best.candidates
+        )
+        if result.total_release_units != required_units:
+            fail("inexact_release")
+            return None
+        # The DP filters every transition against this exact budget.  Keep an
+        # assertion at the boundary so future numeric or pruning changes fail
+        # closed instead of silently returning an over-budget action.
+        assert best.risk <= budget
+        details.update(
+            {
+                "risk": best.risk,
+                "loss": best.loss,
+                "fail_reason": None,
+            }
+        )
+        return result
 
 
 @dataclass(frozen=True)

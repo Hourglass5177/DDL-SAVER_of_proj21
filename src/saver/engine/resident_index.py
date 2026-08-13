@@ -12,6 +12,7 @@ import heapq
 import math
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
 
 
@@ -732,6 +733,50 @@ class ResidentCandidateIndex:
         return ResidentCandidatePlan(
             "expected_recovery_cost", tuple(selected)
         )
+
+    def online_recovery_frontier(
+        self,
+        tier: str,
+        selection_count: int,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> tuple[ResidentCandidate, ...]:
+        """Return a bounded, non-mutating probability-first online frontier.
+
+        At most ``Q=min(N, max(64, 8*m+64), 256)`` heap nodes are examined.
+        ``N`` is the queue length and is available in O(1); the resident group
+        table is never iterated.
+        """
+
+        if not self._online_recovery_enabled:
+            return ()
+        if (
+            isinstance(selection_count, bool)
+            or not isinstance(selection_count, int)
+            or selection_count < 1
+        ):
+            return ()
+        tier = self._tier(tier)
+        heap = self._online_recovery_heaps[tier]
+        limit = min(
+            len(heap), max(64, 8 * selection_count + 64), 256
+        )
+        candidates: list[ResidentCandidate] = []
+        for item in islice(heap.iter_ordered(), limit):
+            logical_content_id = item[2]
+            version = item[1]
+            group = self._groups[tier].get(logical_content_id)
+            if (
+                group is None
+                or not group.complete
+                or group.version != version
+                or item[0]
+                != self._online_recovery_priority(logical_content_id, group)
+            ):
+                continue
+            candidate = self._snapshot(tier, logical_content_id, group)
+            if legal(candidate):
+                candidates.append(candidate)
+        return tuple(candidates)
 
     def plans(
         self,

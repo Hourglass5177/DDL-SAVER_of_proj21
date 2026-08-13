@@ -592,6 +592,52 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
         strict_new += int(event.get("strict_new") is True)
         source_safe += int(event.get("source_safe") is True)
         backing_safe += int(event.get("backing_safe") is True)
+    risk_budget_records = []
+    risk_budget_fail_reasons: dict[str, int] = defaultdict(int)
+    risk_budget_cache_hits = 0
+    risk_budget_frontier_nodes = 0
+    risk_budget_frontier_max = 0
+    risk_budget_violations = 0
+    for event_key, event in sorted(opportunities.items()):
+        if "risk_budget_epsilon" not in event:
+            continue
+        frontier_nodes = int(event.get("frontier_nodes", 0) or 0)
+        cache_hit = event.get("cache_hit") is True
+        fail_reason = event.get("fail_reason")
+        budget = event.get("risk_budget")
+        risk = event.get("risk")
+        if (
+            isinstance(budget, (int, float))
+            and not isinstance(budget, bool)
+            and isinstance(risk, (int, float))
+            and not isinstance(risk, bool)
+            and risk > budget
+        ):
+            risk_budget_violations += 1
+        if fail_reason:
+            risk_budget_fail_reasons[str(fail_reason)] += 1
+        risk_budget_cache_hits += int(cache_hit)
+        risk_budget_frontier_nodes += frontier_nodes
+        risk_budget_frontier_max = max(
+            risk_budget_frontier_max, frontier_nodes
+        )
+        risk_budget_records.append(
+            {
+                "decision_id": event_key[3],
+                "request_id": str(event.get("request_id") or ""),
+                "tier": str(event.get("tier") or ""),
+                "epsilon": event.get("risk_budget_epsilon"),
+                "budget": budget,
+                "risk": risk,
+                "loss": event.get("loss"),
+                "frontier_nodes": frontier_nodes,
+                "online_frontier_nodes": int(
+                    event.get("online_frontier_nodes", 0) or 0
+                ),
+                "cache_hit": cache_hit,
+                "fail_reason": fail_reason,
+            }
+        )
     selected_keys = {
         event_key
         for event_key, event in opportunities.items()
@@ -610,7 +656,7 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
         or missing_applications
         or exact_applied != len(joined)
     )
-    return {
+    result = {
         "available": bool(opportunities or applied),
         "valid": valid,
         "opportunities": len(opportunities),
@@ -627,6 +673,17 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
         "orphan_applications": orphan_applications,
         "missing_applications": missing_applications,
     }
+    if risk_budget_records:
+        result["risk_budget"] = {
+            "opportunities": len(risk_budget_records),
+            "cache_hits": risk_budget_cache_hits,
+            "frontier_nodes_total": risk_budget_frontier_nodes,
+            "frontier_nodes_max": risk_budget_frontier_max,
+            "risk_violations": risk_budget_violations,
+            "fail_reasons": dict(risk_budget_fail_reasons),
+            "records": risk_budget_records,
+        }
+    return result
 
 
 def aggregate_metrics(

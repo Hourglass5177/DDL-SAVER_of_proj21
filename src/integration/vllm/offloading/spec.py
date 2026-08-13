@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Iterator
 
 import torch
@@ -150,6 +151,33 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                 "expected recovery active modes require regret2 v2"
             )
         self.expected_recovery_shadow = self.expected_recovery_mode == "shadow"
+        raw_online_risk_budget = self.extra_config.get(
+            "expected_recovery_online_risk_budget", 0.0
+        )
+        if isinstance(raw_online_risk_budget, bool) or not isinstance(
+            raw_online_risk_budget, (int, float)
+        ):
+            raise TypeError(
+                "expected_recovery_online_risk_budget must be numeric"
+            )
+        self.expected_recovery_online_risk_budget = float(
+            raw_online_risk_budget
+        )
+        if (
+            not math.isfinite(self.expected_recovery_online_risk_budget)
+            or not 0.0 <= self.expected_recovery_online_risk_budget <= 0.25
+        ):
+            raise ValueError(
+                "expected_recovery_online_risk_budget must be in [0, 0.25]"
+            )
+        if (
+            self.expected_recovery_online_risk_budget != 0.0
+            and self.expected_recovery_mode != "online"
+        ):
+            raise ValueError(
+                "expected_recovery_online_risk_budget requires "
+                "expected_recovery_mode=online"
+            )
         if self.policy_mode not in {"chain", "lru", "regret2"}:
             raise ValueError("policy_mode must be chain, lru or regret2")
         self.promotion_max_owners = int(
@@ -345,6 +373,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             ),
             expected_recovery_direct_pareto=(
                 self.expected_recovery_direct_pareto
+            ),
+            expected_recovery_online_risk_budget=(
+                self.expected_recovery_online_risk_budget
             ),
         )
         primary = SAVERPrimaryTierOffloadingManager(

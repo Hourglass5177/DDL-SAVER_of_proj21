@@ -110,3 +110,34 @@ def test_online_recovery_index_is_opt_in_and_survives_clear() -> None:
     assert enabled.online_recovery_plan(
         "cpu", 1, lambda _candidate: True
     ) is not None
+
+
+def test_online_recovery_frontier_is_bounded_and_does_not_scan_groups() -> None:
+    index = ResidentCandidateIndex(enable_online_recovery=True)
+    for ordinal in range(300):
+        index.publish_member(
+            "cpu",
+            f"content-{ordinal}",
+            0,
+            f"key-{ordinal}",
+            1,
+            ResidentValue(last_access_step=ordinal),
+        )
+
+    class _NoResidentTableIteration(dict):
+        def __iter__(self):
+            raise AssertionError("online frontier scanned resident groups")
+
+        def items(self):
+            raise AssertionError("online frontier scanned resident groups")
+
+        def values(self):
+            raise AssertionError("online frontier scanned resident groups")
+
+    index._groups["cpu"] = _NoResidentTableIteration(index._groups["cpu"])
+    frontier = index.online_recovery_frontier(
+        "cpu", 1, lambda _candidate: True
+    )
+
+    assert len(frontier) == 72
+    assert frontier[0].logical_content_id == "content-0"

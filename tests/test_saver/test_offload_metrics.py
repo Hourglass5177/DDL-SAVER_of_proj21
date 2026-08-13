@@ -299,6 +299,91 @@ def test_erc_decision_funnel_excludes_non_strict_selected_and_applied(tmp_path):
     assert funnel["valid"] is True
 
 
+def test_erc_decision_funnel_reduces_online_risk_budget_fields(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "erc-risk-budget", "scheduler")
+    metrics.record(
+        "erc_decision_opportunity",
+        segment_id=0,
+        success=True,
+        decision_id=1,
+        request_id="request-1",
+        tier="cpu",
+        eligibility_reason="eligible",
+        strict_new=True,
+        selected_direct=False,
+        application_join_required=False,
+        risk_budget_epsilon=0.05,
+        risk_budget=0.3,
+        risk=0.25,
+        loss=0.025,
+        frontier_nodes=7,
+        online_frontier_nodes=3,
+        cache_hit=True,
+        fail_reason=None,
+    )
+    metrics.record(
+        "erc_decision_opportunity",
+        segment_id=0,
+        success=True,
+        decision_id=2,
+        request_id="request-2",
+        tier="gpu",
+        eligibility_reason="not_strict_new",
+        strict_new=False,
+        selected_direct=False,
+        application_join_required=False,
+        risk_budget_epsilon=0.05,
+        risk_budget=None,
+        risk=None,
+        loss=None,
+        frontier_nodes=0,
+        online_frontier_nodes=0,
+        cache_hit=False,
+        fail_reason="gpu_p_only_last_copy_partition",
+    )
+
+    funnel = aggregate_metrics(tmp_path, "erc-risk-budget")[
+        "erc_decision_funnel"
+    ]
+
+    assert funnel["risk_budget"] == {
+        "opportunities": 2,
+        "cache_hits": 1,
+        "frontier_nodes_total": 7,
+        "frontier_nodes_max": 7,
+        "risk_violations": 0,
+        "fail_reasons": {"gpu_p_only_last_copy_partition": 1},
+        "records": [
+            {
+                "decision_id": 1,
+                "request_id": "request-1",
+                "tier": "cpu",
+                "epsilon": 0.05,
+                "budget": 0.3,
+                "risk": 0.25,
+                "loss": 0.025,
+                "frontier_nodes": 7,
+                "online_frontier_nodes": 3,
+                "cache_hit": True,
+                "fail_reason": None,
+            },
+            {
+                "decision_id": 2,
+                "request_id": "request-2",
+                "tier": "gpu",
+                "epsilon": 0.05,
+                "budget": None,
+                "risk": None,
+                "loss": None,
+                "frontier_nodes": 0,
+                "online_frontier_nodes": 0,
+                "cache_hit": False,
+                "fail_reason": "gpu_p_only_last_copy_partition",
+            },
+        ],
+    }
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os

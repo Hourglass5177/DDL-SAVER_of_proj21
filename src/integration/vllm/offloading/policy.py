@@ -27,6 +27,7 @@ from src.saver.engine.chain_survival import (
 )
 from src.saver.engine.expected_recovery import (
     CandidateSnapshot,
+    ExpectedRecoveryPlan,
     ExpectedRecoveryPlanner,
 )
 from src.saver.engine.regret2 import (
@@ -132,6 +133,17 @@ class _Regret2CandidateGroup:
     keys: tuple[OffloadKey, ...]
     release_units: int
     lru_order: int
+
+
+@dataclass
+class _RiskBudgetPlanCacheEntry:
+    key: tuple[str, str, int, int, int, float]
+    lru_content_ids: tuple[Any, ...]
+    reuse_content_ids: tuple[Any, ...]
+    recovery: ResidentCandidatePlan
+    participating: bool
+    fallback_cache: dict[bytes, tuple[str, float | None]]
+    diagnostics: dict[str, Any]
 
 
 def _accumulate_hot_path(
@@ -278,6 +290,7 @@ class SAVERPolicyCoordinator:
         expected_recovery_shadow: bool = False,
         expected_recovery_direct_tiers: Collection[str] | None = None,
         expected_recovery_direct_pareto: bool = False,
+        expected_recovery_online_risk_budget: float = 0.0,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -377,6 +390,30 @@ class SAVERPolicyCoordinator:
                 "expected recovery active modes require regret2 v2"
             )
         self.expected_recovery_shadow = self.expected_recovery_mode == "shadow"
+        if isinstance(expected_recovery_online_risk_budget, bool) or not isinstance(
+            expected_recovery_online_risk_budget, (int, float)
+        ):
+            raise TypeError(
+                "expected_recovery_online_risk_budget must be numeric"
+            )
+        self.expected_recovery_online_risk_budget = float(
+            expected_recovery_online_risk_budget
+        )
+        if (
+            not math.isfinite(self.expected_recovery_online_risk_budget)
+            or not 0.0 <= self.expected_recovery_online_risk_budget <= 0.25
+        ):
+            raise ValueError(
+                "expected_recovery_online_risk_budget must be in [0, 0.25]"
+            )
+        if (
+            self.expected_recovery_online_risk_budget != 0.0
+            and self.expected_recovery_mode != "online"
+        ):
+            raise ValueError(
+                "expected_recovery_online_risk_budget requires "
+                "expected_recovery_mode=online"
+            )
         self.expected_recovery_tracking_enabled = (
             self.expected_recovery_mode != "off"
         )
@@ -437,6 +474,10 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_decisions: dict[
             tuple[str, str, tuple[bytes, ...]], int
         ] = {}
+        self._expected_recovery_risk_plan_cache: dict[
+            str, _RiskBudgetPlanCacheEntry
+        ] = {}
+        self._expected_recovery_cost_epoch = 0
         self._expected_recovery_ssd_share_ewma: float | None = None
         self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False
@@ -1022,6 +1063,7 @@ class SAVERPolicyCoordinator:
         pareto_eligible: bool | None = None,
         pareto_reason: str = "not_applicable",
         pareto_scores: dict[str, dict[str, float]] | None = None,
+        risk_budget_details: dict[str, Any] | None = None,
     ) -> int | None:
         if self.expected_recovery_mode not in _EXPECTED_RECOVERY_ACTIVE_MODES:
             return None
@@ -1084,6 +1126,47 @@ class SAVERPolicyCoordinator:
         stats["selected_strict_new"] += int(
             (selected_direct or selected_recovery) and strict_new
         )
+        risk_budget_fields: dict[str, Any] = {}
+        if self.expected_recovery_online_risk_budget > 0.0:
+            details = dict(risk_budget_details or {})
+            if tier == "gpu":
+                details.setdefault(
+                    "fail_reason", "gpu_p_only_last_copy_partition"
+                )
+                details.setdefault("cache_hit", False)
+            risk_budget_fields = {
+                "risk_budget_epsilon": (
+                    self.expected_recovery_online_risk_budget
+                ),
+                "risk_budget": details.get("budget"),
+                "risk": details.get("risk"),
+                "loss": details.get("loss"),
+                "frontier_nodes": details.get("frontier_nodes", 0),
+                "online_frontier_nodes": details.get(
+                    "online_frontier_nodes", 0
+                ),
+                "cache_hit": bool(details.get("cache_hit", False)),
+                "fail_reason": details.get("fail_reason"),
+                "lru_risk": details.get("lru_risk"),
+                "reuse_risk": details.get("reuse_risk"),
+                "lru_loss": details.get("lru_loss"),
+                "reuse_loss": details.get("reuse_loss"),
+            }
+            stats.setdefault("risk_budget_plans", 0)
+            stats.setdefault("risk_budget_cache_hits", 0)
+            stats.setdefault("risk_budget_frontier_nodes", 0)
+            stats["risk_budget_plans"] += 1
+            stats["risk_budget_cache_hits"] += int(
+                risk_budget_fields["cache_hit"]
+            )
+            stats["risk_budget_frontier_nodes"] += int(
+                risk_budget_fields["frontier_nodes"] or 0
+            )
+            fail_reason = risk_budget_fields["fail_reason"]
+            if fail_reason:
+                fail_field = f"risk_budget_fail_{fail_reason}"
+                stats.setdefault(fail_field, 0)
+                stats[fail_field] += 1
         if pareto_eligible is not None:
             stats.setdefault("pareto_eligible", 0)
             stats.setdefault("pareto_rejected", 0)
@@ -1128,6 +1211,7 @@ class SAVERPolicyCoordinator:
                 pareto_eligible=pareto_eligible,
                 pareto_reason=pareto_reason,
                 pareto_scores=pareto_scores or {},
+                **risk_budget_fields,
             )
         if selected_direct and tier == "gpu":
             self._expected_recovery_pending_decisions[
@@ -1404,6 +1488,189 @@ class SAVERPolicyCoordinator:
             tuple(cost for _source, cost in fallbacks),
         )
 
+    def _online_risk_budget_plan(
+        self,
+        *,
+        tier: str,
+        request_id: str,
+        required_units: int,
+        legal: Callable[[ResidentCandidate], bool],
+        lru: ResidentCandidatePlan,
+        reuse: ResidentCandidatePlan,
+    ) -> tuple[
+        ResidentCandidatePlan | None,
+        dict[bytes, tuple[str, float | None]],
+        bool,
+        dict[str, Any],
+    ]:
+        """Build or reuse one bounded CPU/SSD online risk-budget plan."""
+
+        epsilon = self.expected_recovery_online_risk_budget
+        diagnostics: dict[str, Any] = {
+            "epsilon": epsilon,
+            "cache_hit": False,
+        }
+        key = (
+            str(request_id),
+            tier,
+            int(required_units),
+            self.resident_candidates.event_sequence,
+            self._expected_recovery_cost_epoch,
+            epsilon,
+        )
+        cached = self._expected_recovery_risk_plan_cache.get(str(request_id))
+        if (
+            cached is not None
+            and cached.key == key
+            and cached.lru_content_ids == lru.logical_content_ids
+            and cached.reuse_content_ids == reuse.logical_content_ids
+            and all(legal(candidate) for candidate in cached.recovery.candidates)
+        ):
+            diagnostics = dict(cached.diagnostics)
+            diagnostics["cache_hit"] = True
+            return (
+                cached.recovery,
+                dict(cached.fallback_cache),
+                cached.participating,
+                diagnostics,
+            )
+
+        selection_count = len(lru.candidates)
+        if (
+            selection_count < 1
+            or lru.release_units != required_units
+            or reuse.release_units != required_units
+        ):
+            diagnostics["fail_reason"] = "invalid_baseline"
+            return None, {}, False, diagnostics
+
+        frontier = self.resident_candidates.online_recovery_frontier(
+            tier, selection_count, legal
+        )
+        diagnostics["online_frontier_nodes"] = len(frontier)
+        fallback_cache: dict[bytes, tuple[str, float | None]] = {}
+        snapshots: dict[bytes, CandidateSnapshot] = {}
+
+        def snapshot(candidate: ResidentCandidate) -> CandidateSnapshot:
+            content_id = cast(bytes, candidate.logical_content_id)
+            value = snapshots.get(content_id)
+            if value is None:
+                value = self._expected_recovery_candidate_snapshot(
+                    content_id=content_id,
+                    keys=cast(
+                        tuple[OffloadKey, ...], candidate.physical_keys
+                    ),
+                    release_units=candidate.release_units,
+                    lru_event=candidate.lru_event,
+                    tier=tier,
+                    request_id=request_id,
+                    fallback_cache=fallback_cache,
+                    feature_mode="online",
+                )
+                snapshots[content_id] = value
+            return value
+
+        try:
+            frontier_snapshots = tuple(
+                snapshot(candidate) for candidate in frontier
+            )
+            lru_snapshot_plan = ExpectedRecoveryPlan(
+                "lru",
+                tuple(snapshot(candidate) for candidate in lru.candidates),
+            )
+            reuse_snapshot_plan = ExpectedRecoveryPlan(
+                "reuse_prefix",
+                tuple(snapshot(candidate) for candidate in reuse.candidates),
+            )
+        except (TypeError, ValueError):
+            diagnostics["fail_reason"] = "invalid_snapshot"
+            return None, fallback_cache, False, diagnostics
+
+        planner_diagnostics: dict[str, Any] = {}
+        planned = ExpectedRecoveryPlanner().plan_risk_budget(
+            frontier_snapshots,
+            required_units,
+            lru_snapshot_plan,
+            reuse_snapshot_plan,
+            epsilon,
+            diagnostics=planner_diagnostics,
+        )
+        diagnostics.update(planner_diagnostics)
+        if planned is None:
+            return None, fallback_cache, False, diagnostics
+
+        residents = {
+            candidate.logical_content_id: candidate for candidate in frontier
+        }
+        try:
+            recovery = ResidentCandidatePlan(
+                "expected_recovery_cost",
+                tuple(
+                    residents[content_id] for content_id in planned.content_ids
+                ),
+            )
+        except KeyError:
+            diagnostics["fail_reason"] = "frontier_mapping_failed"
+            return None, fallback_cache, False, diagnostics
+
+        _, _, strict_new = self._expected_recovery_plan_relationship(
+            available=True,
+            baseline_content_ids=lru.logical_content_ids,
+            reuse_content_ids=reuse.logical_content_ids,
+            recovery_content_ids=recovery.logical_content_ids,
+        )
+        recovery_loss = diagnostics.get("loss")
+        baseline_losses = (
+            diagnostics.get("lru_loss"),
+            diagnostics.get("reuse_loss"),
+        )
+        strict_loss_improvement = bool(
+            isinstance(recovery_loss, (int, float))
+            and any(
+                isinstance(loss, (int, float)) and recovery_loss < loss
+                for loss in baseline_losses
+            )
+        )
+        participating = strict_new and strict_loss_improvement
+        diagnostics["strict_new"] = strict_new
+        diagnostics["strict_loss_improvement"] = strict_loss_improvement
+        diagnostics["fail_reason"] = (
+            None
+            if participating
+            else "not_strict_new"
+            if not strict_new
+            else "no_strict_loss_improvement"
+        )
+        if (
+            self.resident_candidates.event_sequence != key[3]
+            or self._expected_recovery_cost_epoch != key[4]
+        ):
+            diagnostics["fail_reason"] = "concurrent_state_change"
+            return None, fallback_cache, False, diagnostics
+
+        used_ids = {
+            *cast(tuple[bytes, ...], lru.logical_content_ids),
+            *cast(tuple[bytes, ...], reuse.logical_content_ids),
+            *cast(tuple[bytes, ...], recovery.logical_content_ids),
+        }
+        cached_fallbacks = {
+            content_id: fallback_cache[content_id]
+            for content_id in used_ids
+            if content_id in fallback_cache
+        }
+        self._expected_recovery_risk_plan_cache[str(request_id)] = (
+            _RiskBudgetPlanCacheEntry(
+                key=key,
+                lru_content_ids=lru.logical_content_ids,
+                reuse_content_ids=reuse.logical_content_ids,
+                recovery=recovery,
+                participating=participating,
+                fallback_cache=cached_fallbacks,
+                diagnostics=dict(diagnostics),
+            )
+        )
+        return recovery, fallback_cache, participating, diagnostics
+
     def select_indexed_regret2_eviction(
         self,
         required_units: int,
@@ -1427,6 +1694,13 @@ class SAVERPolicyCoordinator:
             if isinstance(tier, Tier)
             else str(tier).lower()
         )
+        risk_budget_applies = bool(
+            self.expected_recovery_mode == "online"
+            and self.expected_recovery_online_risk_budget > 0.0
+            and tier_name in {"cpu", "ssd"}
+        )
+        risk_budget_details: dict[str, Any] | None = None
+        risk_budget_participating = False
         recovery: ResidentCandidatePlan | None = None
         lock = self._expected_recovery_lock
         if lock is None:
@@ -1438,6 +1712,7 @@ class SAVERPolicyCoordinator:
             if (
                 indexed is not None
                 and self.expected_recovery_mode == "online"
+                and not risk_budget_applies
             ):
                 recovery = self.resident_candidates.online_recovery_plan(
                     tier_name, required_units, legal
@@ -1466,6 +1741,21 @@ class SAVERPolicyCoordinator:
                 (indexed_done_ns - started_ns) / 1_000.0,
             )
         if indexed is None:
+            if risk_budget_applies:
+                self._record_expected_recovery_plan_status(
+                    request_id=request_id,
+                    tier=tier_name,
+                    path=f"{tier_name}_indexed",
+                    available=False,
+                    baseline_content_ids=(),
+                    risk_budget_details={
+                        "epsilon": self.expected_recovery_online_risk_budget,
+                        "cache_hit": False,
+                        "frontier_nodes": 0,
+                        "online_frontier_nodes": 0,
+                        "fail_reason": "baseline_unavailable",
+                    },
+                )
             if profile is not None:
                 _accumulate_hot_path(
                     profile,
@@ -1474,6 +1764,21 @@ class SAVERPolicyCoordinator:
                 )
             return None
         lru, value = indexed
+        fallback_cache: dict[bytes, tuple[str, float | None]] = {}
+        if risk_budget_applies:
+            (
+                recovery,
+                fallback_cache,
+                risk_budget_participating,
+                risk_budget_details,
+            ) = self._online_risk_budget_plan(
+                tier=tier_name,
+                request_id=request_id,
+                required_units=required_units,
+                legal=legal,
+                lru=lru,
+                reuse=value,
+            )
         base_experts_agree = frozenset(lru.logical_content_ids) == frozenset(
             value.logical_content_ids
         )
@@ -1493,7 +1798,6 @@ class SAVERPolicyCoordinator:
                 None,
                 "regret2_experts_agree",
             )
-        fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         base_plans = (
             self._regret2_plan(
                 REGRET2_EXPERTS[0],
@@ -1561,7 +1865,11 @@ class SAVERPolicyCoordinator:
             if recovery is not None
             and (
                 self.expected_recovery_mode != "online"
-                or recovery_strict_new
+                or (
+                    risk_budget_participating
+                    if risk_budget_applies
+                    else recovery_strict_new
+                )
             )
             else None
         )
@@ -1569,7 +1877,11 @@ class SAVERPolicyCoordinator:
             (*base_plans, recovery_plan)
             if (
                 self.expected_recovery_mode == "online"
-                and recovery_strict_new
+                and (
+                    risk_budget_participating
+                    if risk_budget_applies
+                    else recovery_strict_new
+                )
                 and recovery_plan is not None
             )
             else base_plans
@@ -1683,6 +1995,7 @@ class SAVERPolicyCoordinator:
             pareto_eligible=pareto_eligible,
             pareto_reason=pareto_reason,
             pareto_scores=pareto_scores,
+            risk_budget_details=risk_budget_details,
         )
         if self.expected_recovery_shadow:
             legal_candidates = self.resident_candidates.snapshot_legal(
@@ -2938,6 +3251,8 @@ class SAVERPolicyCoordinator:
                     if self._recompute_cost_us is None
                     else 0.8 * self._recompute_cost_us + 0.2 * per_group_us
                 )
+                if self.expected_recovery_online_risk_budget > 0.0:
+                    self._expected_recovery_cost_epoch += 1
             recomputed_contents = {
                 group.content_id for group in recomputed_groups
             }
@@ -3087,6 +3402,7 @@ class SAVERPolicyCoordinator:
         profiles = self._regret2_hot_path_profiles
         profile = profiles.get(req_id) if profiles is not None else None
         finish_started_ns = time.perf_counter_ns() if profile is not None else 0
+        self._expected_recovery_risk_plan_cache.pop(req_id, None)
         was_active = req_id in self._active_request_ids
         self._active_request_ids.discard(req_id)
         self._request_order.pop(req_id, None)
@@ -3181,6 +3497,7 @@ class SAVERPolicyCoordinator:
         created: bool,
         profile_existed: bool = True,
     ) -> None:
+        self._expected_recovery_risk_plan_cache.pop(req_id, None)
         if created:
             self._active_request_ids.discard(req_id)
             generation = self._chain_generations.pop(req_id, None)
@@ -3243,6 +3560,8 @@ class SAVERPolicyCoordinator:
             self._recompute_profiles[req_id] = _RecomputeProfile(
                 float(cost), tokens
             )
+            if self.expected_recovery_online_risk_budget > 0.0:
+                self._expected_recovery_cost_epoch += 1
 
     def estimate_recompute_cost_us(
         self, req_id: str, saved_tokens: int
@@ -3270,6 +3589,8 @@ class SAVERPolicyCoordinator:
             if self._cpu_load_cost_us is None
             else 0.8 * self._cpu_load_cost_us + 0.2 * transfer_us
         )
+        if self.expected_recovery_online_risk_budget > 0.0:
+            self._expected_recovery_cost_epoch += 1
         if source == "ssd_promotion" and self._ssd_load_cost_us is not None:
             return transfer_us + self._ssd_load_cost_us
         return transfer_us
@@ -3598,6 +3919,8 @@ class SAVERPolicyCoordinator:
             attribute,
             per_block if current is None else 0.8 * current + 0.2 * per_block,
         )
+        if self.expected_recovery_online_risk_budget > 0.0:
+            self._expected_recovery_cost_epoch += 1
 
     def active_request_count(self) -> int:
         return len(self._active_request_ids)
@@ -3725,6 +4048,7 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_snapshots.clear()
         self._expected_recovery_plan_stats.clear()
         self._expected_recovery_pending_decisions.clear()
+        self._expected_recovery_risk_plan_cache.clear()
         self._expected_recovery_ssd_share_ewma = None
         self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False
@@ -3732,6 +4056,7 @@ class SAVERPolicyCoordinator:
         self._ssd_load_cost_us = None
         self._ssd_store_cost_us = None
         self._recompute_cost_us = None
+        self._expected_recovery_cost_epoch = 0
         if self._expected_recovery_lock is None:
             self.resident_candidates.clear()
         else:

@@ -246,6 +246,62 @@ def test_native_direct_pareto_repeats_into_config_and_run_contract(
     assert contract["expected_recovery_direct_pareto"] is True
 
 
+def test_native_online_risk_budget_repeats_into_config_and_contract(
+    tmp_path,
+) -> None:
+    args = _native_args(
+        tmp_path,
+        "--expected-recovery-mode",
+        "online",
+        "--expected-recovery-online-risk-budget",
+        "0.05",
+    )
+    command = build_server_command(
+        args, metrics_dir=tmp_path / "events", run_id="risk-budget"
+    )
+    config = json.loads(
+        command[command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+    contract = build_run_contract(
+        args,
+        tmp_path / "trace.jsonl",
+        tmp_path / "manifest.json",
+        {"arrival_process": {"request_rate": 3.0}},
+    )
+
+    assert args.expected_recovery_online_risk_budget == pytest.approx(0.05)
+    assert config["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
+    assert contract["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize("epsilon", ("-0.01", "0.251", "nan", "inf"))
+def test_native_online_risk_budget_validates_range(
+    tmp_path, epsilon: str
+) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(
+            tmp_path,
+            "--expected-recovery-mode",
+            "online",
+            "--expected-recovery-online-risk-budget",
+            epsilon,
+        )
+
+
+@pytest.mark.parametrize("mode", ("off", "shadow", "plan_only", "direct"))
+def test_native_online_risk_budget_requires_online_mode(
+    tmp_path, mode: str
+) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(
+            tmp_path,
+            "--expected-recovery-mode",
+            mode,
+            "--expected-recovery-online-risk-budget",
+            "0.05",
+        )
+
+
 def test_native_direct_pareto_requires_direct_mode(tmp_path) -> None:
     with pytest.raises(SystemExit):
         _native_args(tmp_path, "--expected-recovery-direct-pareto")
@@ -417,6 +473,37 @@ def test_spec_validates_direct_pareto_scope(monkeypatch) -> None:
                 "expected_recovery_mode": "direct",
                 "expected_recovery_direct_tiers": ["gpu"],
                 "expected_recovery_direct_pareto": True,
+            },
+        )
+
+
+def test_spec_validates_online_risk_budget(monkeypatch) -> None:
+    spec = _offloading_spec(
+        monkeypatch,
+        {
+            "policy_mode": "regret2",
+            "expected_recovery_mode": "online",
+            "expected_recovery_online_risk_budget": 0.1,
+        },
+    )
+    assert spec.expected_recovery_online_risk_budget == pytest.approx(0.1)
+
+    with pytest.raises(ValueError, match="requires expected_recovery_mode=online"):
+        _offloading_spec(
+            monkeypatch,
+            {
+                "policy_mode": "regret2",
+                "expected_recovery_mode": "off",
+                "expected_recovery_online_risk_budget": 0.1,
+            },
+        )
+    with pytest.raises(ValueError, match=r"must be in \[0, 0.25\]"):
+        _offloading_spec(
+            monkeypatch,
+            {
+                "policy_mode": "regret2",
+                "expected_recovery_mode": "online",
+                "expected_recovery_online_risk_budget": 0.3,
             },
         )
 
@@ -1632,3 +1719,198 @@ def test_reset_does_not_reuse_erc_decision_ids() -> None:
         event["decision_id"]
         for event in metrics.named("erc_decision_opportunity")
     ] == [1, 2]
+
+
+def _seed_online_risk_budget_candidates(
+    coordinator: SAVERPolicyCoordinator,
+    tier: Tier = Tier.CPU,
+) -> tuple[bytes, bytes, bytes]:
+    lru, recovery, reuse = _key(90), _key(91), _key(92)
+    coordinator._step = 64
+    coordinator._recompute_cost_us = 100.0
+    coordinator.set_gpu_residency_probe(lambda key: key == recovery)
+    for ordinal, key in enumerate((lru, recovery, reuse)):
+        state = coordinator._state(key)
+        state.token_start = ordinal * 16
+        state.last_access_step = 0
+        if tier == Tier.CPU:
+            coordinator.mark_cpu_resident(key, True)
+        else:
+            coordinator.mark_ssd_result(key, success=True)
+    return lru, recovery, reuse
+
+
+@pytest.mark.parametrize("tier", (Tier.CPU, Tier.SSD))
+def test_online_risk_budget_third_expert_participates_and_closes(
+    monkeypatch: pytest.MonkeyPatch,
+    tier: Tier,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    lru, recovery, reuse = _seed_online_risk_budget_candidates(
+        coordinator, tier
+    )
+    original_fallback = coordinator._fallback_snapshot
+    probes: list[bytes] = []
+
+    def counted_fallback(tier, keys, request_id):
+        probes.append(keys[0])
+        return original_fallback(tier, keys, request_id)
+
+    monkeypatch.setattr(coordinator, "_fallback_snapshot", counted_fallback)
+
+    results = []
+    for ordinal in range(3):
+        result = coordinator.select_indexed_regret2_eviction(
+            1,
+            tier=tier,
+            request_id=f"risk-budget-close-{tier.name.lower()}",
+            legal=lambda _candidate: True,
+        )
+        assert result is not None
+        results.append(result)
+        if ordinal < 2:
+            assert coordinator.discard_regret2_selection(result[1])
+
+    assert [result[0] for result in results] == [(lru,), (reuse,), (recovery,)]
+    assert len(probes) == 3
+    assert results[-1][1] is not None
+    assert coordinator.close_regret2_eviction(
+        results[-1][1], results[-1][0], results[-1][0]
+    )
+    opportunities = metrics.named("erc_decision_opportunity")[-3:]
+    assert [event["cache_hit"] for event in opportunities] == [
+        False,
+        True,
+        True,
+    ]
+    assert all(
+        event["risk"] <= event["risk_budget"] for event in opportunities
+    )
+    assert opportunities[-1]["recovery_participating"] is True
+    assert opportunities[-1]["selected_recovery"] is True
+    assert opportunities[-1]["fail_reason"] is None
+
+
+def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    _lru, recovery, _reuse = _seed_online_risk_budget_candidates(coordinator)
+    original_fallback = coordinator._fallback_snapshot
+    probes = 0
+
+    def counted_fallback(tier, keys, request_id):
+        nonlocal probes
+        probes += 1
+        return original_fallback(tier, keys, request_id)
+
+    monkeypatch.setattr(coordinator, "_fallback_snapshot", counted_fallback)
+
+    def select_and_discard() -> None:
+        result = coordinator.select_indexed_regret2_eviction(
+            1,
+            tier=Tier.CPU,
+            request_id="risk-budget-cache",
+            legal=lambda _candidate: True,
+        )
+        assert result is not None
+        assert coordinator.discard_regret2_selection(result[1])
+
+    select_and_discard()
+    first_probe_count = probes
+    select_and_discard()
+    assert probes == first_probe_count
+
+    coordinator.refresh_resident(Tier.CPU, recovery)
+    select_and_discard()
+    after_resident_update = probes
+    assert after_resident_update > first_probe_count
+
+    coordinator.record_external_gpu_load_cost("cpu_primary", 10.0)
+    select_and_discard()
+    assert probes > after_resident_update
+    assert [
+        event["cache_hit"]
+        for event in metrics.named("erc_decision_opportunity")[-4:]
+    ] == [False, True, False, False]
+
+
+def test_online_zero_risk_budget_keeps_probability_only_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.0,
+        metrics=metrics,
+    )
+    _seed_online_risk_budget_candidates(coordinator)
+
+    def forbidden_frontier(*_args, **_kwargs):
+        raise AssertionError("epsilon=0 entered the risk-budget path")
+
+    monkeypatch.setattr(
+        coordinator.resident_candidates,
+        "online_recovery_frontier",
+        forbidden_frontier,
+    )
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="risk-budget-zero",
+        legal=lambda _candidate: True,
+    )
+
+    assert result is not None
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert "risk_budget" not in opportunity
+    assert "cache_hit" not in opportunity
+
+
+def test_online_gpu_records_risk_budget_exclusion_reason() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    keys = (_key(93), _key(94), _key(95))
+    coordinator._step = 64
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    for ordinal, key in enumerate(keys):
+        state = coordinator._state(key)
+        state.token_start = ordinal * 16
+        state.last_access_step = ordinal * 8
+        coordinator.mark_cpu_resident(key, True)
+    coordinator._expected_recovery_source_samples = 48
+
+    result = coordinator.select_regret2_eviction(
+        keys,
+        1,
+        tier=Tier.GPU,
+        request_id="risk-budget-gpu-p-only",
+    )
+
+    assert result is not None
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["fail_reason"] == "gpu_p_only_last_copy_partition"
+    assert opportunity["cache_hit"] is False

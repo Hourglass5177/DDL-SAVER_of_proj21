@@ -111,6 +111,9 @@ def build_server_command(
         "expected_recovery_direct_pareto": bool(
             args.expected_recovery_direct_pareto
         ),
+        "expected_recovery_online_risk_budget": float(
+            args.expected_recovery_online_risk_budget
+        ),
         "expected_recovery_shadow": args.expected_recovery_mode == "shadow",
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
@@ -1162,6 +1165,9 @@ def build_run_contract(
         "expected_recovery_direct_pareto": bool(
             args.expected_recovery_direct_pareto
         ),
+        "expected_recovery_online_risk_budget": float(
+            args.expected_recovery_online_risk_budget
+        ),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
         contract.update(
@@ -1952,6 +1958,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--expected-recovery-online-risk-budget",
+        type=float,
+        default=0.0,
+        metavar="EPSILON",
+        help=(
+            "enable the bounded CPU/SSD online risk-budget planner; "
+            "requires --expected-recovery-mode=online"
+        ),
+    )
+    parser.add_argument(
         "--expected-recovery-shadow",
         action="store_true",
         help="compatibility alias for --expected-recovery-mode=shadow",
@@ -2047,6 +2063,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(
             "--expected-recovery-direct-pareto does not support an explicit "
             "gpu direct tier"
+        )
+    if not 0.0 <= args.expected_recovery_online_risk_budget <= 0.25:
+        parser.error(
+            "--expected-recovery-online-risk-budget must be in [0, 0.25]"
+        )
+    if (
+        args.expected_recovery_online_risk_budget != 0.0
+        and args.expected_recovery_mode != "online"
+    ):
+        parser.error(
+            "--expected-recovery-online-risk-budget requires "
+            "--expected-recovery-mode=online"
         )
     if (args.cpu_gb > 0 or args.ssd_gb > 0) and any(
         value in {
