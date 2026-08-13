@@ -1128,12 +1128,24 @@ def _parse_snapshot_plans(
     ):
         raise ValueError("snapshot plans are unavailable")
 
+    gpu_backing_constrained = (
+        "online_candidates" in snapshot
+        and _name(snapshot["tier"], "tier").lower() == "gpu"
+    )
+    erc_candidates = (
+        tuple(
+            candidate for candidate in candidates
+            if candidate.fallback_source in {"cpu_primary", "ssd_promotion"}
+        )
+        if gpu_backing_constrained
+        else candidates
+    )
     erc_plan = planner.plan(
         "expected_recovery_cost",
-        candidates,
+        erc_candidates,
         required_units,
     )
-    if erc_plan is None and not any(
+    if erc_plan is None and not gpu_backing_constrained and not any(
         candidate.fallback_cost is None for candidate in candidates
     ):
         raise ValueError("snapshot plans are unavailable")
@@ -1177,34 +1189,30 @@ def _parse_snapshot_plans(
             raise ValueError(
                 "clean and online candidates must share immutable fields"
             )
+        backing_candidates = tuple(
+            candidate
+            for candidate in online_candidates
+            if candidate.fallback_source in {"cpu_primary", "ssd_promotion"}
+        )
         online_plan = planner.plan(
             "expected_recovery_cost",
-            online_candidates,
+            backing_candidates,
             required_units,
         )
-        if online_plan is None:
-            raise ValueError("online snapshot plan is unavailable")
-        online_erc_plan_content_ids = online_plan.content_ids
-        online_erc_fallback_sources = tuple(
-            str(candidate.fallback_source) for candidate in online_plan.candidates
-        )
-        clean_erc_matches_online_erc = (
-            erc_plan is not None and erc_plan.content_ids == online_plan.content_ids
-        )
-        online_erc_source_safe = (
-            _name(snapshot["tier"], "tier").lower() == "gpu"
-            and all(
+        if online_plan is not None:
+            online_erc_plan_content_ids = online_plan.content_ids
+            online_erc_fallback_sources = tuple(
+                str(candidate.fallback_source) for candidate in online_plan.candidates
+            )
+            clean_erc_matches_online_erc = (
+                erc_plan is not None
+                and erc_plan.content_ids == online_plan.content_ids
+            )
+            online_erc_source_safe = all(
                 candidate.fallback_source == "cpu_primary"
                 for candidate in online_plan.candidates
             )
-        )
-        online_erc_backing_safe = (
-            _name(snapshot["tier"], "tier").lower() == "gpu"
-            and all(
-                candidate.fallback_source in {"cpu_primary", "ssd_promotion"}
-                for candidate in online_plan.candidates
-            )
-        )
+            online_erc_backing_safe = True
     return _ParsedSnapshot(
         existing_plans=existing_plans,
         erc_plan=erc_plan,
