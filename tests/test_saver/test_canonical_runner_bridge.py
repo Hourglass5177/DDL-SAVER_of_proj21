@@ -616,7 +616,7 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     assert all("probe-target-" not in row["request_id"] for row in calls)
     assert calls[0]["prompt"] == list(range(64))
     assert calls[0]["prompt_tokens"] == 64
-    assert calls[0]["output_tokens"] == 1
+    assert calls[0]["output_tokens"] == 2
     assert calls[1]["prompt"] == list(range(64))
     assert qualification["reference_cached_tokens"] == 48
     assert qualification["target_matches_reference"] is True
@@ -690,7 +690,7 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
         },
     )
     assert still_invalid["valid"] is False
-    assert "target_output_mismatch" in still_invalid["invalid_reasons"]
+    assert "gpu_reference_output_mismatch" in still_invalid["invalid_reasons"]
 
 
 def test_inherited_gpu_oracle_uses_real_target_and_active_terminal(
@@ -936,7 +936,7 @@ def test_inactive_active_context_probe_primes_parent_boundary(
     )
     assert calls[0]["prompt"] == token_ids["parent"]
     assert calls[0]["prompt_tokens"] == 1281
-    assert calls[0]["output_tokens"] == 1
+    assert calls[0]["output_tokens"] == 32
     assert calls[1]["prompt"] == token_ids["target"]
     assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
     assert probe["reference_boundary_tokens"] == 1280

@@ -613,7 +613,10 @@ async def run_output_probe(
             "request_id": f"probe-prime-{target_id}",
             "prompt": prime_token_ids,
             "prompt_tokens": len(prime_token_ids),
-            "output_tokens": 1,
+            # The cold request is the semantic oracle, not merely a cache
+            # warmer.  Generate the full target length so a later GPU-local
+            # divergence cannot be misattributed to an external KV load.
+            "output_tokens": int(target["output_tokens"]),
             "cache_salt": salt,
         }
     )
@@ -1497,6 +1500,7 @@ def build_output_qualification(
     if not isinstance(measured_target, dict) or measured_target.get("success") is not True:
         invalid_reasons.append("measured_target_failed")
         measured_target = {}
+    prime = reference_rows[0] if reference_rows else {}
     reference = reference_rows[1] if len(reference_rows) > 1 else {}
     if not isinstance(reference.get("cached_tokens"), int) or reference.get(
         "cached_tokens", 0
@@ -1510,12 +1514,18 @@ def build_output_qualification(
         and reference.get("cached_tokens") != measured_target.get("cached_tokens")
     ):
         invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
-    if reference_rows and measured_target and (
-        reference.get("text") != measured_target.get("text")
-        or reference.get("prompt_tokens") != measured_target.get("prompt_tokens")
-        or reference.get("output_tokens") != measured_target.get("output_tokens")
+    if prime and measured_target and (
+        prime.get("text") != measured_target.get("text")
+        or prime.get("prompt_tokens") != measured_target.get("prompt_tokens")
+        or prime.get("output_tokens") != measured_target.get("output_tokens")
     ):
         invalid_reasons.append("target_output_mismatch")
+    if prime and reference and (
+        reference.get("text") != prime.get("text")
+        or reference.get("prompt_tokens") != prime.get("prompt_tokens")
+        or reference.get("output_tokens") != prime.get("output_tokens")
+    ):
+        invalid_reasons.append("gpu_reference_output_mismatch")
 
     source_by_request: dict[str, set[str]] = {}
     expected_source = probe.get("expected_source")
@@ -1543,11 +1553,16 @@ def build_output_qualification(
         reference_sources = source_by_request.get(
             str(reference.get("request_id") or ""), set()
         )
+        prime_sources = source_by_request.get(
+            str(prime.get("request_id") or ""), set()
+        )
         target_sources = source_by_request.get(
             str(measured_target.get("request_id") or ""), set()
         )
         if reference_sources:
             invalid_reasons.append("gpu_reference_used_external_load")
+        if prime_sources:
+            invalid_reasons.append("gpu_reference_prime_used_external_load")
         if expected_source == "gpu_local":
             if target_sources:
                 invalid_reasons.append("gpu_target_used_external_load")
