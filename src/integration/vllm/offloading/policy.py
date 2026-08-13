@@ -1560,6 +1560,17 @@ class SAVERPolicyCoordinator:
             self.expected_recovery_mode in {"online", "direct"}
             and recovery_groups is not None
         )
+        if (
+            contextual_recovery
+            and self.expected_recovery_mode == "online"
+            and recovery_plan is not None
+            and "ssd_promotion" in recovery_plan.fallback_sources
+        ):
+            # SSD worker time understates end-to-end promotion stall on the
+            # request path.  Keep the diagnostic direct mode unconstrained,
+            # but never let production online selection create an explicitly
+            # SSD-backed GPU victim plan.
+            contextual_recovery = False
         if experts_agree and not contextual_recovery:
             self._record_expected_recovery_plan_status(
                 request_id=request_id,

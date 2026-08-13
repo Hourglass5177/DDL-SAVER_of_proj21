@@ -401,6 +401,42 @@ def test_online_gpu_plan_preserves_last_copy_partition_quota(
     assert sum(key in unique for key in result[0]) == 1
 
 
+def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        metrics=metrics,
+    )
+    cpu_backed, ssd_backed = _key(26), _key(27)
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator._ssd_load_cost_us = 20.0
+    coordinator.mark_cpu_resident(cpu_backed, True)
+    coordinator.mark_ssd_result(ssd_backed, success=True)
+    cpu_content = coordinator.content_id(cpu_backed)
+    ssd_content = coordinator.content_id(ssd_backed)
+    coordinator._expected_recovery_clean_seen.update(
+        {cpu_content: 5, ssd_content: 5}
+    )
+    coordinator._expected_recovery_clean_reuse[cpu_content] = 5
+    coordinator._state(cpu_backed).reuse_count = 5
+
+    result = coordinator.select_regret2_eviction(
+        (cpu_backed, ssd_backed),
+        1,
+        tier=Tier.GPU,
+        request_id="no-ssd-victim",
+        preserve_last_copy=True,
+    )
+
+    assert result is not None
+    assert result[0] == (cpu_backed,)
+    assert result[2] == "regret2_expert"
+    assert metrics.named("regret2_plan_selected")[-1]["expert"] == "lru"
+
+
 def test_online_discard_closes_unapplied_selection_token() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
