@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import random
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
 import pytest
@@ -881,6 +882,89 @@ def _expected_recovery_snapshot(candidate, *, clean_serial=64):
     )
 
 
+def test_expected_recovery_hit_probability_precedes_fallback_cost():
+    planner = ExpectedRecoveryPlanner()
+    cold_expensive = CandidateSnapshot(
+        "cold-expensive",
+        1,
+        clean_age=64,
+        fallback_cost=1.0,
+    )
+    hot_cheap = CandidateSnapshot(
+        "hot-cheap",
+        1,
+        clean_age=0,
+        fallback_cost=0.01,
+    )
+
+    plan = planner.plan(
+        "expected_recovery_cost", (hot_cheap, cold_expensive), 1
+    )
+
+    assert plan is not None
+    assert planner.p(cold_expensive) < planner.p(hot_cheap)
+    assert planner.erc(cold_expensive) > planner.erc(hot_cheap)
+    assert plan.content_ids == ("cold-expensive",)
+
+
+def test_expected_recovery_cost_breaks_exact_hit_probability_ties():
+    planner = ExpectedRecoveryPlanner()
+    expensive = CandidateSnapshot(
+        "expensive",
+        1,
+        reuse_count=2,
+        clean_seen_count=3,
+        clean_age=17,
+        fallback_cost=0.9,
+    )
+    cheap = CandidateSnapshot(
+        "cheap",
+        1,
+        reuse_count=2,
+        clean_seen_count=3,
+        clean_age=17,
+        fallback_cost=0.1,
+    )
+
+    plan = planner.plan("expected_recovery_cost", (expensive, cheap), 1)
+
+    assert plan is not None
+    assert planner.p(expensive) == planner.p(cheap)
+    assert plan.content_ids == ("cheap",)
+
+
+def test_expected_recovery_plan_minimizes_hit_probability_mass():
+    planner = ExpectedRecoveryPlanner()
+    candidates = tuple(
+        CandidateSnapshot(
+            content_id,
+            2,
+            clean_age=clean_age,
+            fallback_cost=fallback_cost,
+        )
+        for content_id, clean_age, fallback_cost in (
+            ("coldest-expensive", 64, 1.0),
+            ("colder-expensive", 48, 0.9),
+            ("warmer-cheap", 24, 0.01),
+            ("hot-cheap", 8, 0.01),
+        )
+    )
+
+    plan = planner.plan("expected_recovery_cost", candidates, 4)
+
+    assert plan is not None
+    assert plan.content_ids == ("coldest-expensive", "colder-expensive")
+    selected_mass = sum(
+        planner.p(candidate) * candidate.release_units
+        for candidate in plan.candidates
+    )
+    alternative_masses = (
+        sum(planner.p(candidate) * candidate.release_units for candidate in choice)
+        for choice in combinations(candidates, len(plan.candidates))
+    )
+    assert all(selected_mass <= mass for mass in alternative_masses)
+
+
 def test_resident_recovery_plan_matches_frozen_planner_without_group_scan():
     index = ResidentCandidateIndex(enable_expected_recovery=True)
     evidence = {
@@ -930,7 +1014,7 @@ def test_resident_recovery_plan_matches_frozen_planner_without_group_scan():
     assert actual is not None
     assert actual.expert == "expected_recovery_cost"
     assert actual.logical_content_ids == expected.content_ids
-    assert actual.logical_content_ids == ("stale-costly", "fresh-cheap")
+    assert actual.logical_content_ids == ("cold", "stale-costly")
 
 
 def test_resident_recovery_randomized_incremental_order_matches_planner():

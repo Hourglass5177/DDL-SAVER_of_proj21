@@ -172,20 +172,13 @@ class ExpectedRecoveryPlanner:
             raise ValueError(f"unknown expert: {expert}")
         if candidate.fallback_cost is None:
             raise ValueError("expected recovery cost requires fallback_cost")
-        # Rank the actual expected recovery loss.  Frequency, recency, and
-        # recovery cost are deliberately allowed to trade off: preserving a
-        # never-reused block that requires full recomputation can be worse than
-        # evicting a somewhat hotter block with a cheap complete CPU replica.
-        # The log form preserves product ordering without underflow.
-        log_erc = (
-            -math.inf
-            if candidate.fallback_cost == 0.0
-            else math.log2(cls.q(candidate))
-            + math.log2(candidate.fallback_cost)
-            - candidate.clean_age / _HORIZON
-        )
+        # Evict by hit probability first.  Recovery cost only breaks exact
+        # probability ties, so a cheap fallback can never make a hotter
+        # candidate rank ahead of a colder one.
+        log_p = math.log2(cls.q(candidate)) - candidate.clean_age / _HORIZON
         return (
-            log_erc,
+            log_p,
+            candidate.fallback_cost,
             candidate.reuse_count,
             candidate.clean_seen_count,
             candidate.lru_event,
