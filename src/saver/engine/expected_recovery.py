@@ -609,6 +609,23 @@ class ExpectedRecoveryPlanner:
             )
         )
         details["costed_candidate_count"] = len(eligible)
+        stable_ids = {
+            candidate.content_id: _stable_id(candidate.content_id)
+            for candidate in eligible
+        }
+        risk_contributions: dict[Hashable, float] = {}
+        loss_contributions: dict[Hashable, float] = {}
+        for candidate in eligible:
+            probability = self.p(candidate)
+            risk_contributions[candidate.content_id] = (
+                probability * candidate.release_units
+            )
+            assert candidate.fallback_cost is not None
+            loss_contributions[candidate.content_id] = (
+                probability
+                * float(candidate.fallback_cost)
+                * candidate.release_units
+            )
         current_risk = self.risk(selected)
         current_loss = self.loss(selected)
         assert current_loss is not None
@@ -623,45 +640,62 @@ class ExpectedRecoveryPlanner:
             )
             best: tuple[
                 tuple[Any, ...],
-                tuple[CandidateSnapshot, ...],
+                CandidateSnapshot,
+                CandidateSnapshot,
                 float,
                 float,
             ] | None = None
             for victim in selected:
+                victim_risk = risk_contributions[victim.content_id]
+                victim_loss = loss_contributions[victim.content_id]
                 for candidate in unselected:
                     details["evaluated_pairs"] += 1
-                    proposed = tuple(
-                        sorted(
-                            (
-                                candidate,
-                                *(
-                                    item
-                                    for item in selected
-                                    if item.content_id != victim.content_id
-                                ),
-                            ),
-                            key=lambda item: _stable_id(item.content_id),
-                        )
+                    new_risk = (
+                        current_risk
+                        - victim_risk
+                        + risk_contributions[candidate.content_id]
                     )
-                    new_risk = self.risk(proposed)
                     if new_risk > budget:
                         continue
-                    new_loss = self.loss(proposed)
-                    assert new_loss is not None
+                    new_loss = (
+                        current_loss
+                        - victim_loss
+                        + loss_contributions[candidate.content_id]
+                    )
                     if not new_loss < current_loss:
                         continue
                     loss_decrease = current_loss - new_loss
                     rank = (
                         -loss_decrease,
                         new_risk,
-                        _stable_id(candidate.content_id),
-                        _stable_id(victim.content_id),
+                        stable_ids[candidate.content_id],
+                        stable_ids[victim.content_id],
                     )
                     if best is None or rank < best[0]:
-                        best = rank, proposed, new_risk, new_loss
+                        best = rank, victim, candidate, new_risk, new_loss
             if best is None:
                 break
-            _rank, selected, current_risk, current_loss = best
+            _rank, victim, candidate, _new_risk, _new_loss = best
+            selected = tuple(
+                sorted(
+                    (
+                        candidate,
+                        *(
+                            item
+                            for item in selected
+                            if item.content_id != victim.content_id
+                        ),
+                    ),
+                    key=lambda item: stable_ids[item.content_id],
+                )
+            )
+            # Re-anchor incremental totals after the winning swap.  Pair
+            # evaluation remains O(1), while subsequent rounds and the final
+            # budget assertion retain the planner's full-sum semantics.
+            current_risk = self.risk(selected)
+            current_loss = self.loss(selected)
+            assert current_loss is not None
+            assert current_risk <= budget
             details["swaps"] += 1
 
         result = ExpectedRecoveryPlan("expected_recovery_cost", selected)
