@@ -223,9 +223,16 @@ class SAVERPolicyCoordinator:
         self.expected_recovery_tracking_enabled = (
             self.expected_recovery_mode != "off"
         )
+        # Production online selection uses the already-maintained physical
+        # access state.  Full clean/abort transaction accounting remains for
+        # shadow evaluation and diagnostic active modes, where it is needed
+        # to produce trustworthy counterfactual reports.
+        self._expected_recovery_transaction_tracking = (
+            self.expected_recovery_mode not in {"off", "online"}
+        )
         self._expected_recovery_lock = (
             threading.RLock()
-            if self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES
+            if self.expected_recovery_mode in {"plan_only", "direct"}
             else None
         )
         self.eviction_engine = (
@@ -271,7 +278,7 @@ class SAVERPolicyCoordinator:
         self.resident_candidates = ResidentCandidateIndex(
             ("cpu", "ssd"),
             enable_expected_recovery=self.expected_recovery_mode
-            in _EXPECTED_RECOVERY_ACTIVE_MODES,
+            in {"plan_only", "direct"},
         )
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._cpu_blocks: dict[OffloadKey, BlockStatus] = {}
@@ -623,7 +630,7 @@ class SAVERPolicyCoordinator:
     def _refresh_expected_recovery_content_unlocked(
         self, content_id: bytes, request_id: str
     ) -> None:
-        if self.expected_recovery_mode not in _EXPECTED_RECOVERY_ACTIVE_MODES:
+        if self.expected_recovery_mode not in {"plan_only", "direct"}:
             return
         keys = tuple(
             sorted(
@@ -746,23 +753,44 @@ class SAVERPolicyCoordinator:
                 ),
             )
             fallback_cache[content_id] = fallback
-        last_clean = self._expected_recovery_last_clean_access_serial.get(
-            content_id
-        )
-        clean_age = (
-            self._expected_recovery_clean_serial
-            if last_clean is None
-            else self._expected_recovery_clean_serial - last_clean
-        )
+        if self.expected_recovery_mode == "online":
+            reuse_count = max(
+                (state.reuse_count for state in states), default=0
+            )
+            clean_seen_count = max(
+                (
+                    state.finished_owners + len(state.active_requests)
+                    for state in states
+                ),
+                default=0,
+            )
+            clean_seen_count = max(clean_seen_count, reuse_count)
+            last_access_step = max(
+                (state.last_access_step for state in states), default=0
+            )
+            clean_age = max(0, self._step - last_access_step)
+        else:
+            reuse_count = self._expected_recovery_clean_reuse.get(
+                content_id, 0
+            )
+            clean_seen_count = self._expected_recovery_clean_seen.get(
+                content_id, 0
+            )
+            last_clean = self._expected_recovery_last_clean_access_serial.get(
+                content_id
+            )
+            clean_age = (
+                self._expected_recovery_clean_serial
+                if last_clean is None
+                else self._expected_recovery_clean_serial - last_clean
+            )
         return CandidateSnapshot(
             content_id=content_id,
             release_units=release_units,
             # Clean request statistics are owned transactionally by the
             # sidecar; physical KV-group members only supply position state.
-            reuse_count=self._expected_recovery_clean_reuse.get(content_id, 0),
-            clean_seen_count=self._expected_recovery_clean_seen.get(
-                content_id, 0
-            ),
+            reuse_count=reuse_count,
+            clean_seen_count=clean_seen_count,
             clean_age=clean_age,
             lru_event=lru_event,
             token_start=max(
@@ -956,7 +984,7 @@ class SAVERPolicyCoordinator:
         epoch: int | None,
         access_tier: str,
     ) -> None:
-        if not self.expected_recovery_tracking_enabled:
+        if not self._expected_recovery_transaction_tracking:
             return
         self._expected_recovery_request_complete_contents.setdefault(
             request_id, set()
@@ -982,7 +1010,7 @@ class SAVERPolicyCoordinator:
     def _finish_expected_recovery_request(
         self, request_id: str, *, commit_allowed: bool
     ) -> tuple[bytes, ...]:
-        if not self.expected_recovery_tracking_enabled:
+        if not self._expected_recovery_transaction_tracking:
             return ()
         self._expected_recovery_request_external_contents.pop(
             request_id, None
@@ -1941,7 +1969,7 @@ class SAVERPolicyCoordinator:
         ssd_groups = 0
         external_groups = 0
         for group in self._complete_regret2_groups(keys):
-            if self.expected_recovery_tracking_enabled:
+            if self._expected_recovery_transaction_tracking:
                 self._expected_recovery_request_complete_contents.setdefault(
                     request_id, set()
                 ).add(group.content_id)
@@ -1955,7 +1983,7 @@ class SAVERPolicyCoordinator:
             ssd_groups += int(source == "ssd_promotion")
             cost: float | None = None
             epoch: int | None = None
-            if self.expected_recovery_tracking_enabled or (
+            if self._expected_recovery_transaction_tracking or (
                 engine is not None and engine.cost_feedback_enabled
             ):
                 raw_costs = tuple(
@@ -1986,7 +2014,7 @@ class SAVERPolicyCoordinator:
                 }
                 raw_epoch = next(iter(epochs)) if len(epochs) == 1 else None
                 epoch = cast(int | None, raw_epoch)
-            if self.expected_recovery_tracking_enabled:
+            if self._expected_recovery_transaction_tracking:
                 self._record_expected_recovery_access(
                     request_id=request_id,
                     content_id=group.content_id,
@@ -2350,7 +2378,7 @@ class SAVERPolicyCoordinator:
                 "complete_access_touch_us",
                 (touch_done_ns - selection_done_ns) / 1_000.0,
             )
-        if self.expected_recovery_tracking_enabled:
+        if self._expected_recovery_transaction_tracking:
             complete_groups = self._complete_regret2_groups(completed)
             request_contents = (
                 self._expected_recovery_request_complete_contents.setdefault(
@@ -2632,14 +2660,14 @@ class SAVERPolicyCoordinator:
                     published_decisions=commit.published_decisions,
                     feedback_updates=commit.feedback_updates,
                 )
-        if was_active and self.expected_recovery_tracking_enabled:
+        if was_active and self._expected_recovery_transaction_tracking:
             recovery_contents = self._finish_expected_recovery_request(
                 req_id, commit_allowed=commit_allowed
             )
             self._refresh_expected_recovery_contents(
                 recovery_contents, req_id
             )
-        elif self.expected_recovery_tracking_enabled:
+        elif self._expected_recovery_transaction_tracking:
             self._expected_recovery_request_external_contents.pop(req_id, None)
         feedback_done_ns = time.perf_counter_ns() if profile is not None else 0
         if profile is not None:
@@ -2697,7 +2725,7 @@ class SAVERPolicyCoordinator:
             self._request_reused.pop(req_id, None)
             self._gpu_access_staged.pop(req_id, None)
             self._recompute_started_ns.pop(req_id, None)
-            if self.expected_recovery_tracking_enabled:
+            if self._expected_recovery_transaction_tracking:
                 self._expected_recovery_request_complete_contents.pop(
                     req_id, None
                 )

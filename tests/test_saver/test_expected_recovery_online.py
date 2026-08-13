@@ -169,6 +169,10 @@ def test_tracking_modes_do_not_enable_shadow_events() -> None:
     assert plan_only.expected_recovery_shadow is False
     assert online.expected_recovery_shadow is False
     assert direct.expected_recovery_shadow is False
+    assert plan_only._expected_recovery_transaction_tracking is True
+    assert online._expected_recovery_transaction_tracking is False
+    assert direct._expected_recovery_transaction_tracking is True
+    assert online._expected_recovery_lock is None
 
 
 def test_online_contextual_gate_keeps_two_expert_fallback_engine() -> None:
@@ -271,7 +275,7 @@ def test_online_cpu_context_keeps_shallow_two_expert_fallback() -> None:
     assert coordinator._expected_recovery_plan_stats[(
         "cpu",
         "cpu_indexed",
-    )]["strict_new"] == 1
+    )]["available"] == 0
     assert coordinator._expected_recovery_plan_stats[(
         "cpu",
         "cpu_indexed",
