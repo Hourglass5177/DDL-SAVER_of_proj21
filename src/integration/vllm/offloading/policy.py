@@ -1741,21 +1741,12 @@ class SAVERPolicyCoordinator:
                 (indexed_done_ns - started_ns) / 1_000.0,
             )
         if indexed is None:
-            if risk_budget_applies:
-                self._record_expected_recovery_plan_status(
-                    request_id=request_id,
-                    tier=tier_name,
-                    path=f"{tier_name}_indexed",
-                    available=False,
-                    baseline_content_ids=(),
-                    risk_budget_details={
-                        "epsilon": self.expected_recovery_online_risk_budget,
-                        "cache_hit": False,
-                        "frontier_nodes": 0,
-                        "online_frontier_nodes": 0,
-                        "fail_reason": "baseline_unavailable",
-                    },
-                )
+            # A failed two-expert baseline is not a third-expert decision
+            # opportunity.  CPU pressure can retry this path thousands of
+            # times before enough legal groups exist; emitting a structured
+            # event for every retry previously put diagnostic JSON work back
+            # on the scheduler hot path.  Keep the same fail-closed return and
+            # only profile it when explicit hot-path profiling is enabled.
             if profile is not None:
                 _accumulate_hot_path(
                     profile,

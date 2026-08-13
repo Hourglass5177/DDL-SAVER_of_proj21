@@ -1740,6 +1740,30 @@ def _seed_online_risk_budget_candidates(
     return lru, recovery, reuse
 
 
+def test_online_risk_budget_ignores_unavailable_baseline_retries() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+
+    for ordinal in range(8):
+        assert coordinator.select_indexed_regret2_eviction(
+            1,
+            tier=Tier.CPU,
+            request_id=f"baseline-unavailable-{ordinal}",
+            legal=lambda _candidate: True,
+        ) is None
+
+    # Scheduler retries before a complete two-expert baseline exists are not
+    # third-expert opportunities and must not put diagnostic JSON on the hot
+    # path.
+    assert metrics.named("erc_decision_opportunity") == []
+
+
 @pytest.mark.parametrize("tier", (Tier.CPU, Tier.SSD))
 def test_online_risk_budget_third_expert_participates_and_closes(
     monkeypatch: pytest.MonkeyPatch,
