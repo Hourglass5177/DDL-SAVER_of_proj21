@@ -29,12 +29,12 @@ class ResidentRecoveryMetadata:
 
     reuse_count: int = 0
     clean_seen_count: int = 0
-    clean_age: int = 0
+    last_clean_serial: int = 0
     fallback_source: str | None = None
     fallback_cost: float | None = None
 
     def __post_init__(self) -> None:
-        for name in ("reuse_count", "clean_seen_count", "clean_age"):
+        for name in ("reuse_count", "clean_seen_count", "last_clean_serial"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int):
                 raise TypeError(f"{name} must be an integer")
@@ -313,7 +313,11 @@ class ResidentCandidateIndex:
             recovery.reuse_count,
             recovery.clean_seen_count,
             recovery.fallback_cost,
-            recovery.clean_age,
+            # At one decision point clean_age=current-last; the current serial
+            # is common to every candidate, so ascending age is exactly
+            # descending last_clean_serial.  This avoids refreshing every
+            # untouched resident on each clean request.
+            -recovery.last_clean_serial,
             group.lru_event,
             -value.token_start,
             cls._stable_id(logical_content_id),

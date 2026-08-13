@@ -100,7 +100,8 @@ def build_server_command(
         "regret2_hot_path_profiling": bool(
             args.regret2_hot_path_profiling
         ),
-        "expected_recovery_shadow": bool(args.expected_recovery_shadow),
+        "expected_recovery_mode": str(args.expected_recovery_mode),
+        "expected_recovery_shadow": args.expected_recovery_mode == "shadow",
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -1870,7 +1871,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--regret2-hot-path-profiling",
         action="store_true",
     )
-    parser.add_argument("--expected-recovery-shadow", action="store_true")
+    parser.add_argument(
+        "--expected-recovery-mode",
+        choices=("off", "shadow", "plan_only", "online"),
+        default="off",
+    )
+    parser.add_argument(
+        "--expected-recovery-shadow",
+        action="store_true",
+        help="compatibility alias for --expected-recovery-mode=shadow",
+    )
     parser.add_argument("--reference-result", type=Path)
     parser.add_argument("--output-oracle-dir", type=Path)
     parser.add_argument("--request-rate", type=float)
@@ -1922,7 +1932,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--server-arg", action="append", default=[])
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.expected_recovery_shadow:
+        if args.expected_recovery_mode != "off":
+            parser.error(
+                "--expected-recovery-shadow conflicts with "
+                "--expected-recovery-mode"
+            )
+        args.expected_recovery_mode = "shadow"
+    return args
 
 
 def main() -> int:

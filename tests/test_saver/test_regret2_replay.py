@@ -864,7 +864,7 @@ def test_resident_index_skips_value_plan_when_lru_is_impossible(monkeypatch):
     assert calls == ["lru"]
 
 
-def _expected_recovery_snapshot(candidate):
+def _expected_recovery_snapshot(candidate, *, clean_serial=64):
     recovery = candidate.recovery
     assert recovery is not None
     return CandidateSnapshot(
@@ -872,7 +872,7 @@ def _expected_recovery_snapshot(candidate):
         release_units=candidate.release_units,
         reuse_count=recovery.reuse_count,
         clean_seen_count=recovery.clean_seen_count,
-        clean_age=recovery.clean_age,
+        clean_age=clean_serial - recovery.last_clean_serial,
         lru_event=candidate.lru_event,
         token_start=candidate.value.token_start,
         epoch=candidate.residency_epoch,
@@ -884,10 +884,10 @@ def _expected_recovery_snapshot(candidate):
 def test_resident_recovery_plan_matches_frozen_planner_without_group_scan():
     index = ResidentCandidateIndex(enable_expected_recovery=True)
     evidence = {
-        "later-lru": ResidentRecoveryMetadata(2, 3, 1, "cpu", 0.1),
-        "expensive": ResidentRecoveryMetadata(2, 3, 1, "cpu", 0.9),
-        "probationary": ResidentRecoveryMetadata(2, 3, 0, "cpu", 0.1),
-        "cold": ResidentRecoveryMetadata(0, 1, 8, "recompute", 1.0),
+        "later-lru": ResidentRecoveryMetadata(2, 3, 63, "cpu", 0.1),
+        "expensive": ResidentRecoveryMetadata(2, 3, 63, "cpu", 0.9),
+        "probationary": ResidentRecoveryMetadata(2, 3, 64, "cpu", 0.1),
+        "cold": ResidentRecoveryMetadata(0, 1, 56, "recompute", 1.0),
     }
     for ordinal, (content_id, recovery) in enumerate(evidence.items()):
         index.publish_member(
@@ -955,7 +955,7 @@ def test_resident_recovery_randomized_incremental_order_matches_planner():
             ResidentRecoveryMetadata(
                 reuse_count=randomizer.randrange(seen + 1),
                 clean_seen_count=seen,
-                clean_age=randomizer.randrange(65),
+                last_clean_serial=randomizer.randrange(65),
                 fallback_source="cpu_primary",
                 fallback_cost=randomizer.randrange(11) / 10,
             ),
@@ -980,7 +980,7 @@ def test_resident_recovery_randomized_incremental_order_matches_planner():
                 ResidentRecoveryMetadata(
                     reuse_count=randomizer.randrange(seen + 1),
                     clean_seen_count=seen,
-                    clean_age=randomizer.randrange(65),
+                    last_clean_serial=randomizer.randrange(65),
                     fallback_source="cpu_primary",
                     fallback_cost=randomizer.randrange(11) / 10,
                 ),

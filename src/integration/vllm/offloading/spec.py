@@ -63,9 +63,42 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.regret2_hot_path_profiling = bool(
             self.extra_config.get("regret2_hot_path_profiling", False)
         )
-        self.expected_recovery_shadow = bool(
+        legacy_shadow = bool(
             self.extra_config.get("expected_recovery_shadow", False)
         )
+        configured_recovery_mode = self.extra_config.get(
+            "expected_recovery_mode"
+        )
+        self.expected_recovery_mode = str(
+            configured_recovery_mode
+            if configured_recovery_mode is not None
+            else "shadow" if legacy_shadow else "off"
+        ).lower()
+        if self.expected_recovery_mode not in {
+            "off",
+            "shadow",
+            "plan_only",
+            "online",
+        }:
+            raise ValueError(
+                "expected_recovery_mode must be off, shadow, plan_only or online"
+            )
+        if (
+            configured_recovery_mode is not None
+            and legacy_shadow
+            and self.expected_recovery_mode != "shadow"
+        ):
+            raise ValueError(
+                "expected_recovery_shadow conflicts with expected_recovery_mode"
+            )
+        if self.expected_recovery_mode in {"plan_only", "online"} and (
+            self.policy_mode != "regret2"
+            or self.regret2_selection_semantics != "v2"
+        ):
+            raise ValueError(
+                "expected recovery plan_only/online requires regret2 v2"
+            )
+        self.expected_recovery_shadow = self.expected_recovery_mode == "shadow"
         if self.policy_mode not in {"chain", "lru", "regret2"}:
             raise ValueError("policy_mode must be chain, lru or regret2")
         self.promotion_max_owners = int(
@@ -254,6 +287,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
             regret2_selection_semantics=self.regret2_selection_semantics,
             regret2_hot_path_profiling=self.regret2_hot_path_profiling,
+            expected_recovery_mode=self.expected_recovery_mode,
             expected_recovery_shadow=self.expected_recovery_shadow,
         )
         primary = SAVERPrimaryTierOffloadingManager(

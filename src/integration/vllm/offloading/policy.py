@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
@@ -24,6 +25,10 @@ from src.saver.engine.chain_survival import (
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
 )
+from src.saver.engine.expected_recovery import (
+    CandidateSnapshot,
+    ExpectedRecoveryPlanner,
+)
 from src.saver.engine.regret2 import (
     REGRET2_EXPERTS,
     Regret2Engine,
@@ -32,6 +37,8 @@ from src.saver.engine.regret2 import (
 from src.saver.engine.resident_index import (
     ResidentCandidate,
     ResidentCandidateIndex,
+    ResidentCandidatePlan,
+    ResidentRecoveryMetadata,
     ResidentValue,
 )
 
@@ -145,6 +152,7 @@ class SAVERPolicyCoordinator:
         policy_mode: str = "chain",
         regret2_selection_semantics: str = "v2",
         regret2_hot_path_profiling: bool = False,
+        expected_recovery_mode: str | None = None,
         expected_recovery_shadow: bool = False,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
@@ -180,20 +188,60 @@ class SAVERPolicyCoordinator:
             raise ValueError("store_admission_mode must be all or adaptive")
         if self.store_frontier_growth_factor < 1:
             raise ValueError("store_frontier_growth_factor must be positive")
+        self.expected_recovery_mode = str(
+            expected_recovery_mode
+            if expected_recovery_mode is not None
+            else "shadow" if expected_recovery_shadow else "off"
+        ).lower()
+        if self.expected_recovery_mode not in {
+            "off",
+            "shadow",
+            "plan_only",
+            "online",
+        }:
+            raise ValueError(
+                "expected_recovery_mode must be off, shadow, plan_only or online"
+            )
+        if expected_recovery_shadow and self.expected_recovery_mode != "shadow":
+            raise ValueError(
+                "expected_recovery_shadow conflicts with expected_recovery_mode"
+            )
+        if self.expected_recovery_mode in {"plan_only", "online"} and (
+            self.policy_mode != "regret2"
+            or str(regret2_selection_semantics).lower() != "v2"
+        ):
+            raise ValueError(
+                "expected recovery plan_only/online requires regret2 v2"
+            )
+        self.expected_recovery_shadow = self.expected_recovery_mode == "shadow"
+        self.expected_recovery_tracking_enabled = (
+            self.expected_recovery_mode != "off"
+        )
+        self._expected_recovery_lock = (
+            threading.RLock()
+            if self.expected_recovery_mode in {"plan_only", "online"}
+            else None
+        )
         self.eviction_engine = (
             EvidenceGatedChainSurvivalEngine()
             if self.policy_mode == "chain"
             else None
         )
         self.regret2_engine = (
-            Regret2Engine(selection_semantics=regret2_selection_semantics)
+            Regret2Engine(
+                selection_semantics=regret2_selection_semantics,
+                experts=(
+                    (*REGRET2_EXPERTS, "expected_recovery_cost")
+                    if self.expected_recovery_mode == "online"
+                    else REGRET2_EXPERTS
+                ),
+            )
             if self.policy_mode == "regret2"
             else None
         )
         self._regret2_hot_path_profiles: (
             dict[str, dict[str, int | float]] | None
         ) = {} if regret2_hot_path_profiling else None
-        self.expected_recovery_shadow = bool(expected_recovery_shadow)
         self._expected_recovery_segment_id = 0
         self._expected_recovery_snapshot_sequence = 0
         self._expected_recovery_action_sequence = 0
@@ -212,7 +260,11 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_snapshots: dict[
             tuple[str, str, tuple[bytes, ...]], int
         ] = {}
-        self.resident_candidates = ResidentCandidateIndex(("cpu", "ssd"))
+        self.resident_candidates = ResidentCandidateIndex(
+            ("cpu", "ssd"),
+            enable_expected_recovery=self.expected_recovery_mode
+            in {"plan_only", "online"},
+        )
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._cpu_blocks: dict[OffloadKey, BlockStatus] = {}
         self._keys_by_text: dict[str, OffloadKey] = {}
@@ -344,6 +396,16 @@ class SAVERPolicyCoordinator:
         )
 
     def publish_resident(self, tier: Tier | str, key: OffloadKey) -> None:
+        lock = self._expected_recovery_lock
+        if lock is not None:
+            with lock:
+                self._publish_resident_unlocked(tier, key)
+            return
+        self._publish_resident_unlocked(tier, key)
+
+    def _publish_resident_unlocked(
+        self, tier: Tier | str, key: OffloadKey
+    ) -> None:
         tier_name = (
             tier.name.lower()
             if isinstance(tier, Tier)
@@ -357,8 +419,21 @@ class SAVERPolicyCoordinator:
             self.expected_kv_groups,
             self._resident_value(key),
         )
+        self._refresh_expected_recovery_content(
+            self.content_id(key), self._state(key).latest_request_id
+        )
 
     def retire_resident(self, tier: Tier | str, key: OffloadKey) -> None:
+        lock = self._expected_recovery_lock
+        if lock is not None:
+            with lock:
+                self._retire_resident_unlocked(tier, key)
+            return
+        self._retire_resident_unlocked(tier, key)
+
+    def _retire_resident_unlocked(
+        self, tier: Tier | str, key: OffloadKey
+    ) -> None:
         tier_name = (
             tier.name.lower()
             if isinstance(tier, Tier)
@@ -370,8 +445,21 @@ class SAVERPolicyCoordinator:
             int(get_offload_group_idx(key)),
             key,
         )
+        self._refresh_expected_recovery_content(
+            self.content_id(key), self._state(key).latest_request_id
+        )
 
     def refresh_resident(self, tier: Tier | str, key: OffloadKey) -> None:
+        lock = self._expected_recovery_lock
+        if lock is not None:
+            with lock:
+                self._refresh_resident_unlocked(tier, key)
+            return
+        self._refresh_resident_unlocked(tier, key)
+
+    def _refresh_resident_unlocked(
+        self, tier: Tier | str, key: OffloadKey
+    ) -> None:
         tier_name = (
             tier.name.lower()
             if isinstance(tier, Tier)
@@ -387,6 +475,17 @@ class SAVERPolicyCoordinator:
     def touch_resident(
         self, tier: Tier | str, keys: Iterable[OffloadKey]
     ) -> None:
+        key_values = tuple(keys)
+        lock = self._expected_recovery_lock
+        if lock is not None:
+            with lock:
+                self._touch_resident_unlocked(tier, key_values)
+            return
+        self._touch_resident_unlocked(tier, key_values)
+
+    def _touch_resident_unlocked(
+        self, tier: Tier | str, keys: Iterable[OffloadKey]
+    ) -> None:
         tier_name = (
             tier.name.lower()
             if isinstance(tier, Tier)
@@ -394,7 +493,7 @@ class SAVERPolicyCoordinator:
         )
         contents: OrderedDict[bytes, None] = OrderedDict()
         for key in keys:
-            self.refresh_resident(tier_name, key)
+            self._refresh_resident_unlocked(tier_name, key)
             contents.setdefault(self.content_id(key), None)
         for content_id in contents:
             self.resident_candidates.touch(tier_name, content_id)
@@ -491,6 +590,85 @@ class SAVERPolicyCoordinator:
             source, len(keys), request_id
         )
 
+    def _refresh_expected_recovery_content(
+        self, content_id: bytes, request_id: str
+    ) -> None:
+        lock = self._expected_recovery_lock
+        if lock is not None:
+            with lock:
+                self._refresh_expected_recovery_content_unlocked(
+                    content_id, request_id
+                )
+            return
+        self._refresh_expected_recovery_content_unlocked(
+            content_id, request_id
+        )
+
+    def _refresh_expected_recovery_content_unlocked(
+        self, content_id: bytes, request_id: str
+    ) -> None:
+        if self.expected_recovery_mode not in {"plan_only", "online"}:
+            return
+        keys = tuple(
+            sorted(
+                self._keys_by_content.get(content_id, ()),
+                key=get_offload_group_idx,
+            )
+        )
+        if (
+            len(keys) != self.expected_kv_groups
+            or {int(get_offload_group_idx(key)) for key in keys}
+            != set(range(self.expected_kv_groups))
+        ):
+            return
+        request_id = str(request_id or "__expected_recovery_index__")
+        for tier_name, resident in (
+            (
+                "cpu",
+                all(
+                    (state := self._states.get(key)) is not None
+                    and state.cpu_resident
+                    for key in keys
+                ),
+            ),
+            (
+                "ssd",
+                all(
+                    (state := self._states.get(key)) is not None
+                    and state.ssd_resident
+                    for key in keys
+                ),
+            ),
+        ):
+            if not resident:
+                continue
+            source, cost = self._fallback_snapshot(
+                tier_name, keys, request_id
+            )
+            if source == "ssd_promotion":
+                cost = self._normalized_expected_recovery_ssd_cost(
+                    len(keys), request_id
+                )
+            if source != "recompute" and cost is not None and cost >= 1.0:
+                cost = None
+            self.resident_candidates.update_recovery_metadata(
+                tier_name,
+                content_id,
+                ResidentRecoveryMetadata(
+                    reuse_count=self._expected_recovery_clean_reuse.get(
+                        content_id, 0
+                    ),
+                    clean_seen_count=self._expected_recovery_clean_seen.get(
+                        content_id, 0
+                    ),
+                    last_clean_serial=self._expected_recovery_last_clean_access_serial.get(
+                        content_id, 0
+                    ),
+                    fallback_source=source,
+                    fallback_cost=cost,
+                ),
+            )
+
     def _expected_recovery_candidate(
         self,
         *,
@@ -502,6 +680,39 @@ class SAVERPolicyCoordinator:
         request_id: str,
         fallback_cache: dict[bytes, tuple[str, float | None]],
     ) -> dict[str, Any]:
+        candidate = self._expected_recovery_candidate_snapshot(
+            content_id=content_id,
+            keys=keys,
+            release_units=release_units,
+            lru_event=lru_event,
+            tier=tier,
+            request_id=request_id,
+            fallback_cache=fallback_cache,
+        )
+        return {
+            "content_id_hex": bytes(candidate.content_id).hex(),
+            "release_units": candidate.release_units,
+            "reuse_count": candidate.reuse_count,
+            "clean_seen_count": candidate.clean_seen_count,
+            "clean_age": candidate.clean_age,
+            "lru_event": candidate.lru_event,
+            "token_start": candidate.token_start,
+            "epoch": candidate.epoch,
+            "fallback_source": candidate.fallback_source,
+            "cost": candidate.fallback_cost,
+        }
+
+    def _expected_recovery_candidate_snapshot(
+        self,
+        *,
+        content_id: bytes,
+        keys: tuple[OffloadKey, ...],
+        release_units: int,
+        lru_event: int,
+        tier: str,
+        request_id: str,
+        fallback_cache: dict[bytes, tuple[str, float | None]],
+    ) -> CandidateSnapshot:
         states = tuple(
             state
             for key in keys
@@ -527,26 +738,52 @@ class SAVERPolicyCoordinator:
             if last_clean is None
             else self._expected_recovery_clean_serial - last_clean
         )
-        return {
-            "content_id_hex": content_id.hex(),
-            "release_units": int(release_units),
+        return CandidateSnapshot(
+            content_id=content_id,
+            release_units=release_units,
             # Clean request statistics are owned transactionally by the
             # sidecar; physical KV-group members only supply position state.
-            "reuse_count": self._expected_recovery_clean_reuse.get(
+            reuse_count=self._expected_recovery_clean_reuse.get(content_id, 0),
+            clean_seen_count=self._expected_recovery_clean_seen.get(
                 content_id, 0
             ),
-            "clean_seen_count": self._expected_recovery_clean_seen.get(
-                content_id, 0
-            ),
-            "clean_age": int(clean_age),
-            "lru_event": int(lru_event),
-            "token_start": max(
+            clean_age=clean_age,
+            lru_event=lru_event,
+            token_start=max(
                 (state.token_start for state in states), default=0
             ),
-            "epoch": self._content_epochs.get(content_id),
-            "fallback_source": fallback[0],
-            "cost": fallback[1],
-        }
+            epoch=self._content_epochs.get(content_id),
+            fallback_source=fallback[0],
+            fallback_cost=fallback[1],
+        )
+
+    def _record_expected_recovery_plan_status(
+        self,
+        *,
+        request_id: str,
+        tier: str,
+        path: str,
+        available: bool,
+        baseline_content_ids: Iterable[bytes],
+        recovery_content_ids: Iterable[bytes] = (),
+    ) -> None:
+        if self.metrics is None or self.expected_recovery_mode not in {
+            "plan_only",
+            "online",
+        }:
+            return
+        baseline = frozenset(baseline_content_ids)
+        recovery = frozenset(recovery_content_ids)
+        self.metrics.record(
+            "expected_recovery_plan_status",
+            success=True,
+            request_id=request_id,
+            tier=tier,
+            path=path,
+            mode=self.expected_recovery_mode,
+            available=available,
+            differs_from_baseline=available and recovery != baseline,
+        )
 
     def _record_expected_recovery_event(
         self, event: str, **fields: Any
@@ -667,12 +904,14 @@ class SAVERPolicyCoordinator:
         epoch: int | None,
         access_tier: str,
     ) -> None:
-        if not self.expected_recovery_shadow:
+        if not self.expected_recovery_tracking_enabled:
             return
-        self._expected_recovery_observation_sequence += 1
         self._expected_recovery_request_complete_contents.setdefault(
             request_id, set()
         ).add(content_id)
+        if not self.expected_recovery_shadow:
+            return
+        self._expected_recovery_observation_sequence += 1
         self._record_expected_recovery_event(
             "expected_recovery_access",
             success=True,
@@ -690,9 +929,9 @@ class SAVERPolicyCoordinator:
 
     def _finish_expected_recovery_request(
         self, request_id: str, *, commit_allowed: bool
-    ) -> None:
-        if not self.expected_recovery_shadow:
-            return
+    ) -> tuple[bytes, ...]:
+        if not self.expected_recovery_tracking_enabled:
+            return ()
         self._expected_recovery_request_external_contents.pop(
             request_id, None
         )
@@ -714,6 +953,8 @@ class SAVERPolicyCoordinator:
                 self._expected_recovery_last_clean_access_serial[content_id] = (
                     self._expected_recovery_clean_serial
                 )
+        if not self.expected_recovery_shadow:
+            return tuple(complete_contents)
         self._expected_recovery_observation_sequence += 1
         self._record_expected_recovery_event(
             "expected_recovery_request_terminal",
@@ -747,6 +988,7 @@ class SAVERPolicyCoordinator:
                 reason="request_terminal_unapplied",
                 snapshot_ids=[int(snapshot_id) for snapshot_id in snapshot_ids],
             )
+        return tuple(complete_contents)
 
     def _regret2_plan(
         self,
@@ -806,11 +1048,25 @@ class SAVERPolicyCoordinator:
             if isinstance(tier, Tier)
             else str(tier).lower()
         )
-        indexed = self.resident_candidates.plans(
-            tier_name,
-            required_units,
-            legal,
-        )
+        recovery: ResidentCandidatePlan | None = None
+        lock = self._expected_recovery_lock
+        if lock is None:
+            indexed = self.resident_candidates.plans(
+                tier_name,
+                required_units,
+                legal,
+            )
+        else:
+            with lock:
+                indexed = self.resident_candidates.plans(
+                    tier_name,
+                    required_units,
+                    legal,
+                )
+                if indexed is not None:
+                    recovery = self.resident_candidates.recovery_plan(
+                        tier_name, required_units, legal
+                    )
         indexed_done_ns = time.perf_counter_ns() if profile is not None else 0
         prefix = f"indexed_{tier_name}"
         if profile is not None:
@@ -832,10 +1088,14 @@ class SAVERPolicyCoordinator:
                 )
             return None
         lru, value = indexed
-        experts_agree = frozenset(lru.logical_content_ids) == frozenset(
+        base_experts_agree = frozenset(lru.logical_content_ids) == frozenset(
             value.logical_content_ids
         )
-        if experts_agree and not self.expected_recovery_shadow:
+        if (
+            base_experts_agree
+            and not self.expected_recovery_shadow
+            and self.expected_recovery_mode == "off"
+        ):
             if profile is not None:
                 _accumulate_hot_path(
                     profile,
@@ -848,7 +1108,7 @@ class SAVERPolicyCoordinator:
                 "regret2_experts_agree",
             )
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
-        plans = (
+        base_plans = (
             self._regret2_plan(
                 REGRET2_EXPERTS[0],
                 tier_name,
@@ -884,6 +1144,38 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             ),
         )
+        recovery_plan = (
+            self._regret2_plan(
+                "expected_recovery_cost",
+                tier_name,
+                request_id,
+                (
+                    (
+                        cast(bytes, candidate.logical_content_id),
+                        cast(tuple[OffloadKey, ...], candidate.physical_keys),
+                        candidate.release_units,
+                        self._content_epochs.get(
+                            cast(bytes, candidate.logical_content_id)
+                        ),
+                    )
+                    for candidate in recovery.candidates
+                ),
+                fallback_cache,
+            )
+            if recovery is not None
+            else None
+        )
+        active_plans = (
+            (*base_plans, recovery_plan)
+            if self.expected_recovery_mode == "online"
+            and recovery_plan is not None
+            else base_plans
+        )
+        experts_agree = all(
+            frozenset(plan.logical_content_ids)
+            == frozenset(active_plans[0].logical_content_ids)
+            for plan in active_plans[1:]
+        )
         snapshot_done_ns = time.perf_counter_ns() if profile is not None else 0
         if profile is not None:
             _accumulate_hot_path(
@@ -891,10 +1183,8 @@ class SAVERPolicyCoordinator:
                 f"{prefix}_snapshot_us",
                 (snapshot_done_ns - indexed_done_ns) / 1_000.0,
             )
-        decision = (
-            None
-            if experts_agree
-            else engine.select(tier_name, request_id, plans)
+        decision = None if experts_agree else engine.select(
+            tier_name, request_id, active_plans
         )
         selection_done_ns = time.perf_counter_ns() if profile is not None else 0
         if profile is not None:
@@ -911,13 +1201,27 @@ class SAVERPolicyCoordinator:
                     (selection_done_ns - started_ns) / 1_000.0,
                 )
             return None
+        plans_by_expert = {
+            REGRET2_EXPERTS[0]: lru,
+            REGRET2_EXPERTS[1]: value,
+        }
+        if recovery is not None:
+            plans_by_expert["expected_recovery_cost"] = recovery
         selected = (
-            lru
-            if experts_agree or decision.expert == REGRET2_EXPERTS[0]
-            else value
+            lru if experts_agree else plans_by_expert[decision.expert]
         )
         baseline_expert = (
             REGRET2_EXPERTS[0] if experts_agree else decision.expert
+        )
+        self._record_expected_recovery_plan_status(
+            request_id=request_id,
+            tier=tier_name,
+            path=f"{tier_name}_indexed",
+            available=recovery is not None,
+            baseline_content_ids=selected.logical_content_ids,
+            recovery_content_ids=(
+                recovery.logical_content_ids if recovery is not None else ()
+            ),
         )
         if self.expected_recovery_shadow:
             legal_candidates = self.resident_candidates.snapshot_legal(
@@ -928,7 +1232,7 @@ class SAVERPolicyCoordinator:
                 tier=tier_name,
                 path=f"{tier_name}_indexed",
                 required_units=required_units,
-                plans=plans,
+                plans=base_plans,
                 baseline_expert=baseline_expert,
                 selected_content_ids=tuple(
                     cast(bytes, content_id)
@@ -1003,6 +1307,37 @@ class SAVERPolicyCoordinator:
             group.lru_order,
         )
 
+    def _expected_recovery_group_plan(
+        self,
+        groups: tuple[_Regret2CandidateGroup, ...],
+        required_units: int,
+        *,
+        tier: str,
+        request_id: str,
+        fallback_cache: dict[bytes, tuple[str, float | None]],
+    ) -> tuple[_Regret2CandidateGroup, ...] | None:
+        if required_units == 0:
+            return ()
+        candidates = tuple(
+            self._expected_recovery_candidate_snapshot(
+                content_id=group.content_id,
+                keys=group.keys,
+                release_units=group.release_units,
+                lru_event=group.lru_order,
+                tier=tier,
+                request_id=request_id,
+                fallback_cache=fallback_cache,
+            )
+            for group in groups
+        )
+        plan = ExpectedRecoveryPlanner().plan(
+            "expected_recovery_cost", candidates, required_units
+        )
+        if plan is None:
+            return None
+        by_content = {group.content_id: group for group in groups}
+        return tuple(by_content[cast(bytes, content_id)] for content_id in plan.content_ids)
+
     def select_regret2_eviction(
         self,
         keys: Iterable[OffloadKey],
@@ -1026,6 +1361,10 @@ class SAVERPolicyCoordinator:
             return None
 
         value_groups: tuple[_Regret2CandidateGroup, ...] | None = None
+        copied_groups: tuple[_Regret2CandidateGroup, ...] = ()
+        unique_groups: tuple[_Regret2CandidateGroup, ...] = ()
+        copied_units: int | None = None
+        unique_units: int | None = None
         if preserve_last_copy:
 
             def has_other_copy(key: OffloadKey) -> bool:
@@ -1088,7 +1427,34 @@ class SAVERPolicyCoordinator:
         if value_groups is None:
             return None
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
-        plans = (
+        recovery_groups: tuple[_Regret2CandidateGroup, ...] | None = None
+        if self.expected_recovery_mode in {"plan_only", "online"}:
+            if preserve_last_copy and copied_units is not None:
+                copied_recovery = self._expected_recovery_group_plan(
+                    copied_groups,
+                    copied_units,
+                    tier=tier_name,
+                    request_id=request_id,
+                    fallback_cache=fallback_cache,
+                )
+                unique_recovery = self._expected_recovery_group_plan(
+                    unique_groups,
+                    cast(int, unique_units),
+                    tier=tier_name,
+                    request_id=request_id,
+                    fallback_cache=fallback_cache,
+                )
+                if copied_recovery is not None and unique_recovery is not None:
+                    recovery_groups = (*copied_recovery, *unique_recovery)
+            else:
+                recovery_groups = self._expected_recovery_group_plan(
+                    groups,
+                    required_units,
+                    tier=tier_name,
+                    request_id=request_id,
+                    fallback_cache=fallback_cache,
+                )
+        base_plans = (
             self._regret2_plan(
                 REGRET2_EXPERTS[0],
                 tier_name,
@@ -1120,16 +1486,56 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             ),
         )
-        if frozenset(plans[0].logical_content_ids) == frozenset(
-            plans[1].logical_content_ids
-        ):
+        recovery_plan = (
+            self._regret2_plan(
+                "expected_recovery_cost",
+                tier_name,
+                request_id,
+                (
+                    (
+                        group.content_id,
+                        group.keys,
+                        group.release_units,
+                        self._content_epochs.get(group.content_id),
+                    )
+                    for group in recovery_groups
+                ),
+                fallback_cache,
+            )
+            if recovery_groups is not None
+            else None
+        )
+        active_plans = (
+            (*base_plans, recovery_plan)
+            if self.expected_recovery_mode == "online"
+            and recovery_plan is not None
+            else base_plans
+        )
+        experts_agree = all(
+            frozenset(plan.logical_content_ids)
+            == frozenset(active_plans[0].logical_content_ids)
+            for plan in active_plans[1:]
+        )
+        if experts_agree:
+            self._record_expected_recovery_plan_status(
+                request_id=request_id,
+                tier=tier_name,
+                path="gpu_native",
+                available=recovery_groups is not None,
+                baseline_content_ids=(group.content_id for group in lru_groups),
+                recovery_content_ids=(
+                    (group.content_id for group in recovery_groups)
+                    if recovery_groups is not None
+                    else ()
+                ),
+            )
             if self.expected_recovery_shadow:
                 self._record_expected_recovery_snapshot(
                     request_id=request_id,
                     tier=tier_name,
                     path="gpu_native",
                     required_units=required_units,
-                    plans=plans,
+                    plans=base_plans,
                     baseline_expert=REGRET2_EXPERTS[0],
                     selected_content_ids=tuple(
                         group.content_id for group in lru_groups
@@ -1155,7 +1561,7 @@ class SAVERPolicyCoordinator:
         decision = engine.select(
             tier_name,
             request_id,
-            plans,
+            active_plans,
         )
         if decision is None:
             return None
@@ -1165,13 +1571,25 @@ class SAVERPolicyCoordinator:
             for content_id in decision.plan.logical_content_ids
             for key in selected_groups[content_id].keys
         )
+        self._record_expected_recovery_plan_status(
+            request_id=request_id,
+            tier=tier_name,
+            path="gpu_native",
+            available=recovery_groups is not None,
+            baseline_content_ids=decision.plan.logical_content_ids,
+            recovery_content_ids=(
+                (group.content_id for group in recovery_groups)
+                if recovery_groups is not None
+                else ()
+            ),
+        )
         if self.expected_recovery_shadow:
             self._record_expected_recovery_snapshot(
                 request_id=request_id,
                 tier=tier_name,
                 path="gpu_native",
                 required_units=required_units,
-                plans=plans,
+                plans=base_plans,
                 baseline_expert=decision.expert,
                 selected_content_ids=tuple(decision.plan.logical_content_ids),
                 candidates=[
@@ -1298,9 +1716,23 @@ class SAVERPolicyCoordinator:
         selected_keys = tuple(selected)
         applied_keys = tuple(applied)
         if selected_keys != applied_keys:
+            self.regret2_engine.discard(token)
+            if self.metrics is not None:
+                self.metrics.record(
+                    "regret2_selection_discarded",
+                    success=True,
+                    reason="selected_applied_mismatch",
+                )
             return False
         groups = self._complete_regret2_groups(selected_keys)
         if sum(group.release_units for group in groups) != len(selected_keys):
+            self.regret2_engine.discard(token)
+            if self.metrics is not None:
+                self.metrics.record(
+                    "regret2_selection_discarded",
+                    success=True,
+                    reason="selected_incomplete_group",
+                )
             return False
         closed = self.regret2_engine.close_applied(
             token,
@@ -1314,6 +1746,14 @@ class SAVERPolicyCoordinator:
                 logical_groups=len(groups),
                 release_units=len(selected_keys),
             )
+        elif not closed:
+            self.regret2_engine.discard(token)
+            if self.metrics is not None:
+                self.metrics.record(
+                    "regret2_selection_discarded",
+                    success=True,
+                    reason="close_rejected",
+                )
         return closed
 
     def discard_regret2_selection(self, token: int | None) -> bool:
@@ -1329,11 +1769,11 @@ class SAVERPolicyCoordinator:
         source_by_key: dict[OffloadKey, dict[str, Any]],
     ) -> int:
         engine = self.regret2_engine
-        if engine is None and not self.expected_recovery_shadow:
+        if engine is None and not self.expected_recovery_tracking_enabled:
             return 0
         staged = 0
         for group in self._complete_regret2_groups(keys):
-            if self.expected_recovery_shadow:
+            if self.expected_recovery_tracking_enabled:
                 self._expected_recovery_request_complete_contents.setdefault(
                     request_id, set()
                 ).add(group.content_id)
@@ -1345,7 +1785,7 @@ class SAVERPolicyCoordinator:
                 continue
             cost: float | None = None
             epoch: int | None = None
-            if self.expected_recovery_shadow or (
+            if self.expected_recovery_tracking_enabled or (
                 engine is not None and engine.cost_feedback_enabled
             ):
                 raw_costs = tuple(
@@ -1376,7 +1816,7 @@ class SAVERPolicyCoordinator:
                 }
                 raw_epoch = next(iter(epochs)) if len(epochs) == 1 else None
                 epoch = cast(int | None, raw_epoch)
-            if self.expected_recovery_shadow:
+            if self.expected_recovery_tracking_enabled:
                 self._record_expected_recovery_access(
                     request_id=request_id,
                     content_id=group.content_id,
@@ -1541,14 +1981,6 @@ class SAVERPolicyCoordinator:
         selected: Sequence[tuple[int, int, OffloadKey]],
         applied: Sequence[tuple[int, int, OffloadKey]],
     ) -> None:
-        if not self.expected_recovery_shadow:
-            del request_id
-            self.close_regret2_eviction(
-                token,
-                (key for _handle, _block_id, key in selected),
-                (key for _handle, _block_id, key in applied),
-            )
-            return
         selected_keys = tuple(key for _handle, _block_id, key in selected)
         applied_keys = tuple(key for _handle, _block_id, key in applied)
         self.close_regret2_eviction(
@@ -1556,13 +1988,19 @@ class SAVERPolicyCoordinator:
             selected_keys,
             applied_keys,
         )
-        self.close_expected_recovery_action(
-            request_id,
-            Tier.GPU,
-            selected_keys,
-            applied_keys,
-            "gpu_native",
-        )
+        if self.expected_recovery_shadow:
+            self.close_expected_recovery_action(
+                request_id,
+                Tier.GPU,
+                selected_keys,
+                applied_keys,
+                "gpu_native",
+            )
+        if self.expected_recovery_mode in {"plan_only", "online"}:
+            for group in self._complete_regret2_groups(applied_keys):
+                self._refresh_expected_recovery_content(
+                    group.content_id, request_id
+                )
 
     def _stage_gpu_access(
         self,
@@ -1735,7 +2173,7 @@ class SAVERPolicyCoordinator:
                 "complete_access_touch_us",
                 (touch_done_ns - selection_done_ns) / 1_000.0,
             )
-        if self.expected_recovery_shadow:
+        if self.expected_recovery_tracking_enabled:
             complete_groups = self._complete_regret2_groups(completed)
             request_contents = (
                 self._expected_recovery_request_complete_contents.setdefault(
@@ -1768,6 +2206,11 @@ class SAVERPolicyCoordinator:
                     epoch=self._content_epochs.get(group.content_id),
                     access_tier="gpu",
                 )
+            if self.expected_recovery_mode in {"plan_only", "online"}:
+                for group in complete_groups:
+                    self._refresh_expected_recovery_content(
+                        group.content_id, request_id
+                    )
         feedback_groups = 0
         if self.regret2_engine is not None:
             recomputed = tuple(
@@ -2012,11 +2455,13 @@ class SAVERPolicyCoordinator:
                     published_decisions=commit.published_decisions,
                     feedback_updates=commit.feedback_updates,
                 )
-        if was_active and self.expected_recovery_shadow:
-            self._finish_expected_recovery_request(
+        if was_active and self.expected_recovery_tracking_enabled:
+            recovery_contents = self._finish_expected_recovery_request(
                 req_id, commit_allowed=commit_allowed
             )
-        elif self.expected_recovery_shadow:
+            for content_id in recovery_contents:
+                self._refresh_expected_recovery_content(content_id, req_id)
+        elif self.expected_recovery_tracking_enabled:
             self._expected_recovery_request_external_contents.pop(req_id, None)
         feedback_done_ns = time.perf_counter_ns() if profile is not None else 0
         if profile is not None:
@@ -2074,7 +2519,7 @@ class SAVERPolicyCoordinator:
             self._request_reused.pop(req_id, None)
             self._gpu_access_staged.pop(req_id, None)
             self._recompute_started_ns.pop(req_id, None)
-            if self.expected_recovery_shadow:
+            if self.expected_recovery_tracking_enabled:
                 self._expected_recovery_request_complete_contents.pop(
                     req_id, None
                 )
@@ -2601,7 +3046,11 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_snapshots.clear()
         self._cpu_load_cost_us = None
         self._recompute_cost_us = None
-        self.resident_candidates.clear()
+        if self._expected_recovery_lock is None:
+            self.resident_candidates.clear()
+        else:
+            with self._expected_recovery_lock:
+                self.resident_candidates.clear()
         if self.eviction_engine is not None:
             self.eviction_engine.reset()
         if self.regret2_engine is not None:
