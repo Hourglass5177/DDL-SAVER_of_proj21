@@ -356,7 +356,6 @@ class _Secondary:
         self.source_exchange_rollbacks = []
         self.source_exchange_success = True
         self.source_exchange_failure_code = ""
-        self.ready = False
 
     def lookup(self, key, _context):
         return key in self.resident
@@ -386,17 +385,12 @@ class _Secondary:
         self.source_exchange_rollbacks.append(job_id)
 
     def get_finished_jobs(self):
-        self.ready = False
         result, self.finished = self.finished, []
         return result
-
-    def completion_ready(self):
-        return self.ready
 
     def finish(self, success):
         assert len(self.jobs) == 1
         self.finished.append(JobResult(self.jobs[0].job_id, success))
-        self.ready = True
 
     def cancel_load(self, job_id):
         self.canceled.append(job_id)
@@ -451,28 +445,6 @@ def _manager(primary, secondary):
     manager._backing_mode = "eager"
     manager._backing_block_bytes = 10
     return manager
-
-
-def test_completion_ready_repolls_within_same_scheduler_step(monkeypatch):
-    primary, tier = _Primary(6), _Secondary([])
-    manager = _manager(primary, tier)
-    calls = 0
-
-    def process_finished():
-        nonlocal calls
-        calls += 1
-        list(tier.get_finished_jobs())
-
-    monkeypatch.setattr(manager, "_process_finished_jobs", process_finished)
-
-    manager._maybe_process_finished_jobs()
-    manager._maybe_process_finished_jobs()
-    assert calls == 1
-
-    tier.ready = True
-    manager._maybe_process_finished_jobs()
-    manager._maybe_process_finished_jobs()
-    assert calls == 2
 
 
 def test_cache_geometry_and_cpu_store_completion_are_exact():

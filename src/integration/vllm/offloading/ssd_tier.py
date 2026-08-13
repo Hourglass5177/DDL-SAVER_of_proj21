@@ -205,7 +205,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._retired_slots: dict[str, int] = {}
         self._active_key_refs: dict[str, int] = {}
         self._jobs: dict[int, _PendingJob] = {}
-        self._completion_ready = threading.Event()
         self._source_slot_exchange_results: dict[
             int, _SourceSlotExchangeResult
         ] = {}
@@ -224,14 +223,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._closed = False
         if self._coordinator is not None:
             self._coordinator.update_ssd_stats(self.stats())
-
-    def completion_ready(self) -> bool:
-        """Return whether a worker finished since the scheduler last polled."""
-
-        return self._completion_ready.is_set()
-
-    def _notify_on_completion(self, future: Future[_Outcome]) -> None:
-        future.add_done_callback(lambda _future: self._completion_ready.set())
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         del req_context
@@ -984,7 +975,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             failure_code="write_backpressure",
                         )
                     )
-            self._notify_on_completion(future)
             self._jobs[job_metadata.job_id] = _PendingJob(
                 future,
                 key_map,
@@ -1540,7 +1530,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     future = self._terminal_future(
                         _Outcome(False, len(keys), failure_code="read_backpressure")
                     )
-            self._notify_on_completion(future)
             self._jobs[job_metadata.job_id] = _PendingJob(
                 future,
                 key_map,
@@ -1626,7 +1615,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     future = self._terminal_future(
                         _Outcome(False, len(keys), failure_code="read_backpressure")
                     )
-            self._notify_on_completion(future)
             self._jobs[job_metadata.job_id] = _PendingJob(
                 future,
                 key_map,
@@ -1746,10 +1734,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         terminal: list[tuple[int, _PendingJob]] = []
-        # Clear before scanning.  A completion racing after the scan sets the
-        # event again; a completion racing during the scan may cause one
-        # harmless extra scheduler-thread poll, but cannot be lost.
-        self._completion_ready.clear()
         with self._lock:
             for job_id, pending in tuple(self._jobs.items()):
                 if not pending.future.done():

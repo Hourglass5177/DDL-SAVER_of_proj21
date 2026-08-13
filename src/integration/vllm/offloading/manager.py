@@ -946,23 +946,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     job_id, token, consumers, published
                 )
 
-    def _maybe_process_finished_jobs(self) -> None:
-        """Poll once per step, plus once when a worker reports new completion.
-
-        Worker callbacks only set a thread-safe readiness bit.  Allocator and
-        promotion publication remain exclusively on this scheduler thread.
-        """
-
-        completion_ready = any(
-            callable(ready := getattr(tier, "completion_ready", None))
-            and ready()
-            for tier in self.secondary_tiers
-        )
-        if self._processed_jobs_this_step and not completion_ready:
-            return
-        self._processed_jobs_this_step = True
-        self._process_finished_jobs()
-
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         req_id = req_context.req_id
         self._coordinator.observe_lookup(key, req_id)
