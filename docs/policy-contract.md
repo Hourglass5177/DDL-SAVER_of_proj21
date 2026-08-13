@@ -28,6 +28,11 @@ clean 才允许提交、abort 删除动作。其他 request 的完整 access 形
 request clean 提交、abort rearm。恢复成本相对 recompute 归一化，缺失成本和逻辑重计算世代失配只 censor，不写成零损失。
 CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给出的有界victim集合内排序。
 
+`expected_recovery_cost` 有 `shadow`、`plan_only`、`online`、`direct` 四种显式模式。`shadow` 保留完整
+clean/abort ledger，只评价不接管；`online` 只在成熟且非深层压力状态下参与 GPU 选择，并不得接管 CPU
+last-copy 或绕过 placement legality；`direct` 仅用于诊断。普通 CPU promotion 必须先选择全局 backing-safe
+完整组；实验性 destructive promotion 默认关闭，启用时也只能删除完整、未引用、未保护且 cold one-shot 的组。
+
 策略不得使用 phase、scenario、tenant、未来访问、物理 slot ID 或 resident 全表扫描；不得直接修改
 payload、SSD catalog、ref count 或异步任务状态。
 

@@ -120,8 +120,13 @@ resident 全表。
 当前代码的 `feedback-v2` 是事务性在线反馈实现：exact applied 后登记 provisional action；action
 request 和 feedback request 分别在 clean 时提交、abort 时丢弃或 rearm；chosen、counterfactual
 和 overlap 依据可观测的恢复来源计入反馈，缺失成本、缺失来源和逻辑重计算世代失配会被 censor，
-不会被写成零损失。它修复了反馈语义，但离线主指标相对冻结 v1 为 0%，所以不能把 v2 写成新的
-性能晋级候选。
+不会被写成零损失。`expected_recovery_cost` 第三专家已提供 `shadow/plan_only/online/direct` 显式模式：
+shadow 保留完整事务用于可信评估；online 只在 source maturity 与 deep-tier guard 通过后参与 GPU
+候选选择，并使用已有 physical reuse/seen/age 降低热路径成本。online 默认关闭，当前不作为正式默认策略。
+
+普通 CPU promotion 会先从全局 resident index 选择完整、即时合法且 backing-safe 的组；找不到时才进入
+source-slot exchange。实验性 destructive promotion 默认关闭，即使显式启用也只能删除 cold one-shot
+完整组，不能由请求大小阈值或在线专家分歧直接授权。
 
 ### 3.3 Identity codec 与 MLT 边界
 
@@ -188,7 +193,7 @@ active-KV 默认关闭，必须通过显式 workload 和同边界 GPU oracle 验
 
 ## 5. 已验证结果与结果边界
 
-以下数字来自 [当前状态](docs/current-status.md) 记录的固定点证据，更新时间为 2026-08-12。它们
+以下数字来自 [当前状态](docs/current-status.md) 记录的固定点证据，更新时间为 2026-08-13。它们
 不是 heldout、多模型、多硬件或任意最大上下文的结论；原始 run 工件未镜像到当前 checkout，
 复现所需的 workload、命令和资格定义保留在 [复现说明](docs/reproduction.md) 与
 [实验指南](experiments/EXPERIMENT_GUIDE.md)。
@@ -223,15 +228,18 @@ reference 输出一致。
 | service-qualified working set | lower bound `>=378/132 = 2.863636x` | 已通过服务 goodput 的下界；更大的 C576 `>=4.363636x` 未通过绝对 goodput，不能写成服务能力 |
 | active-KV | 固定 footprint 下完整 parent-chain 从 159 页扩到 287 页，lower bound `>=1.805031x` | active-KV 数据面下界；GPU oracle 的额外资源不计入候选，也不与策略收益相乘 |
 | feedback-v2 离线语义 | 两个开发 trace 的 attribution coverage 为 `99.774%/100%`，censor 为 `0.226%/0%`；v2/v1 physical 主指标均持平 | 反馈闭环质量证据，不是在线性能提升 |
+| 全局安全 promotion | long 两专家 physical 从 `48,672` 提高到 `51,760`，`+6.34%` | backing-safe 全局候选收益，不是第三专家增量 |
+| ERC scan-drift shadow | paired loss `0.08413`，比最佳现有专家 `0.10583` 低 `20.50%`；287 个 strict-new action | 第三专家反馈优势；coverage/censor 尚为 `92.06%/7.94%` |
+| 轻量 ERC online | long `+16 tokens`，scan-drift `+0 tokens`；两者吞吐/TTFT 护栏通过 | 已基本非退化但无显著 physical 晋级，保持显式实验模式 |
 
-当前状态页记录的最近 Release 复核为 `299 passed`，并通过 `compileall` 与 `git diff --check`。
+当前状态页记录的最近 Release 复核为 `446 passed`，并通过 `git diff --check`。
 这条记录来自绑定环境的 Release，不代表缺少 vLLM/CUDA 依赖的轻量开发环境可以直接运行真实服务。
 
 ### 5.3 不能从当前结果推出的结论
 
 当前没有证据支持以下表述：
 
-- feedback-v2 已经优于冻结 v1，或第三专家已经上线；
+- ERC online 已产生显著命中提升，或已经成为默认策略；
 - active-KV、FP8、last-copy 与 Regret2 可以合并成一个倍率；
 - 多模型、多 GPU/TP/PP、多 KV group、统一官方 benchmark 或任意最大上下文已经验证；
 - 初赛版本的 Ghost+FTRL、旧八维评分、旧压缩预设或 packed/LMCache-derived MLT 仍是当前默认路径；
@@ -312,8 +320,8 @@ python -m src.runtime.native_runner \
   --server-arg=--attention-backend=TRITON_ATTN
 ```
 
-当前默认的 `regret2` semantics 是 `v2`；它属于正在验证的实现，不能与上表历史 v1 数字直接
-混比。`chain` 可用同样的资源合同运行，但仅作为冻结历史对照。promotion 的真实命中必须由
+当前默认的 `regret2` semantics 是 `v2`；第三专家仍需显式 `--expected-recovery-mode online` 才会
+接管，默认 `off`。它不能与上表历史 v1 数字直接混比。`chain` 可用同样的资源合同运行，但仅作为冻结历史对照。promotion 的真实命中必须由
 完整 payload 和物理 GPU load 证明，策略事件、目录和文件数量不足以通过资格。
 
 ### 6.3 active-KV 固定点

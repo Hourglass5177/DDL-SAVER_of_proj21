@@ -31,6 +31,10 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 共享 flight；资源不足立即 miss/recompute；最后 consumer 离开时取消尚未完成的 flight。GPU load
 完成后发布一次 request-level 物理事件。
 
+Regret2 的普通 CPU promotion 会先查询全局增量 resident index，且只接受完整、即时合法、
+`can_evict_without_backing` 的安全组；全局安全计划不存在时才构造 source-slot offer。实验性 destructive
+promotion 默认关闭，显式启用时也只允许完整 cold one-shot 组，不能让在线权重直接授权最后副本丢失。
+
 ## 策略
 
 稳定接口以[策略合同](policy-contract.md)为准；实际启用的候选、固定点和停止条件以
@@ -45,7 +49,10 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
   的迁移事务。
 - `regret2`：在每个tier让LRU与reuse-prefix专家竞争。它只评价完整、释放单位相同且可立即终结的计划。
   当前代码使用事务性 cost-aware feedback-v2：exact applied 后即可观察其他请求的完整 access，动作与反馈请求分别
-  clean/abort；chosen 使用事实恢复成本，未选计划使用动作时 fallback counterfactual。该反馈修复未通过性能晋级门槛。
+  clean/abort；chosen 使用事实恢复成本，未选计划使用动作时 fallback counterfactual。
+- `expected_recovery_cost`：第三专家按未来复用概率、恢复代价与年龄排序。`shadow` 使用完整事务 ledger 生成
+  可审计的 paired loss；`online` 仅在 source maturity 与 deep-tier guard 通过后参与 GPU 有界候选选择，
+  并使用已有 physical reuse/seen/age，避免把 shadow 评估成本带入每个在线请求。当前 online 是显式实验模式。
 
 策略不扫描allocator resident全集，不修改ref count，不读取未来、phase或tenant标签；request identity只用于
 把同一请求内的选择、实际应用和clean反馈闭合。
@@ -55,8 +62,8 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 冻结 v1 性能证据对应`last-copy deterministic base -> per-tier regret2 residual learning`：确定性规则先保护最后副本并完成
 source-slot事务；regret2在GPU/CPU/SSD分别让LRU与reuse-prefix专家竞争，只对完整、可立即终结且释放单位相同的
 计划学习。增量resident index保存逻辑group与tier优先级，不拥有物理slot。选择必须闭合到实际应用group，随后由
-反馈；promotion仍走确定性路径，不进入专家竞争。当前 feedback-v2 实现保留这些边界，但因离线 v1/v2 主指标增量为
-0%，不具备新的原生性能候选资格；第三专家未实现。
+反馈。普通 promotion 的安全受害组可由全局 resident index 选择，但 last-copy 丢失不属于普通专家动作。
+feedback-v2 与第三专家均已实现；最新资格和原生结果见 `current-status.md`。
 
 原生证据分开解释：480请求长trace两次证明regret2相对同trace LRU增加约18.2%全trace连续物理prefix，
 评分窗口增加约19.3%，吞吐与TTFT guardrail通过；旧chain只作新增学习收益对照。pairwise容量与active-KV

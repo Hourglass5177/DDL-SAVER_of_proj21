@@ -64,6 +64,23 @@ python -m src.runtime.native_runner \
 --output-probe-source any_external
 ```
 
+第三专家评估必须显式指定模式，并保持其他参数不变：
+
+```bash
+# 可信反馈报告，不改变两专家动作
+--expected-recovery-mode shadow
+
+# 生产热路径候选；默认仍为 off
+--expected-recovery-mode online
+```
+
+`shadow` 的 `result.json` 会包含 `expected_recovery_shadow` 与对应工件路径。报告至少检查 paired coverage、
+censor rate、strict-new 数量、`loss_by_expert` 和 gate；仅有动作分歧不能证明在线收益。`online` 必须与同提交
+`off` 成对比较 physical、CPU/SSD 来源、goodput、mean/P95 TTFT 和实际 ERC 选择次数。
+
+`--promotion-destructive-threshold-blocks` 是默认 `0` 的危险实验开关，不属于正式复现参数；当前实现即使启用
+也不再按请求大小阈值决策。不要在正式候选中开启。
+
 需要历史对照时使用同边界 `--policy chain`，但 chain 不是当前候选。`--ssd-last-copy-admission` 必须在
 所有 A/B 侧显式一致；不能把确定性放置收益归因给 Regret2。正式比较还必须共用模型、trace、arrival、
 GPU blocks、CPU/SSD 容量、block size、输出长度与服务参数。

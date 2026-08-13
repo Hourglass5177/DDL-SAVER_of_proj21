@@ -1,5 +1,51 @@
 # DDL-SAVER 当前状态（2026-08-13）
 
+## 2026-08-13 最新固定点（优先于下方历史记录）
+
+本阶段已经完成 feedback-v2 热路径修复、expected-recovery-cost（ERC）第三专家实现、原生多场景验证，以及
+CPU source-slot exchange 根因实验。当前可保留的生产基础是：
+
+`last-copy deterministic placement -> global safe promotion -> per-tier Regret2`
+
+- 普通 Regret2 promotion 先使用全局 resident index 查找完整、未引用、未保护且 backing-safe 的精确受害组；
+  找不到时才进入原 source-slot exchange。该修复不丢最后副本，也不依赖阈值。
+- 实验性 last-copy destructive promotion 默认关闭。即使显式打开，也只允许全交换事件中的完整 cold one-shot
+  组，不能由在线专家分歧或固定请求大小直接授权。
+- ERC 的 `shadow` 继续使用完整 feedback-v2 clean/abort 事务；生产 `online` 仅在 source maturity/deep-tier
+  guard 通过后构造 GPU ERC 计划，并复用已有 physical reuse/seen/age，避免维护完整 shadow ledger 和
+  CPU/SSD recovery heap。`online` 仍为显式实验模式，不是默认策略。
+
+当前提交的原生结果如下；各 A/B 均使用同一 Qwen3-4B、FP8/Triton、3 RPS、GPU/CPU/SSD=
+`160/192/224 blocks`，480/480 成功且输出资格通过。
+
+| trace / mode | continuous physical | goodput | mean/P95 TTFT |
+|---|---:|---:|---:|
+| long off | `51,760/95,232` | `2.99854` | `54.93/98.52 ms` |
+| long online（轻量、前置门控） | `51,776/95,232` | `2.99886` | `53.46/100.09 ms` |
+| stable-RAG off | `51,488/52,224` | `3.00157` | `37.90/55.78 ms` |
+| stable-RAG online（旧完整 ledger） | `51,568/52,224` | `3.00164` | `38.35/56.84 ms` |
+| scan-drift off | `55,296/58,368` | `2.99995` | `45.59/67.52 ms` |
+| scan-drift online（轻量、前置门控） | `55,296/58,368` | `3.00010` | `47.01/66.33 ms` |
+
+关键判定：
+
+- 全局安全 promotion 将 long 两专家基线从此前 `48,672` 提升到 `51,760`，增量 `3,088 tokens / 6.34%`；
+  branch 固定点为 `87,440/102,544`，相对 LRU `78,848` 提升 `10.90%`，但 source-slot exchange 仍使
+  mean/P95 TTFT 达 `75.94/164.65 ms`，分支尾延迟尚未解决。
+- scan-drift shadow 有 705 个 action、649 个 paired action、287 个 strict-new action；ERC loss
+  `0.08413`，优于最佳现有专家 `0.10583`，反馈优势 `20.50%`。coverage/censor 为 `92.06%/7.94%`，
+  主要来自 `34` 个 epoch mismatch 与 `22` 个 tail censor，因此反馈信号有价值但 shadow gate 尚未全过。
+- online 在 long/stable-RAG/scan-drift 分别实际选择 ERC `81/230/84` 次，证明动作独立性；但 physical
+  增量仅 `+16/+80/0 tokens`，未达到显著命中晋级门槛。轻量化后延迟已基本非退化，因此保留实验实现，
+  不设默认，也不删除 feedback-v2/shadow 基础。
+- 固定 missing-block 阈值的 destructive promotion、无约束 Regret2 last-copy 删除和 SSD exchange
+  流水化均已证伪。流水化虽把 branch P95 从 `164.65` 降到 `152.43 ms`，却使 physical 降至 `85,472`
+  且增加大量并发事务代码，已完整撤回。不得继续扫描阈值或放宽到专家分歧也删除最后副本。
+
+下一阶段只允许两条路线：一是降低 shadow 的 epoch/tail censor，并研究把反馈优势转成有置信度的选择性接管；
+二是在不覆盖 SSD source slot 的前提下重构 promotion 数据面。不得再次用固定请求大小阈值、盲目线程化或
+direct SSD→GPU 复活已失败方案。
+
 ## 已完成且不重做
 
 当前冻结候选为：
@@ -56,7 +102,7 @@ active-KV 常驻/协同变体及失败的 placement 公式已经退役。原因�
 命中率只用物理 token counter；TTFT/E2E 是服务延迟，不冒充 KV 访问延迟。多模型、多硬件、统一官方
 benchmark 与任意最大上下文尚无证据。
 
-## 当前唯一任务、下一步与停止条件
+## 历史阶段：feedback-v2 与第三专家进入前的停止条件
 
 feedback-v2 的反馈正确性和原生非退化资格已经闭合，不再重跑旧消融。当前唯一任务切换为
 **expected-recovery-cost 第三专家 shadow 评估**：先证明它相对 LRU/reuse-prefix 具有动作独立性和更低的
