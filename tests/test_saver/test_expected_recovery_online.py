@@ -436,11 +436,41 @@ def test_online_deep_source_guard_is_hysteretic_and_resettable() -> None:
         0.34228940391
     )
     assert coordinator._expected_recovery_deep_guard_active is False
-
     coordinator.reset()
     assert coordinator._expected_recovery_ssd_share_ewma is None
     assert coordinator._expected_recovery_source_samples == 0
     assert coordinator._expected_recovery_deep_guard_active is False
+
+
+def test_online_does_not_build_recovery_plan_before_source_maturity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+    )
+    keys = (_key(60), _key(61))
+    for token_start, key in enumerate(keys):
+        coordinator._state(key).token_start = token_start * 16
+
+    monkeypatch.setattr(
+        coordinator,
+        "_expected_recovery_group_plan",
+        lambda *_args, **_kwargs: pytest.fail(
+            "immature online mode must not build the recovery plan"
+        ),
+    )
+
+    result = coordinator.select_regret2_eviction(
+        keys,
+        1,
+        tier=Tier.GPU,
+        request_id="immature",
+    )
+
+    assert result is not None
+    assert result[2] != "expected_recovery_online"
 
 
 @pytest.mark.parametrize(

@@ -1561,7 +1561,17 @@ class SAVERPolicyCoordinator:
             return None
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         recovery_groups: tuple[_Regret2CandidateGroup, ...] | None = None
-        if self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES:
+        recovery_enabled = bool(
+            self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES
+            and (
+                self.expected_recovery_mode != "online"
+                or (
+                    tier_name == "gpu"
+                    and self._expected_recovery_online_ready()
+                )
+            )
+        )
+        if recovery_enabled:
             if preserve_last_copy and copied_units is not None:
                 copied_recovery = self._expected_recovery_group_plan(
                     copied_groups,
@@ -1648,12 +1658,6 @@ class SAVERPolicyCoordinator:
             self.expected_recovery_mode in {"online", "direct"}
             and recovery_groups is not None
         )
-        if (
-            contextual_recovery
-            and self.expected_recovery_mode == "online"
-            and not self._expected_recovery_online_ready()
-        ):
-            contextual_recovery = False
         if (
             contextual_recovery
             and self.expected_recovery_mode == "online"
