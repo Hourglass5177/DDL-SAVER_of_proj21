@@ -884,9 +884,9 @@ def _expected_recovery_snapshot(candidate, *, clean_serial=64):
 def test_resident_recovery_plan_matches_frozen_planner_without_group_scan():
     index = ResidentCandidateIndex(enable_expected_recovery=True)
     evidence = {
-        "later-lru": ResidentRecoveryMetadata(2, 3, 63, "cpu", 0.1),
+        "fresh-cheap": ResidentRecoveryMetadata(2, 3, 64, "cpu", 0.4),
+        "stale-costly": ResidentRecoveryMetadata(2, 3, 32, "cpu", 0.5),
         "expensive": ResidentRecoveryMetadata(2, 3, 63, "cpu", 0.9),
-        "probationary": ResidentRecoveryMetadata(2, 3, 64, "cpu", 0.1),
         "cold": ResidentRecoveryMetadata(0, 1, 56, "recompute", 1.0),
     }
     for ordinal, (content_id, recovery) in enumerate(evidence.items()):
@@ -930,7 +930,7 @@ def test_resident_recovery_plan_matches_frozen_planner_without_group_scan():
     assert actual is not None
     assert actual.expert == "expected_recovery_cost"
     assert actual.logical_content_ids == expected.content_ids
-    assert actual.logical_content_ids == ("cold", "probationary")
+    assert actual.logical_content_ids == ("cold", "stale-costly")
 
 
 def test_resident_recovery_randomized_incremental_order_matches_planner():

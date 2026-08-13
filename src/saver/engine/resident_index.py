@@ -307,17 +307,26 @@ class ResidentCandidateIndex:
         if recovery is None or recovery.fallback_cost is None:
             return None
         value = group.value()
+        log_erc = (
+            -math.inf
+            if recovery.fallback_cost == 0.0
+            else math.log2(
+                (recovery.reuse_count + 1.0)
+                / (recovery.clean_seen_count + 2.0)
+            )
+            + math.log2(recovery.fallback_cost)
+            + recovery.last_clean_serial / 64.0
+        )
         # Keep this ordinal key equivalent to
         # ExpectedRecoveryPlanner.priority("expected_recovery_cost", ...).
         return (
             recovery.reuse_count,
             recovery.clean_seen_count,
-            recovery.fallback_cost,
-            # At one decision point clean_age=current-last; the current serial
-            # is common to every candidate, so ascending age is exactly
-            # descending last_clean_serial.  This avoids refreshing every
-            # untouched resident on each clean request.
-            -recovery.last_clean_serial,
+            # At one decision point clean_age=current-last.  The omitted
+            # -current/64 term is common to every candidate, so this is the
+            # planner's log2(q * fallback_cost * 2**(-clean_age/64)) without
+            # refreshing untouched residents on every clean request.
+            log_erc,
             group.lru_event,
             -value.token_start,
             cls._stable_id(logical_content_id),

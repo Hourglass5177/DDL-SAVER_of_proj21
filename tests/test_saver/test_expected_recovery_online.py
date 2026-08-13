@@ -10,6 +10,7 @@ from src.integration.vllm.offloading.policy import (
     SAVERPolicyCoordinator,
     Tier,
 )
+from src.saver.engine.resident_index import ResidentRecoveryMetadata
 from src.runtime.native_runner import (
     build_run_contract,
     build_server_command,
@@ -333,6 +334,40 @@ def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
         "cpu",
         "cpu_indexed",
     )]["selected_strict_new"] == 1
+
+
+def test_direct_indexed_path_uses_bucketed_cost_age_product() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+    )
+    fresh_cheap, stale_costly = _key(40), _key(41)
+    for key in (fresh_cheap, stale_costly):
+        coordinator.mark_cpu_resident(key, True)
+    coordinator.resident_candidates.update_recovery_metadata(
+        "cpu",
+        coordinator.content_id(fresh_cheap),
+        ResidentRecoveryMetadata(2, 3, 64, "cpu_primary", 0.4),
+    )
+    coordinator.resident_candidates.update_recovery_metadata(
+        "cpu",
+        coordinator.content_id(stale_costly),
+        ResidentRecoveryMetadata(2, 3, 32, "cpu_primary", 0.5),
+    )
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="bucketed-cost-age",
+        legal=lambda _candidate: True,
+    )
+
+    assert result == (
+        (stale_costly,),
+        None,
+        "expected_recovery_direct",
+    )
 
 
 def test_direct_missing_cost_matches_two_expert_fallback() -> None:

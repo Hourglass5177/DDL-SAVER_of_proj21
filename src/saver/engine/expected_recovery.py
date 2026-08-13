@@ -175,15 +175,21 @@ class ExpectedRecoveryPlanner:
         # Reuse frequency is a robust ordinal signal, but the current online
         # counters do not calibrate an absolute reuse probability: for recurring
         # content reuse_count and clean_seen_count grow almost in lockstep.  Keep
-        # that strong ordinal evidence intact and use recovery cost plus
-        # probationary age only inside an equal-evidence bucket.  This prevents
-        # a noisy cost estimate from crossing a reuse-frequency boundary while
-        # still encoding information absent from the two existing experts.
+        # that strong ordinal evidence intact and rank the true expected
+        # recovery product only inside an equal-evidence bucket.  The log form
+        # preserves product ordering without numerical underflow and prevents
+        # a noisy cost estimate from crossing a reuse-frequency boundary.
+        log_erc = (
+            -math.inf
+            if candidate.fallback_cost == 0.0
+            else math.log2(cls.q(candidate))
+            + math.log2(candidate.fallback_cost)
+            - candidate.clean_age / _HORIZON
+        )
         return (
             candidate.reuse_count,
             candidate.clean_seen_count,
-            candidate.fallback_cost,
-            candidate.clean_age,
+            log_erc,
             candidate.lru_event,
             -candidate.token_start,
             stable,

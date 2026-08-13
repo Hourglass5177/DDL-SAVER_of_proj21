@@ -123,15 +123,28 @@ def test_rank_robust_cost_expert_preserves_frequency_boundaries() -> None:
 
     cheap = _candidate("cheap", reuse=2, seen=3, age=1, cost=0.1)
     expensive = _candidate("expensive", reuse=2, seen=3, age=1, cost=0.9)
-    probationary = _candidate(
-        "probationary", reuse=2, seen=3, age=0, cost=0.1
+    recent = _candidate(
+        "recent", reuse=2, seen=3, age=0, cost=0.1
     )
     tied = planner.plan(
-        "expected_recovery_cost", (expensive, cheap, probationary), 1
+        "expected_recovery_cost", (expensive, cheap, recent), 1
     )
 
     assert tied is not None
-    assert tied.content_ids == ("probationary",)
+    assert tied.content_ids == ("cheap",)
+
+    fresh_cheap = _candidate(
+        "fresh-cheap", reuse=2, seen=3, age=0, cost=0.4
+    )
+    stale_costly = _candidate(
+        "stale-costly", reuse=2, seen=3, age=32, cost=0.5
+    )
+    product_ranked = planner.plan(
+        "expected_recovery_cost", (fresh_cheap, stale_costly), 1
+    )
+
+    assert product_ranked is not None
+    assert product_ranked.content_ids == ("stale-costly",)
 
 
 def test_candidate_validation_and_planner_fail_closed() -> None:
