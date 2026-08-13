@@ -1700,6 +1700,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             output_isolation_run = asyncio.run(
                 run_output_isolation(args, requests, output_probe_run)
             )
+            # A completion response can precede the scheduler's request-finish
+            # callback by a short interval.  Let connector terminal events and
+            # buffered metrics reach durable storage before stopping vLLM;
+            # otherwise an otherwise successful output probe leaves a dangling
+            # access in feedback-v2's transactional sidecar.
+            time.sleep(0.15)
         finally:
             if resource_sampler is not None:
                 resources = resource_sampler.stop()
