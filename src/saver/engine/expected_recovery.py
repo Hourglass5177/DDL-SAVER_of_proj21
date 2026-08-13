@@ -269,6 +269,9 @@ class ShadowAction:
     committed_clean: bool
     mutation_sequence: int | None = None
     request_instance: Hashable | None = None
+    online_erc_plan_content_ids: tuple[Hashable, ...] | None = None
+    clean_erc_matches_online_erc: bool | None = None
+    online_erc_source_safe: bool | None = None
 
     def __post_init__(self) -> None:
         sequence = _integer(self.action_sequence, "action_sequence", minimum=0)
@@ -292,6 +295,24 @@ class ShadowAction:
         if self.request_instance is not None:
             _set(self, "request_instance", _content_id(self.request_instance))
 
+        online_ids = self.online_erc_plan_content_ids
+        online_flags = (
+            self.clean_erc_matches_online_erc,
+            self.online_erc_source_safe,
+        )
+        if online_ids is None:
+            if any(flag is not None for flag in online_flags):
+                raise ValueError("online ERC flags require an online ERC plan")
+        else:
+            online_ids = tuple(_content_id(value) for value in online_ids)
+            if not online_ids or len(online_ids) != len(set(online_ids)):
+                raise ValueError(
+                    "online ERC plan content ids must be non-empty and unique"
+                )
+            if not all(isinstance(flag, bool) for flag in online_flags):
+                raise TypeError("online ERC flags must be bool")
+            _set(self, "online_erc_plan_content_ids", online_ids)
+
         plans = tuple(self.plans)
         if len(plans) != 3 or not all(isinstance(plan, ExpectedRecoveryPlan) for plan in plans):
             raise ValueError("plans must contain exactly three plans")
@@ -300,6 +321,14 @@ class ShadowAction:
             raise ValueError("plans must contain each frozen expert exactly once")
         plans = tuple(by_expert[expert] for expert in _EXPERTS)
         _set(self, "plans", plans)
+        if online_ids is not None:
+            clean_matches = plans[2].content_ids == online_ids
+            if self.clean_erc_matches_online_erc is not clean_matches:
+                raise ValueError(
+                    "clean/online ERC consistency flag does not match the plans"
+                )
+            if self.online_erc_source_safe and self.tier != "gpu":
+                raise ValueError("online ERC source safety requires the GPU tier")
 
         totals = {plan.total_release_units for plan in plans}
         union = {item.content_id: item for plan in plans for item in plan.candidates}
@@ -330,6 +359,13 @@ class ShadowAction:
     @property
     def total_release_units(self) -> int:
         return self.plans[0].total_release_units
+
+    @property
+    def online_support(self) -> bool:
+        return (
+            self.clean_erc_matches_online_erc is True
+            and self.online_erc_source_safe is True
+        )
 
 
 @dataclass(frozen=True)
@@ -473,6 +509,33 @@ def _action_mutation(action: ShadowAction) -> ExpectedRecoveryMutation:
     )
 
 
+def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "action_sequence": action.action_sequence,
+        "clean_serial": action.clean_serial,
+        "request_id": action.request_id,
+        "tier": action.tier,
+    }
+    if action.online_erc_plan_content_ids is not None:
+        fields.update(
+            {
+                "online_plan_ids": action.online_erc_plan_content_ids,
+                "clean_online_consistent": action.clean_erc_matches_online_erc,
+                "source_safe": action.online_erc_source_safe,
+                "online_support": action.online_support,
+            }
+        )
+    return fields
+
+
+def _censor(
+    action: ShadowAction,
+    reason: str,
+    **details: Any,
+) -> dict[str, Any]:
+    return {**_action_output_fields(action), "reason": reason, **details}
+
+
 def _evaluate_action(
     action: ShadowAction,
     mutation_max_sequence: Mapping[tuple[str, int, Hashable], int],
@@ -480,7 +543,7 @@ def _evaluate_action(
         tuple[int, Hashable], tuple[AccessObservation, ...]
     ],
     trace_end: int,
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     deadline = action.clean_serial + _HORIZON
     union = _union(action)
     pending = set(union)
@@ -542,12 +605,21 @@ def _evaluate_action(
                 and observed.epoch > candidate.epoch
             )
             if observed.epoch != candidate.epoch and not baseline_recompute:
-                return None, "epoch_mismatch"
+                return None, _censor(
+                    action,
+                    "epoch_mismatch",
+                    content_id=content,
+                    candidate_epoch=candidate.epoch,
+                    observed_epoch=observed.epoch,
+                    baseline_member=content in baseline_ids,
+                    source=observed.source,
+                    access_tier=observed.access_tier,
+                )
             if content in baseline_ids:
                 if observed.source is None:
-                    return None, "missing_source"
+                    return None, _censor(action, "missing_source")
                 if observed.normalized_cost is None:
-                    return None, "missing_cost"
+                    return None, _censor(action, "missing_cost")
                 attributed[content] = observed.normalized_cost
                 modes[content] = (
                     "overlap"
@@ -561,11 +633,11 @@ def _evaluate_action(
                 pending.remove(content)
             else:
                 if observed.access_tier != action.tier:
-                    return None, "wrong_tier"
+                    return None, _censor(action, "wrong_tier")
                 if candidate.fallback_source is None:
-                    return None, "missing_source"
+                    return None, _censor(action, "missing_source")
                 if candidate.fallback_cost is None:
-                    return None, "missing_cost"
+                    return None, _censor(action, "missing_cost")
                 attributed[content] = candidate.fallback_cost
                 modes[content] = "counterfactual"
                 pending.remove(content)
@@ -574,7 +646,14 @@ def _evaluate_action(
 
     if pending:
         if trace_end < deadline:
-            return None, "tail"
+            return None, _censor(
+                action,
+                "tail",
+                deadline=deadline,
+                trace_end=trace_end,
+                pending_content_count=len(pending),
+                pending_content_ids=tuple(sorted(pending, key=_stable_id)),
+            )
         for content in pending:
             attributed[content] = 0.0
             modes[content] = "matured_zero"
@@ -589,10 +668,7 @@ def _evaluate_action(
         )
     return (
         {
-            "action_sequence": action.action_sequence,
-            "clean_serial": action.clean_serial,
-            "request_id": action.request_id,
-            "tier": action.tier,
+            **_action_output_fields(action),
             "release_units": action.total_release_units,
             "loss_vector": tuple(losses[expert] for expert in _EXPERTS),
             "loss_by_expert": losses,
@@ -696,16 +772,18 @@ def evaluate_expected_recovery(
         "capacity",
     )
     censors = dict.fromkeys(reasons, 0)
-    paired = []
+    paired: list[dict[str, Any]] = []
+    censored_actions: list[dict[str, Any]] = []
     for action in committed:
-        result, reason = _evaluate_action(
+        result, censor = _evaluate_action(
             action,
             mutation_max_sequence,
             observations_by_serial_content,
             trace_end,
         )
-        if reason is not None:
-            censors[reason] += 1
+        if censor is not None:
+            censors[censor["reason"]] += 1
+            censored_actions.append(censor)
         else:
             assert result is not None
             paired.append(result)
@@ -751,6 +829,51 @@ def evaluate_expected_recovery(
         if best_existing is not None and erc_loss is not None and best_existing > 0.0
         else None
     )
+    actions_by_sequence = {
+        action.action_sequence: action for action in committed
+    }
+    online_support_paired = tuple(
+        result for result in paired if result.get("online_support") is True
+    )
+    online_support_units = sum(
+        result["release_units"] for result in online_support_paired
+    )
+    online_support_losses = {
+        expert: (
+            sum(
+                result["loss_by_expert"][expert] * result["release_units"]
+                for result in online_support_paired
+            )
+            / online_support_units
+            if online_support_units
+            else None
+        )
+        for expert in _EXPERTS
+    }
+    online_existing = [online_support_losses[expert] for expert in _EXPERTS[:2]]
+    online_erc_loss = online_support_losses[_EXPERTS[2]]
+    online_best_existing = (
+        min(online_existing)
+        if all(value is not None for value in online_existing)
+        else None
+    )
+    online_improvement = (
+        (online_best_existing - online_erc_loss) / online_best_existing
+        if online_best_existing is not None
+        and online_erc_loss is not None
+        and online_best_existing > 0.0
+        else None
+    )
+    online_support_cohort = {
+        "paired_action_count": len(online_support_paired),
+        "strict_new_count": sum(
+            _distance(actions_by_sequence[result["action_sequence"]]) > 0.0
+            for result in online_support_paired
+        ),
+        "loss_by_expert": online_support_losses,
+        "best_existing_loss": online_best_existing,
+        "erc_improvement_vs_best_existing": online_improvement,
+    }
 
     checks = {
         "coverage>=0.95": coverage is not None and coverage >= 0.95,
@@ -766,6 +889,7 @@ def evaluate_expected_recovery(
         "paired_count": paired_count,
         "paired_actions": tuple(paired),
         "censors": censors,
+        "censored_actions": tuple(censored_actions),
         "coverage": coverage,
         "censor_rate": censor_rate,
         "strict_new_count": strict_new_count,
@@ -773,6 +897,7 @@ def evaluate_expected_recovery(
         "loss_by_expert": loss_by_expert,
         "best_existing_loss": best_existing,
         "erc_improvement_vs_best_existing": improvement,
+        "online_support_cohort": online_support_cohort,
         "gate": {
             "passes": all(checks.values()),
             "checks": checks,
@@ -836,6 +961,9 @@ class _ParsedSnapshot:
     existing_plans: tuple[ExpectedRecoveryPlan, ...]
     erc_plan: ExpectedRecoveryPlan | None
     baseline_expert: str
+    online_erc_plan_content_ids: tuple[Hashable, ...] | None = None
+    clean_erc_matches_online_erc: bool | None = None
+    online_erc_source_safe: bool | None = None
 
     @property
     def plans(self) -> tuple[ExpectedRecoveryPlan, ...] | None:
@@ -844,10 +972,24 @@ class _ParsedSnapshot:
         return (*self.existing_plans, self.erc_plan)
 
 
-def _parse_snapshot_plans(
-    snapshot: Mapping[str, Any],
-) -> _ParsedSnapshot:
-    candidates = tuple(
+def _parsed_online_output_fields(snapshot: _ParsedSnapshot) -> dict[str, Any]:
+    if snapshot.online_erc_plan_content_ids is None:
+        return {}
+    return {
+        "online_plan_ids": snapshot.online_erc_plan_content_ids,
+        "clean_online_consistent": snapshot.clean_erc_matches_online_erc,
+        "source_safe": snapshot.online_erc_source_safe,
+        "online_support": (
+            snapshot.clean_erc_matches_online_erc is True
+            and snapshot.online_erc_source_safe is True
+        ),
+    }
+
+
+def _parse_candidates(
+    rows: Iterable[Mapping[str, Any]],
+) -> tuple[CandidateSnapshot, ...]:
+    return tuple(
         CandidateSnapshot(
             content_id=_name(candidate["content_id_hex"], "content_id_hex"),
             release_units=candidate["release_units"],
@@ -860,8 +1002,14 @@ def _parse_snapshot_plans(
             fallback_source=candidate.get("fallback_source"),
             fallback_cost=candidate.get("cost"),
         )
-        for candidate in snapshot["candidates"]
+        for candidate in rows
     )
+
+
+def _parse_snapshot_plans(
+    snapshot: Mapping[str, Any],
+) -> _ParsedSnapshot:
+    candidates = _parse_candidates(snapshot["candidates"])
     by_content = {candidate.content_id: candidate for candidate in candidates}
     if len(by_content) != len(candidates):
         raise ValueError("snapshot candidates must be unique")
@@ -903,10 +1051,66 @@ def _parse_snapshot_plans(
         candidate.fallback_cost is None for candidate in candidates
     ):
         raise ValueError("snapshot plans are unavailable")
+
+    online_erc_plan_content_ids = None
+    clean_erc_matches_online_erc = None
+    online_erc_source_safe = None
+    if "online_candidates" in snapshot:
+        online_candidates = _parse_candidates(snapshot["online_candidates"])
+        online_by_content = {
+            candidate.content_id: candidate for candidate in online_candidates
+        }
+        if (
+            len(online_by_content) != len(online_candidates)
+            or set(online_by_content) != set(by_content)
+        ):
+            raise ValueError(
+                "clean and online candidates must describe the same contents"
+            )
+        immutable_fields = (
+            "release_units",
+            "lru_event",
+            "token_start",
+            "epoch",
+            "fallback_source",
+            "fallback_cost",
+        )
+        if any(
+            any(
+                getattr(candidate, field)
+                != getattr(online_by_content[content_id], field)
+                for field in immutable_fields
+            )
+            for content_id, candidate in by_content.items()
+        ):
+            raise ValueError(
+                "clean and online candidates must share immutable fields"
+            )
+        online_plan = planner.plan(
+            "expected_recovery_cost",
+            online_candidates,
+            required_units,
+        )
+        if online_plan is None:
+            raise ValueError("online snapshot plan is unavailable")
+        online_erc_plan_content_ids = online_plan.content_ids
+        clean_erc_matches_online_erc = (
+            erc_plan is not None and erc_plan.content_ids == online_plan.content_ids
+        )
+        online_erc_source_safe = (
+            _name(snapshot["tier"], "tier").lower() == "gpu"
+            and all(
+                candidate.fallback_source == "cpu_primary"
+                for candidate in online_plan.candidates
+            )
+        )
     return _ParsedSnapshot(
         existing_plans=existing_plans,
         erc_plan=erc_plan,
         baseline_expert=baseline_expert,
+        online_erc_plan_content_ids=online_erc_plan_content_ids,
+        clean_erc_matches_online_erc=clean_erc_matches_online_erc,
+        online_erc_source_safe=online_erc_source_safe,
     )
 
 
@@ -1153,6 +1357,7 @@ def _reduce_expected_recovery_stream(
     invalid_parsed_snapshots: set[int] = set()
     actions: list[ShadowAction] = []
     missing_cost_action_count = 0
+    missing_cost_censored_actions: list[dict[str, Any]] = []
     extracted_action_count = 0
     committed_action_event_count = 0
     used_action_sequences: set[int] = set()
@@ -1247,6 +1452,16 @@ def _reduce_expected_recovery_stream(
                 extracted_action_count -= 1
             else:
                 missing_cost_action_count += 1
+                missing_cost_censored_actions.append(
+                    {
+                        "action_sequence": int(action_sequence),
+                        "clean_serial": mutation.clean_serial,
+                        "request_id": mutation.request_id,
+                        "tier": mutation.tier,
+                        "reason": "missing_cost",
+                        **_parsed_online_output_fields(parsed_snapshot),
+                    }
+                )
             continue
 
         try:
@@ -1263,6 +1478,15 @@ def _reduce_expected_recovery_stream(
                     committed_clean=True,
                     mutation_sequence=mutation.mutation_sequence,
                     request_instance=request_key[1],
+                    online_erc_plan_content_ids=(
+                        parsed_snapshot.online_erc_plan_content_ids
+                    ),
+                    clean_erc_matches_online_erc=(
+                        parsed_snapshot.clean_erc_matches_online_erc
+                    ),
+                    online_erc_source_safe=(
+                        parsed_snapshot.online_erc_source_safe
+                    ),
                 )
             )
         except (TypeError, ValueError):
@@ -1295,6 +1519,17 @@ def _reduce_expected_recovery_stream(
     if missing_cost_action_count:
         result["action_count"] += missing_cost_action_count
         result["censors"]["missing_cost"] += missing_cost_action_count
+        result["censored_actions"] = tuple(
+            sorted(
+                (*result["censored_actions"], *missing_cost_censored_actions),
+                key=lambda detail: (
+                    detail["clean_serial"],
+                    detail["action_sequence"],
+                    detail["request_id"],
+                    detail["tier"],
+                ),
+            )
+        )
         result["coverage"] = result["paired_count"] / result["action_count"]
         result["censor_rate"] = (
             sum(result["censors"].values()) / result["action_count"]
@@ -1469,12 +1704,17 @@ def _evaluate_expected_recovery_events(
         ),
     )
     paired_actions: list[dict[str, Any]] = []
+    censored_actions: list[dict[str, Any]] = []
     total_action_count = 0
     paired_count = 0
     strict_new_count = 0
     paired_units = 0
     distance_numerator = 0.0
     loss_numerators = dict.fromkeys(_EXPERTS, 0.0)
+    online_support_count = 0
+    online_support_strict_new_count = 0
+    online_support_units = 0
+    online_support_loss_numerators = dict.fromkeys(_EXPERTS, 0.0)
     sidecar_totals = {
         "snapshot_count": 0,
         "discarded_snapshot_count": 0,
@@ -1514,6 +1754,22 @@ def _evaluate_expected_recovery_events(
             {**action, "producer": namespace}
             for action in result["paired_actions"]
         )
+        censored_actions.extend(
+            {**action, "producer": namespace}
+            for action in result["censored_actions"]
+        )
+        online_support_strict_new_count += result["online_support_cohort"][
+            "strict_new_count"
+        ]
+        for action in result["paired_actions"]:
+            if action.get("online_support") is not True:
+                continue
+            online_support_count += 1
+            online_support_units += action["release_units"]
+            for expert in _EXPERTS:
+                online_support_loss_numerators[expert] += (
+                    action["loss_by_expert"][expert] * action["release_units"]
+                )
         for name in sidecar_totals:
             sidecar_totals[name] += metadata[name]
         for name, count in metadata["extraction_errors"].items():
@@ -1547,12 +1803,35 @@ def _evaluate_expected_recovery_events(
         if best_existing is not None and erc_loss is not None and best_existing > 0.0
         else None
     )
+    online_support_losses = {
+        expert: (
+            online_support_loss_numerators[expert] / online_support_units
+            if online_support_units
+            else None
+        )
+        for expert in _EXPERTS
+    }
+    online_existing = [online_support_losses[expert] for expert in _EXPERTS[:2]]
+    online_erc_loss = online_support_losses[_EXPERTS[2]]
+    online_best_existing = (
+        min(online_existing)
+        if all(value is not None for value in online_existing)
+        else None
+    )
+    online_improvement = (
+        (online_best_existing - online_erc_loss) / online_best_existing
+        if online_best_existing is not None
+        and online_erc_loss is not None
+        and online_best_existing > 0.0
+        else None
+    )
     result = {
         "experts": _EXPERTS,
         "action_count": total_action_count,
         "paired_count": paired_count,
         "paired_actions": tuple(paired_actions),
         "censors": dict(censors),
+        "censored_actions": tuple(censored_actions),
         "coverage": coverage,
         "censor_rate": censor_rate,
         "strict_new_count": strict_new_count,
@@ -1560,6 +1839,13 @@ def _evaluate_expected_recovery_events(
         "loss_by_expert": loss_by_expert,
         "best_existing_loss": best_existing,
         "erc_improvement_vs_best_existing": improvement,
+        "online_support_cohort": {
+            "paired_action_count": online_support_count,
+            "strict_new_count": online_support_strict_new_count,
+            "loss_by_expert": online_support_losses,
+            "best_existing_loss": online_best_existing,
+            "erc_improvement_vs_best_existing": online_improvement,
+        },
     }
     checks = _gate_checks(result)
     extraction_coverage = (

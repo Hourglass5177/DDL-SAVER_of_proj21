@@ -340,6 +340,83 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
     }
 
 
+def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Join opt-in ERC opportunities to exact application acknowledgements."""
+
+    def key(event: dict[str, Any]) -> tuple[str, int, str, int]:
+        return (
+            str(event.get("role") or "unknown"),
+            int(event.get("pid", 0) or 0),
+            str(event.get("segment_id") or "0"),
+            int(event.get("decision_id", 0) or 0),
+        )
+
+    opportunities: dict[tuple[str, int, str, int], dict[str, Any]] = {}
+    applied: dict[tuple[str, int, str, int], dict[str, Any]] = {}
+    duplicate_opportunities = 0
+    duplicate_applications = 0
+    for event in events:
+        name = event.get("event")
+        if name not in {"erc_decision_opportunity", "erc_decision_applied"}:
+            continue
+        decision_id = event.get("decision_id")
+        if isinstance(decision_id, bool) or not isinstance(decision_id, int) or decision_id < 1:
+            continue
+        event_key = key(event)
+        target = opportunities if name == "erc_decision_opportunity" else applied
+        if event_key in target:
+            if name == "erc_decision_opportunity":
+                duplicate_opportunities += 1
+            else:
+                duplicate_applications += 1
+            continue
+        target[event_key] = event
+
+    reasons: dict[str, int] = defaultdict(int)
+    selected = 0
+    eligible = 0
+    strict_new = 0
+    source_safe = 0
+    for event in opportunities.values():
+        reasons[str(event.get("eligibility_reason") or "unknown")] += 1
+        selected += int(event.get("selected_direct") is True)
+        eligible += int(event.get("eligibility_reason") == "eligible")
+        strict_new += int(event.get("strict_new") is True)
+        source_safe += int(event.get("source_safe") is True)
+    selected_keys = {
+        event_key
+        for event_key, event in opportunities.items()
+        if event.get("application_join_required") is True
+    }
+    joined = selected_keys & applied.keys()
+    exact_applied = sum(applied[event_key].get("success") is True for event_key in joined)
+    orphan_applications = len(set(applied) - set(opportunities))
+    missing_applications = len(selected_keys - set(applied))
+    valid = not (
+        duplicate_opportunities
+        or duplicate_applications
+        or orphan_applications
+        or missing_applications
+        or exact_applied != len(joined)
+    )
+    return {
+        "available": bool(opportunities or applied),
+        "valid": valid,
+        "opportunities": len(opportunities),
+        "eligible": eligible,
+        "source_safe": source_safe,
+        "strict_new": strict_new,
+        "selected": selected,
+        "joined_applications": len(joined),
+        "exact_applied": exact_applied,
+        "eligibility_reasons": dict(reasons),
+        "duplicate_opportunities": duplicate_opportunities,
+        "duplicate_applications": duplicate_applications,
+        "orphan_applications": orphan_applications,
+        "missing_applications": missing_applications,
+    }
+
+
 def aggregate_metrics(
     root: str | Path,
     expected_run_id: str,
@@ -428,6 +505,7 @@ def aggregate_metrics(
 
     external = _completed_external_loads(events)
     active_kv_streaming = _completed_active_kv_streaming(events)
+    erc_decision_funnel = _erc_decision_funnel(events)
     expected_recovery_events = [
         event
         for event in events
@@ -491,6 +569,7 @@ def aggregate_metrics(
         },
         "external_gpu_loads": external,
         "active_kv_streaming": active_kv_streaming,
+        "erc_decision_funnel": erc_decision_funnel,
         "cache_geometry": {
             "available": cache_geometry is not None,
             "valid": cache_geometry is not None,

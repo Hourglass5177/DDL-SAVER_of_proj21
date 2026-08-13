@@ -473,6 +473,59 @@ def test_online_does_not_build_recovery_plan_before_source_maturity(
     assert result[2] != "expected_recovery_online"
 
 
+def test_shadow_can_snapshot_online_equivalent_features() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="shadow",
+    )
+    key = _key(62)
+    content_id = coordinator.content_id(key)
+    state = coordinator._state(key)
+    state.reuse_count = 4
+    state.finished_owners = 6
+    state.last_access_step = 3
+    coordinator._step = 11
+    coordinator._expected_recovery_clean_seen[content_id] = 2
+    coordinator._expected_recovery_clean_reuse[content_id] = 1
+    coordinator._expected_recovery_clean_serial = 20
+    coordinator._expected_recovery_last_clean_access_serial[content_id] = 18
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator.mark_cpu_resident(key, True)
+
+    clean = coordinator._expected_recovery_candidate_snapshot(
+        content_id=content_id,
+        keys=(key,),
+        release_units=1,
+        lru_event=1,
+        tier="gpu",
+        request_id="feature-parity",
+        fallback_cache={},
+    )
+    online = coordinator._expected_recovery_candidate_snapshot(
+        content_id=content_id,
+        keys=(key,),
+        release_units=1,
+        lru_event=1,
+        tier="gpu",
+        request_id="feature-parity",
+        fallback_cache={},
+        feature_mode="online",
+    )
+
+    assert (clean.reuse_count, clean.clean_seen_count, clean.clean_age) == (
+        1,
+        2,
+        2,
+    )
+    assert (online.reuse_count, online.clean_seen_count, online.clean_age) == (
+        4,
+        6,
+        8,
+    )
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_reason"),
     (
@@ -577,6 +630,48 @@ def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
     assert result[0] == (cpu_backed,)
     assert result[2] == "regret2_expert"
     assert metrics.named("regret2_plan_selected")[-1]["expert"] == "lru"
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["selected_direct"] is False
+    assert opportunity["source_safe"] is False
+
+
+def test_online_selected_decision_has_joinable_opportunity_and_close_event() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        metrics=metrics,
+    )
+    first, recovery, value = _key(70), _key(71), _key(72)
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    for token_start, key in enumerate((first, recovery, value)):
+        coordinator._state(key).token_start = token_start * 16
+        coordinator.mark_cpu_resident(key, True)
+    coordinator._step = 10
+    coordinator._state(first).last_access_step = 9
+    coordinator._state(recovery).last_access_step = 0
+    coordinator._state(value).last_access_step = 8
+    coordinator._expected_recovery_source_samples = 48
+
+    result = coordinator.select_regret2_eviction(
+        (first, recovery, value),
+        1,
+        tier=Tier.GPU,
+        request_id="joinable",
+    )
+
+    assert result is not None
+    assert result[2] == "expected_recovery_online"
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["eligibility_reason"] == "eligible"
+    assert opportunity["selected_direct"] is True
+    selected = tuple((index, index, key) for index, key in enumerate(result[0]))
+    coordinator.close_native_victims("joinable", None, selected, selected)
+    applied = metrics.named("erc_decision_applied")[-1]
+    assert applied["decision_id"] == opportunity["decision_id"]
+    assert applied["success"] is True
 
 
 def test_online_discard_closes_unapplied_selection_token() -> None:
@@ -649,3 +744,28 @@ def test_reset_clears_all_recovery_cost_ewmas() -> None:
     assert coordinator._ssd_load_cost_us is None
     assert coordinator._ssd_store_cost_us is None
     assert coordinator._recompute_cost_us is None
+
+
+def test_reset_does_not_reuse_erc_decision_ids() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        metrics=metrics,
+    )
+    for request_id in ("before-reset", "after-reset"):
+        coordinator._record_expected_recovery_plan_status(
+            request_id=request_id,
+            tier="gpu",
+            path="gpu_native",
+            available=False,
+            baseline_content_ids=(_key(80),),
+        )
+        if request_id == "before-reset":
+            coordinator.reset()
+
+    assert [
+        event["decision_id"]
+        for event in metrics.named("erc_decision_opportunity")
+    ] == [1, 2]

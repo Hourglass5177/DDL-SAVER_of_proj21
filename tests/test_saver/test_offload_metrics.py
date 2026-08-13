@@ -201,6 +201,68 @@ def test_expected_recovery_aggregation_fails_closed_on_malformed_action(tmp_path
     assert shadow["gate"]["passes"] is False
 
 
+def test_erc_decision_funnel_joins_selected_action(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "erc-funnel", "scheduler")
+    metrics.record(
+        "erc_decision_opportunity",
+        segment_id=0,
+        success=True,
+        decision_id=1,
+        eligibility_reason="eligible",
+        source_safe=True,
+        strict_new=True,
+        selected_direct=True,
+        application_join_required=True,
+    )
+    metrics.record(
+        "erc_decision_applied",
+        segment_id=0,
+        success=True,
+        decision_id=1,
+    )
+
+    funnel = aggregate_metrics(tmp_path, "erc-funnel")["erc_decision_funnel"]
+
+    assert funnel == {
+        "available": True,
+        "valid": True,
+        "opportunities": 1,
+        "eligible": 1,
+        "source_safe": 1,
+        "strict_new": 1,
+        "selected": 1,
+        "joined_applications": 1,
+        "exact_applied": 1,
+        "eligibility_reasons": {"eligible": 1},
+        "duplicate_opportunities": 0,
+        "duplicate_applications": 0,
+        "orphan_applications": 0,
+        "missing_applications": 0,
+    }
+
+
+def test_erc_decision_funnel_does_not_require_direct_cpu_join(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "erc-direct", "scheduler")
+    metrics.record(
+        "erc_decision_opportunity",
+        segment_id=0,
+        success=True,
+        decision_id=1,
+        eligibility_reason="mode_not_online",
+        source_safe=True,
+        strict_new=True,
+        selected_direct=True,
+        application_join_required=False,
+    )
+
+    funnel = aggregate_metrics(tmp_path, "erc-direct")["erc_decision_funnel"]
+
+    assert funnel["selected"] == 1
+    assert funnel["joined_applications"] == 0
+    assert funnel["missing_applications"] == 0
+    assert funnel["valid"] is True
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os

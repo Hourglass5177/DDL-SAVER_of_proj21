@@ -272,6 +272,10 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_plan_stats: dict[
             tuple[str, str], dict[str, int]
         ] = {}
+        self._expected_recovery_decision_sequence = 0
+        self._expected_recovery_pending_decisions: dict[
+            tuple[str, str, tuple[bytes, ...]], int
+        ] = {}
         self._expected_recovery_ssd_share_ewma: float | None = None
         self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False
@@ -702,6 +706,7 @@ class SAVERPolicyCoordinator:
         tier: str,
         request_id: str,
         fallback_cache: dict[bytes, tuple[str, float | None]],
+        feature_mode: str | None = None,
     ) -> dict[str, Any]:
         candidate = self._expected_recovery_candidate_snapshot(
             content_id=content_id,
@@ -711,6 +716,7 @@ class SAVERPolicyCoordinator:
             tier=tier,
             request_id=request_id,
             fallback_cache=fallback_cache,
+            feature_mode=feature_mode,
         )
         return {
             "content_id_hex": bytes(candidate.content_id).hex(),
@@ -735,6 +741,7 @@ class SAVERPolicyCoordinator:
         tier: str,
         request_id: str,
         fallback_cache: dict[bytes, tuple[str, float | None]],
+        feature_mode: str | None = None,
     ) -> CandidateSnapshot:
         states = tuple(
             state
@@ -753,7 +760,12 @@ class SAVERPolicyCoordinator:
                 ),
             )
             fallback_cache[content_id] = fallback
-        if self.expected_recovery_mode == "online":
+        use_online_features = (
+            self.expected_recovery_mode == "online"
+            if feature_mode is None
+            else feature_mode == "online"
+        )
+        if use_online_features:
             reuse_count = max(
                 (state.reuse_count for state in states), default=0
             )
@@ -811,14 +823,18 @@ class SAVERPolicyCoordinator:
         baseline_content_ids: Iterable[bytes],
         reuse_content_ids: Iterable[bytes] = (),
         recovery_content_ids: Iterable[bytes] = (),
+        recovery_fallback_sources: Iterable[str] = (),
         selected_direct: bool = False,
-    ) -> None:
+    ) -> int | None:
         if self.expected_recovery_mode not in _EXPECTED_RECOVERY_ACTIVE_MODES:
-            return
-        baseline = frozenset(baseline_content_ids)
-        reuse = frozenset(reuse_content_ids)
-        recovery = frozenset(recovery_content_ids)
-        del request_id
+            return None
+        baseline_ids = tuple(baseline_content_ids)
+        reuse_ids = tuple(reuse_content_ids)
+        recovery_ids = tuple(recovery_content_ids)
+        baseline = frozenset(baseline_ids)
+        reuse = frozenset(reuse_ids)
+        recovery = frozenset(recovery_ids)
+        fallback_sources = tuple(str(value) for value in recovery_fallback_sources)
         stats = self._expected_recovery_plan_stats.setdefault(
             (tier, path),
             {
@@ -841,6 +857,58 @@ class SAVERPolicyCoordinator:
         stats["selected_strict_new"] += int(
             selected_direct and strict_new
         )
+        self._expected_recovery_decision_sequence += 1
+        decision_id = self._expected_recovery_decision_sequence
+        source_safe = bool(fallback_sources) and all(
+            source == "cpu_primary" for source in fallback_sources
+        )
+        online_ready = self._expected_recovery_online_ready()
+        if self.expected_recovery_mode != "online":
+            eligibility_reason = "mode_not_online"
+        elif tier != "gpu":
+            eligibility_reason = "tier_not_gpu"
+        elif not online_ready:
+            eligibility_reason = "source_guard_not_ready"
+        elif not available:
+            eligibility_reason = "plan_unavailable"
+        elif not source_safe:
+            eligibility_reason = "fallback_not_cpu_primary"
+        elif not strict_new:
+            eligibility_reason = "not_strict_new"
+        else:
+            eligibility_reason = "eligible"
+        if self.metrics is not None:
+            self.metrics.record(
+                "erc_decision_opportunity",
+                success=True,
+                decision_id=decision_id,
+                request_id=request_id,
+                tier=tier,
+                path=path,
+                mode=self.expected_recovery_mode,
+                available=available,
+                same_as_lru=same_as_lru,
+                same_as_reuse=same_as_reuse,
+                strict_new=strict_new,
+                selected_direct=selected_direct,
+                application_join_required=(
+                    selected_direct
+                    and self.expected_recovery_mode == "online"
+                    and tier == "gpu"
+                ),
+                online_ready=online_ready,
+                source_samples=self._expected_recovery_source_samples,
+                ssd_share_ewma=self._expected_recovery_ssd_share_ewma,
+                deep_guard_active=self._expected_recovery_deep_guard_active,
+                recovery_fallback_sources=fallback_sources,
+                source_safe=source_safe,
+                eligibility_reason=eligibility_reason,
+            )
+        if selected_direct and tier == "gpu":
+            self._expected_recovery_pending_decisions[
+                (request_id, tier, recovery_ids)
+            ] = decision_id
+        return decision_id
 
     def _observe_expected_recovery_source_mix(
         self, *, ssd_groups: int, total_groups: int
@@ -897,6 +965,7 @@ class SAVERPolicyCoordinator:
         baseline_expert: str,
         selected_content_ids: tuple[bytes, ...],
         candidates: list[dict[str, Any]],
+        online_candidates: list[dict[str, Any]] | None = None,
     ) -> None:
         if not self.expected_recovery_shadow:
             return
@@ -918,8 +987,7 @@ class SAVERPolicyCoordinator:
         experts_agree = frozenset(plans[0].logical_content_ids) == frozenset(
             plans[1].logical_content_ids
         )
-        self._record_expected_recovery_event(
-            "expected_recovery_snapshot",
+        fields: dict[str, Any] = dict(
             success=True,
             snapshot_id=snapshot_id,
             clean_serial=self._expected_recovery_clean_serial,
@@ -933,6 +1001,12 @@ class SAVERPolicyCoordinator:
             baseline_expert=str(baseline_expert),
             experts_agree=experts_agree,
             candidates=candidates,
+        )
+        if online_candidates is not None:
+            fields["online_candidates"] = online_candidates
+        self._record_expected_recovery_event(
+            "expected_recovery_snapshot",
+            **fields,
         )
 
     def _discard_expected_recovery_pending(
@@ -1319,6 +1393,11 @@ class SAVERPolicyCoordinator:
             recovery_content_ids=(
                 recovery.logical_content_ids if recovery is not None else ()
             ),
+            recovery_fallback_sources=(
+                recovery_plan.fallback_sources
+                if recovery_plan is not None
+                else ()
+            ),
             selected_direct=direct_recovery,
         )
         if self.expected_recovery_shadow:
@@ -1347,6 +1426,21 @@ class SAVERPolicyCoordinator:
                         tier=tier_name,
                         request_id=request_id,
                         fallback_cache=fallback_cache,
+                    )
+                    for candidate in legal_candidates
+                ],
+                online_candidates=[
+                    self._expected_recovery_candidate(
+                        content_id=cast(bytes, candidate.logical_content_id),
+                        keys=cast(
+                            tuple[OffloadKey, ...], candidate.physical_keys
+                        ),
+                        release_units=candidate.release_units,
+                        lru_event=candidate.lru_event,
+                        tier=tier_name,
+                        request_id=request_id,
+                        fallback_cache=fallback_cache,
+                        feature_mode="online",
                     )
                     for candidate in legal_candidates
                 ],
@@ -1687,6 +1781,11 @@ class SAVERPolicyCoordinator:
                     if recovery_groups is not None
                     else ()
                 ),
+                recovery_fallback_sources=(
+                    recovery_plan.fallback_sources
+                    if recovery_plan is not None
+                    else ()
+                ),
             )
             if self.expected_recovery_shadow:
                 self._record_expected_recovery_snapshot(
@@ -1708,6 +1807,19 @@ class SAVERPolicyCoordinator:
                             tier=tier_name,
                             request_id=request_id,
                             fallback_cache=fallback_cache,
+                        )
+                        for group in groups
+                    ],
+                    online_candidates=[
+                        self._expected_recovery_candidate(
+                            content_id=group.content_id,
+                            keys=group.keys,
+                            release_units=group.release_units,
+                            lru_event=group.lru_order,
+                            tier=tier_name,
+                            request_id=request_id,
+                            fallback_cache=fallback_cache,
+                            feature_mode="online",
                         )
                         for group in groups
                     ],
@@ -1734,6 +1846,11 @@ class SAVERPolicyCoordinator:
                 ),
                 recovery_content_ids=(
                     group.content_id for group in recovery_groups
+                ),
+                recovery_fallback_sources=(
+                    recovery_plan.fallback_sources
+                    if recovery_plan is not None
+                    else ()
                 ),
                 selected_direct=True,
             )
@@ -1780,6 +1897,11 @@ class SAVERPolicyCoordinator:
                 if recovery_groups is not None
                 else ()
             ),
+            recovery_fallback_sources=(
+                recovery_plan.fallback_sources
+                if recovery_plan is not None
+                else ()
+            ),
         )
         if self.expected_recovery_shadow:
             self._record_expected_recovery_snapshot(
@@ -1799,6 +1921,19 @@ class SAVERPolicyCoordinator:
                         tier=tier_name,
                         request_id=request_id,
                         fallback_cache=fallback_cache,
+                    )
+                    for group in groups
+                ],
+                online_candidates=[
+                    self._expected_recovery_candidate(
+                        content_id=group.content_id,
+                        keys=group.keys,
+                        release_units=group.release_units,
+                        lru_event=group.lru_order,
+                        tier=tier_name,
+                        request_id=request_id,
+                        fallback_cache=fallback_cache,
+                        feature_mode="online",
                     )
                     for group in groups
                 ],
@@ -2189,6 +2324,30 @@ class SAVERPolicyCoordinator:
     ) -> None:
         selected_keys = tuple(key for _handle, _block_id, key in selected)
         applied_keys = tuple(key for _handle, _block_id, key in applied)
+        selected_content_ids = tuple(
+            group.content_id
+            for group in self._complete_regret2_groups(selected_keys)
+        )
+        decision_id = self._expected_recovery_pending_decisions.pop(
+            (request_id, "gpu", selected_content_ids), None
+        )
+        if decision_id is not None and self.metrics is not None:
+            self.metrics.record(
+                "erc_decision_applied",
+                success=selected_keys == applied_keys,
+                decision_id=decision_id,
+                request_id=request_id,
+                tier="gpu",
+                selected_content_ids_hex=[
+                    content_id.hex() for content_id in selected_content_ids
+                ],
+                applied_content_ids_hex=[
+                    group.content_id.hex()
+                    for group in self._complete_regret2_groups(applied_keys)
+                ],
+                selected_key_blocks=len(selected_keys),
+                applied_key_blocks=len(applied_keys),
+            )
         self.close_regret2_eviction(
             token,
             selected_keys,
@@ -3255,6 +3414,7 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_request_external_contents.clear()
         self._expected_recovery_pending_snapshots.clear()
         self._expected_recovery_plan_stats.clear()
+        self._expected_recovery_pending_decisions.clear()
         self._expected_recovery_ssd_share_ewma = None
         self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False

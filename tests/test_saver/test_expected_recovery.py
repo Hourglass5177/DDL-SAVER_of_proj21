@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import inspect
 import time
 
@@ -265,6 +266,20 @@ def test_64_clean_request_maturity_is_zero_but_short_tail_is_censored() -> None:
     assert mature["paired_actions"][0]["attributions"][0]["mode"] == "matured_zero"
     assert tail["paired_count"] == 0
     assert tail["censors"]["tail"] == 1
+    assert all(value is None for value in tail["loss_by_expert"].values())
+    assert tail["censored_actions"] == (
+        {
+            "action_sequence": 1,
+            "clean_serial": 5,
+            "request_id": "action-1",
+            "tier": "gpu",
+            "reason": "tail",
+            "deadline": 69,
+            "trace_end": 68,
+            "pending_content_count": 1,
+            "pending_content_ids": ("never",),
+        },
+    )
 
 
 @pytest.mark.parametrize(
@@ -318,6 +333,32 @@ def test_epoch_or_necessary_missing_data_censors_whole_action(
     assert summary["paired_count"] == 0
     assert summary["censors"][reason] == 1
     assert sum(summary["censors"].values()) == 1
+    assert all(value is None for value in summary["loss_by_expert"].values())
+    detail = summary["censored_actions"][0]
+    assert {
+        key: detail[key]
+        for key in ("action_sequence", "clean_serial", "request_id", "tier", "reason")
+    } == {
+        "action_sequence": 1,
+        "clean_serial": 1,
+        "request_id": "action-1",
+        "tier": "gpu",
+        "reason": reason,
+    }
+    if reason == "epoch_mismatch":
+        assert detail == {
+            "action_sequence": 1,
+            "clean_serial": 1,
+            "request_id": "action-1",
+            "tier": "gpu",
+            "reason": "epoch_mismatch",
+            "content_id": "a",
+            "candidate_epoch": 1,
+            "observed_epoch": 2,
+            "baseline_member": True,
+            "source": "cpu_primary",
+            "access_tier": "gpu",
+        }
 
 
 def test_baseline_cross_tier_observation_uses_factual_cost() -> None:
@@ -852,6 +893,89 @@ def test_native_sidecar_events_build_one_strict_paired_action() -> None:
     assert result["loss_by_expert"] == pytest.approx(
         {"lru": 0.8, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
     )
+    assert result["online_support_cohort"] == {
+        "paired_action_count": 0,
+        "strict_new_count": 0,
+        "loss_by_expert": dict.fromkeys(EXPERTS),
+        "best_existing_loss": None,
+        "erc_improvement_vs_best_existing": None,
+    }
+    assert "online_plan_ids" not in result["paired_actions"][0]
+
+
+def test_online_equivalent_plan_and_online_support_cohort_are_fail_closed() -> None:
+    streams = []
+    for offset, mode in enumerate(("supported", "unsafe", "different", "censored")):
+        rows = _sidecar_fixture()
+        for row in rows:
+            row["pid"] = 200 + offset
+        snapshot = next(
+            row for row in rows if row["event"] == "expected_recovery_snapshot"
+        )
+        online_candidates = copy.deepcopy(snapshot["candidates"])
+        if mode == "unsafe":
+            online_candidates[2]["reuse_count"] = 1
+        elif mode == "different":
+            online_candidates[0]["reuse_count"] = 0
+            online_candidates[1]["reuse_count"] = 1
+            online_candidates[2]["reuse_count"] = 1
+        snapshot["online_candidates"] = online_candidates
+        if mode == "censored":
+            factual = next(
+                row
+                for row in rows
+                if row.get("event") == "expected_recovery_access"
+                and row.get("content_id_hex") == "aa"
+            )
+            factual["epoch"] = 2
+        streams.extend(rows)
+
+    result = evaluate_expected_recovery_events(streams)
+
+    assert result["action_count"] == 4
+    assert result["paired_count"] == 3
+    assert result["censors"]["epoch_mismatch"] == 1
+    by_pid = {
+        action["producer"]["pid"]: action for action in result["paired_actions"]
+    }
+    assert by_pid[200]["online_plan_ids"] == ("cc",)
+    assert by_pid[200]["clean_online_consistent"] is True
+    assert by_pid[200]["source_safe"] is True
+    assert by_pid[200]["online_support"] is True
+    assert by_pid[201]["source_safe"] is False
+    assert by_pid[201]["online_support"] is False
+    assert by_pid[202]["online_plan_ids"] == ("aa",)
+    assert by_pid[202]["clean_online_consistent"] is False
+    assert by_pid[202]["online_support"] is False
+
+    censored = result["censored_actions"][0]
+    assert censored["producer"]["pid"] == 203
+    assert censored["online_support"] is True
+    assert censored["reason"] == "epoch_mismatch"
+    cohort = result["online_support_cohort"]
+    assert cohort["paired_action_count"] == 1
+    assert cohort["strict_new_count"] == 1
+    assert cohort["loss_by_expert"] == pytest.approx(
+        {"lru": 0.8, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
+    )
+    assert cohort["best_existing_loss"] == pytest.approx(0.6)
+    assert cohort["erc_improvement_vs_best_existing"] == pytest.approx(5 / 6)
+
+
+def test_online_candidates_must_share_the_clean_immutable_snapshot() -> None:
+    rows = _sidecar_fixture()
+    snapshot = next(
+        row for row in rows if row["event"] == "expected_recovery_snapshot"
+    )
+    online_candidates = copy.deepcopy(snapshot["candidates"])
+    online_candidates[-1]["content_id_hex"] = "dd"
+    snapshot["online_candidates"] = online_candidates
+
+    result = evaluate_expected_recovery_events(rows)
+
+    assert result["paired_count"] == 0
+    assert result["sidecar"]["extraction_errors"]["plan_unavailable"] == 1
+    assert result["gate"]["passes"] is False
 
 
 def test_native_sidecar_scores_only_manifest_request_ids() -> None:
@@ -999,6 +1123,8 @@ def test_missing_candidate_cost_is_scoring_censor_not_extraction_error() -> None
     assert result["action_count"] == 1
     assert result["paired_count"] == 0
     assert result["censors"]["missing_cost"] == 1
+    assert result["censored_actions"][0]["reason"] == "missing_cost"
+    assert result["censored_actions"][0]["action_sequence"] == 1
     assert result["sidecar"]["extracted_action_count"] == 1
     assert result["sidecar"]["extraction_coverage"] == 1.0
     assert result["sidecar"]["extraction_errors"]["plan_unavailable"] == 0
@@ -1026,6 +1152,7 @@ def test_missing_cost_warmup_actions_remain_within_original_gate() -> None:
     assert result["action_count"] == 548
     assert result["paired_count"] == 546
     assert result["censors"]["missing_cost"] == 2
+    assert len(result["censored_actions"]) == 2
     assert result["coverage"] == pytest.approx(546 / 548)
     assert result["censor_rate"] == pytest.approx(2 / 548)
     assert not any(result["sidecar"]["extraction_errors"].values())
