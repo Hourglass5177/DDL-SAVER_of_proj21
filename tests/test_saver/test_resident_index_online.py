@@ -141,3 +141,17 @@ def test_online_recovery_frontier_is_bounded_and_does_not_scan_groups() -> None:
 
     assert len(frontier) == 24
     assert frontier[0].logical_content_id == "content-0"
+
+    greedy_frontier = index.online_recovery_frontier(
+        "cpu",
+        10,
+        lambda _candidate: True,
+        min_nodes=16,
+        max_nodes=32,
+    )
+    exact_frontier = index.online_recovery_frontier(
+        "cpu", 20, lambda _candidate: True
+    )
+
+    assert len(greedy_frontier) == 32
+    assert len(exact_frontier) == 64

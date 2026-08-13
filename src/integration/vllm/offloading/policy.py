@@ -137,7 +137,7 @@ class _Regret2CandidateGroup:
 
 @dataclass
 class _RiskBudgetPlanCacheEntry:
-    key: tuple[str, str, int, int, int, float]
+    key: tuple[str, str, int, int, int, float, str]
     lru_content_ids: tuple[Any, ...]
     reuse_content_ids: tuple[Any, ...]
     recovery: ResidentCandidatePlan
@@ -293,6 +293,7 @@ class SAVERPolicyCoordinator:
         expected_recovery_direct_tiers: Collection[str] | None = None,
         expected_recovery_direct_pareto: bool = False,
         expected_recovery_online_risk_budget: float = 0.0,
+        expected_recovery_online_planner: str = "exact",
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -441,6 +442,21 @@ class SAVERPolicyCoordinator:
             raise ValueError(
                 "expected_recovery_online_risk_budget requires "
                 "expected_recovery_mode=online"
+            )
+        self.expected_recovery_online_planner = str(
+            expected_recovery_online_planner
+        ).lower()
+        if self.expected_recovery_online_planner not in {"exact", "greedy"}:
+            raise ValueError(
+                "expected_recovery_online_planner must be exact or greedy"
+            )
+        if (
+            self.expected_recovery_online_planner != "exact"
+            and self.expected_recovery_online_risk_budget <= 0.0
+        ):
+            raise ValueError(
+                "expected_recovery_online_planner=greedy requires a positive "
+                "expected_recovery_online_risk_budget"
             )
         self.expected_recovery_tracking_enabled = (
             self.expected_recovery_mode != "off"
@@ -1168,6 +1184,16 @@ class SAVERPolicyCoordinator:
                 "risk_budget_epsilon": (
                     self.expected_recovery_online_risk_budget
                 ),
+                "planner": details.get(
+                    "planner",
+                    "greedy_swap"
+                    if self.expected_recovery_online_planner == "greedy"
+                    else "exact",
+                ),
+                "swaps": int(details.get("swaps", 0) or 0),
+                "evaluated_pairs": int(
+                    details.get("evaluated_pairs", 0) or 0
+                ),
                 "risk_budget": details.get("budget"),
                 "risk": details.get("risk"),
                 "loss": details.get("loss"),
@@ -1547,6 +1573,7 @@ class SAVERPolicyCoordinator:
             self.resident_candidates.event_sequence,
             self._expected_recovery_cost_epoch,
             epsilon,
+            self.expected_recovery_online_planner,
         )
         cached = self._expected_recovery_risk_plan_cache.get(str(request_id))
         if (
@@ -1574,8 +1601,13 @@ class SAVERPolicyCoordinator:
             diagnostics["fail_reason"] = "invalid_baseline"
             return None, {}, False, diagnostics
 
+        frontier_bounds = (
+            {"min_nodes": 16, "max_nodes": 32}
+            if self.expected_recovery_online_planner == "greedy"
+            else {}
+        )
         frontier = self.resident_candidates.online_recovery_frontier(
-            tier, selection_count, legal
+            tier, selection_count, legal, **frontier_bounds
         )
         diagnostics["online_frontier_nodes"] = len(frontier)
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
@@ -1617,14 +1649,25 @@ class SAVERPolicyCoordinator:
             return None, fallback_cache, False, diagnostics
 
         planner_diagnostics: dict[str, Any] = {}
-        planned = ExpectedRecoveryPlanner().plan_risk_budget(
-            frontier_snapshots,
-            required_units,
-            lru_snapshot_plan,
-            reuse_snapshot_plan,
-            epsilon,
-            diagnostics=planner_diagnostics,
-        )
+        planner = ExpectedRecoveryPlanner()
+        if self.expected_recovery_online_planner == "greedy":
+            planned = planner.plan_risk_budget_greedy(
+                frontier_snapshots,
+                required_units,
+                lru_snapshot_plan,
+                reuse_snapshot_plan,
+                epsilon,
+                diagnostics=planner_diagnostics,
+            )
+        else:
+            planned = planner.plan_risk_budget(
+                frontier_snapshots,
+                required_units,
+                lru_snapshot_plan,
+                reuse_snapshot_plan,
+                epsilon,
+                diagnostics=planner_diagnostics,
+            )
         diagnostics.update(planner_diagnostics)
         if planned is None:
             return None, fallback_cache, False, diagnostics

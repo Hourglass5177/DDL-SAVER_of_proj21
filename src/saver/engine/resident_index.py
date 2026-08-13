@@ -739,12 +739,16 @@ class ResidentCandidateIndex:
         tier: str,
         selection_count: int,
         legal: Callable[[ResidentCandidate], bool],
+        *,
+        min_nodes: int = 24,
+        max_nodes: int = 64,
     ) -> tuple[ResidentCandidate, ...]:
         """Return a bounded, non-mutating probability-first online frontier.
 
-        At most ``Q=min(N, max(24, 4*m+8), 64)`` heap nodes are examined.
-        ``N`` is the queue length and is available in O(1); the resident group
-        table is never iterated.
+        By default at most ``Q=min(N, max(24, 4*m+8), 64)`` heap nodes are
+        examined.  Callers can tighten both bounds for cheaper planners. ``N``
+        is the queue length and is available in O(1); the resident group table
+        is never iterated.
         """
 
         if not self._online_recovery_enabled:
@@ -753,12 +757,18 @@ class ResidentCandidateIndex:
             isinstance(selection_count, bool)
             or not isinstance(selection_count, int)
             or selection_count < 1
+            or isinstance(min_nodes, bool)
+            or not isinstance(min_nodes, int)
+            or min_nodes < 1
+            or isinstance(max_nodes, bool)
+            or not isinstance(max_nodes, int)
+            or max_nodes < 1
         ):
             return ()
         tier = self._tier(tier)
         heap = self._online_recovery_heaps[tier]
         limit = min(
-            len(heap), max(24, 4 * selection_count + 8), 64
+            len(heap), max(min_nodes, 4 * selection_count + 8), max_nodes
         )
         candidates: list[ResidentCandidate] = []
         for item in islice(heap.iter_ordered(), limit):

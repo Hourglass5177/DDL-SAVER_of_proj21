@@ -184,6 +184,8 @@ def test_native_expected_recovery_mode_is_explicit_and_default_off(
     assert config["expected_recovery_direct_tiers"] == []
     assert args.expected_recovery_direct_pareto is False
     assert config["expected_recovery_direct_pareto"] is False
+    assert args.expected_recovery_online_planner == "exact"
+    assert config["expected_recovery_online_planner"] == "exact"
     assert config["expected_recovery_shadow"] is (mode == "shadow")
 
 
@@ -256,6 +258,8 @@ def test_native_online_risk_budget_repeats_into_config_and_contract(
         "online",
         "--expected-recovery-online-risk-budget",
         "0.05",
+        "--expected-recovery-online-planner",
+        "greedy",
     )
     command = build_server_command(
         args, metrics_dir=tmp_path / "events", run_id="risk-budget"
@@ -271,8 +275,11 @@ def test_native_online_risk_budget_repeats_into_config_and_contract(
     )
 
     assert args.expected_recovery_online_risk_budget == pytest.approx(0.05)
+    assert args.expected_recovery_online_planner == "greedy"
     assert config["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
+    assert config["expected_recovery_online_planner"] == "greedy"
     assert contract["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
+    assert contract["expected_recovery_online_planner"] == "greedy"
 
 
 def test_native_third_expert_prior_repeats_into_spec_config_and_contract(
@@ -384,6 +391,19 @@ def test_native_online_risk_budget_requires_online_mode(
             mode,
             "--expected-recovery-online-risk-budget",
             "0.05",
+        )
+
+
+def test_native_greedy_online_planner_requires_positive_risk_budget(
+    tmp_path,
+) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(
+            tmp_path,
+            "--expected-recovery-mode",
+            "online",
+            "--expected-recovery-online-planner",
+            "greedy",
         )
 
 
@@ -569,9 +589,11 @@ def test_spec_validates_online_risk_budget(monkeypatch) -> None:
             "policy_mode": "regret2",
             "expected_recovery_mode": "online",
             "expected_recovery_online_risk_budget": 0.1,
+            "expected_recovery_online_planner": "GREEDY",
         },
     )
     assert spec.expected_recovery_online_risk_budget == pytest.approx(0.1)
+    assert spec.expected_recovery_online_planner == "greedy"
 
     with pytest.raises(ValueError, match="requires expected_recovery_mode=online"):
         _offloading_spec(
@@ -589,6 +611,15 @@ def test_spec_validates_online_risk_budget(monkeypatch) -> None:
                 "policy_mode": "regret2",
                 "expected_recovery_mode": "online",
                 "expected_recovery_online_risk_budget": 0.3,
+            },
+        )
+    with pytest.raises(ValueError, match="requires a positive"):
+        _offloading_spec(
+            monkeypatch,
+            {
+                "policy_mode": "regret2",
+                "expected_recovery_mode": "online",
+                "expected_recovery_online_planner": "greedy",
             },
         )
 
@@ -1956,6 +1987,48 @@ def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
         event["cache_hit"]
         for event in metrics.named("erc_decision_opportunity")[-4:]
     ] == [False, True, False, False]
+
+
+def test_online_greedy_risk_budget_uses_bounded_frontier_and_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        expected_recovery_online_planner="greedy",
+        metrics=metrics,
+    )
+    _seed_online_risk_budget_candidates(coordinator)
+    original_frontier = coordinator.resident_candidates.online_recovery_frontier
+    bounds: list[dict[str, int]] = []
+
+    def record_frontier(*args, **kwargs):
+        bounds.append(dict(kwargs))
+        return original_frontier(*args, **kwargs)
+
+    monkeypatch.setattr(
+        coordinator.resident_candidates,
+        "online_recovery_frontier",
+        record_frontier,
+    )
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="risk-budget-greedy",
+        legal=lambda _candidate: True,
+    )
+
+    assert result is not None
+    assert bounds == [{"min_nodes": 16, "max_nodes": 32}]
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["planner"] == "greedy_swap"
+    assert opportunity["swaps"] >= 0
+    assert opportunity["evaluated_pairs"] >= 0
+    assert opportunity["risk"] <= opportunity["risk_budget"]
 
 
 def test_online_zero_risk_budget_keeps_probability_only_fast_path(

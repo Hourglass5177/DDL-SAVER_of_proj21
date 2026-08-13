@@ -12,6 +12,7 @@ _EXPERTS = ("lru", "reuse_prefix", "expected_recovery_cost")
 _HORIZON = 64
 RISK_BUDGET_MAX_CANDIDATES = 256
 RISK_BUDGET_MAX_STATES = 20_000
+RISK_BUDGET_GREEDY_MAX_CANDIDATES = 32
 
 
 def _integer(value: Any, name: str, *, minimum: int | None = None) -> int:
@@ -320,6 +321,7 @@ class ExpectedRecoveryPlanner:
 
         details = diagnostics if diagnostics is not None else {}
         details.clear()
+        details["planner"] = "exact"
 
         def fail(reason: str) -> None:
             details["fail_reason"] = reason
@@ -475,6 +477,205 @@ class ExpectedRecoveryPlanner:
             {
                 "risk": best.risk,
                 "loss": best.loss,
+                "fail_reason": None,
+            }
+        )
+        return result
+
+    def plan_risk_budget_greedy(
+        self,
+        candidates: Iterable[CandidateSnapshot],
+        required_units: int,
+        lru_plan: ExpectedRecoveryPlan,
+        reuse_plan: ExpectedRecoveryPlan,
+        epsilon: float,
+        *,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> ExpectedRecoveryPlan | None:
+        """Improve the lower-risk baseline with bounded deterministic swaps.
+
+        The seed is the lower-risk LRU/reuse plan and must be represented
+        exactly in the supplied, fully costed frontier.  Each round applies
+        the feasible one-for-one replacement with the greatest strict loss
+        decrease.  This is intentionally a local online planner; the exact
+        Pareto DP remains available through :meth:`plan_risk_budget`.
+        """
+
+        details = diagnostics if diagnostics is not None else {}
+        details.clear()
+        details.update(
+            {
+                "planner": "greedy_swap",
+                "swaps": 0,
+                "evaluated_pairs": 0,
+            }
+        )
+
+        def fail(reason: str) -> None:
+            details["fail_reason"] = reason
+
+        values = tuple(candidates)
+        valid = self._valid_set(values, required_units)
+        if valid is None:
+            fail("invalid_candidates")
+            return None
+        if len(values) > RISK_BUDGET_GREEDY_MAX_CANDIDATES:
+            fail("candidate_limit")
+            return None
+        if (
+            isinstance(epsilon, bool)
+            or not isinstance(epsilon, (int, float))
+            or not math.isfinite(float(epsilon))
+            or not 0.0 <= float(epsilon) <= 0.25
+        ):
+            fail("invalid_epsilon")
+            return None
+        if (
+            not isinstance(lru_plan, ExpectedRecoveryPlan)
+            or lru_plan.expert != "lru"
+            or not isinstance(reuse_plan, ExpectedRecoveryPlan)
+            or reuse_plan.expert != "reuse_prefix"
+            or lru_plan.total_release_units != required_units
+            or reuse_plan.total_release_units != required_units
+        ):
+            fail("invalid_baseline")
+            return None
+
+        unit = values[0].release_units
+        if any(
+            candidate.release_units != unit
+            for plan in (lru_plan, reuse_plan)
+            for candidate in plan.candidates
+        ):
+            fail("heterogeneous_baseline")
+            return None
+
+        _required, selected_count = valid
+        lru_risk = self.risk(lru_plan.candidates)
+        reuse_risk = self.risk(reuse_plan.candidates)
+        budget = min(lru_risk, reuse_risk) + float(epsilon) * required_units
+        details.update(
+            {
+                "budget": budget,
+                "lru_risk": lru_risk,
+                "reuse_risk": reuse_risk,
+                "lru_loss": self.loss(lru_plan.candidates),
+                "reuse_loss": self.loss(reuse_plan.candidates),
+                "candidate_count": len(values),
+                "select_count": selected_count,
+                "frontier_nodes": len(values),
+            }
+        )
+
+        seed_plan = lru_plan if lru_risk <= reuse_risk else reuse_plan
+        details["seed_expert"] = seed_plan.expert
+        frontier_by_id = {
+            candidate.content_id: candidate for candidate in values
+        }
+        if any(
+            candidate.content_id not in frontier_by_id
+            for candidate in seed_plan.candidates
+        ):
+            fail("seed_not_in_frontier")
+            return None
+        if any(
+            frontier_by_id[candidate.content_id] != candidate
+            for candidate in seed_plan.candidates
+        ):
+            fail("inconsistent_seed_features")
+            return None
+
+        selected = tuple(
+            sorted(
+                (
+                    frontier_by_id[candidate.content_id]
+                    for candidate in seed_plan.candidates
+                ),
+                key=lambda candidate: _stable_id(candidate.content_id),
+            )
+        )
+        if any(candidate.fallback_cost is None for candidate in selected):
+            fail("seed_missing_cost")
+            return None
+
+        eligible = tuple(
+            sorted(
+                (
+                    candidate
+                    for candidate in values
+                    if candidate.fallback_cost is not None
+                ),
+                key=lambda candidate: _stable_id(candidate.content_id),
+            )
+        )
+        details["costed_candidate_count"] = len(eligible)
+        current_risk = self.risk(selected)
+        current_loss = self.loss(selected)
+        assert current_loss is not None
+        assert current_risk <= budget
+
+        for _round in range(len(values)):
+            selected_ids = {candidate.content_id for candidate in selected}
+            unselected = tuple(
+                candidate
+                for candidate in eligible
+                if candidate.content_id not in selected_ids
+            )
+            best: tuple[
+                tuple[Any, ...],
+                tuple[CandidateSnapshot, ...],
+                float,
+                float,
+            ] | None = None
+            for victim in selected:
+                for candidate in unselected:
+                    details["evaluated_pairs"] += 1
+                    proposed = tuple(
+                        sorted(
+                            (
+                                candidate,
+                                *(
+                                    item
+                                    for item in selected
+                                    if item.content_id != victim.content_id
+                                ),
+                            ),
+                            key=lambda item: _stable_id(item.content_id),
+                        )
+                    )
+                    new_risk = self.risk(proposed)
+                    if new_risk > budget:
+                        continue
+                    new_loss = self.loss(proposed)
+                    assert new_loss is not None
+                    if not new_loss < current_loss:
+                        continue
+                    loss_decrease = current_loss - new_loss
+                    rank = (
+                        -loss_decrease,
+                        new_risk,
+                        _stable_id(candidate.content_id),
+                        _stable_id(victim.content_id),
+                    )
+                    if best is None or rank < best[0]:
+                        best = rank, proposed, new_risk, new_loss
+            if best is None:
+                break
+            _rank, selected, current_risk, current_loss = best
+            details["swaps"] += 1
+
+        result = ExpectedRecoveryPlan("expected_recovery_cost", selected)
+        if result.total_release_units != required_units:
+            fail("inexact_release")
+            return None
+        final_risk = self.risk(result.candidates)
+        final_loss = self.loss(result.candidates)
+        assert final_risk <= budget
+        assert final_loss is not None
+        details.update(
+            {
+                "risk": final_risk,
+                "loss": final_loss,
                 "fail_reason": None,
             }
         )

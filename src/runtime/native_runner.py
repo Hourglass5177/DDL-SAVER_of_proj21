@@ -118,6 +118,9 @@ def build_server_command(
         "expected_recovery_online_risk_budget": float(
             args.expected_recovery_online_risk_budget
         ),
+        "expected_recovery_online_planner": str(
+            args.expected_recovery_online_planner
+        ),
         "expected_recovery_shadow": args.expected_recovery_mode == "shadow",
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
@@ -1176,6 +1179,9 @@ def build_run_contract(
         "expected_recovery_online_risk_budget": float(
             args.expected_recovery_online_risk_budget
         ),
+        "expected_recovery_online_planner": str(
+            args.expected_recovery_online_planner
+        ),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
         contract.update(
@@ -1988,6 +1994,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--expected-recovery-online-planner",
+        choices=("exact", "greedy"),
+        default="exact",
+        help=(
+            "risk-budget planner for the online CPU/SSD path; greedy requires "
+            "a positive --expected-recovery-online-risk-budget"
+        ),
+    )
+    parser.add_argument(
         "--expected-recovery-shadow",
         action="store_true",
         help="compatibility alias for --expected-recovery-mode=shadow",
@@ -2105,6 +2120,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(
             "--expected-recovery-online-risk-budget requires "
             "--expected-recovery-mode=online"
+        )
+    if (
+        args.expected_recovery_online_planner != "exact"
+        and args.expected_recovery_online_risk_budget <= 0.0
+    ):
+        parser.error(
+            "--expected-recovery-online-planner=greedy requires a positive "
+            "--expected-recovery-online-risk-budget"
         )
     if (args.cpu_gb > 0 or args.ssd_gb > 0) and any(
         value in {

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from itertools import combinations
+from itertools import combinations, product
 
 import pytest
 
@@ -173,3 +173,140 @@ def test_risk_budget_candidate_and_state_limits_fail_closed() -> None:
         is None
     )
     assert diagnostics["fail_reason"] == "state_limit"
+
+
+def test_greedy_risk_budget_is_deterministic_and_never_exceeds_budget() -> None:
+    planner = ExpectedRecoveryPlanner()
+    candidates = tuple(
+        _candidate(content_id, reuse=reuse, seen=seen, age=age, cost=cost)
+        for content_id, reuse, seen, age, cost in (
+            ("a", 0, 2, 0, 0.8),
+            ("b", 1, 3, 16, 0.2),
+            ("c", 0, 0, 48, 0.1),
+            ("d", 2, 5, 8, 0.6),
+            ("e", 0, 1, 32, 0.3),
+        )
+    )
+
+    for lru_members, reuse_members in product(
+        combinations(candidates, 2), repeat=2
+    ):
+        lru = ExpectedRecoveryPlan("lru", lru_members)
+        reuse = ExpectedRecoveryPlan("reuse_prefix", reuse_members)
+        for epsilon in (0.0, 0.05, 0.25):
+            forward_diagnostics: dict[str, object] = {}
+            reverse_diagnostics: dict[str, object] = {}
+            forward = planner.plan_risk_budget_greedy(
+                candidates,
+                2,
+                lru,
+                reuse,
+                epsilon,
+                diagnostics=forward_diagnostics,
+            )
+            reverse = planner.plan_risk_budget_greedy(
+                reversed(candidates),
+                2,
+                lru,
+                reuse,
+                epsilon,
+                diagnostics=reverse_diagnostics,
+            )
+
+            assert forward is not None
+            assert reverse is not None
+            assert forward.content_ids == reverse.content_ids
+            assert forward_diagnostics == reverse_diagnostics
+            budget = min(
+                planner.risk(lru.candidates),
+                planner.risk(reuse.candidates),
+            ) + epsilon * 2
+            assert forward.total_release_units == 2
+            assert planner.risk(forward.candidates) <= budget
+            assert forward_diagnostics["planner"] == "greedy_swap"
+
+
+def test_greedy_risk_budget_returns_seed_when_no_swap_improves_loss() -> None:
+    planner = ExpectedRecoveryPlanner()
+    seed = _candidate("seed", seen=2, cost=0.1)
+    worse = _candidate("worse", seen=2, cost=0.2)
+    too_risky = _candidate("too-risky", cost=0.01)
+    diagnostics: dict[str, object] = {}
+
+    result = planner.plan_risk_budget_greedy(
+        (too_risky, worse, seed),
+        1,
+        ExpectedRecoveryPlan("lru", (seed,)),
+        ExpectedRecoveryPlan("reuse_prefix", (worse,)),
+        0.0,
+        diagnostics=diagnostics,
+    )
+
+    assert result is not None
+    assert result.content_ids == ("seed",)
+    assert diagnostics["swaps"] == 0
+    assert diagnostics["evaluated_pairs"] == 2
+
+
+def test_greedy_risk_budget_swap_finds_simple_optimum() -> None:
+    planner = ExpectedRecoveryPlanner()
+    seed = _candidate("seed", seen=2, cost=1.0)
+    baseline = _candidate("baseline", cost=1.0)
+    optimum = _candidate("optimum", cost=0.1)
+    diagnostics: dict[str, object] = {}
+
+    result = planner.plan_risk_budget_greedy(
+        (baseline, optimum, seed),
+        1,
+        ExpectedRecoveryPlan("lru", (seed,)),
+        ExpectedRecoveryPlan("reuse_prefix", (baseline,)),
+        0.25,
+        diagnostics=diagnostics,
+    )
+
+    feasible = tuple(
+        candidate
+        for candidate in (baseline, optimum, seed)
+        if planner.risk((candidate,)) <= diagnostics["budget"]  # type: ignore[operator]
+    )
+    assert result is not None
+    assert result.content_ids == (
+        min(feasible, key=lambda candidate: planner.loss((candidate,))).content_id,
+    ) == ("optimum",)
+    assert diagnostics["swaps"] == 1
+    assert diagnostics["loss"] < diagnostics["lru_loss"]  # type: ignore[operator]
+
+
+@pytest.mark.parametrize("failure", ("missing_cost", "outside_frontier"))
+def test_greedy_risk_budget_seed_evidence_fails_closed(failure: str) -> None:
+    planner = ExpectedRecoveryPlanner()
+    seed = _candidate(
+        "seed",
+        seen=2,
+        cost=None if failure == "missing_cost" else 0.2,
+    )
+    reuse_candidate = _candidate("reuse", cost=0.5)
+    frontier = (
+        (seed, reuse_candidate)
+        if failure == "missing_cost"
+        else (reuse_candidate, _candidate("other", cost=0.1))
+    )
+    diagnostics: dict[str, object] = {}
+
+    result = planner.plan_risk_budget_greedy(
+        frontier,
+        1,
+        ExpectedRecoveryPlan("lru", (seed,)),
+        ExpectedRecoveryPlan("reuse_prefix", (reuse_candidate,)),
+        0.25,
+        diagnostics=diagnostics,
+    )
+
+    assert result is None
+    assert diagnostics["swaps"] == 0
+    assert diagnostics["evaluated_pairs"] == 0
+    assert diagnostics["fail_reason"] == (
+        "seed_missing_cost"
+        if failure == "missing_cost"
+        else "seed_not_in_frontier"
+    )

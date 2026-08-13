@@ -627,6 +627,11 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
                 "request_id": str(event.get("request_id") or ""),
                 "tier": str(event.get("tier") or ""),
                 "epsilon": event.get("risk_budget_epsilon"),
+                "planner": str(event.get("planner") or "exact"),
+                "swaps": int(event.get("swaps", 0) or 0),
+                "evaluated_pairs": int(
+                    event.get("evaluated_pairs", 0) or 0
+                ),
                 "budget": budget,
                 "risk": risk,
                 "loss": event.get("loss"),

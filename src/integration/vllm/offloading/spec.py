@@ -211,6 +211,21 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                 "expected_recovery_online_risk_budget requires "
                 "expected_recovery_mode=online"
             )
+        self.expected_recovery_online_planner = str(
+            self.extra_config.get("expected_recovery_online_planner", "exact")
+        ).lower()
+        if self.expected_recovery_online_planner not in {"exact", "greedy"}:
+            raise ValueError(
+                "expected_recovery_online_planner must be exact or greedy"
+            )
+        if (
+            self.expected_recovery_online_planner != "exact"
+            and self.expected_recovery_online_risk_budget <= 0.0
+        ):
+            raise ValueError(
+                "expected_recovery_online_planner=greedy requires a positive "
+                "expected_recovery_online_risk_budget"
+            )
         if self.policy_mode not in {"chain", "lru", "regret2"}:
             raise ValueError("policy_mode must be chain, lru or regret2")
         self.promotion_max_owners = int(
@@ -411,6 +426,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             ),
             expected_recovery_online_risk_budget=(
                 self.expected_recovery_online_risk_budget
+            ),
+            expected_recovery_online_planner=(
+                self.expected_recovery_online_planner
             ),
         )
         primary = SAVERPrimaryTierOffloadingManager(
