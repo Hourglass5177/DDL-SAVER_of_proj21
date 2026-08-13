@@ -250,6 +250,7 @@ class _Primary:
         self.reserve_promotion_success = True
         self.reserve_promotion_calls = []
         self.reserve_promotion_evicted_keys = []
+        self.reverse_promotion_allocation = False
         self.next_promotion_source_slot_offer = None
         self.promotion_source_slot_offer = None
         self.pop_promotion_source_slot_offer_calls = 0
@@ -280,13 +281,16 @@ class _Primary:
         self.exact_reserve_calls.append((keys, context.req_id, offer))
         if not self.exact_reserve_success:
             return None
+        allocated = list(reversed(keys)) if self.reverse_promotion_allocation else keys
         for key in offer.victim_keys:
             self.state.pop(key, None)
-        for key in keys:
+        for key in allocated:
             self.state[key] = None
         return PrepareStoreOutput(
-            keys_to_store=keys,
-            store_spec=CPULoadStoreSpec(np.arange(200, 200 + len(keys))),
+            keys_to_store=allocated,
+            store_spec=CPULoadStoreSpec(
+                np.arange(200, 200 + len(allocated))
+            ),
             evicted_keys=list(offer.victim_keys),
         )
 
@@ -983,6 +987,34 @@ def test_source_slot_exchange_shared_cancel_keeps_flight_and_exact_publish():
     }
     assert primary.reserve_promotion_calls == []
     manager._release_promotion_plan("exchange-consumer", "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_source_slot_exchange_maps_staging_to_reordered_cpu_allocation():
+    incoming = [_key(98, group) for group in (0, 1)]
+    victims = [_key(99, group) for group in (0, 1)]
+    primary, tier = _Primary(4), _Secondary(incoming)
+    primary.state.update({key: True for key in victims})
+    primary.reverse_promotion_allocation = True
+    manager = _manager(primary, tier)
+    context, _offer = _start_exchange(
+        manager,
+        tier,
+        "exchange-reordered-allocation",
+        incoming,
+        victims,
+    )
+
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    # The CPU store spec is indexed by keys_to_store, while the SSD staging
+    # buffer is indexed by token.keys. Preserve the key-to-slot association.
+    assert tier.source_exchange_completed == [
+        (tier.jobs[0].job_id, (201, 200))
+    ]
+    assert all(primary.state[key] is True for key in incoming)
+    manager._release_promotion_plan(context.req_id, "gpu_load_prepared")
     _assert_empty(manager)
 
 

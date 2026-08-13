@@ -930,7 +930,7 @@ def test_resident_recovery_plan_matches_frozen_planner_without_group_scan():
     assert actual is not None
     assert actual.expert == "expected_recovery_cost"
     assert actual.logical_content_ids == expected.content_ids
-    assert actual.logical_content_ids == ("cold", "stale-costly")
+    assert actual.logical_content_ids == ("stale-costly", "fresh-cheap")
 
 
 def test_resident_recovery_randomized_incremental_order_matches_planner():

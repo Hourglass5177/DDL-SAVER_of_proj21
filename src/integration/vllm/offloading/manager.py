@@ -895,6 +895,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     published = bool(completed_job.success and consumers)
                     reserve = None
                     cpu_reserve_path = None
+                    promotion_block_ids: list[int] | None = None
                     if published:
                         cpu_reserve_path = "exact"
                         reserve = self.primary_tier.reserve_promotion_exact(
@@ -911,6 +912,25 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                             if reserve is None:
                                 self.primary_tier.pop_promotion_source_slot_offer()
                         published = reserve is not None
+                    if published and reserve is not None:
+                        allocated = list(reserve.keys_to_store)
+                        block_ids = list(reserve.store_spec.block_ids)
+                        if (
+                            len(allocated) != len(token.keys)
+                            or len(block_ids) != len(allocated)
+                            or set(allocated) != set(token.keys)
+                        ):
+                            self.primary_tier.complete_write(
+                                allocated,
+                                metadata.req_context,
+                                False,
+                            )
+                            published = False
+                        else:
+                            block_id_by_key = dict(zip(allocated, block_ids))
+                            promotion_block_ids = [
+                                int(block_id_by_key[key]) for key in token.keys
+                            ]
                     actual_evicted = (
                         len(reserve.evicted_keys) if reserve is not None else 0
                     )
@@ -943,7 +963,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         continue
                     token.tier.complete_source_slot_exchange(
                         job_id,
-                        reserve.store_spec.block_ids,
+                        promotion_block_ids,
                     )
                     self.primary_tier.complete_write(
                         token.keys,

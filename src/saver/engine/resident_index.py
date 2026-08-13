@@ -320,13 +320,13 @@ class ResidentCandidateIndex:
         # Keep this ordinal key equivalent to
         # ExpectedRecoveryPlanner.priority("expected_recovery_cost", ...).
         return (
-            recovery.reuse_count,
-            recovery.clean_seen_count,
             # At one decision point clean_age=current-last.  The omitted
             # -current/64 term is common to every candidate, so this is the
             # planner's log2(q * fallback_cost * 2**(-clean_age/64)) without
             # refreshing untouched residents on every clean request.
             log_erc,
+            recovery.reuse_count,
+            recovery.clean_seen_count,
             group.lru_event,
             -value.token_start,
             cls._stable_id(logical_content_id),
