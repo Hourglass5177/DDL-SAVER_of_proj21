@@ -182,11 +182,6 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         config["kv_connector_extra_config"]["ssd_last_copy_admission"]
         is False
     )
-    assert parsed.ssd_source_exchange_pipeline is False
-    assert (
-        config["kv_connector_extra_config"]["ssd_source_exchange_pipeline"]
-        is False
-    )
     assert "metrics_mode" not in config["kv_connector_extra_config"]
 
     enabled = parse_args(
@@ -200,7 +195,6 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
             "--policy",
             "lru",
             "--ssd-last-copy-admission",
-            "--ssd-source-exchange-pipeline",
         ]
     )
     enabled.ssd_root = tmp_path / "enabled-ssd"
@@ -215,13 +209,6 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
     assert enabled_config["kv_connector_extra_config"][
         "ssd_last_copy_admission"
     ] is True
-    assert enabled.ssd_source_exchange_pipeline is True
-    assert (
-        enabled_config["kv_connector_extra_config"][
-            "ssd_source_exchange_pipeline"
-        ]
-        is True
-    )
     manifest = {
         "point_id": "fixed",
         "arrival_process": {"request_rate": 3.0},
@@ -233,7 +220,6 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         manifest,
     )
     assert contract["ssd_last_copy_admission"] is True
-    assert contract["ssd_source_exchange_pipeline"] is True
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):

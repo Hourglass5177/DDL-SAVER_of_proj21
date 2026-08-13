@@ -99,15 +99,6 @@ class _SourceSlotExchange:
 
 
 @dataclass(frozen=True)
-class _SourceExchangeWorkResult:
-    """Result of one source-group read followed by its slot rewrite."""
-
-    outcome: _Outcome
-    source_items: tuple[tuple[int, OffloadKey, int, int], ...] = ()
-    read_completed: bool = False
-
-
-@dataclass(frozen=True)
 class _SourceSlotExchangeResult:
     exchange: _SourceSlotExchange | None
     outcome: _Outcome
@@ -144,7 +135,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         max_pending_write_jobs: int | None = None,
         max_pending_write_bytes: int | None = None,
         last_copy_admission_enabled: bool = False,
-        source_exchange_pipeline: bool = False,
         coordinator: "SAVERPolicyCoordinator | None" = None,
     ) -> None:
         super().__init__(offloading_spec, primary_kv_view, tier_type)
@@ -192,7 +182,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         )
         self._coordinator = coordinator
         self._last_copy_admission_enabled = bool(last_copy_admission_enabled)
-        self._source_exchange_pipeline = bool(source_exchange_pipeline)
         self._codec = IdentityCodec()
         self._metrics = OffloadMetrics(
             str(extra.get("metrics_dir", Path(root_dir) / "metrics")),
@@ -1218,148 +1207,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def _restore_source_items(
         self,
         exchange: _SourceSlotExchange,
-        source_items: tuple[tuple[int, OffloadKey, int, int], ...] | None = None,
     ) -> set[str]:
         restored: set[str] = set()
-        items = exchange.source_items if source_items is None else source_items
-        for stripe in self._stripe_assignments(items):
+        for stripe in self._stripe_assignments(exchange.source_items):
             outcome = self._store_staging_stripe(stripe, exchange.staging)
             restored.update(outcome.completed_keys)
         return restored
-
-    def _run_source_exchange_work_item(
-        self,
-        source_items: tuple[tuple[int, OffloadKey, int, int], ...],
-        victim_assignments: tuple[tuple[OffloadKey, int, int], ...],
-        staging: bytearray,
-        cancel_event: threading.Event,
-    ) -> _SourceExchangeWorkResult:
-        """Read one complete source group, then rewrite its same slots.
-
-        This deliberately runs both operations inside one already-submitted
-        executor task.  It keeps the per-slot read-before-write ordering while
-        allowing independent groups to occupy different workers, without
-        submitting a second task from a completion callback.
-        """
-        read_outcome = self._load_stripe(source_items, staging, cancel_event)
-        if not read_outcome.success:
-            return _SourceExchangeWorkResult(read_outcome, source_items)
-        if cancel_event.is_set():
-            return _SourceExchangeWorkResult(
-                _Outcome(
-                    False,
-                    len(source_items),
-                    failure_code="canceled",
-                    worker_us=read_outcome.worker_us,
-                ),
-                source_items,
-                True,
-            )
-        try:
-            rewrite_outcome = self._store_stripe(victim_assignments)
-        except Exception as exc:
-            rewrite_outcome = _Outcome(
-                False,
-                len(victim_assignments),
-                failure_code=(
-                    "canceled"
-                    if isinstance(exc, CancelledError)
-                    else type(exc).__name__.lower()
-                ),
-            )
-        if rewrite_outcome.worker_us < read_outcome.worker_us:
-            rewrite_outcome = _Outcome(
-                rewrite_outcome.success,
-                rewrite_outcome.attempted_blocks,
-                completed_keys=rewrite_outcome.completed_keys,
-                existing_keys=rewrite_outcome.existing_keys,
-                resource_skipped_keys=rewrite_outcome.resource_skipped_keys,
-                intentional_skipped_keys=rewrite_outcome.intentional_skipped_keys,
-                failure_code=rewrite_outcome.failure_code,
-                failed_key=rewrite_outcome.failed_key,
-                worker_us=read_outcome.worker_us,
-            )
-        return _SourceExchangeWorkResult(rewrite_outcome, source_items, True)
-
-    def _finish_source_exchange_pipeline(
-        self,
-        results: list[Any],
-        exchange: _SourceSlotExchange,
-        cancel_event: threading.Event,
-    ) -> _Outcome:
-        """Finalize all pipeline work only after every work item terminates."""
-        failure: Any | None = None
-        worker_us = 0.0
-        read_items: list[tuple[int, OffloadKey, int, int]] = []
-        for result in results:
-            if isinstance(result, _SourceExchangeWorkResult):
-                outcome = result.outcome
-                if result.read_completed:
-                    read_items.extend(result.source_items)
-            else:
-                outcome = result
-            if isinstance(outcome, _Outcome):
-                worker_us = max(worker_us, outcome.worker_us)
-            if failure is None and (
-                not isinstance(outcome, _Outcome) or not outcome.success
-            ):
-                failure = result
-        if cancel_event.is_set() and failure is None:
-            failure = CancelledError()
-        if failure is not None:
-            restored = self._restore_source_items(
-                exchange,
-                tuple(read_items),
-            ) if read_items else set()
-            restored_ids = set(restored)
-            with self._lock:
-                for _index, incoming, _block_id, slot in read_items:
-                    incoming_id = _key_text(incoming)
-                    if incoming_id in restored_ids:
-                        continue
-                    entry = self._catalog.pop(incoming_id, None)
-                    if entry is not None:
-                        self._retired_slots[incoming_id] = slot
-                    if self._coordinator is not None:
-                        self._coordinator.mark_ssd_absent(incoming)
-            failed_outcome = (
-                failure.outcome
-                if isinstance(failure, _SourceExchangeWorkResult)
-                else failure
-            )
-            if isinstance(failed_outcome, _Outcome):
-                base_code = failed_outcome.failure_code or "failed"
-                if (
-                    isinstance(failure, _SourceExchangeWorkResult)
-                    and failure.read_completed
-                    and base_code != "canceled"
-                ):
-                    base_code = f"rewrite_{base_code}"
-            elif isinstance(failed_outcome, CancelledError):
-                base_code = "canceled"
-            else:
-                base_code = type(failed_outcome).__name__.lower()
-            if read_items and len(restored_ids) != len(
-                {_key_text(key) for _index, key, _block, _slot in read_items}
-            ):
-                base_code = "restore_failed"
-            return _Outcome(
-                False,
-                len(exchange.incoming_items),
-                failure_code=base_code,
-                failed_key=(
-                    failed_outcome.failed_key
-                    if isinstance(failed_outcome, _Outcome)
-                    else ""
-                ),
-                worker_us=worker_us,
-            )
-
-        return self._finish_source_slot_rewrites(
-            [],
-            exchange,
-            worker_us,
-        )
 
     def _continue_source_slot_exchange(
         self,
@@ -1558,45 +1411,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 or exchange_groups is None
                 or len(exchange_groups) > len(incoming_groups)
             )
-            incoming_items = (
-                tuple(
-                    (
-                        index,
-                        key,
-                        0,
-                        self._catalog[_key_text(key)].slot,
-                    )
-                    for index, key in enumerate(keys)
-                )
-                if not missing and not invalid_geometry
-                else ()
-            )
-            source_groups = (
-                incoming_groups[-len(exchange_groups) :]
-                if not invalid_geometry and exchange_groups
-                else ()
-            )
-            source_key_ids = frozenset(
-                _key_text(row[0])
-                for group in source_groups
-                for row in group
-            )
-            non_source_items = tuple(
-                item
-                for item in incoming_items
-                if _key_text(item[1]) not in source_key_ids
-            )
-            pipeline_enabled = bool(
-                self._source_exchange_pipeline
-                and len(source_groups) >= 2
-                and len(source_groups) == len(exchange_groups or ())
-            )
-            pipeline_task_count = (
-                len(source_groups)
-                + len(self._stripe_assignments(non_source_items))
-                if pipeline_enabled
-                else len(self._stripe_assignments(tuple(keys)))
-            )
             rewrite_bytes = len(exchange_victims) * self._slot_size
             over_budget = (
                 sum(job.direction == "load" for job in self._jobs.values())
@@ -1613,7 +1427,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 or self._pending_write_bytes + rewrite_bytes
                 > self._max_pending_write_bytes
                 or not self._executor.can_submit(
-                    pipeline_task_count
+                    len(self._stripe_assignments(tuple(keys)))
                 )
             )
             exchange: _SourceSlotExchange | None = None
@@ -1644,7 +1458,21 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 rewrite_bytes = 0
                 cancel_event = None
             else:
+                incoming_items = tuple(
+                    (
+                        index,
+                        key,
+                        0,
+                        self._catalog[_key_text(key)].slot,
+                    )
+                    for index, key in enumerate(keys)
+                )
                 item_by_key = {item[1]: item for item in incoming_items}
+                source_groups = (
+                    incoming_groups[-len(exchange_groups) :]
+                    if exchange_groups
+                    else ()
+                )
                 source_items = tuple(
                     item_by_key[row[0]]
                     for group in source_groups
@@ -1671,99 +1499,25 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._pending_write_bytes += rewrite_bytes
                 cancel_event = threading.Event()
                 try:
-                    if pipeline_enabled:
-                        source_work_items = tuple(
-                            (
-                                tuple(
-                                    item_by_key[row[0]]
-                                    for row in source_group
-                                ),
-                                tuple(
-                                    (
-                                        victim,
-                                        int(block_id),
-                                        item_by_key[source[0]][3],
-                                    )
-                                    for (victim, block_id), source in zip(
-                                        victim_group,
-                                        source_group,
-                                    )
-                                ),
-                            )
-                            for source_group, victim_group in zip(
-                                source_groups,
-                                exchange_groups,
-                            )
-                        )
-                        source_items = tuple(
-                            item
-                            for source_group, _victim_group in source_work_items
-                            for item in source_group
-                        )
-                        victim_assignments = tuple(
-                            assignment
-                            for _source_group, victim_group in source_work_items
-                            for assignment in victim_group
-                        )
-                        exchange = _SourceSlotExchange(
-                            incoming_items,
-                            source_items,
-                            victim_assignments,
-                            staging,
-                            victim_key_ids,
-                        )
-                        calls = [
-                            (
-                                self._run_source_exchange_work_item,
-                                (
-                                    source_group,
-                                    victim_group,
-                                    staging,
-                                    cancel_event,
-                                ),
-                            )
-                            for source_group, victim_group in source_work_items
-                        ]
-                        calls.extend(
+                    stripe_futures = self._executor.submit_batch(
+                        "load",
+                        [
                             (
                                 self._load_stripe,
                                 (stripe, staging, cancel_event),
                             )
-                            for stripe in self._stripe_assignments(non_source_items)
-                        )
-                        work_futures = self._executor.submit_batch(
-                            "load",
-                            calls,
-                            job_id=job_metadata.job_id,
-                        )
-                        future = self._combine_futures(
-                            work_futures,
-                            lambda results: self._finish_source_exchange_pipeline(
-                                results,
-                                exchange,
-                                cancel_event,
-                            ),
-                        )
-                    else:
-                        stripe_futures = self._executor.submit_batch(
-                            "load",
-                            [
-                                (
-                                    self._load_stripe,
-                                    (stripe, staging, cancel_event),
-                                )
-                                for stripe in self._stripe_assignments(incoming_items)
-                            ],
-                            job_id=job_metadata.job_id,
-                        )
-                        future = self._combine_futures(
-                            stripe_futures,
-                            lambda results: self._continue_source_slot_exchange(
-                                results,
-                                exchange,
-                                cancel_event,
-                            ),
-                        )
+                            for stripe in self._stripe_assignments(incoming_items)
+                        ],
+                        job_id=job_metadata.job_id,
+                    )
+                    future = self._combine_futures(
+                        stripe_futures,
+                        lambda results: self._continue_source_slot_exchange(
+                            results,
+                            exchange,
+                            cancel_event,
+                        ),
+                    )
                 except Exception:
                     self._release_keys_locked(active)
                     self._pending_read_bytes -= read_bytes
