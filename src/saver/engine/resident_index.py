@@ -1,14 +1,15 @@
 """Incremental logical resident candidate index for tier policies.
 
 The index stores opaque logical content and opaque physical keys.  It never
-stores allocator slots or block IDs.  LRU and value plans are read from global
-incremental priority queues, then cropped by caller-owned instantaneous legal
-state such as references and protected keys.
+stores allocator slots or block IDs.  Plans are read from global incremental
+priority queues, then cropped by caller-owned instantaneous legal state such
+as references and protected keys.  Expected-recovery indexing is opt-in.
 """
 
 from __future__ import annotations
 
 import heapq
+import math
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,6 +24,44 @@ class ResidentValue:
 
 
 @dataclass(frozen=True)
+class ResidentRecoveryMetadata:
+    """Frozen clean-request evidence for expected-recovery ordering."""
+
+    reuse_count: int = 0
+    clean_seen_count: int = 0
+    clean_age: int = 0
+    fallback_source: str | None = None
+    fallback_cost: float | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("reuse_count", "clean_seen_count", "clean_age"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer")
+            if value < 0:
+                raise ValueError(f"{name} must be >= 0")
+        if self.reuse_count > self.clean_seen_count:
+            raise ValueError("reuse_count must not exceed clean_seen_count")
+        if self.fallback_source is not None:
+            if not isinstance(self.fallback_source, str):
+                raise TypeError("fallback_source must be a string or None")
+            if not self.fallback_source:
+                raise ValueError("fallback_source must not be empty")
+            object.__setattr__(
+                self, "fallback_source", self.fallback_source.lower()
+            )
+        if self.fallback_cost is not None:
+            if isinstance(self.fallback_cost, bool) or not isinstance(
+                self.fallback_cost, (int, float)
+            ):
+                raise TypeError("fallback_cost must be numeric or None")
+            cost = float(self.fallback_cost)
+            if not math.isfinite(cost) or not 0.0 <= cost <= 1.0:
+                raise ValueError("fallback_cost must be in [0, 1] or None")
+            object.__setattr__(self, "fallback_cost", cost)
+
+
+@dataclass(frozen=True)
 class ResidentCandidate:
     tier: str
     logical_content_id: Hashable
@@ -32,6 +71,7 @@ class ResidentCandidate:
     value: ResidentValue
     event_sequence: int
     residency_epoch: int
+    recovery: ResidentRecoveryMetadata | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +104,8 @@ class _ResidentGroup:
     lru_event: int = 0
     version: int = 0
     residency_epoch: int = 0
+    recovery: ResidentRecoveryMetadata | None = None
+    recovery_version: int = 0
 
     @property
     def complete(self) -> bool:
@@ -186,7 +228,12 @@ class _PriorityQueue:
 class ResidentCandidateIndex:
     """Policy-owned, per-tier resident plans without resident table scans."""
 
-    def __init__(self, tiers: Iterable[str] = ("cpu", "ssd")) -> None:
+    def __init__(
+        self,
+        tiers: Iterable[str] = ("cpu", "ssd"),
+        *,
+        enable_expected_recovery: bool = False,
+    ) -> None:
         tier_names = tuple(str(tier).lower() for tier in tiers)
         self._groups: dict[str, dict[Hashable, _ResidentGroup]] = {
             tier: {} for tier in tier_names
@@ -197,16 +244,31 @@ class ResidentCandidateIndex:
         self._value_heaps: dict[str, _PriorityQueue] = {
             tier: _PriorityQueue() for tier in tier_names
         }
+        self._expected_recovery_enabled = bool(enable_expected_recovery)
+        self._recovery_heaps: dict[str, _PriorityQueue] = (
+            {tier: _PriorityQueue() for tier in tier_names}
+            if self._expected_recovery_enabled
+            else {}
+        )
         self._event_sequence = 0
         self._residency_epoch_sequence = 0
+        self._recovery_event_sequence = 0
 
     @property
     def event_sequence(self) -> int:
         return self._event_sequence
 
+    @property
+    def recovery_event_sequence(self) -> int:
+        return self._recovery_event_sequence
+
     def _next_event(self) -> int:
         self._event_sequence += 1
         return self._event_sequence
+
+    def _next_recovery_event(self) -> int:
+        self._recovery_event_sequence += 1
+        return self._recovery_event_sequence
 
     def _tier(self, tier: str) -> str:
         tier = str(tier).lower()
@@ -214,7 +276,13 @@ class ResidentCandidateIndex:
             self._groups[tier] = {}
             self._lru_heaps[tier] = _PriorityQueue()
             self._value_heaps[tier] = _PriorityQueue()
+            if self._expected_recovery_enabled:
+                self._recovery_heaps[tier] = _PriorityQueue()
         return tier
+
+    @staticmethod
+    def _stable_id(value: Hashable) -> tuple[str, str]:
+        return type(value).__name__, repr(value)
 
     @staticmethod
     def _value_priority(
@@ -227,6 +295,28 @@ class ResidentCandidateIndex:
             -value.token_start,
             value.last_access_step,
             group.lru_event,
+        )
+
+    @classmethod
+    def _recovery_priority(
+        cls,
+        logical_content_id: Hashable,
+        group: _ResidentGroup,
+    ) -> tuple[Any, ...] | None:
+        recovery = group.recovery
+        if recovery is None or recovery.fallback_cost is None:
+            return None
+        value = group.value()
+        # Keep this ordinal key equivalent to
+        # ExpectedRecoveryPlanner.priority("expected_recovery_cost", ...).
+        return (
+            recovery.reuse_count,
+            recovery.clean_seen_count,
+            recovery.fallback_cost,
+            recovery.clean_age,
+            group.lru_event,
+            -value.token_start,
+            cls._stable_id(logical_content_id),
         )
 
     def _publish_priority(
@@ -244,6 +334,55 @@ class ResidentCandidateIndex:
             self._value_priority(group),
             group.version,
         )
+        self._publish_recovery_priority(tier, logical_content_id, group)
+
+    def _publish_recovery_priority(
+        self, tier: str, logical_content_id: Hashable, group: _ResidentGroup
+    ) -> None:
+        if self._expected_recovery_enabled:
+            recovery_priority = self._recovery_priority(
+                logical_content_id, group
+            )
+            if recovery_priority is None:
+                self._recovery_heaps[tier].remove(logical_content_id)
+            else:
+                self._recovery_heaps[tier].set(
+                    logical_content_id,
+                    recovery_priority,
+                    group.recovery_version,
+                )
+
+    def update_recovery_metadata(
+        self,
+        tier: str,
+        logical_content_id: Hashable,
+        recovery: ResidentRecoveryMetadata | None,
+    ) -> int | None:
+        """Incrementally publish or clear one group's recovery evidence.
+
+        Recovery updates use their own version clock and never advance the
+        existing LRU/value event or residency clocks.
+        """
+        if not self._expected_recovery_enabled:
+            raise RuntimeError("expected recovery resident index is disabled")
+        if recovery is not None and not isinstance(
+            recovery, ResidentRecoveryMetadata
+        ):
+            raise TypeError(
+                "recovery must be ResidentRecoveryMetadata or None"
+            )
+        tier = self._tier(tier)
+        group = self._groups[tier].get(logical_content_id)
+        if group is None:
+            return None
+        event = self._next_recovery_event()
+        group.recovery = recovery
+        group.recovery_version = event
+        if group.complete:
+            self._publish_recovery_priority(tier, logical_content_id, group)
+        else:
+            self._recovery_heaps[tier].remove(logical_content_id)
+        return event
 
     def publish_member(
         self,
@@ -324,6 +463,8 @@ class ResidentCandidateIndex:
         if not group.complete:
             self._lru_heaps[tier].remove(logical_content_id)
             self._value_heaps[tier].remove(logical_content_id)
+            if self._expected_recovery_enabled:
+                self._recovery_heaps[tier].remove(logical_content_id)
         return event
 
     def tiers_for(self, logical_content_id: Hashable) -> frozenset[str]:
@@ -363,6 +504,7 @@ class ResidentCandidateIndex:
             value=group.value(),
             event_sequence=group.version,
             residency_epoch=group.residency_epoch,
+            recovery=group.recovery,
         )
 
     def snapshot_legal(
@@ -410,11 +552,13 @@ class ResidentCandidateIndex:
         legal: Callable[[ResidentCandidate], bool],
     ) -> ResidentCandidatePlan | None:
         tier = self._tier(tier)
-        heap = (
-            self._lru_heaps[tier]
-            if expert == "lru"
-            else self._value_heaps[tier]
-        )
+        expert = str(expert).lower()
+        if expert == "lru":
+            heap = self._lru_heaps[tier]
+        elif expert == "reuse_prefix":
+            heap = self._value_heaps[tier]
+        else:
+            raise ValueError(f"unknown resident expert: {expert}")
         selected: list[ResidentCandidate] = []
         released = 0
         for item in heap.iter_ordered():
@@ -447,6 +591,54 @@ class ResidentCandidateIndex:
             return None
         return ResidentCandidatePlan(str(expert), tuple(selected))
 
+    def recovery_plan(
+        self,
+        tier: str,
+        required_units: int,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> ResidentCandidatePlan | None:
+        """Return the opt-in expected-recovery plan from its incremental heap."""
+        if not self._expected_recovery_enabled:
+            return None
+        tier = self._tier(tier)
+        heap = self._recovery_heaps[tier]
+        # Missing recovery evidence must fail closed.  Queue sizes provide the
+        # check incrementally, without scanning the resident group table.
+        if len(heap) != len(self._lru_heaps[tier]):
+            return None
+
+        selected: list[ResidentCandidate] = []
+        released = 0
+        for item in heap.iter_ordered():
+            if released >= required_units:
+                break
+            logical_content_id = item[2]
+            version = item[1]
+            group = self._groups[tier].get(logical_content_id)
+            if (
+                group is None
+                or not group.complete
+                or group.recovery_version != version
+            ):
+                continue
+            expected_priority = self._recovery_priority(
+                logical_content_id, group
+            )
+            if item[0] != expected_priority:
+                continue
+            candidate = self._snapshot(tier, logical_content_id, group)
+            if released + candidate.release_units > required_units:
+                continue
+            if not legal(candidate):
+                continue
+            selected.append(candidate)
+            released += candidate.release_units
+        if released != required_units:
+            return None
+        return ResidentCandidatePlan(
+            "expected_recovery_cost", tuple(selected)
+        )
+
     def plans(
         self,
         tier: str,
@@ -463,10 +655,13 @@ class ResidentCandidateIndex:
 
     def clear(self) -> None:
         tiers = tuple(self._groups)
-        self.__init__(tiers)
+        self.__init__(
+            tiers,
+            enable_expected_recovery=self._expected_recovery_enabled,
+        )
 
     def state_summary(self) -> dict[str, Any]:
-        return {
+        summary = {
             "event_sequence": self._event_sequence,
             "residency_epoch_sequence": self._residency_epoch_sequence,
             "tiers": {
@@ -481,11 +676,21 @@ class ResidentCandidateIndex:
                 for tier, groups in self._groups.items()
             },
         }
+        if self._expected_recovery_enabled:
+            summary["recovery_event_sequence"] = (
+                self._recovery_event_sequence
+            )
+            for tier, tier_summary in summary["tiers"].items():
+                tier_summary["recovery_queue_entries"] = len(
+                    self._recovery_heaps[tier]
+                )
+        return summary
 
 
 __all__ = [
     "ResidentCandidate",
     "ResidentCandidateIndex",
     "ResidentCandidatePlan",
+    "ResidentRecoveryMetadata",
     "ResidentValue",
 ]

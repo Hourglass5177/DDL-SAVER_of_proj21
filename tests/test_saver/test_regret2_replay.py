@@ -43,9 +43,14 @@ from src.runtime.prefix_reuse_metrics import (
     OfflineReplayConfig,
     replay_policies,
 )
+from src.saver.engine.expected_recovery import (
+    CandidateSnapshot,
+    ExpectedRecoveryPlanner,
+)
 from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
 from src.saver.engine.resident_index import (
     ResidentCandidateIndex,
+    ResidentRecoveryMetadata,
     ResidentValue,
     _PriorityQueue,
 )
@@ -857,3 +862,233 @@ def test_resident_index_skips_value_plan_when_lru_is_impossible(monkeypatch):
 
     assert index.plans("cpu", 1, lambda _candidate: True) is None
     assert calls == ["lru"]
+
+
+def _expected_recovery_snapshot(candidate):
+    recovery = candidate.recovery
+    assert recovery is not None
+    return CandidateSnapshot(
+        content_id=candidate.logical_content_id,
+        release_units=candidate.release_units,
+        reuse_count=recovery.reuse_count,
+        clean_seen_count=recovery.clean_seen_count,
+        clean_age=recovery.clean_age,
+        lru_event=candidate.lru_event,
+        token_start=candidate.value.token_start,
+        epoch=candidate.residency_epoch,
+        fallback_source=recovery.fallback_source,
+        fallback_cost=recovery.fallback_cost,
+    )
+
+
+def test_resident_recovery_plan_matches_frozen_planner_without_group_scan():
+    index = ResidentCandidateIndex(enable_expected_recovery=True)
+    evidence = {
+        "later-lru": ResidentRecoveryMetadata(2, 3, 1, "cpu", 0.1),
+        "expensive": ResidentRecoveryMetadata(2, 3, 1, "cpu", 0.9),
+        "probationary": ResidentRecoveryMetadata(2, 3, 0, "cpu", 0.1),
+        "cold": ResidentRecoveryMetadata(0, 1, 8, "recompute", 1.0),
+    }
+    for ordinal, (content_id, recovery) in enumerate(evidence.items()):
+        index.publish_member(
+            "cpu",
+            content_id,
+            0,
+            f"key-{content_id}",
+            1,
+            ResidentValue(token_start=ordinal * 7),
+        )
+        index.update_recovery_metadata("cpu", content_id, recovery)
+    index.touch("cpu", "later-lru")
+
+    legal_ids = frozenset(evidence)
+    candidates = index.snapshot_legal(
+        "cpu", lambda candidate: candidate.logical_content_id in legal_ids
+    )
+    expected = ExpectedRecoveryPlanner().plan(
+        "expected_recovery_cost",
+        tuple(_expected_recovery_snapshot(item) for item in candidates),
+        2,
+    )
+    assert expected is not None
+
+    class _NoResidentTableIteration(dict):
+        def __iter__(self):
+            raise AssertionError("recovery planning scanned resident groups")
+
+        def items(self):
+            raise AssertionError("recovery planning scanned resident groups")
+
+        def values(self):
+            raise AssertionError("recovery planning scanned resident groups")
+
+    index._groups["cpu"] = _NoResidentTableIteration(index._groups["cpu"])
+    actual = index.recovery_plan(
+        "cpu", 2, lambda candidate: candidate.logical_content_id in legal_ids
+    )
+
+    assert actual is not None
+    assert actual.expert == "expected_recovery_cost"
+    assert actual.logical_content_ids == expected.content_ids
+    assert actual.logical_content_ids == ("cold", "probationary")
+
+
+def test_resident_recovery_randomized_incremental_order_matches_planner():
+    randomizer = random.Random(412)
+    planner = ExpectedRecoveryPlanner()
+    index = ResidentCandidateIndex(enable_expected_recovery=True)
+    contents = [f"recovery-{ordinal:03d}" for ordinal in range(48)]
+
+    for ordinal, content_id in enumerate(contents):
+        index.publish_member(
+            "ssd",
+            content_id,
+            0,
+            f"key-{ordinal}",
+            1,
+            ResidentValue(token_start=randomizer.randrange(256)),
+        )
+        seen = randomizer.randrange(12)
+        index.update_recovery_metadata(
+            "ssd",
+            content_id,
+            ResidentRecoveryMetadata(
+                reuse_count=randomizer.randrange(seen + 1),
+                clean_seen_count=seen,
+                clean_age=randomizer.randrange(65),
+                fallback_source="cpu_primary",
+                fallback_cost=randomizer.randrange(11) / 10,
+            ),
+        )
+
+    for _ in range(96):
+        content_id = randomizer.choice(contents)
+        if randomizer.randrange(3) == 0:
+            index.touch("ssd", content_id)
+        elif randomizer.randrange(2) == 0:
+            index.refresh_member(
+                "ssd",
+                content_id,
+                0,
+                ResidentValue(token_start=randomizer.randrange(256)),
+            )
+        else:
+            seen = randomizer.randrange(12)
+            index.update_recovery_metadata(
+                "ssd",
+                content_id,
+                ResidentRecoveryMetadata(
+                    reuse_count=randomizer.randrange(seen + 1),
+                    clean_seen_count=seen,
+                    clean_age=randomizer.randrange(65),
+                    fallback_source="cpu_primary",
+                    fallback_cost=randomizer.randrange(11) / 10,
+                ),
+            )
+
+        legal_ids = frozenset(
+            content for content in contents if randomizer.randrange(4)
+        )
+        required_units = randomizer.randrange(1, len(legal_ids) + 1)
+        candidates = index.snapshot_legal(
+            "ssd", lambda item: item.logical_content_id in legal_ids
+        )
+        expected = planner.plan(
+            "expected_recovery_cost",
+            tuple(_expected_recovery_snapshot(item) for item in candidates),
+            required_units,
+        )
+        actual = index.recovery_plan(
+            "ssd",
+            required_units,
+            lambda item: item.logical_content_id in legal_ids,
+        )
+
+        assert expected is not None
+        assert actual is not None
+        assert actual.logical_content_ids == expected.content_ids
+
+
+def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
+    default = ResidentCandidateIndex()
+    default.publish_member(
+        "cpu", "default", 0, "default-key", 1, ResidentValue()
+    )
+    default_plans = default.plans("cpu", 1, lambda _candidate: True)
+    default_summary = default.state_summary()
+
+    assert default_plans is not None
+    assert tuple(plan.expert for plan in default_plans) == (
+        "lru",
+        "reuse_prefix",
+    )
+    assert default.recovery_plan("cpu", 1, lambda _candidate: True) is None
+    assert "recovery_event_sequence" not in default_summary
+    assert "recovery_queue_entries" not in default_summary["tiers"]["cpu"]
+    with pytest.raises(RuntimeError, match="disabled"):
+        default.update_recovery_metadata(
+            "cpu", "default", ResidentRecoveryMetadata(fallback_cost=0.5)
+        )
+    with pytest.raises(ValueError, match="unknown resident expert"):
+        default.plan("cpu", "not-an-expert", 1, lambda _candidate: True)
+    assert default.plans("cpu", 1, lambda _candidate: True) == default_plans
+    assert default.state_summary() == default_summary
+
+    index = ResidentCandidateIndex(enable_expected_recovery=True)
+    for content_id in ("known", "unknown"):
+        index.publish_member(
+            "cpu", content_id, 0, f"{content_id}-key", 1, ResidentValue()
+        )
+    lru_value_state = {
+        name: (tuple(queue._heap), dict(queue._positions))
+        for name, queue in (
+            ("lru", index._lru_heaps["cpu"]),
+            ("value", index._value_heaps["cpu"]),
+        )
+    }
+    base_clocks = (
+        index.event_sequence,
+        index._residency_epoch_sequence,
+        {
+            content_id: (group.version, group.lru_event)
+            for content_id, group in index._groups["cpu"].items()
+        },
+    )
+
+    index.update_recovery_metadata(
+        "cpu",
+        "known",
+        ResidentRecoveryMetadata(fallback_source="cpu", fallback_cost=0.2),
+    )
+    assert index.recovery_plan("cpu", 1, lambda _candidate: True) is None
+    index.update_recovery_metadata(
+        "cpu",
+        "unknown",
+        ResidentRecoveryMetadata(fallback_source="cpu", fallback_cost=0.8),
+    )
+    plan = index.recovery_plan("cpu", 1, lambda _candidate: True)
+
+    assert plan is not None
+    assert plan.logical_content_ids == ("known",)
+    binary_plans = index.plans("cpu", 1, lambda _candidate: True)
+    assert binary_plans is not None
+    assert tuple(item.expert for item in binary_plans) == (
+        "lru",
+        "reuse_prefix",
+    )
+    assert index.recovery_event_sequence == 2
+    assert {
+        name: (tuple(queue._heap), dict(queue._positions))
+        for name, queue in (
+            ("lru", index._lru_heaps["cpu"]),
+            ("value", index._value_heaps["cpu"]),
+        )
+    } == lru_value_state
+    assert (
+        index.event_sequence,
+        index._residency_epoch_sequence,
+        {
+            content_id: (group.version, group.lru_event)
+            for content_id, group in index._groups["cpu"].items()
+        },
+    ) == base_clocks
