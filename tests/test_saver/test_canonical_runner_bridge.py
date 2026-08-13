@@ -226,6 +226,7 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         manifest,
     )
     assert contract["ssd_last_copy_admission"] is True
+    assert contract["regret2_selection_semantics"] == "v2"
     assert contract["expected_recovery_direct_tiers"] == []
 
 

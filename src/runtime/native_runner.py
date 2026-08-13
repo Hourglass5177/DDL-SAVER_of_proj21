@@ -1161,6 +1161,9 @@ def build_run_contract(
         "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
         "store_admission_mode": str(args.store_admission_mode),
+        "regret2_selection_semantics": str(
+            args.regret2_selection_semantics
+        ),
         "regret2_loss_semantics": str(args.regret2_loss_semantics),
         "regret2_third_expert_prior": float(
             args.regret2_third_expert_prior
