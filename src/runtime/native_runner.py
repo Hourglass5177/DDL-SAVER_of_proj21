@@ -101,6 +101,7 @@ def build_server_command(
         "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
         "regret2_selection_semantics": args.regret2_selection_semantics,
+        "regret2_loss_semantics": args.regret2_loss_semantics,
         "regret2_hot_path_profiling": bool(
             args.regret2_hot_path_profiling
         ),
@@ -1154,6 +1155,7 @@ def build_run_contract(
         "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
         "store_admission_mode": str(args.store_admission_mode),
+        "regret2_loss_semantics": str(args.regret2_loss_semantics),
         "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
         "promotion_destructive_threshold_blocks": int(
             args.promotion_destructive_threshold_blocks
@@ -1934,6 +1936,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="v2",
     )
     parser.add_argument(
+        "--regret2-loss-semantics",
+        choices=("recovery_cost_v2", "physical_hit_cost_v3"),
+        default="recovery_cost_v2",
+    )
+    parser.add_argument(
         "--regret2-hot-path-profiling",
         action="store_true",
     )
@@ -2033,6 +2040,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--server-arg", action="append", default=[])
     args = parser.parse_args(argv)
+    if (
+        args.regret2_loss_semantics == "physical_hit_cost_v3"
+        and args.regret2_selection_semantics != "v2"
+    ):
+        parser.error(
+            "--regret2-loss-semantics=physical_hit_cost_v3 requires "
+            "--regret2-selection-semantics=v2"
+        )
     if args.expected_recovery_shadow:
         if args.expected_recovery_mode != "off":
             parser.error(

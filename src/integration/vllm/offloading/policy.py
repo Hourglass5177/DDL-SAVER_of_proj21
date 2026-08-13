@@ -285,6 +285,7 @@ class SAVERPolicyCoordinator:
         max_entries: int = 64_000,
         policy_mode: str = "chain",
         regret2_selection_semantics: str = "v2",
+        regret2_loss_semantics: str = "recovery_cost_v2",
         regret2_hot_path_profiling: bool = False,
         expected_recovery_mode: str | None = None,
         expected_recovery_shadow: bool = False,
@@ -325,6 +326,22 @@ class SAVERPolicyCoordinator:
             raise ValueError("store_admission_mode must be all or adaptive")
         if self.store_frontier_growth_factor < 1:
             raise ValueError("store_frontier_growth_factor must be positive")
+        regret2_loss_semantics = str(regret2_loss_semantics).lower()
+        if regret2_loss_semantics not in {
+            "recovery_cost_v2",
+            "physical_hit_cost_v3",
+        }:
+            raise ValueError(
+                "regret2_loss_semantics must be recovery_cost_v2 or "
+                "physical_hit_cost_v3"
+            )
+        if (
+            regret2_loss_semantics == "physical_hit_cost_v3"
+            and str(regret2_selection_semantics).lower() != "v2"
+        ):
+            raise ValueError(
+                "physical_hit_cost_v3 requires regret2 selection semantics v2"
+            )
         self.expected_recovery_mode = str(
             expected_recovery_mode
             if expected_recovery_mode is not None
@@ -437,6 +454,7 @@ class SAVERPolicyCoordinator:
         self.regret2_engine = (
             Regret2Engine(
                 selection_semantics=regret2_selection_semantics,
+                loss_semantics=regret2_loss_semantics,
                 experts=(
                     _ONLINE_REGRET2_EXPERTS
                     if self.expected_recovery_mode == "online"
@@ -3441,19 +3459,42 @@ class SAVERPolicyCoordinator:
                 commit_allowed=commit_allowed,
             )
         if was_active and self.regret2_engine is not None:
+            before_physical_miss, before_recovery_cost = (
+                self.regret2_engine.loss_components
+            )
             commit = self.regret2_engine.finish_request(
                 req_id,
                 commit_allowed=commit_allowed,
             )
             if self.metrics is not None:
-                self.metrics.record(
-                    "regret2_clean_feedback",
-                    success=True,
-                    request_id=req_id,
-                    commit_allowed=commit.clean,
-                    published_decisions=commit.published_decisions,
-                    feedback_updates=commit.feedback_updates,
-                )
+                feedback_fields: dict[str, Any] = {
+                    "success": True,
+                    "request_id": req_id,
+                    "commit_allowed": commit.clean,
+                    "published_decisions": commit.published_decisions,
+                    "feedback_updates": commit.feedback_updates,
+                }
+                if (
+                    self.regret2_engine.loss_semantics
+                    == "physical_hit_cost_v3"
+                ):
+                    physical_miss, recovery_cost = (
+                        self.regret2_engine.loss_components
+                    )
+                    feedback_fields.update(
+                        {
+                            "loss_semantics": (
+                                self.regret2_engine.loss_semantics
+                            ),
+                            "physical_miss_loss": (
+                                physical_miss - before_physical_miss
+                            ),
+                            "recovery_cost_loss": (
+                                recovery_cost - before_recovery_cost
+                            ),
+                        }
+                    )
+                self.metrics.record("regret2_clean_feedback", **feedback_fields)
         if was_active and self._expected_recovery_transaction_tracking:
             recovery_contents = self._finish_expected_recovery_request(
                 req_id, commit_allowed=commit_allowed
@@ -4076,6 +4117,13 @@ class SAVERPolicyCoordinator:
         if self.regret2_engine is None or self.metrics is None:
             return
         summary = self.regret2_engine.state_summary()
+        loss_fields: dict[str, Any] = {}
+        if self.regret2_engine.loss_semantics == "physical_hit_cost_v3":
+            loss_fields = {
+                "loss_semantics": self.regret2_engine.loss_semantics,
+                "physical_miss_loss": summary["physical_miss_loss"],
+                "recovery_cost_loss": summary["recovery_cost_loss"],
+            }
         self.metrics.record(
             "regret2_policy_summary",
             success=True,
@@ -4097,6 +4145,7 @@ class SAVERPolicyCoordinator:
                 "online_ready": self._expected_recovery_online_ready(),
                 "deep_guard_active": self._expected_recovery_deep_guard_active,
             },
+            **loss_fields,
         )
 
 

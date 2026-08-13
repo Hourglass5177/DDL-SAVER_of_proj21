@@ -22,6 +22,7 @@ REGRET2_PENDING_CAPACITY = 4096
 
 _UNSET_COST = object()
 _SELECTION_SEMANTICS = ("v2", "legacy_v1", "legacy_only")
+_LOSS_SEMANTICS = ("recovery_cost_v2", "physical_hit_cost_v3")
 _SOURCE_TIER = {
     "gpu": "gpu",
     "gpu_primary": "gpu",
@@ -30,6 +31,7 @@ _SOURCE_TIER = {
     "ssd": "ssd",
     "ssd_promotion": "ssd",
 }
+_PHYSICAL_SOURCES = frozenset(_SOURCE_TIER)
 _SOURCE_DEPTH = {
     "gpu": 0,
     "gpu_primary": 0,
@@ -147,6 +149,8 @@ class _AttributionEvent:
     logical_content_id: bytes
     v2_losses: tuple[float, ...] | None
     v2_participants: tuple[int, ...] | None
+    physical_miss_losses: tuple[float, ...] | None
+    recovery_cost_losses: tuple[float, ...] | None
     legacy_losses: tuple[float, ...] | None
     source: str
     mode: str
@@ -182,6 +186,15 @@ class _LegacyFeedback:
     events: list[_LegacyFeedbackEvent]
 
 
+@dataclass(frozen=True)
+class _LossAttribution:
+    losses: tuple[float, ...]
+    source: str
+    mode: str
+    physical_miss_losses: tuple[float, ...]
+    recovery_cost_losses: tuple[float, ...]
+
+
 class Regret2Engine:
     """Per-tier regret with transactional causal feedback."""
 
@@ -194,12 +207,27 @@ class Regret2Engine:
         *,
         pending_capacity: int = REGRET2_PENDING_CAPACITY,
         selection_semantics: str = "v2",
+        loss_semantics: str = "recovery_cost_v2",
         experts: tuple[str, ...] = REGRET2_EXPERTS,
     ) -> None:
         selection_semantics = str(selection_semantics)
         if selection_semantics not in _SELECTION_SEMANTICS:
             raise ValueError(
                 "selection_semantics must be v2, legacy_v1 or legacy_only"
+            )
+        loss_semantics = str(loss_semantics)
+        if loss_semantics not in _LOSS_SEMANTICS:
+            raise ValueError(
+                "loss_semantics must be recovery_cost_v2 or "
+                "physical_hit_cost_v3"
+            )
+        if (
+            loss_semantics == "physical_hit_cost_v3"
+            and selection_semantics != "v2"
+        ):
+            raise ValueError(
+                "physical_hit_cost_v3 loss semantics require v2 selection "
+                "semantics"
             )
         if isinstance(experts, (str, bytes)):
             raise TypeError("experts must be a collection of expert names")
@@ -216,6 +244,7 @@ class Regret2Engine:
             )
         self._pending_capacity = int(pending_capacity)
         self._selection_semantics = selection_semantics
+        self._loss_semantics = loss_semantics
         self._experts = experts
         self._expert_indices = {
             expert: index for index, expert in enumerate(self._experts)
@@ -284,10 +313,20 @@ class Regret2Engine:
         self._feedback_aborts_rearmed = 0
         self._feedback_delays: list[int] = []
         self._cost_emas: dict[str, float] = {}
+        self._physical_miss_loss = 0.0
+        self._recovery_cost_loss = 0.0
 
     @property
     def cost_feedback_enabled(self) -> bool:
         return self._selection_semantics != "legacy_only"
+
+    @property
+    def loss_semantics(self) -> str:
+        return self._loss_semantics
+
+    @property
+    def loss_components(self) -> tuple[float, float]:
+        return self._physical_miss_loss, self._recovery_cost_loss
 
     def _normalized_plans(
         self, plans: tuple[Regret2Plan, ...]
@@ -663,7 +702,7 @@ class Regret2Engine:
             if expert in candidate.experts
         )
 
-    def _v2_losses(
+    def _recovery_cost_v2_losses(
         self,
         action: _AppliedDecision,
         candidate: _ActionCandidate,
@@ -672,7 +711,7 @@ class Regret2Engine:
         cost: float | None,
         epoch: int | None,
         access_tier: str | None,
-    ) -> tuple[tuple[float, ...], str, str] | str | None:
+    ) -> _LossAttribution | str | None:
         if not self._epoch_matches(candidate, epoch):
             return "epoch_mismatch"
 
@@ -686,7 +725,14 @@ class Regret2Engine:
                 assert share is not None
                 losses[expert] = float(cost) * share
             mode = "overlap" if len(candidate.experts) > 1 else "factual"
-            return tuple(losses), str(source), mode
+            loss_tuple = tuple(losses)
+            return _LossAttribution(
+                loss_tuple,
+                str(source),
+                mode,
+                (0.0,) * len(self._experts),
+                loss_tuple,
+            )
 
         observed_tier = (
             str(access_tier).lower()
@@ -713,7 +759,140 @@ class Regret2Engine:
             assert fallback_cost is not None
             assert share is not None
             losses[expert] = float(fallback_cost) * share
-        return tuple(losses), str(next(iter(fallback_sources))), "counterfactual"
+        loss_tuple = tuple(losses)
+        return _LossAttribution(
+            loss_tuple,
+            str(next(iter(fallback_sources))),
+            "counterfactual",
+            (0.0,) * len(self._experts),
+            loss_tuple,
+        )
+
+    @staticmethod
+    def _v3_source_loss(
+        source: str | None,
+        cost: float | None,
+        *,
+        share: float,
+        action_lambda: float,
+    ) -> tuple[float, float, float] | str:
+        if source is None:
+            return "missing_source"
+        normalized_source = str(source).lower()
+        if normalized_source == "recompute":
+            return share, share, 0.0
+        if normalized_source not in _PHYSICAL_SOURCES:
+            return "missing_source"
+        recovery_cost_loss = (
+            0.0 if cost is None else share * action_lambda * float(cost)
+        )
+        return recovery_cost_loss, 0.0, recovery_cost_loss
+
+    def _physical_hit_cost_v3_losses(
+        self,
+        action: _AppliedDecision,
+        candidate: _ActionCandidate,
+        *,
+        source: str,
+        cost: float | None,
+        epoch: int | None,
+        access_tier: str | None,
+    ) -> _LossAttribution | str | None:
+        if not self._epoch_matches(candidate, epoch):
+            return "epoch_mismatch"
+        normalized_source = str(source).lower()
+        if normalized_source != "recompute" and normalized_source not in (
+            _PHYSICAL_SOURCES
+        ):
+            return "missing_source"
+
+        losses = [0.0] * len(self._experts)
+        physical_miss_losses = [0.0] * len(self._experts)
+        recovery_cost_losses = [0.0] * len(self._experts)
+        action_lambda = min(
+            0.05,
+            0.5 / float(action.plans[0].total_release_units),
+        )
+        selected_in_plan = action.selected_expert in candidate.experts
+        if selected_in_plan:
+            sources = (normalized_source,) * len(candidate.experts)
+            costs = (cost,) * len(candidate.experts)
+            mode = "overlap" if len(candidate.experts) > 1 else "factual"
+        else:
+            observed_tier = (
+                str(access_tier).lower()
+                if access_tier is not None
+                else _SOURCE_TIER.get(normalized_source)
+            )
+            if observed_tier != action.tier:
+                return None
+            sources = tuple(
+                candidate.fallback_sources[expert]
+                for expert in candidate.experts
+            )
+            costs = tuple(
+                candidate.fallback_costs[expert]
+                for expert in candidate.experts
+            )
+            mode = "counterfactual"
+
+        normalized_sources: list[str] = []
+        for position, expert in enumerate(candidate.experts):
+            share = candidate.shares[expert]
+            assert share is not None
+            expert_source = sources[position]
+            result = self._v3_source_loss(
+                expert_source,
+                costs[position],
+                share=share,
+                action_lambda=action_lambda,
+            )
+            if isinstance(result, str):
+                return result
+            loss, physical_miss_loss, recovery_cost_loss = result
+            losses[expert] = loss
+            physical_miss_losses[expert] = physical_miss_loss
+            recovery_cost_losses[expert] = recovery_cost_loss
+            assert expert_source is not None
+            normalized_sources.append(str(expert_source).lower())
+
+        distinct_sources = tuple(dict.fromkeys(normalized_sources))
+        attributed_source = (
+            distinct_sources[0]
+            if len(distinct_sources) == 1
+            else "mixed:" + ",".join(distinct_sources)
+        )
+        return _LossAttribution(
+            tuple(losses),
+            attributed_source,
+            mode,
+            tuple(physical_miss_losses),
+            tuple(recovery_cost_losses),
+        )
+
+    def _losses(
+        self,
+        action: _AppliedDecision,
+        candidate: _ActionCandidate,
+        *,
+        source: str,
+        cost: float | None,
+        epoch: int | None,
+        access_tier: str | None,
+    ) -> _LossAttribution | str | None:
+        loss_function = (
+            self._physical_hit_cost_v3_losses
+            if self._loss_semantics == "physical_hit_cost_v3"
+            else self._recovery_cost_v2_losses
+        )
+        return loss_function(
+            action,
+            candidate,
+            source=source,
+            cost=cost,
+            epoch=epoch,
+            access_tier=access_tier,
+        )
 
     def _legacy_losses(
         self,
@@ -763,7 +942,7 @@ class Regret2Engine:
                 result = (
                     None
                     if self._selection_semantics == "legacy_only"
-                    else self._v2_losses(
+                    else self._losses(
                         action,
                         candidate,
                         source=source,
@@ -795,14 +974,28 @@ class Regret2Engine:
 
             attribution = result or legacy_result
             assert attribution is not None
-            _, attributed_source, mode = attribution
+            if result is not None:
+                attributed_source = result.source
+                mode = result.mode
+            else:
+                _, attributed_source, mode = attribution
             self._sequence += 1
             event = _AttributionEvent(
                 str(request_id),
                 token,
                 logical_content_id,
-                result[0] if result is not None else None,
+                result.losses if result is not None else None,
                 action.participants if result is not None else None,
+                (
+                    result.physical_miss_losses
+                    if result is not None
+                    else None
+                ),
+                (
+                    result.recovery_cost_losses
+                    if result is not None
+                    else None
+                ),
                 legacy_result[0] if legacy_result is not None else None,
                 attributed_source,
                 mode,
@@ -997,6 +1190,10 @@ class Regret2Engine:
                 if prior_cost is None
                 else 0.8 * prior_cost + 0.2 * event_cost
             )
+            if event.physical_miss_losses is not None:
+                self._physical_miss_loss += sum(event.physical_miss_losses)
+            if event.recovery_cost_losses is not None:
+                self._recovery_cost_loss += sum(event.recovery_cost_losses)
             action.pending_events -= 1
             self._remove_event_from_request(event)
             self._remove_event_from_action(event)
@@ -1198,6 +1395,7 @@ class Regret2Engine:
         )
         pending_capacity = self._pending_capacity
         selection_semantics = self._selection_semantics
+        loss_semantics = self._loss_semantics
         experts = self._experts
         # Tokens may outlive reset in asynchronous GPU/SSD callbacks.  Keep
         # the allocator monotonic so a stale callback can never close a new
@@ -1206,6 +1404,7 @@ class Regret2Engine:
         self.__init__(
             pending_capacity=pending_capacity,
             selection_semantics=selection_semantics,
+            loss_semantics=loss_semantics,
             experts=experts,
         )
         self._next_token = next_token
@@ -1280,8 +1479,15 @@ class Regret2Engine:
             "decay": self.decay,
             "experts": self._experts,
             "online_roster": self._experts,
-            "feedback_semantics": "transactional-cost-aware-v2",
+            "feedback_semantics": (
+                "transactional-physical-hit-cost-v3"
+                if self._loss_semantics == "physical_hit_cost_v3"
+                else "transactional-cost-aware-v2"
+            ),
             "selection_semantics": self._selection_semantics,
+            "loss_semantics": self._loss_semantics,
+            "physical_miss_loss": self._physical_miss_loss,
+            "recovery_cost_loss": self._recovery_cost_loss,
             "experts_by_tier": {
                 tier: self._experts for tier in self._tiers
             },

@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.runtime.native_runner import (
+    build_run_contract,
+    build_server_command,
+    parse_args,
+)
+from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
+
+
+_THREE_EXPERTS = (
+    "lru",
+    "reuse_prefix",
+    "expected_recovery_cost",
+)
+
+
+def _plan(
+    expert: str,
+    *entries: tuple[bytes, int, int, str | None, float | None],
+) -> Regret2Plan:
+    return Regret2Plan(
+        expert=expert,
+        logical_content_ids=tuple(entry[0] for entry in entries),
+        release_units=tuple(entry[1] for entry in entries),
+        residency_epochs=tuple(entry[2] for entry in entries),
+        fallback_sources=tuple(entry[3] for entry in entries),
+        fallback_costs=tuple(entry[4] for entry in entries),
+    )
+
+
+def _select_and_commit(
+    engine: Regret2Engine,
+    plans: tuple[Regret2Plan, ...],
+    *,
+    request_id: str = "action",
+) -> None:
+    decision = engine.select("gpu", request_id, plans)
+    assert decision is not None
+    assert engine.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    assert engine.finish_request(
+        request_id, commit_allowed=True
+    ).published_decisions == 1
+
+
+def _v3_engine(*, experts: tuple[str, ...] = ("lru", "reuse_prefix")):
+    return Regret2Engine(
+        loss_semantics="physical_hit_cost_v3",
+        experts=experts,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "cost", "expected_physical", "expected_recovery"),
+    (
+        ("recompute", None, 1.0, 0.0),
+        ("gpu_primary", 0.4, 0.0, 0.02),
+        ("cpu_primary", 0.4, 0.0, 0.02),
+        ("ssd_promotion", 0.4, 0.0, 0.02),
+    ),
+)
+def test_v3_factual_formula_for_four_sources(
+    source: str,
+    cost: float | None,
+    expected_physical: float,
+    expected_recovery: float,
+) -> None:
+    engine = _v3_engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, plans)
+
+    assert engine.observe_access(
+        "feedback",
+        b"chosen",
+        source=source,
+        cost=cost,
+        epoch=1,
+    ) == 1
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 1
+
+    summary = engine.state_summary()
+    expected_loss = expected_physical + expected_recovery
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx(
+        (-expected_loss, 0.0)
+    )
+    assert summary["physical_miss_loss"] == pytest.approx(expected_physical)
+    assert summary["recovery_cost_loss"] == pytest.approx(expected_recovery)
+
+
+def test_v3_action_lambda_scales_below_five_percent() -> None:
+    engine = _v3_engine()
+    plans = (
+        _plan("lru", (b"chosen", 20, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 20, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, plans)
+
+    engine.observe_access(
+        "feedback",
+        b"chosen",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=1,
+    )
+    engine.finish_request("feedback", commit_allowed=True)
+
+    assert engine.state_summary()["tiers"]["gpu"]["scores"] == pytest.approx(
+        (-0.01, 0.0)
+    )
+
+
+def test_v3_counterfactual_uses_each_experts_own_fallback() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"retained", 1, 2, "recompute", None)),
+        _plan(
+            "expected_recovery_cost",
+            (b"retained", 1, 2, "cpu_primary", 0.4),
+        ),
+    )
+    _select_and_commit(engine, plans)
+
+    assert engine.observe_access(
+        "feedback",
+        b"retained",
+        source="gpu_primary",
+        cost=0.0,
+        epoch=2,
+        access_tier="gpu",
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores_by_expert"] == pytest.approx(
+        {
+            "lru": 0.0,
+            "reuse_prefix": -1.0,
+            "expected_recovery_cost": -0.02,
+        }
+    )
+    assert summary["attribution_sources"] == {
+        "mixed:recompute,cpu_primary": 1
+    }
+    assert summary["physical_miss_loss"] == pytest.approx(1.0)
+    assert summary["recovery_cost_loss"] == pytest.approx(0.02)
+
+
+def test_v3_overlap_uses_factual_source_for_each_expert() -> None:
+    engine = _v3_engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"overlap", 1, 1, "cpu_primary", 0.1),
+            (b"chosen", 1, 2, "cpu_primary", 0.1),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"overlap", 1, 1, "ssd_promotion", 0.9),
+            (b"other", 1, 3, "recompute", 1.0),
+        ),
+    )
+    _select_and_commit(engine, plans)
+
+    assert engine.observe_access(
+        "feedback",
+        b"overlap",
+        source="recompute",
+        cost=None,
+        epoch=1,
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.5, -0.5))
+    assert summary["physical_miss_loss"] == pytest.approx(1.0)
+    assert summary["recovery_cost_loss"] == 0.0
+    assert summary["attribution_modes"]["overlap"] == 1
+
+
+def test_v3_missing_cost_rules_and_missing_source_censor() -> None:
+    engine = _v3_engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"physical", 1, 1, "cpu_primary", 0.2),
+            (b"recompute", 1, 2, "recompute", None),
+            (b"unknown", 1, 3, "cpu_primary", 0.2),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"other-1", 1, 4, "recompute", 1.0),
+            (b"other-2", 1, 5, "recompute", 1.0),
+            (b"other-3", 1, 6, "recompute", 1.0),
+        ),
+    )
+    _select_and_commit(engine, plans)
+
+    assert engine.observe_access(
+        "feedback",
+        b"physical",
+        source="cpu_primary",
+        cost=None,
+        epoch=1,
+    ) == 1
+    assert engine.observe_access(
+        "feedback",
+        b"recompute",
+        source="recompute",
+        cost=None,
+        epoch=2,
+    ) == 1
+    assert engine.observe_access(
+        "unknown",
+        b"unknown",
+        source="unknown",
+        cost=0.1,
+        epoch=3,
+    ) == 0
+    engine.finish_request("feedback", commit_allowed=True)
+    engine.finish_request("unknown", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-1 / 3, 0.0))
+    assert summary["physical_miss_loss"] == pytest.approx(1 / 3)
+    assert summary["recovery_cost_loss"] == 0.0
+    assert summary["censors"]["missing_cost"] == 0
+    assert summary["censors"]["missing_source"] == 1
+
+
+def test_v3_unaccessed_candidates_do_not_receive_maturity_loss() -> None:
+    engine = _v3_engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, plans)
+
+    for request_id in ("later-1", "later-2", "later-3"):
+        engine.finish_request(request_id, commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert summary["attribution_events"] == 0
+    assert summary["candidate_refs"] == 2
+
+
+def test_v3_feedback_abort_rearms_without_training() -> None:
+    engine = _v3_engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, plans)
+
+    assert engine.observe_access(
+        "aborted",
+        b"chosen",
+        source="recompute",
+        cost=None,
+        epoch=1,
+    ) == 1
+    engine.finish_request("aborted", commit_allowed=False)
+    assert engine.state_summary()["tiers"]["gpu"]["scores"] == (0.0, 0.0)
+
+    assert engine.observe_access(
+        "clean",
+        b"chosen",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=1,
+    ) == 1
+    engine.finish_request("clean", commit_allowed=True)
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.02, 0.0))
+    assert summary["feedback_aborts_rearmed"] == 1
+
+
+@pytest.mark.parametrize(
+    ("experts", "plans", "expected"),
+    (
+        (
+            _THREE_EXPERTS,
+            (
+                _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+                _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+            ),
+            {"lru": -1.0, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0},
+        ),
+        (
+            _THREE_EXPERTS,
+            (
+                _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+                _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+                _plan(
+                    "expected_recovery_cost",
+                    (b"third", 1, 3, "cpu_primary", 0.2),
+                ),
+            ),
+            {"lru": -1.0, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0},
+        ),
+    ),
+)
+def test_v3_two_and_three_expert_subsets_only_update_participants(
+    experts: tuple[str, ...],
+    plans: tuple[Regret2Plan, ...],
+    expected: dict[str, float],
+) -> None:
+    engine = _v3_engine(experts=experts)
+    _select_and_commit(engine, plans)
+    engine.observe_access(
+        "feedback",
+        b"chosen",
+        source="recompute",
+        cost=None,
+        epoch=1,
+    )
+    engine.finish_request("feedback", commit_allowed=True)
+
+    assert engine.state_summary()["tiers"]["gpu"][
+        "scores_by_expert"
+    ] == pytest.approx(expected)
+
+
+def test_default_v2_matches_explicit_v2_field_for_field() -> None:
+    default = Regret2Engine()
+    explicit = Regret2Engine(loss_semantics="recovery_cost_v2")
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+    )
+    for engine in (default, explicit):
+        _select_and_commit(engine, plans)
+        engine.observe_access(
+            "feedback",
+            b"chosen",
+            source="cpu_primary",
+            cost=0.4,
+            epoch=1,
+        )
+        engine.finish_request("feedback", commit_allowed=True)
+
+    assert default.state_summary() == explicit.state_summary()
+    assert default.state_summary()["loss_semantics"] == "recovery_cost_v2"
+
+
+def test_default_v2_clean_feedback_event_fields_are_unchanged() -> None:
+    class Metrics:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, object]]] = []
+
+        def record(self, event: str, **fields: object) -> None:
+            self.events.append((event, fields))
+
+    metrics = Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        metrics=metrics,
+    )
+    coordinator.stage_hits("request", ())
+    coordinator.finish_request("request")
+    event = next(
+        fields
+        for name, fields in metrics.events
+        if name == "regret2_clean_feedback"
+    )
+
+    assert set(event) == {
+        "success",
+        "request_id",
+        "commit_allowed",
+        "published_decisions",
+        "feedback_updates",
+    }
+
+
+def test_v3_cli_config_contract_and_selection_validation(tmp_path) -> None:
+    base = [
+        "--model-path",
+        "model",
+        "--trace",
+        "requests.jsonl",
+        "--output-dir",
+        str(tmp_path),
+        "--policy",
+        "regret2",
+    ]
+    default = parse_args(base)
+    enabled = parse_args(
+        [
+            *base,
+            "--regret2-loss-semantics",
+            "physical_hit_cost_v3",
+        ]
+    )
+    for args, suffix in ((default, "default"), (enabled, "enabled")):
+        args.ssd_root = tmp_path / suffix
+    command = build_server_command(
+        enabled,
+        metrics_dir=tmp_path / "events",
+        run_id="v3",
+    )
+    config = json.loads(
+        command[command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+    manifest = {"arrival_process": {"request_rate": 3.0}}
+    default_contract = build_run_contract(
+        default,
+        tmp_path / "trace.jsonl",
+        tmp_path / "manifest.json",
+        manifest,
+    )
+    enabled_contract = build_run_contract(
+        enabled,
+        tmp_path / "trace.jsonl",
+        tmp_path / "manifest.json",
+        manifest,
+    )
+
+    assert default.regret2_loss_semantics == "recovery_cost_v2"
+    assert config["regret2_loss_semantics"] == "physical_hit_cost_v3"
+    assert default_contract["regret2_loss_semantics"] == "recovery_cost_v2"
+    assert enabled_contract["regret2_loss_semantics"] == "physical_hit_cost_v3"
+    assert default_contract != enabled_contract
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                *base,
+                "--regret2-selection-semantics",
+                "legacy_v1",
+                "--regret2-loss-semantics",
+                "physical_hit_cost_v3",
+            ]
+        )
+    with pytest.raises(ValueError, match="require v2 selection"):
+        Regret2Engine(
+            selection_semantics="legacy_v1",
+            loss_semantics="physical_hit_cost_v3",
+        )
+
+
+def test_v3_feedback_events_and_summary_report_components() -> None:
+    class Metrics:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, object]]] = []
+
+        def record(self, event: str, **fields: object) -> None:
+            self.events.append((event, fields))
+
+    metrics = Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        regret2_loss_semantics="physical_hit_cost_v3",
+        metrics=metrics,
+    )
+    assert coordinator.regret2_engine is not None
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(coordinator.regret2_engine, plans)
+    coordinator.stage_hits("feedback", ())
+    coordinator.regret2_engine.observe_access(
+        "feedback",
+        b"chosen",
+        source="recompute",
+        cost=None,
+        epoch=1,
+    )
+    coordinator.finish_request("feedback")
+    coordinator.emit_feature_summary()
+
+    clean = next(
+        fields
+        for name, fields in metrics.events
+        if name == "regret2_clean_feedback"
+    )
+    summary = next(
+        fields
+        for name, fields in metrics.events
+        if name == "regret2_policy_summary"
+    )
+    assert clean["loss_semantics"] == "physical_hit_cost_v3"
+    assert clean["physical_miss_loss"] == pytest.approx(1.0)
+    assert clean["recovery_cost_loss"] == 0.0
+    assert summary["loss_semantics"] == "physical_hit_cost_v3"
+    assert summary["physical_miss_loss"] == pytest.approx(1.0)
+    assert summary["recovery_cost_loss"] == 0.0

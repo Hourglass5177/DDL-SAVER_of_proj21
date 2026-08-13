@@ -68,6 +68,26 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.regret2_selection_semantics = str(
             self.extra_config.get("regret2_selection_semantics", "v2")
         ).lower()
+        self.regret2_loss_semantics = str(
+            self.extra_config.get(
+                "regret2_loss_semantics", "recovery_cost_v2"
+            )
+        ).lower()
+        if self.regret2_loss_semantics not in {
+            "recovery_cost_v2",
+            "physical_hit_cost_v3",
+        }:
+            raise ValueError(
+                "regret2_loss_semantics must be recovery_cost_v2 or "
+                "physical_hit_cost_v3"
+            )
+        if (
+            self.regret2_loss_semantics == "physical_hit_cost_v3"
+            and self.regret2_selection_semantics != "v2"
+        ):
+            raise ValueError(
+                "physical_hit_cost_v3 requires regret2_selection_semantics=v2"
+            )
         self.regret2_hot_path_profiling = bool(
             self.extra_config.get("regret2_hot_path_profiling", False)
         )
@@ -365,6 +385,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
             regret2_selection_semantics=self.regret2_selection_semantics,
+            regret2_loss_semantics=self.regret2_loss_semantics,
             regret2_hot_path_profiling=self.regret2_hot_path_profiling,
             expected_recovery_mode=self.expected_recovery_mode,
             expected_recovery_shadow=self.expected_recovery_shadow,
