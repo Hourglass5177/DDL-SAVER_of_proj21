@@ -426,6 +426,41 @@ def test_baseline_recompute_accepts_proven_advanced_epoch() -> None:
     }
 
 
+def test_pre_action_older_epoch_is_skipped_until_causal_feedback() -> None:
+    factual = _candidate("factual", epoch=7)
+    reuse = _candidate("reuse", epoch=7)
+    erc = _candidate("erc", epoch=7, cost=0.1)
+    action = _action(1, 1, _plans((factual,), (reuse,), (erc,)))
+
+    summary = evaluate_expected_recovery(
+        (action,),
+        (
+            _access(
+                2,
+                "factual",
+                source="ssd_promotion",
+                cost=0.7,
+                epoch=6,
+                tier="ssd",
+            ),
+            _access(
+                3,
+                "factual",
+                source="cpu_primary",
+                cost=0.4,
+                epoch=7,
+                tier="cpu",
+            ),
+        ),
+        trace_end_clean_serial=65,
+    )
+
+    assert summary["paired_count"] == 1
+    assert summary["censors"]["epoch_mismatch"] == 0
+    assert summary["paired_actions"][0]["stale_pre_action_observations"] == 1
+    assert summary["loss_by_expert"]["lru"] == pytest.approx(0.4)
+
+
 @pytest.mark.parametrize(
     "observation",
     (

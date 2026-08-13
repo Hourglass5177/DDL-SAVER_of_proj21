@@ -559,6 +559,7 @@ def _evaluate_action(
         if action.mutation_sequence is None
         else action.mutation_sequence
     )
+    stale_pre_action_observations = 0
 
     for serial in range(action.clean_serial, min(deadline, trace_end) + 1):
         converged = tuple(
@@ -604,6 +605,19 @@ def _evaluate_action(
                 and observed.epoch is not None
                 and observed.epoch > candidate.epoch
             )
+            if (
+                candidate.epoch is not None
+                and observed.epoch is not None
+                and observed.epoch < candidate.epoch
+                and observed.source in {"cpu_primary", "ssd_promotion"}
+            ):
+                # External loads capture their residency epoch at prepare
+                # time and may complete after this action was applied.  A
+                # lower monotonic generation therefore predates the action;
+                # it is not feedback about this action.  Ignore it and keep
+                # waiting for a causally eligible observation or maturity.
+                stale_pre_action_observations += 1
+                continue
             if observed.epoch != candidate.epoch and not baseline_recompute:
                 return None, _censor(
                     action,
@@ -670,6 +684,7 @@ def _evaluate_action(
         {
             **_action_output_fields(action),
             "release_units": action.total_release_units,
+            "stale_pre_action_observations": stale_pre_action_observations,
             "loss_vector": tuple(losses[expert] for expert in _EXPERTS),
             "loss_by_expert": losses,
             "attributions": tuple(
@@ -1055,7 +1070,10 @@ def _parse_snapshot_plans(
     online_erc_plan_content_ids = None
     clean_erc_matches_online_erc = None
     online_erc_source_safe = None
-    if "online_candidates" in snapshot:
+    if (
+        "online_candidates" in snapshot
+        and _name(snapshot["tier"], "tier").lower() == "gpu"
+    ):
         online_candidates = _parse_candidates(snapshot["online_candidates"])
         online_by_content = {
             candidate.content_id: candidate for candidate in online_candidates

@@ -1429,21 +1429,28 @@ class SAVERPolicyCoordinator:
                     )
                     for candidate in legal_candidates
                 ],
-                online_candidates=[
-                    self._expected_recovery_candidate(
-                        content_id=cast(bytes, candidate.logical_content_id),
-                        keys=cast(
-                            tuple[OffloadKey, ...], candidate.physical_keys
-                        ),
-                        release_units=candidate.release_units,
-                        lru_event=candidate.lru_event,
-                        tier=tier_name,
-                        request_id=request_id,
-                        fallback_cache=fallback_cache,
-                        feature_mode="online",
-                    )
-                    for candidate in legal_candidates
-                ],
+                online_candidates=(
+                    [
+                        self._expected_recovery_candidate(
+                            content_id=cast(
+                                bytes, candidate.logical_content_id
+                            ),
+                            keys=cast(
+                                tuple[OffloadKey, ...],
+                                candidate.physical_keys,
+                            ),
+                            release_units=candidate.release_units,
+                            lru_event=candidate.lru_event,
+                            tier=tier_name,
+                            request_id=request_id,
+                            fallback_cache=fallback_cache,
+                            feature_mode="online",
+                        )
+                        for candidate in legal_candidates
+                    ]
+                    if tier_name == "gpu"
+                    else None
+                ),
             )
         if (not experts_agree or direct_recovery) and self.metrics is not None:
             self.metrics.record(
