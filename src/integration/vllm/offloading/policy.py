@@ -1352,6 +1352,39 @@ class SAVERPolicyCoordinator:
             ),
         )
 
+    def select_indexed_cold_last_copy(
+        self,
+        required_units: int,
+        *,
+        tier: Tier | str,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> tuple[OffloadKey, ...] | None:
+        """Select exact, globally cold one-shot groups for irreversible loss."""
+
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+
+        def cold_one_shot(candidate: ResidentCandidate) -> bool:
+            return bool(
+                legal(candidate)
+                and candidate.value.reuse_count == 0
+                and candidate.value.request_seen_count
+                <= candidate.release_units
+            )
+
+        plan = self.resident_candidates.plan(
+            tier_name,
+            "reuse_prefix",
+            required_units,
+            cold_one_shot,
+        )
+        if plan is None:
+            return None
+        return cast(tuple[OffloadKey, ...], plan.physical_keys)
+
     @staticmethod
     def _take_regret2_groups(
         groups: Iterable[_Regret2CandidateGroup], required_units: int
@@ -3488,6 +3521,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             len(self.blocks) / max(1, self.cache_capacity)
         )
         indexed_regret2 = None
+        indexed_cold_last_copy = None
         if (
             exact_plan is None
             and self.coordinator.policy_mode == "regret2"
@@ -3508,17 +3542,34 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         return False
                 return True
 
-            indexed_regret2 = self.coordinator.select_indexed_regret2_eviction(
-                n,
-                tier=Tier.CPU,
-                request_id=request_id,
-                legal=legal,
-            )
-            if indexed_regret2 is None and not promotion:
+            if destructive_promotion:
+                indexed_cold_last_copy = (
+                    self.coordinator.select_indexed_cold_last_copy(
+                        n,
+                        tier=Tier.CPU,
+                        legal=legal,
+                    )
+                )
+            else:
+                indexed_regret2 = (
+                    self.coordinator.select_indexed_regret2_eviction(
+                        n,
+                        tier=Tier.CPU,
+                        request_id=request_id,
+                        legal=legal,
+                    )
+                )
+            if destructive_promotion and indexed_cold_last_copy is None:
+                return None
+            if (
+                indexed_regret2 is None
+                and indexed_cold_last_copy is None
+                and not promotion
+            ):
                 return None
         physical_window = (
             ()
-            if indexed_regret2 is not None
+            if indexed_regret2 is not None or indexed_cold_last_copy is not None
             else tuple(
                 islice(self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW)
             )
@@ -3552,15 +3603,11 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             if not valid:
                 self._capture_eviction_shortfall(n, protected)
                 return None
+        elif indexed_cold_last_copy is not None:
+            selected = list(indexed_cold_last_copy)
+            regret2_token = None
         elif indexed_regret2 is not None:
-            indexed_selected, regret2_token, indexed_reason = indexed_regret2
-            if (
-                destructive_promotion
-                and indexed_reason != "regret2_experts_agree"
-            ):
-                self.coordinator.discard_regret2_selection(regret2_token)
-                self._capture_eviction_shortfall(n, protected)
-                return None
+            indexed_selected, regret2_token, _indexed_reason = indexed_regret2
             selected = list(indexed_selected)
         else:
             selected: list[OffloadKey] | None = None

@@ -546,7 +546,7 @@ def test_regret2_promotion_uses_global_indexed_safe_candidate() -> None:
     assert policy.pop_eviction_shortfall() is None
 
 
-def test_destructive_promotion_rejects_regret2_expert_disagreement(
+def test_destructive_promotion_rejects_when_no_cold_one_shot_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     coordinator = SAVERPolicyCoordinator(
@@ -559,20 +559,17 @@ def test_destructive_promotion_rejects_regret2_expert_disagreement(
     victims = (_key(251), _key(252))
     for index, key in enumerate(victims):
         policy.insert(key, _block(index))
-    discarded: list[int | None] = []
     monkeypatch.setattr(
         coordinator,
-        "select_indexed_regret2_eviction",
-        lambda *_args, **_kwargs: (
-            victims,
-            17,
-            "regret2_indexed_expert",
-        ),
+        "select_indexed_cold_last_copy",
+        lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
         coordinator,
-        "discard_regret2_selection",
-        lambda token: discarded.append(token) or True,
+        "select_indexed_regret2_eviction",
+        lambda *_args, **_kwargs: pytest.fail(
+            "irreversible promotion must not use online expert arbitration"
+        ),
     )
     policy.stage_eviction_once(
         "destructive-disagreement",
@@ -582,7 +579,31 @@ def test_destructive_promotion_rejects_regret2_expert_disagreement(
 
     assert policy.evict(2, set()) is None
     assert tuple(policy.blocks) == victims
-    assert discarded == [17]
+
+
+def test_destructive_promotion_selects_cold_one_shot_before_reused_group() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    reused, cold = _key(253), _key(254)
+    coordinator._state(reused).reuse_count = 1
+    policy.insert(reused, _block(0))
+    policy.insert(cold, _block(1))
+    policy.stage_eviction_once(
+        "destructive-cold",
+        promotion=True,
+        destructive_promotion=True,
+    )
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [cold]
+    assert reused in policy.blocks
 
 
 def test_active_chain_promotion_offers_lru_victim_without_ranking_unsafe(
