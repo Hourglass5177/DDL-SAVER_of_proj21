@@ -1051,6 +1051,85 @@ def test_regret2_scan_drift_shadow_adds_only_an_unscored_observation_tail():
     ) == 384
 
 
+def test_regret2_recovery_cost_contrast_has_equal_frequency_and_tier_pressure():
+    point = build_regret2_point("regret2-recovery-cost-contrast")
+    tokenizer = _CharacterTokenizer()
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    manifest = build_canonical_manifest(point, rows, tokenizer, request_rate=3.0)
+
+    assert len(point.requests) == len(rows) == 544
+    phases = tuple(dict.fromkeys(request.phase for request in point.requests))
+    assert [len(_phase_requests(point, phase)) for phase in phases] == [
+        *([48] * 10),
+        64,
+    ]
+    assert [zone for _phase, zone in point.tier_capacity.expected_zone_by_phase] == [
+        "cpu",
+        "cpu",
+        "ssd",
+        "ssd",
+        "ssd",
+        "overflow",
+        "overflow",
+        "overflow",
+        "overflow",
+        "overflow",
+        "overflow",
+    ]
+    assert point.output_probe is True
+    assert point.output_probe_request_id is None
+    assert point.output_probe_expected_source == "any_external"
+    assert [window["score"] for window in manifest["scored_windows"]] == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+    ]
+
+    candidate_phases = {
+        "cpu-bootstrap",
+        "cpu-maturity",
+        "tiered-recall",
+        "contrast-a",
+        "contrast-b",
+        "contrast-c",
+        "contrast-verify",
+    }
+    candidates = {
+        request.leaf_id
+        for request in point.requests
+        if "-candidate-" in request.leaf_id
+    }
+    assert len(candidates) == 24
+    for phase in candidate_phases:
+        counts = {
+            leaf: sum(
+                request.phase == phase and request.leaf_id == leaf
+                for request in point.requests
+            )
+            for leaf in candidates
+        }
+        assert set(counts.values()) == {2}
+    assert {
+        point.node_map()[leaf].block_count for leaf in candidates
+    } == {8}
+    assert all(
+        point.node_map()[leaf].parent_id is None
+        for leaf in candidates
+    )
+    pressure = manifest["resource_pool"]["tier_pressure_contract"]
+    assert list(pressure["working_set_blocks_by_phase"].values()) == [
+        192, 192, 384, 384, 576, 768, 768, 768, 768, 768, 768
+    ]
+
+
 def test_regret2_branch_tier_has_real_growth_edges_and_materialized_parent_lcp():
     point = build_regret2_point("regret2-branch-tier-480")
     tokenizer = _CharacterTokenizer()

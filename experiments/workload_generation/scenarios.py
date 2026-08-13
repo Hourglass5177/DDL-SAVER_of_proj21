@@ -1531,6 +1531,131 @@ def build_regret2_scan_drift_shadow_point() -> WorkloadPointSpec:
     )
 
 
+def build_regret2_recovery_cost_contrast_point() -> WorkloadPointSpec:
+    """Exercise cost-aware choices across real CPU/SSD/recompute pressure."""
+
+    point_id = "regret2-recovery-cost-contrast-shadow-544"
+    qualification_phases = (
+        "cpu-bootstrap",
+        "cpu-maturity",
+        "spill-one",
+        "tiered-recall",
+        "spill-two",
+        "overflow-seed",
+        "contrast-a",
+        "contrast-b",
+        "contrast-c",
+        "contrast-verify",
+    )
+    cooldown_phase = "feedback-cooldown"
+    phase_order = (*qualification_phases, cooldown_phase)
+    nodes: list[ContentNode] = []
+    candidates: list[str] = []
+    pressure: list[list[str]] = [[], [], []]
+
+    # Names are trace-audit identities only.  The policy sees opaque content
+    # keys and real residency/cost observations, never these classes.
+    for group in range(8):
+        for kind in ("c", "s", "r"):
+            leaf = f"{point_id}-candidate-{kind}-{group:02d}"
+            nodes.append(ContentNode(leaf, None, 8))
+            candidates.append(leaf)
+    for wave in range(3):
+        for index in range(24):
+            leaf = f"{point_id}-pressure-{wave}-{index:02d}"
+            nodes.append(ContentNode(leaf, None, 8))
+            pressure[wave].append(leaf)
+
+    requests: list[RequestSpec] = []
+
+    def append(phase_index: int, leaf: str, ordinal: int) -> None:
+        phase = phase_order[phase_index]
+        requests.append(
+            RequestSpec(
+                request_id=f"{point_id}-w{phase_index:02d}-{ordinal:02d}",
+                timestamp=float(len(requests)),
+                leaf_id=leaf,
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase=phase,
+                scenario=phase,
+                tenant_id=f"root-{ordinal % 24:02d}",
+                epoch=phase_index,
+                score_window=phase,
+            )
+        )
+
+    # Two equal observations per root keep every candidate in the same
+    # frequency bucket.  Rotating order prevents one audit class from gaining
+    # a permanent LRU advantage.
+    candidate_orders = (
+        tuple(candidates),
+        tuple(candidates),
+        tuple(candidates),
+        tuple(candidates[8:] + candidates[:8]),
+        tuple(candidates[16:] + candidates[:16]),
+        tuple(reversed(candidates)),
+    )
+    for phase_index, order in zip((0, 1), candidate_orders[:2]):
+        for repeat in range(2):
+            for ordinal, leaf in enumerate(order):
+                append(phase_index, leaf, repeat * 24 + ordinal)
+    for phase_index, wave in ((2, 0),):
+        for repeat in range(2):
+            for ordinal, leaf in enumerate(pressure[wave]):
+                append(phase_index, leaf, repeat * 24 + ordinal)
+    for repeat in range(2):
+        for ordinal, leaf in enumerate(candidate_orders[2]):
+            append(3, leaf, repeat * 24 + ordinal)
+    for phase_index, wave in ((4, 1), (5, 2)):
+        for repeat in range(2):
+            for ordinal, leaf in enumerate(pressure[wave]):
+                append(phase_index, leaf, repeat * 24 + ordinal)
+    for phase_index, order in zip((6, 7, 8, 9), candidate_orders[2:]):
+        for repeat in range(2):
+            for ordinal, leaf in enumerate(order):
+                append(phase_index, leaf, repeat * 24 + ordinal)
+
+    for offset in range(64):
+        requests.append(
+            RequestSpec(
+                request_id=f"{point_id}-cooldown-{offset:03d}",
+                timestamp=float(len(requests)),
+                leaf_id=candidates[offset % len(candidates)],
+                suffix_blocks=0,
+                suffix_tokens=1,
+                output_tokens=OUTPUT_TOKENS,
+                phase=cooldown_phase,
+                scenario=cooldown_phase,
+                tenant_id=f"root-{offset % len(candidates):02d}",
+                epoch=10,
+                score_window=cooldown_phase,
+            )
+        )
+
+    point = _build_regret2_windowed_point(
+        point_id,
+        phase_order=phase_order,
+        scored_phase_order=qualification_phases,
+        nodes=nodes,
+        requests=requests,
+        session_count=96,
+        description=(
+            "Equal-frequency candidates repeatedly recalled after real CPU, "
+            "SSD, and overflow pressure expose recovery-cost-aware choices."
+        ),
+    )
+    point = replace(
+        point,
+        output_probe=True,
+        output_probe_request_id=None,
+        output_probe_expected_source="any_external",
+    )
+    point.validate()
+    return point
+
+
 def build_regret2_branch_tier_point() -> WorkloadPointSpec:
     point_id = "regret2-branch-tier-480"
     phase_order = (
@@ -1763,6 +1888,7 @@ def build_regret2_workloads() -> tuple[WorkloadPointSpec, ...]:
         build_regret2_long_trace_point(),
         build_regret2_scan_drift_point(),
         build_regret2_scan_drift_shadow_point(),
+        build_regret2_recovery_cost_contrast_point(),
         build_regret2_branch_tier_point(),
         build_regret2_stable_rag_point(),
         build_regret2_extension_point(),
@@ -1777,6 +1903,9 @@ def build_regret2_point(point_id: str) -> WorkloadPointSpec:
         "regret2-long": "regret2-long-480",
         "regret2-scan-drift": "regret2-scan-drift-480",
         "regret2-scan-drift-shadow": "regret2-scan-drift-shadow-544",
+        "regret2-recovery-cost-contrast": (
+            "regret2-recovery-cost-contrast-shadow-544"
+        ),
         "regret2-branch-tier": "regret2-branch-tier-480",
         "regret2-stable-rag": "regret2-stable-rag-480",
         "regret2-extension": "regret2-extension-800",
@@ -1820,6 +1949,7 @@ __all__ = [
     "build_regret2_point",
     "build_regret2_scan_drift_point",
     "build_regret2_scan_drift_shadow_point",
+    "build_regret2_recovery_cost_contrast_point",
     "build_regret2_smoke_point",
     "build_regret2_stable_rag_point",
     "build_regret2_workloads",
