@@ -1907,7 +1907,7 @@ def test_online_zero_risk_budget_keeps_probability_only_fast_path(
     assert "cache_hit" not in opportunity
 
 
-def test_online_gpu_records_risk_budget_exclusion_reason() -> None:
+def test_online_risk_budget_skips_gpu_third_expert_hot_path() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -1935,6 +1935,9 @@ def test_online_gpu_records_risk_budget_exclusion_reason() -> None:
     )
 
     assert result is not None
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["fail_reason"] == "gpu_p_only_last_copy_partition"
-    assert opportunity["cache_hit"] is False
+    assert result[2] == "regret2_expert"
+    assert metrics.named("erc_decision_opportunity") == []
+    assert metrics.named("regret2_plan_selected")[-1]["expert"] in {
+        "lru",
+        "reuse_prefix",
+    }

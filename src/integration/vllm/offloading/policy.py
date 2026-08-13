@@ -2250,8 +2250,14 @@ class SAVERPolicyCoordinator:
             return None
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         recovery_groups: tuple[_Regret2CandidateGroup, ...] | None = None
+        risk_budget_gpu_disabled = bool(
+            self.expected_recovery_mode == "online"
+            and self.expected_recovery_online_risk_budget > 0.0
+            and tier_name == "gpu"
+        )
         recovery_enabled = bool(
             self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES
+            and not risk_budget_gpu_disabled
             and (
                 self.expected_recovery_mode != "online"
                 or (
@@ -2377,26 +2383,29 @@ class SAVERPolicyCoordinator:
             for plan in active_plans[1:]
         )
         if experts_agree and not direct_recovery:
-            self._record_expected_recovery_plan_status(
-                request_id=request_id,
-                tier=tier_name,
-                path="gpu_native",
-                available=recovery_groups is not None,
-                baseline_content_ids=(group.content_id for group in lru_groups),
-                reuse_content_ids=(
-                    group.content_id for group in value_groups
-                ),
-                recovery_content_ids=(
-                    (group.content_id for group in recovery_groups)
-                    if recovery_groups is not None
-                    else ()
-                ),
-                recovery_fallback_sources=(
-                    recovery_plan.fallback_sources
-                    if recovery_plan is not None
-                    else ()
-                ),
-            )
+            if not risk_budget_gpu_disabled:
+                self._record_expected_recovery_plan_status(
+                    request_id=request_id,
+                    tier=tier_name,
+                    path="gpu_native",
+                    available=recovery_groups is not None,
+                    baseline_content_ids=(
+                        group.content_id for group in lru_groups
+                    ),
+                    reuse_content_ids=(
+                        group.content_id for group in value_groups
+                    ),
+                    recovery_content_ids=(
+                        (group.content_id for group in recovery_groups)
+                        if recovery_groups is not None
+                        else ()
+                    ),
+                    recovery_fallback_sources=(
+                        recovery_plan.fallback_sources
+                        if recovery_plan is not None
+                        else ()
+                    ),
+                )
             if self.expected_recovery_shadow:
                 self._record_expected_recovery_snapshot(
                     request_id=request_id,
@@ -2495,28 +2504,33 @@ class SAVERPolicyCoordinator:
             for content_id in decision.plan.logical_content_ids
             for key in selected_groups[content_id].keys
         )
-        self._record_expected_recovery_plan_status(
-            request_id=request_id,
-            tier=tier_name,
-            path="gpu_native",
-            available=recovery_groups is not None,
-            baseline_content_ids=(group.content_id for group in lru_groups),
-            reuse_content_ids=(group.content_id for group in value_groups),
-            recovery_content_ids=(
-                (group.content_id for group in recovery_groups)
-                if recovery_groups is not None
-                else ()
-            ),
-            recovery_fallback_sources=(
-                recovery_plan.fallback_sources
-                if recovery_plan is not None
-                else ()
-            ),
-            selected_recovery=(
-                decision.expert == "expected_recovery_cost"
-            ),
-            recovery_participating=online_recovery,
-        )
+        if not risk_budget_gpu_disabled:
+            self._record_expected_recovery_plan_status(
+                request_id=request_id,
+                tier=tier_name,
+                path="gpu_native",
+                available=recovery_groups is not None,
+                baseline_content_ids=(
+                    group.content_id for group in lru_groups
+                ),
+                reuse_content_ids=(
+                    group.content_id for group in value_groups
+                ),
+                recovery_content_ids=(
+                    (group.content_id for group in recovery_groups)
+                    if recovery_groups is not None
+                    else ()
+                ),
+                recovery_fallback_sources=(
+                    recovery_plan.fallback_sources
+                    if recovery_plan is not None
+                    else ()
+                ),
+                selected_recovery=(
+                    decision.expert == "expected_recovery_cost"
+                ),
+                recovery_participating=online_recovery,
+            )
         if self.expected_recovery_shadow:
             self._record_expected_recovery_snapshot(
                 request_id=request_id,
