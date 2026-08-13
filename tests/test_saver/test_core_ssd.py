@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from vllm.v1.kv_offload.base import ReqContext
-from vllm.v1.kv_offload.tiering.base import JobMetadata
+from vllm.v1.kv_offload.tiering.base import JobMetadata, JobResult
 
 from src.integration.vllm.offloading import ssd_tier as ssd_module
 from src.integration.vllm.offloading.io_executor import CancelDisposition
@@ -62,6 +62,21 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
                 return result
         time.sleep(0.005)
     raise AssertionError(f"job {job_id} did not finish")
+
+
+def test_completion_ready_tracks_future_until_scheduler_poll(tmp_path):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    tier = _tier(tmp_path, rows)
+    try:
+        tier.submit_store(_job(1, [_key(1)], [0]))
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not tier.completion_ready():
+            time.sleep(0.005)
+        assert tier.completion_ready()
+        assert list(tier.get_finished_jobs()) == [JobResult(1, True)]
+        assert not tier.completion_ready()
+    finally:
+        tier.shutdown()
 
 
 class _RecordingMetrics:
