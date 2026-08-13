@@ -106,7 +106,7 @@ def _access(
     )
 
 
-def test_cheap_hot_beats_recompute_cold_with_exact_units() -> None:
+def test_rank_robust_cost_expert_preserves_frequency_boundaries() -> None:
     planner = ExpectedRecoveryPlanner()
     hot = _candidate("hot", units=2, reuse=10, seen=10, source="cpu", cost=0.1)
     cold = _candidate("cold", units=2, reuse=0, seen=0, source="recompute", cost=1.0)
@@ -116,10 +116,22 @@ def test_cheap_hot_beats_recompute_cold_with_exact_units() -> None:
     assert plans is not None
     assert tuple(plan.expert for plan in plans) == EXPERTS
     assert all(plan.total_release_units == 2 for plan in plans)
-    assert plans[2].content_ids == ("hot",)
+    assert plans[2].content_ids == ("cold",)
     assert planner.q(hot) == pytest.approx(11 / 12)
     assert planner.p(hot) == pytest.approx(11 / 12)
     assert planner.erc(hot) == pytest.approx(11 / 120)
+
+    cheap = _candidate("cheap", reuse=2, seen=3, age=1, cost=0.1)
+    expensive = _candidate("expensive", reuse=2, seen=3, age=1, cost=0.9)
+    probationary = _candidate(
+        "probationary", reuse=2, seen=3, age=0, cost=0.1
+    )
+    tied = planner.plan(
+        "expected_recovery_cost", (expensive, cheap, probationary), 1
+    )
+
+    assert tied is not None
+    assert tied.content_ids == ("probationary",)
 
 
 def test_candidate_validation_and_planner_fail_closed() -> None:
@@ -827,6 +839,31 @@ def test_native_sidecar_events_build_one_strict_paired_action() -> None:
     assert result["loss_by_expert"] == pytest.approx(
         {"lru": 0.8, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
     )
+
+
+def test_native_sidecar_scores_only_manifest_request_ids() -> None:
+    rows = _sidecar_fixture()
+    for row in rows:
+        if row.get("request_id") == "action":
+            row["request_id"] = "cmpl-canonical-action-0-deadbeef"
+
+    scored = evaluate_expected_recovery_events(
+        rows, scored_request_ids={"canonical-action"}
+    )
+    warmup_only = evaluate_expected_recovery_events(
+        rows, scored_request_ids={"different-action"}
+    )
+    no_scored_windows = evaluate_expected_recovery_events(
+        rows, scored_request_ids=set()
+    )
+
+    assert scored["action_count"] == 1
+    assert scored["sidecar"]["action_event_count"] == 1
+    assert scored["sidecar"]["total_action_event_count"] == 1
+    assert warmup_only["action_count"] == 0
+    assert warmup_only["sidecar"]["action_event_count"] == 0
+    assert warmup_only["sidecar"]["total_action_event_count"] == 1
+    assert no_scored_windows["action_count"] == 0
 
 
 def test_native_sidecar_conflicting_access_fails_closed() -> None:

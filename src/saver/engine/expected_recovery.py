@@ -170,13 +170,20 @@ class ExpectedRecoveryPlanner:
             )
         if expert != "expected_recovery_cost":
             raise ValueError(f"unknown expert: {expert}")
-        value = cls.erc(candidate)
-        if value is None:
+        if candidate.fallback_cost is None:
             raise ValueError("expected recovery cost requires fallback_cost")
+        # Reuse frequency is a robust ordinal signal, but the current online
+        # counters do not calibrate an absolute reuse probability: for recurring
+        # content reuse_count and clean_seen_count grow almost in lockstep.  Keep
+        # that strong ordinal evidence intact and use recovery cost plus
+        # probationary age only inside an equal-evidence bucket.  This prevents
+        # a noisy cost estimate from crossing a reuse-frequency boundary while
+        # still encoding information absent from the two existing experts.
         return (
-            value,
+            candidate.reuse_count,
+            candidate.clean_seen_count,
             candidate.fallback_cost,
-            cls.p(candidate),
+            candidate.clean_age,
             candidate.lru_event,
             -candidate.token_start,
             stable,
@@ -426,6 +433,22 @@ def _observation_key(observation: AccessObservation) -> tuple[Any, ...]:
 
 def _request_key(value: ShadowAction | AccessObservation) -> tuple[Any, ...]:
     return value.request_id, _stable_id(value.request_instance)
+
+
+def _request_is_scored(
+    request_id: Any,
+    scored_request_ids: frozenset[str] | None,
+) -> bool:
+    if scored_request_ids is None:
+        return True
+    if not isinstance(request_id, str):
+        return False
+    if request_id in scored_request_ids:
+        return True
+    return any(
+        request_id.startswith(f"cmpl-{canonical_id}-")
+        for canonical_id in scored_request_ids
+    )
 
 
 def _action_mutation(action: ShadowAction) -> ExpectedRecoveryMutation:
@@ -883,11 +906,17 @@ def _parse_snapshot_plans(
 
 def _reduce_expected_recovery_stream(
     indexed_rows: tuple[tuple[int, Mapping[str, Any]], ...],
+    scored_request_ids: frozenset[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     errors = _empty_extraction_errors()
     rows = tuple(row for _index, row in indexed_rows)
     action_rows = tuple(
         row for row in rows if row.get("event") == "expected_recovery_action"
+    )
+    scored_action_rows = tuple(
+        row
+        for row in action_rows
+        if _request_is_scored(row.get("request_id"), scored_request_ids)
     )
     mutation_rows = tuple(
         row
@@ -1124,6 +1153,9 @@ def _reduce_expected_recovery_stream(
     for index, row in indexed_rows:
         if row.get("event") != "expected_recovery_action":
             continue
+        score_action = _request_is_scored(
+            row.get("request_id"), scored_request_ids
+        )
         valid_action = index in mutation_by_row
         request_key = row_request_key.get(index)
         terminal_fact = terminals.get(request_key) if request_key is not None else None
@@ -1133,7 +1165,7 @@ def _reduce_expected_recovery_stream(
             valid_action = False
         elif not terminal_fact[1]:
             valid_action = False
-        elif terminal_fact[0].get("commit_allowed") is True:
+        elif score_action and terminal_fact[0].get("commit_allowed") is True:
             committed_action_event_count += 1
 
         snapshot_id = row.get("snapshot_id")
@@ -1181,6 +1213,8 @@ def _reduce_expected_recovery_stream(
             used_action_sequences.add(int(action_sequence))
 
         if not valid_action:
+            continue
+        if not score_action:
             continue
         extracted_action_count += 1
         terminal, _terminal_valid = terminal_fact
@@ -1268,7 +1302,8 @@ def _reduce_expected_recovery_stream(
     metadata = {
         "snapshot_count": len(snapshots),
         "discarded_snapshot_count": len(discarded),
-        "action_event_count": len(action_rows),
+        "action_event_count": len(scored_action_rows),
+        "total_action_event_count": len(action_rows),
         "committed_action_event_count": committed_action_event_count,
         "extracted_action_count": extracted_action_count,
         "mutation_event_count": len(mutation_rows),
@@ -1316,6 +1351,7 @@ def _failed_event_result(
                 "snapshot_count": 0,
                 "discarded_snapshot_count": 0,
                 "action_event_count": action_event_count,
+                "total_action_event_count": action_event_count,
                 "committed_action_event_count": 0,
                 "extracted_action_count": 0,
                 "mutation_event_count": 0,
@@ -1338,6 +1374,8 @@ def _failed_event_result(
 
 def _evaluate_expected_recovery_events(
     events: Iterable[Mapping[str, Any]],
+    *,
+    scored_request_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     indexed_rows: list[tuple[int, dict[str, Any]]] = []
     errors = _empty_extraction_errors()
@@ -1382,7 +1420,9 @@ def _evaluate_expected_recovery_events(
             or segment_id is None
         ):
             errors["invalid_namespace"] += 1
-            if event == "expected_recovery_action":
+            if event == "expected_recovery_action" and _request_is_scored(
+                row.get("request_id"), scored_request_ids
+            ):
                 invalid_namespace_actions += 1
             continue
         base = (role, int(pid), segment_id)
@@ -1402,7 +1442,9 @@ def _evaluate_expected_recovery_events(
     )
     for stream_key in ordered_stream_keys:
         stream_rows = streams[stream_key]
-        result, metadata = _reduce_expected_recovery_stream(tuple(stream_rows))
+        result, metadata = _reduce_expected_recovery_stream(
+            tuple(stream_rows), scored_request_ids
+        )
         stream_results.append((stream_key, result, metadata))
 
     censors: dict[str, int] = defaultdict(
@@ -1431,6 +1473,7 @@ def _evaluate_expected_recovery_events(
         "snapshot_count": 0,
         "discarded_snapshot_count": 0,
         "action_event_count": invalid_namespace_actions,
+        "total_action_event_count": invalid_namespace_actions,
         "committed_action_event_count": 0,
         "extracted_action_count": 0,
         "mutation_event_count": 0,
@@ -1548,11 +1591,23 @@ def _evaluate_expected_recovery_events(
 
 def evaluate_expected_recovery_events(
     events: Iterable[Mapping[str, Any]],
+    *,
+    scored_request_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed reduction of producer- and segment-scoped sidecar events."""
 
     try:
-        return _evaluate_expected_recovery_events(events)
+        scored = (
+            None
+            if scored_request_ids is None
+            else frozenset(
+                _name(value, "scored_request_id")
+                for value in scored_request_ids
+            )
+        )
+        return _evaluate_expected_recovery_events(
+            events, scored_request_ids=scored
+        )
     except Exception:  # noqa: BLE001 - the native reducer must never escape
         return _failed_event_result()
 

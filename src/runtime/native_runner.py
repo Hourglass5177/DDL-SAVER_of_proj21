@@ -1620,6 +1620,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     manifest_path = args.manifest or args.trace.with_name("manifest.json")
     requests, manifest = load_trace(args.trace, args.manifest)
+    scored_windows = manifest.get("scored_windows")
+    expected_recovery_scored_request_ids = (
+        None
+        if scored_windows is None
+        else {
+            str(request_id)
+            for window in scored_windows
+            if isinstance(window, dict) and window.get("score") is True
+            for request_id in window.get("request_ids", ())
+        }
+    )
     override_output_probe(manifest, args)
     validate_native_geometry(args, requests)
     command = build_server_command(args, metrics_dir=metrics_dir, run_id=run_id)
@@ -1652,7 +1663,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             resources = resource_sampler.stop()
             resource_sampler = None
             time.sleep(0.15)
-            measured_saver_metrics = aggregate_metrics(metrics_dir, run_id)
+            measured_saver_metrics = aggregate_metrics(
+                metrics_dir,
+                run_id,
+                expected_recovery_scored_request_ids=(
+                    expected_recovery_scored_request_ids
+                ),
+            )
             probe_target = select_output_probe_target(
                 manifest,
                 requests,
@@ -1683,7 +1700,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     output_comparison = compare_outputs(
         results, args.reference_result, run_contract if args.reference_result else None
     )
-    probe_saver_metrics = aggregate_metrics(metrics_dir, run_id)
+    probe_saver_metrics = aggregate_metrics(
+        metrics_dir,
+        run_id,
+        expected_recovery_scored_request_ids=(
+            expected_recovery_scored_request_ids
+        ),
+    )
     output_isolation_run = qualify_output_isolation(
         output_isolation_run, probe_saver_metrics
     )

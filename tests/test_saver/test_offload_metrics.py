@@ -154,10 +154,9 @@ def test_expected_recovery_sidecar_is_reduced_into_native_summary(
 
     shadow = summary["expected_recovery_shadow"]
     assert shadow["schema_version"] == "saver.expected-recovery-shadow.v1"
-    assert shadow["event_stream"] == {
-        "event_count": 1,
-        "parse_errors": (),
-    }
+    assert shadow["event_stream"]["event_count"] == 1
+    assert shadow["event_stream"]["max_timestamp_ns"] > 0
+    assert shadow["event_stream"]["parse_errors"] == ()
     assert shadow["gate"]["passes"] is False
 
 

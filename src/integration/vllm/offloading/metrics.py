@@ -340,7 +340,12 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
     }
 
 
-def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
+def aggregate_metrics(
+    root: str | Path,
+    expected_run_id: str,
+    *,
+    expected_recovery_scored_request_ids: set[str] | None = None,
+) -> dict[str, Any]:
     """Reduce raw events into counters, latency distributions and GPU loads."""
     _flush_all()
     directory = Path(root)
@@ -435,12 +440,20 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         )
 
         expected_recovery_shadow = evaluate_expected_recovery_events(
-            expected_recovery_events
+            expected_recovery_events,
+            scored_request_ids=expected_recovery_scored_request_ids,
         )
         checks = dict(expected_recovery_shadow["gate"]["checks"])
         checks["event_stream_parse_errors==0"] = not parse_errors
         expected_recovery_shadow["event_stream"] = {
             "event_count": len(expected_recovery_events),
+            "max_timestamp_ns": max(
+                (
+                    int(event.get("timestamp_ns", 0) or 0)
+                    for event in expected_recovery_events
+                ),
+                default=0,
+            ),
             "parse_errors": tuple(parse_errors),
         }
         expected_recovery_shadow["gate"] = {
