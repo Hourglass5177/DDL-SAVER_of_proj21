@@ -273,6 +273,7 @@ class ShadowAction:
     clean_erc_matches_online_erc: bool | None = None
     online_erc_source_safe: bool | None = None
     online_erc_backing_safe: bool | None = None
+    online_erc_fallback_sources: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         sequence = _integer(self.action_sequence, "action_sequence", minimum=0)
@@ -303,7 +304,10 @@ class ShadowAction:
             self.online_erc_backing_safe,
         )
         if online_ids is None:
-            if any(flag is not None for flag in online_flags):
+            if (
+                any(flag is not None for flag in online_flags)
+                or self.online_erc_fallback_sources is not None
+            ):
                 raise ValueError("online ERC flags require an online ERC plan")
         else:
             online_ids = tuple(_content_id(value) for value in online_ids)
@@ -314,6 +318,14 @@ class ShadowAction:
             if not all(isinstance(flag, bool) for flag in online_flags):
                 raise TypeError("online ERC flags must be bool")
             _set(self, "online_erc_plan_content_ids", online_ids)
+            if self.online_erc_fallback_sources is not None:
+                sources = tuple(
+                    _name(value, "online_erc_fallback_source").lower()
+                    for value in self.online_erc_fallback_sources
+                )
+                if len(sources) != len(online_ids):
+                    raise ValueError("online ERC sources must align with plan ids")
+                _set(self, "online_erc_fallback_sources", sources)
 
         plans = tuple(self.plans)
         if len(plans) != 3 or not all(isinstance(plan, ExpectedRecoveryPlan) for plan in plans):
@@ -529,6 +541,7 @@ def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
                 "clean_online_consistent": action.clean_erc_matches_online_erc,
                 "source_safe": action.online_erc_source_safe,
                 "backing_safe": action.online_erc_backing_safe,
+                "online_fallback_sources": action.online_erc_fallback_sources,
                 "online_support": action.online_support,
             }
         )
@@ -1036,6 +1049,7 @@ class _ParsedSnapshot:
     clean_erc_matches_online_erc: bool | None = None
     online_erc_source_safe: bool | None = None
     online_erc_backing_safe: bool | None = None
+    online_erc_fallback_sources: tuple[str, ...] | None = None
 
     @property
     def plans(self) -> tuple[ExpectedRecoveryPlan, ...] | None:
@@ -1052,6 +1066,7 @@ def _parsed_online_output_fields(snapshot: _ParsedSnapshot) -> dict[str, Any]:
         "clean_online_consistent": snapshot.clean_erc_matches_online_erc,
         "source_safe": snapshot.online_erc_source_safe,
         "backing_safe": snapshot.online_erc_backing_safe,
+        "online_fallback_sources": snapshot.online_erc_fallback_sources,
         "online_support": (
             snapshot.clean_erc_matches_online_erc is True
             and snapshot.online_erc_source_safe is True
@@ -1129,6 +1144,7 @@ def _parse_snapshot_plans(
     clean_erc_matches_online_erc = None
     online_erc_source_safe = None
     online_erc_backing_safe = None
+    online_erc_fallback_sources = None
     if (
         "online_candidates" in snapshot
         and _name(snapshot["tier"], "tier").lower() == "gpu"
@@ -1171,6 +1187,9 @@ def _parse_snapshot_plans(
         if online_plan is None:
             raise ValueError("online snapshot plan is unavailable")
         online_erc_plan_content_ids = online_plan.content_ids
+        online_erc_fallback_sources = tuple(
+            str(candidate.fallback_source) for candidate in online_plan.candidates
+        )
         clean_erc_matches_online_erc = (
             erc_plan is not None and erc_plan.content_ids == online_plan.content_ids
         )
@@ -1196,6 +1215,7 @@ def _parse_snapshot_plans(
         clean_erc_matches_online_erc=clean_erc_matches_online_erc,
         online_erc_source_safe=online_erc_source_safe,
         online_erc_backing_safe=online_erc_backing_safe,
+        online_erc_fallback_sources=online_erc_fallback_sources,
     )
 
 
@@ -1574,6 +1594,9 @@ def _reduce_expected_recovery_stream(
                     ),
                     online_erc_backing_safe=(
                         parsed_snapshot.online_erc_backing_safe
+                    ),
+                    online_erc_fallback_sources=(
+                        parsed_snapshot.online_erc_fallback_sources
                     ),
                 )
             )
