@@ -139,5 +139,5 @@ def test_online_recovery_frontier_is_bounded_and_does_not_scan_groups() -> None:
         "cpu", 1, lambda _candidate: True
     )
 
-    assert len(frontier) == 72
+    assert len(frontier) == 24
     assert frontier[0].logical_content_id == "content-0"

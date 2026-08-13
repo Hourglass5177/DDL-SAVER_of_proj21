@@ -742,7 +742,7 @@ class ResidentCandidateIndex:
     ) -> tuple[ResidentCandidate, ...]:
         """Return a bounded, non-mutating probability-first online frontier.
 
-        At most ``Q=min(N, max(64, 8*m+64), 256)`` heap nodes are examined.
+        At most ``Q=min(N, max(24, 4*m+8), 64)`` heap nodes are examined.
         ``N`` is the queue length and is available in O(1); the resident group
         table is never iterated.
         """
@@ -758,7 +758,7 @@ class ResidentCandidateIndex:
         tier = self._tier(tier)
         heap = self._online_recovery_heaps[tier]
         limit = min(
-            len(heap), max(64, 8 * selection_count + 64), 256
+            len(heap), max(24, 4 * selection_count + 8), 64
         )
         candidates: list[ResidentCandidate] = []
         for item in islice(heap.iter_ordered(), limit):
