@@ -748,16 +748,30 @@ async def run_output_isolation(
     while root.get("parent_request_id"):
         root_child = root
         root = request_by_id[str(root["parent_request_id"])]
-    assert root_child is not None
     model = _model_for_request(args, root)
     if model is None:
         return None
-    root_token_ids = _prompt_token_ids(args.model_path, str(root["prompt"]))
-    child_token_ids = _prompt_token_ids(
-        args.model_path, str(root_child["prompt"])
-    )
-    root_length = len(root_token_ids)
     block_tokens = int(root.get("block_tokens") or args.block_size)
+    if root_child is None:
+        # An independent-root trace still has a well-defined complete-block
+        # boundary.  Synthesize the cold prime from that boundary instead of
+        # requiring a materialized parent/child edge solely for qualification.
+        child_token_ids = _prompt_token_ids(
+            args.model_path, str(target["prompt"])
+        )
+        root_length = len(child_token_ids) // block_tokens * block_tokens
+        if root_length <= 0 or root_length >= len(child_token_ids):
+            return None
+        root_token_ids = child_token_ids[:root_length]
+        root_child = target
+    else:
+        root_token_ids = _prompt_token_ids(
+            args.model_path, str(root["prompt"])
+        )
+        child_token_ids = _prompt_token_ids(
+            args.model_path, str(root_child["prompt"])
+        )
+        root_length = len(root_token_ids)
     root_cache_boundary = root_length // block_tokens * block_tokens
     assert child_token_ids[:root_length] == root_token_ids
     probe_token_ids = child_token_ids[: root_length + 1]

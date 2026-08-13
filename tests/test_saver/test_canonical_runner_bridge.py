@@ -1034,6 +1034,99 @@ def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) ->
     assert qualified["valid"] is False
 
 
+def test_output_isolation_synthesizes_boundary_for_independent_root(
+    monkeypatch,
+) -> None:
+    calls = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        request_id = str(request["request_id"])
+        return {
+            "request_id": request_id,
+            "success": True,
+            "error": "",
+            "text": "same-output",
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
+            "cached_tokens": 0 if "prime" in request_id else 128,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, _prompt: list(range(129)),
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args: None,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(
+            ClientTimeout=lambda **_kwargs: None,
+            ClientSession=lambda **_kwargs: _ClientSession(),
+        ),
+    )
+    args = Namespace(
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+    )
+    request = {
+        "request_id": "independent",
+        "phase": "recall",
+        "prompt": "root",
+        "prompt_tokens": 129,
+        "block_tokens": 16,
+        "output_tokens": 2,
+    }
+
+    isolation = asyncio.run(
+        run_output_isolation(
+            args,
+            [request],
+            {
+                "target_request_id": "independent",
+                "expected_source": "cpu_primary",
+                "measured_target": {
+                    "cached_tokens": 128,
+                    "text": "same-output",
+                    "prompt_tokens": 129,
+                    "output_tokens": 2,
+                },
+                "reference_rows": [
+                    {"text": "prime"},
+                    {
+                        "cached_tokens": 112,
+                        "text": "same-output",
+                        "prompt_tokens": 129,
+                        "output_tokens": 2,
+                    },
+                ],
+            },
+        )
+    )
+
+    assert isolation is not None
+    assert isolation["root_request_id"] == "independent"
+    assert isolation["expected_cached_tokens"] == 128
+    assert [call["prompt_tokens"] for call in calls] == [129, 128, 129]
+    assert [call["prompt"] for call in calls] == [
+        list(range(129)),
+        list(range(128)),
+        list(range(129)),
+    ]
+
+
 def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     monkeypatch,
 ) -> None:
