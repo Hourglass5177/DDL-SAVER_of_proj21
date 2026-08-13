@@ -879,11 +879,19 @@ def evaluate_expected_recovery(
         and online_best_existing > 0.0
         else None
     )
+    online_support_strict_new = tuple(
+        result
+        for result in online_support_paired
+        if _distance(actions_by_sequence[result["action_sequence"]]) > 0.0
+    )
     online_support_cohort = {
         "paired_action_count": len(online_support_paired),
-        "strict_new_count": sum(
-            _distance(actions_by_sequence[result["action_sequence"]]) > 0.0
-            for result in online_support_paired
+        "paired_request_count": len(
+            {result["request_id"] for result in online_support_paired}
+        ),
+        "strict_new_count": len(online_support_strict_new),
+        "strict_new_request_count": len(
+            {result["request_id"] for result in online_support_strict_new}
         ),
         "loss_by_expert": online_support_losses,
         "best_existing_loss": online_best_existing,
@@ -1730,7 +1738,9 @@ def _evaluate_expected_recovery_events(
     distance_numerator = 0.0
     loss_numerators = dict.fromkeys(_EXPERTS, 0.0)
     online_support_count = 0
+    online_support_request_count = 0
     online_support_strict_new_count = 0
+    online_support_strict_new_request_count = 0
     online_support_units = 0
     online_support_loss_numerators = dict.fromkeys(_EXPERTS, 0.0)
     sidecar_totals = {
@@ -1779,6 +1789,12 @@ def _evaluate_expected_recovery_events(
         online_support_strict_new_count += result["online_support_cohort"][
             "strict_new_count"
         ]
+        online_support_request_count += result["online_support_cohort"][
+            "paired_request_count"
+        ]
+        online_support_strict_new_request_count += result[
+            "online_support_cohort"
+        ]["strict_new_request_count"]
         for action in result["paired_actions"]:
             if action.get("online_support") is not True:
                 continue
@@ -1859,7 +1875,9 @@ def _evaluate_expected_recovery_events(
         "erc_improvement_vs_best_existing": improvement,
         "online_support_cohort": {
             "paired_action_count": online_support_count,
+            "paired_request_count": online_support_request_count,
             "strict_new_count": online_support_strict_new_count,
+            "strict_new_request_count": online_support_strict_new_request_count,
             "loss_by_expert": online_support_losses,
             "best_existing_loss": online_best_existing,
             "erc_improvement_vs_best_existing": online_improvement,

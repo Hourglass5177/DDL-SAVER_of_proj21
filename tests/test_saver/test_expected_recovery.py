@@ -930,7 +930,9 @@ def test_native_sidecar_events_build_one_strict_paired_action() -> None:
     )
     assert result["online_support_cohort"] == {
         "paired_action_count": 0,
+        "paired_request_count": 0,
         "strict_new_count": 0,
+        "strict_new_request_count": 0,
         "loss_by_expert": dict.fromkeys(EXPERTS),
         "best_existing_loss": None,
         "erc_improvement_vs_best_existing": None,
@@ -989,7 +991,9 @@ def test_online_equivalent_plan_and_online_support_cohort_are_fail_closed() -> N
     assert censored["reason"] == "epoch_mismatch"
     cohort = result["online_support_cohort"]
     assert cohort["paired_action_count"] == 1
+    assert cohort["paired_request_count"] == 1
     assert cohort["strict_new_count"] == 1
+    assert cohort["strict_new_request_count"] == 1
     assert cohort["loss_by_expert"] == pytest.approx(
         {"lru": 0.8, "reuse_prefix": 0.6, "expected_recovery_cost": 0.1}
     )
