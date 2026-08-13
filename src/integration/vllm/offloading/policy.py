@@ -1564,12 +1564,15 @@ class SAVERPolicyCoordinator:
             contextual_recovery
             and self.expected_recovery_mode == "online"
             and recovery_plan is not None
-            and "ssd_promotion" in recovery_plan.fallback_sources
+            and any(
+                source != "cpu_primary"
+                for source in recovery_plan.fallback_sources
+            )
         ):
-            # SSD worker time understates end-to-end promotion stall on the
-            # request path.  Keep the diagnostic direct mode unconstrained,
-            # but never let production online selection create an explicitly
-            # SSD-backed GPU victim plan.
+            # Only an existing complete CPU replica makes GPU eviction
+            # placement-neutral.  SSD-backed victims stall future requests;
+            # unique victims demote into CPU and can displace shallow replicas
+            # into SSD.  Keep direct mode unconstrained for diagnosis.
             contextual_recovery = False
         if experts_agree and not contextual_recovery:
             self._record_expected_recovery_plan_status(
