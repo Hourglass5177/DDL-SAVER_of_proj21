@@ -43,6 +43,9 @@ def _tier(tmp_path, rows: np.ndarray, **kwargs) -> SAVERSSDSecondaryTier:
     extra = {
         "metrics_dir": str(tmp_path / "metrics"),
     }
+    source_exchange_pipeline = bool(
+        kwargs.pop("source_exchange_pipeline", False)
+    )
     if "io_stripe_bytes" in kwargs:
         extra["ssd_io_stripe_bytes"] = kwargs.pop("io_stripe_bytes")
     return SAVERSSDSecondaryTier(
@@ -50,6 +53,7 @@ def _tier(tmp_path, rows: np.ndarray, **kwargs) -> SAVERSSDSecondaryTier:
         memoryview(rows),
         root_dir=str(tmp_path / "ssd"),
         capacity_bytes=kwargs.pop("capacity_bytes", 16 * 1024),
+        source_exchange_pipeline=source_exchange_pipeline,
         **kwargs,
     )
 
@@ -1203,6 +1207,280 @@ def test_failed_source_restoration_retires_incoming_catalog(tmp_path, monkeypatc
         assert not tier.lookup(victim, ReqContext("not-published"))
         tier.rollback_source_slot_exchange(2)
     finally:
+        tier.shutdown()
+
+
+def test_source_slot_exchange_pipeline_overlaps_read_and_rewrite(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(12 * 96, dtype=np.uint8).reshape(12, 96)
+    incoming = [_key(130, group) for group in (0, 1)] + [
+        _key(131, group) for group in (0, 1)
+    ]
+    victims = [_key(132, group) for group in (0, 1)] + [
+        _key(133, group) for group in (0, 1)
+    ]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="lru",
+    )
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        source_exchange_pipeline=True,
+        n_read_threads=2,
+        n_write_threads=1,
+    )
+    second_read_started = threading.Event()
+    release_second_read = threading.Event()
+    first_read_completed = threading.Event()
+    rewrite_started = threading.Event()
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1, 2, 3]))
+        assert _finished(tier, 1).success
+        source_slots = [
+            tier._catalog[ssd_module._key_text(key)].slot for key in incoming
+        ]
+        second_slot = source_slots[2]
+        real_preadv = tier._preadv_exact
+        real_store = tier._store_stripe
+
+        def delayed_preadv(fd, buffers, offset):
+            if offset == second_slot * tier._slot_size:
+                second_read_started.set()
+                assert release_second_read.wait(2)
+            result = real_preadv(fd, buffers, offset)
+            if offset == source_slots[0] * tier._slot_size:
+                first_read_completed.set()
+            return result
+
+        def observed_store(assignments):
+            if assignments[0][2] == source_slots[0]:
+                assert first_read_completed.is_set()
+                rewrite_started.set()
+            return real_store(assignments)
+
+        monkeypatch.setattr(tier, "_preadv_exact", delayed_preadv)
+        monkeypatch.setattr(tier, "_store_stripe", observed_store)
+        tier.submit_source_slot_exchange(
+            _job(2, incoming, [], load=True),
+            victims,
+            [4, 5, 6, 7],
+        )
+        assert second_read_started.wait(1)
+        assert rewrite_started.wait(1)
+        release_second_read.set()
+        assert _finished(tier, 2).success
+        tier.complete_source_slot_exchange(2, [8, 9, 10, 11])
+    finally:
+        release_second_read.set()
+        tier.shutdown()
+
+
+def test_source_slot_exchange_pipeline_requires_two_complete_groups(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(8 * 96, dtype=np.uint8).reshape(8, 96)
+    incoming = [_key(138, group) for group in (0, 1)]
+    victims = [_key(139, group) for group in (0, 1)]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="lru",
+    )
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        source_exchange_pipeline=True,
+    )
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1]))
+        assert _finished(tier, 1).success
+
+        def unexpected_pipeline(*_args):
+            raise AssertionError("single group must use the legacy path")
+
+        monkeypatch.setattr(
+            tier,
+            "_run_source_exchange_work_item",
+            unexpected_pipeline,
+        )
+        tier.submit_source_slot_exchange(
+            _job(2, incoming, [], load=True),
+            victims,
+            [2, 3],
+        )
+        assert _finished(tier, 2).success
+        tier.complete_source_slot_exchange(2, [4, 5])
+    finally:
+        tier.shutdown()
+
+
+def test_source_slot_exchange_pipeline_restores_only_completed_reads(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(12 * 96, dtype=np.uint8).reshape(12, 96)
+    incoming = [_key(134, group) for group in (0, 1)] + [
+        _key(135, group) for group in (0, 1)
+    ]
+    victims = [_key(136, group) for group in (0, 1)] + [
+        _key(137, group) for group in (0, 1)
+    ]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="lru",
+    )
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        source_exchange_pipeline=True,
+        n_read_threads=2,
+    )
+    restored_keys: list[bytes] = []
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1, 2, 3]))
+        assert _finished(tier, 1).success
+        slots = {
+            key: tier._catalog[ssd_module._key_text(key)].slot
+            for key in incoming
+        }
+        before = {
+            key: ssd_module.os.pread(
+                tier._slab_fd,
+                tier._slot_size,
+                slots[key] * tier._slot_size,
+            )
+            for key in incoming
+        }
+        real_load = tier._load_stripe
+        real_restore = tier._store_staging_stripe
+
+        def fail_first_group(items, staging, cancel_event):
+            if items[0][1] in incoming[:2]:
+                return ssd_module._Outcome(
+                    False,
+                    len(items),
+                    failure_code="injected_read",
+                )
+            return real_load(items, staging, cancel_event)
+
+        def observed_restore(assignments, staging):
+            restored_keys.extend(key for _index, key, _block, _slot in assignments)
+            return real_restore(assignments, staging)
+
+        monkeypatch.setattr(tier, "_load_stripe", fail_first_group)
+        monkeypatch.setattr(tier, "_store_staging_stripe", observed_restore)
+        tier.submit_source_slot_exchange(
+            _job(2, incoming, [], load=True),
+            victims,
+            [4, 5, 6, 7],
+        )
+        assert not _finished(tier, 2).success
+        assert tier.source_slot_exchange_status(2)["failure_code"] == (
+            "injected_read"
+        )
+        assert restored_keys == incoming[2:]
+        for key, payload in before.items():
+            assert ssd_module.os.pread(
+                tier._slab_fd,
+                tier._slot_size,
+                slots[key] * tier._slot_size,
+            ) == payload
+        assert all(tier.lookup(key, ReqContext("source-preserved")) for key in incoming)
+        assert all(not tier.lookup(key, ReqContext("victim-not-published")) for key in victims)
+        tier.rollback_source_slot_exchange(2)
+    finally:
+        tier.shutdown()
+
+
+def test_source_slot_exchange_pipeline_cancel_restores_completed_groups(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(12 * 96, dtype=np.uint8).reshape(12, 96)
+    incoming = [_key(140, group) for group in (0, 1)] + [
+        _key(141, group) for group in (0, 1)
+    ]
+    victims = [_key(142, group) for group in (0, 1)] + [
+        _key(143, group) for group in (0, 1)
+    ]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="lru",
+    )
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        source_exchange_pipeline=True,
+        n_read_threads=2,
+    )
+    second_read_started = threading.Event()
+    release_second_read = threading.Event()
+    first_rewrite_started = threading.Event()
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1, 2, 3]))
+        assert _finished(tier, 1).success
+        slots = {
+            key: tier._catalog[ssd_module._key_text(key)].slot
+            for key in incoming
+        }
+        before = {
+            key: ssd_module.os.pread(
+                tier._slab_fd,
+                tier._slot_size,
+                slots[key] * tier._slot_size,
+            )
+            for key in incoming
+        }
+        second_slot = slots[incoming[2]]
+        real_preadv = tier._preadv_exact
+        real_store = tier._store_stripe
+
+        def delayed_preadv(fd, buffers, offset):
+            if offset == second_slot * tier._slot_size:
+                second_read_started.set()
+                assert release_second_read.wait(2)
+            return real_preadv(fd, buffers, offset)
+
+        def observed_store(assignments):
+            if assignments[0][2] == slots[incoming[0]]:
+                first_rewrite_started.set()
+            return real_store(assignments)
+
+        monkeypatch.setattr(tier, "_preadv_exact", delayed_preadv)
+        monkeypatch.setattr(tier, "_store_stripe", observed_store)
+        tier.submit_source_slot_exchange(
+            _job(2, incoming, [], load=True),
+            victims,
+            [4, 5, 6, 7],
+        )
+        assert second_read_started.wait(1)
+        assert first_rewrite_started.wait(1)
+        disposition = tier.cancel_load(2)
+        assert disposition in {
+            CancelDisposition.RUNNING_MARKED,
+            CancelDisposition.QUEUED_CANCELED,
+        }
+        release_second_read.set()
+        assert not _finished(tier, 2).success
+        assert tier.source_slot_exchange_status(2)["failure_code"] == "canceled"
+        for key, payload in before.items():
+            assert ssd_module.os.pread(
+                tier._slab_fd,
+                tier._slot_size,
+                slots[key] * tier._slot_size,
+            ) == payload
+        assert all(tier.lookup(key, ReqContext("source-preserved")) for key in incoming)
+        assert all(not tier.lookup(key, ReqContext("victim-not-published")) for key in victims)
+        tier.rollback_source_slot_exchange(2)
+    finally:
+        release_second_read.set()
         tier.shutdown()
 
 

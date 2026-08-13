@@ -57,6 +57,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError(
                 "promotion_destructive_threshold_blocks cannot be negative"
             )
+        self.ssd_source_exchange_pipeline = bool(
+            self.extra_config.get("ssd_source_exchange_pipeline", False)
+        )
         if self.ssd_bytes < 0:
             raise ValueError("ssd_bytes_to_use cannot be negative")
         if self.eviction_policy != "lru":
@@ -341,6 +344,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                         else None
                     ),
                     last_copy_admission_enabled=last_copy_enabled,
+                    source_exchange_pipeline=self.ssd_source_exchange_pipeline,
                     coordinator=coordinator,
                 )
             )

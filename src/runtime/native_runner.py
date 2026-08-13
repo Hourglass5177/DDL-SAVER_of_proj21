@@ -97,6 +97,9 @@ def build_server_command(
         "promotion_destructive_threshold_blocks": int(
             args.promotion_destructive_threshold_blocks
         ),
+        "ssd_source_exchange_pipeline": bool(
+            args.ssd_source_exchange_pipeline
+        ),
         "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
         "regret2_selection_semantics": args.regret2_selection_semantics,
@@ -1131,6 +1134,9 @@ def build_run_contract(
         "promotion_destructive_threshold_blocks": int(
             args.promotion_destructive_threshold_blocks
         ),
+        "ssd_source_exchange_pipeline": bool(
+            args.ssd_source_exchange_pipeline
+        ),
         "expected_recovery_mode": str(args.expected_recovery_mode),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
@@ -1926,6 +1932,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "experiment: for promotions at or above this size, drop an "
             "unbacked CPU victim set instead of source-slot exchange; 0 disables"
+        ),
+    )
+    parser.add_argument(
+        "--ssd-source-exchange-pipeline",
+        action="store_true",
+        help=(
+            "pipeline source-slot exchange by complete KV group; disabled by default"
         ),
     )
     parser.add_argument("--max-model-len", type=int, default=4096)
