@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from src.integration.vllm.offloading.metrics import (
     OffloadMetrics,
     _MetricsSink,
@@ -332,3 +334,106 @@ os.kill(os.getpid(), signal.SIGTERM)
     events = [json.loads(line) for line in paths[0].read_text().splitlines()]
     assert events[-1]["event"] == "external_gpu_load_completed"
     assert events[-1]["request_id"] == "request-1"
+
+
+def test_external_kv_access_latency_is_preserved_and_physically_weighted(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "external-latency", "scheduler")
+
+    def record_load(
+        request_id, source, block_tokens, physical_blocks, batch_latency_us
+    ):
+        per_block_latency_us = batch_latency_us / physical_blocks
+        sources = [
+            {
+                "key_id": f"{request_id}:{position}",
+                "logical_position": position,
+                "group_index": 0,
+                "source": source,
+                "external_kv_access_latency_us": per_block_latency_us,
+            }
+            for position in range(physical_blocks)
+        ]
+        metrics.record(
+            "external_gpu_load_completed",
+            success=True,
+            request_id=request_id,
+            block_tokens=block_tokens,
+            expected_kv_groups=1,
+            physical_key_blocks=physical_blocks,
+            physical_key_tokens=physical_blocks * block_tokens,
+            cpu_primary_physical_key_blocks=(
+                physical_blocks if source == "cpu_primary" else 0
+            ),
+            cpu_primary_physical_key_tokens=(
+                physical_blocks * block_tokens if source == "cpu_primary" else 0
+            ),
+            ssd_promotion_physical_key_blocks=(
+                physical_blocks if source == "ssd_promotion" else 0
+            ),
+            ssd_promotion_physical_key_tokens=(
+                physical_blocks * block_tokens
+                if source == "ssd_promotion"
+                else 0
+            ),
+            external_kv_access_batch_latency_us=batch_latency_us,
+            external_kv_access_latency_us=per_block_latency_us,
+            key_source_classes=sources,
+        )
+
+    record_load("cpu", "cpu_primary", 16, 2, 40.0)
+    record_load("ssd", "ssd_promotion", 32, 1, 90.0)
+
+    summary = aggregate_metrics(tmp_path, "external-latency")
+    latency = summary["external_kv_access_latency_us"]
+    signatures = summary["external_gpu_loads"][
+        "completed_request_signatures"
+    ]
+
+    assert signatures[0]["external_kv_access_latency_us"]["batch_latency_us"] == 40.0
+    assert latency["valid"] is True
+    assert latency["physical_key_blocks"] == 3
+    assert latency["physical_key_tokens"] == 64
+    assert latency["physical_key_block_weighted_mean"] == pytest.approx(130.0 / 3)
+    assert latency["physical_key_token_weighted_mean"] == pytest.approx(55.0)
+    assert latency["by_source"]["cpu_primary"]["mean"] == 20.0
+    assert latency["by_source"]["ssd_promotion"]["mean"] == 90.0
+
+
+def test_invalid_external_latency_does_not_invalidate_physical_attribution(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "bad-external-latency", "scheduler")
+    metrics.record(
+        "external_gpu_load_completed",
+        success=True,
+        request_id="request-1",
+        block_tokens=16,
+        expected_kv_groups=1,
+        physical_key_blocks=1,
+        physical_key_tokens=16,
+        cpu_primary_physical_key_blocks=1,
+        cpu_primary_physical_key_tokens=16,
+        ssd_promotion_physical_key_blocks=0,
+        ssd_promotion_physical_key_tokens=0,
+        external_kv_access_batch_latency_us=25.0,
+        external_kv_access_latency_us=10.0,
+        key_source_classes=[
+            {
+                "key_id": "key-1",
+                "logical_position": 0,
+                "group_index": 0,
+                "source": "cpu_primary",
+                "external_kv_access_latency_us": 10.0,
+            }
+        ],
+    )
+
+    summary = aggregate_metrics(tmp_path, "bad-external-latency")
+
+    assert summary["external_gpu_loads"]["valid"] is True
+    assert summary["external_kv_access_latency_us"]["available"] is False
+    assert "batch_per_physical_key_block_latency_mismatch" in summary[
+        "external_kv_access_latency_us"
+    ]["invalid_reasons"][0]

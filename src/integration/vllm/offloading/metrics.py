@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import threading
 import time
@@ -256,6 +257,15 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
                     "logical_position": position,
                     "group_index": group_index,
                     "source": tier,
+                    **(
+                        {
+                            "external_kv_access_latency_us": source[
+                                "external_kv_access_latency_us"
+                            ]
+                        }
+                        if "external_kv_access_latency_us" in source
+                        else {}
+                    ),
                 }
             )
         expected = set(range(expected_groups))
@@ -291,15 +301,209 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
                 "block_tokens": block_tokens,
                 "expected_kv_groups": expected_groups,
                 "key_sources": ordered_sources,
+                "external_kv_access_latency_us": (
+                    _external_kv_access_latency(event, ordered_sources, block_tokens)
+                ),
             }
         )
-    return {
+    result = {
         "available": bool(signatures or invalid),
         "valid": not invalid,
         "invalid_reasons": invalid,
         "completed_request_count": len(signatures),
         "completed_request_signatures": signatures,
         "completed_tokens": sum(row["tokens"] for row in signatures),
+    }
+    result["external_kv_access_latency_us"] = (
+        _aggregate_external_kv_access_latency(signatures)
+    )
+    return result
+
+
+_EXTERNAL_KV_ACCESS_SOURCES = ("cpu_primary", "ssd_promotion")
+_EXTERNAL_KV_ACCESS_SCHEMA = "saver.external-kv-access-latency.v1"
+_EXTERNAL_KV_ACCESS_DEFINITION = (
+    "external CPU/SSD-to-GPU recovery access latency from prepare_load entry "
+    "through complete_load completion; not time to first token (TTFT)"
+)
+
+
+def _latency_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) and result >= 0 else None
+
+
+def _external_kv_access_latency(
+    event: dict[str, Any],
+    sources: list[dict[str, Any]],
+    block_tokens: int,
+) -> dict[str, Any]:
+    """Validate and preserve one prepare-to-complete physical load sample."""
+    batch = _latency_number(event.get("external_kv_access_batch_latency_us"))
+    per_block = _latency_number(event.get("external_kv_access_latency_us"))
+    physical_blocks = len(sources)
+    physical_tokens = physical_blocks * block_tokens
+    source_counts = {
+        source: sum(item["source"] == source for item in sources)
+        for source in _EXTERNAL_KV_ACCESS_SOURCES
+    }
+    missing = batch is None and per_block is None
+    reasons: list[str] = []
+    if not missing:
+        if batch is None or per_block is None:
+            reasons.append("latency_fields_incomplete")
+        if event.get("physical_key_blocks") != physical_blocks:
+            reasons.append("physical_key_blocks_mismatch")
+        if event.get("physical_key_tokens") != physical_tokens:
+            reasons.append("physical_key_tokens_mismatch")
+        for source, count in source_counts.items():
+            if event.get(f"{source}_physical_key_blocks") != count:
+                reasons.append(f"{source}_physical_key_blocks_mismatch")
+            if event.get(f"{source}_physical_key_tokens") != count * block_tokens:
+                reasons.append(f"{source}_physical_key_tokens_mismatch")
+        if (
+            batch is not None
+            and per_block is not None
+            and not math.isclose(
+                batch,
+                per_block * physical_blocks,
+                rel_tol=1e-9,
+                abs_tol=1e-6,
+            )
+        ):
+            reasons.append("batch_per_physical_key_block_latency_mismatch")
+        for item in sources:
+            item_latency = _latency_number(
+                item.get("external_kv_access_latency_us")
+            )
+            if (
+                per_block is None
+                or item_latency is None
+                or not math.isclose(
+                    item_latency,
+                    per_block,
+                    rel_tol=1e-9,
+                    abs_tol=1e-6,
+                )
+            ):
+                reasons.append("key_source_latency_mismatch")
+                break
+    valid = not missing and not reasons
+    return {
+        "schema_version": _EXTERNAL_KV_ACCESS_SCHEMA,
+        "definition": _EXTERNAL_KV_ACCESS_DEFINITION,
+        "available": not missing,
+        "valid": valid,
+        "invalid_reasons": reasons if not missing else ["latency_missing"],
+        "batch_latency_us": batch if valid else None,
+        "per_physical_key_block_latency_us": per_block if valid else None,
+        "physical_key_blocks": physical_blocks,
+        "physical_key_tokens": physical_tokens,
+        "by_source": {
+            source: {
+                "available": valid and count > 0,
+                "physical_key_blocks": count,
+                "physical_key_tokens": count * block_tokens,
+                "mean": per_block if valid and count > 0 else None,
+            }
+            for source, count in source_counts.items()
+        },
+    }
+
+
+def _unavailable_external_kv_access_latency(*reasons: str) -> dict[str, Any]:
+    return {
+        "schema_version": _EXTERNAL_KV_ACCESS_SCHEMA,
+        "definition": _EXTERNAL_KV_ACCESS_DEFINITION,
+        "available": False,
+        "valid": False,
+        "invalid_reasons": list(reasons) or ["latency_missing"],
+        "batch_count": 0,
+        "physical_key_blocks": 0,
+        "physical_key_tokens": 0,
+        "mean": None,
+        "physical_key_block_weighted_mean": None,
+        "physical_key_token_weighted_mean": None,
+        "by_source": {
+            source: {
+                "available": False,
+                "physical_key_blocks": 0,
+                "physical_key_tokens": 0,
+                "mean": None,
+            }
+            for source in _EXTERNAL_KV_ACCESS_SOURCES
+        },
+    }
+
+
+def _aggregate_external_kv_access_latency(
+    signatures: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not signatures:
+        return _unavailable_external_kv_access_latency("no_external_physical_loads")
+    samples = [row.get("external_kv_access_latency_us") for row in signatures]
+    invalid_reasons = [
+        f"{row.get('request_id', '')}:{reason}"
+        for row, sample in zip(signatures, samples, strict=True)
+        if not isinstance(sample, dict) or sample.get("valid") is not True
+        for reason in (
+            sample.get("invalid_reasons", ["latency_missing"])
+            if isinstance(sample, dict)
+            else ["latency_missing"]
+        )
+    ]
+    if invalid_reasons:
+        return _unavailable_external_kv_access_latency(*invalid_reasons)
+
+    physical_blocks = sum(int(sample["physical_key_blocks"]) for sample in samples)
+    physical_tokens = sum(int(sample["physical_key_tokens"]) for sample in samples)
+    block_numerator = sum(
+        float(sample["per_physical_key_block_latency_us"])
+        * int(sample["physical_key_blocks"])
+        for sample in samples
+    )
+    token_numerator = sum(
+        float(sample["per_physical_key_block_latency_us"])
+        * int(sample["physical_key_tokens"])
+        for sample in samples
+    )
+    by_source: dict[str, Any] = {}
+    for source in _EXTERNAL_KV_ACCESS_SOURCES:
+        source_blocks = sum(
+            int(sample["by_source"][source]["physical_key_blocks"])
+            for sample in samples
+        )
+        source_tokens = sum(
+            int(sample["by_source"][source]["physical_key_tokens"])
+            for sample in samples
+        )
+        source_numerator = sum(
+            float(sample["per_physical_key_block_latency_us"])
+            * int(sample["by_source"][source]["physical_key_blocks"])
+            for sample in samples
+        )
+        by_source[source] = {
+            "available": source_blocks > 0,
+            "physical_key_blocks": source_blocks,
+            "physical_key_tokens": source_tokens,
+            "mean": source_numerator / source_blocks if source_blocks else None,
+        }
+    block_mean = block_numerator / physical_blocks
+    return {
+        "schema_version": _EXTERNAL_KV_ACCESS_SCHEMA,
+        "definition": _EXTERNAL_KV_ACCESS_DEFINITION,
+        "available": True,
+        "valid": True,
+        "invalid_reasons": [],
+        "batch_count": len(samples),
+        "physical_key_blocks": physical_blocks,
+        "physical_key_tokens": physical_tokens,
+        "mean": block_mean,
+        "physical_key_block_weighted_mean": block_mean,
+        "physical_key_token_weighted_mean": token_numerator / physical_tokens,
+        "by_source": by_source,
     }
 
 
@@ -576,6 +780,9 @@ def aggregate_metrics(
             for name in _GPU_APC_FUNNEL_FIELDS
         },
         "external_gpu_loads": external,
+        "external_kv_access_latency_us": external[
+            "external_kv_access_latency_us"
+        ],
         "active_kv_streaming": active_kv_streaming,
         "erc_decision_funnel": erc_decision_funnel,
         "cache_geometry": {

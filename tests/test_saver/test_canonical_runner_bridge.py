@@ -21,7 +21,10 @@ from experiments.workload_generation.materialize import (
     write_canonical_bundle,
 )
 from experiments.workload_generation.scenarios import build_capacity_point
-from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
+from src.runtime.adaptive_metrics import (
+    build_native_external_kv_access_latency,
+    build_native_physical_prefix_reuse,
+)
 from src.runtime.adaptive_trace import load_trace, verify_canonical_token_lcp
 from src.runtime.native_runner import (
     _completion,
@@ -1642,6 +1645,31 @@ def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
     }
 
 
+def _signature_with_latency(
+    request_id: str,
+    positions: list[tuple[int, str]],
+    per_physical_key_block_latency_us: float,
+) -> dict:
+    signature = _signature(request_id, positions)
+    physical_blocks = len(signature["key_sources"])
+    physical_tokens = physical_blocks * signature["block_tokens"]
+    signature["external_kv_access_latency_us"] = {
+        "schema_version": "saver.external-kv-access-latency.v1",
+        "available": True,
+        "valid": True,
+        "invalid_reasons": [],
+        "batch_latency_us": (
+            per_physical_key_block_latency_us * physical_blocks
+        ),
+        "per_physical_key_block_latency_us": (
+            per_physical_key_block_latency_us
+        ),
+        "physical_key_blocks": physical_blocks,
+        "physical_key_tokens": physical_tokens,
+    }
+    return signature
+
+
 def test_output_probe_selects_real_successful_scored_source() -> None:
     requests = [
         {"request_id": "learn", "phase": "learn"},
@@ -1899,6 +1927,70 @@ def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     assert metric["by_phase"]["recall"]["continuous_reused_tokens"] == 0
     assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 16
     assert metric["per_request"][1]["first_gap_position"] == 0
+
+
+def test_native_external_kv_access_latency_uses_actual_physical_weights():
+    requests = [
+        {"request_id": "one"},
+        {"request_id": "two"},
+    ]
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [
+                _signature_with_latency(
+                    "one",
+                    [(0, "cpu_primary"), (1, "cpu_primary")],
+                    10.0,
+                ),
+                _signature_with_latency(
+                    "two",
+                    [(0, "ssd_promotion")],
+                    40.0,
+                ),
+            ],
+        }
+    }
+
+    metric = build_native_external_kv_access_latency(requests, saver)
+
+    assert metric["valid"] is True
+    assert metric["batch_count"] == 2
+    assert metric["physical_key_blocks"] == 6
+    assert metric["physical_key_tokens"] == 96
+    assert metric["mean"] == pytest.approx(20.0)
+    assert metric["physical_key_block_weighted_mean"] == pytest.approx(20.0)
+    assert metric["physical_key_token_weighted_mean"] == pytest.approx(20.0)
+    assert metric["by_source"]["cpu_primary"] == {
+        "available": True,
+        "physical_key_blocks": 4,
+        "physical_key_tokens": 64,
+        "mean": 10.0,
+    }
+    assert metric["by_source"]["ssd_promotion"] == {
+        "available": True,
+        "physical_key_blocks": 2,
+        "physical_key_tokens": 32,
+        "mean": 40.0,
+    }
+    assert "not time to first token (TTFT)" in metric["definition"]
+
+
+def test_gpu_local_reuse_has_unavailable_external_latency_not_zero():
+    requests = [{"request_id": "one"}]
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [],
+        }
+    }
+
+    metric = build_native_external_kv_access_latency(requests, saver)
+
+    assert metric["available"] is False
+    assert metric["mean"] is None
+    assert metric["by_source"]["cpu_primary"]["mean"] is None
+    assert metric["by_source"]["ssd_promotion"]["mean"] is None
 
 
 def test_gpu_only_prefix_remains_valid_in_active_mode_without_external_events():

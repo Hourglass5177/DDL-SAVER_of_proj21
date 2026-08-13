@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from src.runtime.adaptive_metrics import (
+    build_native_external_kv_access_latency,
     build_native_physical_prefix_reuse,
     resolve_canonical_request_id,
 )
@@ -1795,6 +1796,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         == "active_cpu_stream"
         else None,
     )
+    external_kv_access_latency_us = build_native_external_kv_access_latency(
+        metric_requests,
+        measured_saver_metrics,
+    )
     first = min(row["started"] for row in results)
     last = max(row["finished"] for row in results)
     duration = max(last - first, 1e-9)
@@ -1862,6 +1867,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "output_qualification": output_qualification,
         "output_isolation": output_isolation_run,
         "physical_prefix_reuse": physical,
+        "external_kv_access_latency_us": external_kv_access_latency_us,
         "resources": resources,
         "saver": measured_saver_metrics,
     }

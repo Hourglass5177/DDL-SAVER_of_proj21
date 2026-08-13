@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from src.runtime.prefix_reuse_metrics import build_physical_prefix_reuse
@@ -43,6 +44,182 @@ def _unavailable(reason: str) -> dict[str, Any]:
         "ordinary_reuse_rate": None,
         "by_phase": {},
         "per_request": [],
+    }
+
+
+_EXTERNAL_KV_ACCESS_SOURCES = ("cpu_primary", "ssd_promotion")
+_EXTERNAL_KV_ACCESS_SCHEMA = "saver.external-kv-access-latency.v1"
+_EXTERNAL_KV_ACCESS_DEFINITION = (
+    "external CPU/SSD-to-GPU recovery access latency from prepare_load entry "
+    "through complete_load completion; not time to first token (TTFT)"
+)
+
+
+def _unavailable_external_kv_access_latency(reason: str) -> dict[str, Any]:
+    return {
+        "schema_version": _EXTERNAL_KV_ACCESS_SCHEMA,
+        "definition": _EXTERNAL_KV_ACCESS_DEFINITION,
+        "available": False,
+        "valid": False,
+        "invalid_reasons": [reason],
+        "batch_count": 0,
+        "physical_key_blocks": 0,
+        "physical_key_tokens": 0,
+        "mean": None,
+        "physical_key_block_weighted_mean": None,
+        "physical_key_token_weighted_mean": None,
+        "by_source": {
+            source: {
+                "available": False,
+                "physical_key_blocks": 0,
+                "physical_key_tokens": 0,
+                "mean": None,
+            }
+            for source in _EXTERNAL_KV_ACCESS_SOURCES
+        },
+    }
+
+
+def build_native_external_kv_access_latency(
+    requests: list[dict[str, Any]],
+    saver: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a physical-unit-weighted external recovery latency metric."""
+    external = saver.get("external_gpu_loads")
+    if not isinstance(external, dict):
+        return _unavailable_external_kv_access_latency(
+            "external_gpu_load_telemetry_missing"
+        )
+    signatures = external.get("completed_request_signatures")
+    if not isinstance(signatures, list):
+        return _unavailable_external_kv_access_latency(
+            "completed_request_signatures_invalid"
+        )
+
+    canonical_ids = {str(request["request_id"]) for request in requests}
+    samples: list[tuple[float, int, int, dict[str, int]]] = []
+    for signature in signatures:
+        if not isinstance(signature, dict):
+            return _unavailable_external_kv_access_latency(
+                "completed_request_signature_invalid"
+            )
+        request_id = str(signature.get("request_id") or "")
+        if request_id.removeprefix("cmpl-").startswith("probe-"):
+            continue
+        if resolve_canonical_request_id(request_id, canonical_ids) is None:
+            return _unavailable_external_kv_access_latency(
+                "completed_request_signature_unmatched"
+            )
+        latency = signature.get("external_kv_access_latency_us")
+        if not isinstance(latency, dict) or latency.get("valid") is not True:
+            reasons = (
+                latency.get("invalid_reasons")
+                if isinstance(latency, dict)
+                else None
+            )
+            reason = str(reasons[0]) if reasons else "latency_missing"
+            return _unavailable_external_kv_access_latency(
+                f"{request_id}:{reason}"
+            )
+        per_block = latency.get("per_physical_key_block_latency_us")
+        batch_latency = latency.get("batch_latency_us")
+        if (
+            isinstance(per_block, bool)
+            or not isinstance(per_block, (int, float))
+            or not math.isfinite(float(per_block))
+            or float(per_block) < 0
+            or isinstance(batch_latency, bool)
+            or not isinstance(batch_latency, (int, float))
+            or not math.isfinite(float(batch_latency))
+            or float(batch_latency) < 0
+        ):
+            return _unavailable_external_kv_access_latency(
+                f"{request_id}:latency_value_invalid"
+            )
+        sources = signature.get("key_sources")
+        block_tokens = signature.get("block_tokens")
+        if (
+            not isinstance(sources, list)
+            or not sources
+            or isinstance(block_tokens, bool)
+            or not isinstance(block_tokens, int)
+            or block_tokens <= 0
+            or not all(
+                isinstance(item, dict)
+                and item.get("source") in _EXTERNAL_KV_ACCESS_SOURCES
+                for item in sources
+            )
+        ):
+            return _unavailable_external_kv_access_latency(
+                f"{request_id}:physical_latency_geometry_invalid"
+            )
+        physical_blocks = len(sources)
+        physical_tokens = physical_blocks * block_tokens
+        if (
+            latency.get("physical_key_blocks") != physical_blocks
+            or latency.get("physical_key_tokens") != physical_tokens
+            or not math.isclose(
+                float(batch_latency),
+                float(per_block) * physical_blocks,
+                rel_tol=1e-9,
+                abs_tol=1e-6,
+            )
+        ):
+            return _unavailable_external_kv_access_latency(
+                f"{request_id}:physical_latency_weight_mismatch"
+            )
+        source_counts = {
+            source: sum(item["source"] == source for item in sources)
+            for source in _EXTERNAL_KV_ACCESS_SOURCES
+        }
+        samples.append(
+            (
+                float(per_block),
+                physical_blocks,
+                physical_tokens,
+                source_counts,
+            )
+        )
+
+    if not samples:
+        return _unavailable_external_kv_access_latency(
+            "no_external_physical_loads"
+        )
+
+    physical_blocks = sum(sample[1] for sample in samples)
+    physical_tokens = sum(sample[2] for sample in samples)
+    block_numerator = sum(sample[0] * sample[1] for sample in samples)
+    token_numerator = sum(sample[0] * sample[2] for sample in samples)
+    by_source: dict[str, Any] = {}
+    for source in _EXTERNAL_KV_ACCESS_SOURCES:
+        source_blocks = sum(sample[3][source] for sample in samples)
+        source_tokens = sum(
+            sample[3][source] * (sample[2] // sample[1])
+            for sample in samples
+        )
+        source_numerator = sum(
+            sample[0] * sample[3][source] for sample in samples
+        )
+        by_source[source] = {
+            "available": source_blocks > 0,
+            "physical_key_blocks": source_blocks,
+            "physical_key_tokens": source_tokens,
+            "mean": source_numerator / source_blocks if source_blocks else None,
+        }
+    block_mean = block_numerator / physical_blocks
+    return {
+        "schema_version": _EXTERNAL_KV_ACCESS_SCHEMA,
+        "definition": _EXTERNAL_KV_ACCESS_DEFINITION,
+        "available": True,
+        "valid": True,
+        "invalid_reasons": [],
+        "batch_count": len(samples),
+        "physical_key_blocks": physical_blocks,
+        "physical_key_tokens": physical_tokens,
+        "mean": block_mean,
+        "physical_key_block_weighted_mean": block_mean,
+        "physical_key_token_weighted_mean": token_numerator / physical_tokens,
+        "by_source": by_source,
     }
 
 
@@ -251,4 +428,8 @@ def build_native_physical_prefix_reuse(
     return result
 
 
-__all__ = ["build_native_physical_prefix_reuse", "resolve_canonical_request_id"]
+__all__ = [
+    "build_native_external_kv_access_latency",
+    "build_native_physical_prefix_reuse",
+    "resolve_canonical_request_id",
+]

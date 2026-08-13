@@ -1216,6 +1216,12 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
         "complete_load",
         lambda *_args: None,
     )
+    clock = iter((1_000_000, 9_000_000))
+    monkeypatch.setattr(
+        offloading_manager.time,
+        "perf_counter_ns",
+        lambda: next(clock),
+    )
     manager.prepare_load(load_keys, context)
     manager.complete_load(load_keys, context)
 
@@ -1225,6 +1231,8 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
         if name == "external_gpu_load_completed"
     )
     assert event["success"] is True
+    assert event["external_kv_access_batch_latency_us"] == 8_000.0
+    assert event["external_kv_access_latency_us"] == 2_000.0
     assert event["cpu_primary_blocks"] == 1
     assert event["ssd_promotion_blocks"] == 1
     assert [row["source"] for row in event["key_source_classes"]] == [
@@ -1233,6 +1241,10 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
         "cpu_primary",
         "cpu_primary",
     ]
+    assert {
+        row["external_kv_access_latency_us"]
+        for row in event["key_source_classes"]
+    } == {2_000.0}
 
 
 def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(

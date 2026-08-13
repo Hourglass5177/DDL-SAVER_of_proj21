@@ -68,7 +68,7 @@ class _ExternalGpuLoadAttribution:
     source_by_key: dict[OffloadKey, dict[str, Any]]
     logical_position_by_key: dict[OffloadKey, int]
     position_basis: str
-    prepared_ns: int = 0
+    prepared_ns: int | None = None
 
 
 @dataclass
@@ -1166,6 +1166,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         source_by_key: dict[OffloadKey, dict[str, Any]] | None = None,
         logical_position_by_key: dict[OffloadKey, int] | None = None,
         position_basis: str = "prepare_key_order",
+        external_kv_access_batch_latency_us: float | None = None,
+        external_kv_access_latency_us: float | None = None,
     ) -> dict[str, Any]:
         """Build one CPU-to-GPU source-attribution batch for a lifecycle edge."""
         key_list = list(keys)
@@ -1214,6 +1216,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 "group_index": int(get_offload_group_idx(key)),
                 "logical_position": positions[key],
                 **source_by_key[key],
+                **(
+                    {
+                        "external_kv_access_latency_us": (
+                            external_kv_access_latency_us
+                        )
+                    }
+                    if external_kv_access_latency_us is not None
+                    else {}
+                ),
             }
             for key in key_list
         ]
@@ -1260,6 +1271,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             ssd_promotion_tokens=len(ssd_promotion_positions)
             * self._saver_hash_block_size,
         )
+        if (
+            external_kv_access_batch_latency_us is not None
+            and external_kv_access_latency_us is not None
+        ):
+            fields.update(
+                external_kv_access_batch_latency_us=(
+                    external_kv_access_batch_latency_us
+                ),
+                external_kv_access_latency_us=external_kv_access_latency_us,
+            )
         return fields
 
     def _record_external_gpu_load(
@@ -1270,6 +1291,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         source_by_key: dict[OffloadKey, dict[str, Any]],
         logical_position_by_key: dict[OffloadKey, int] | None = None,
         position_basis: str = "prepare_key_order",
+        external_kv_access_batch_latency_us: float | None = None,
+        external_kv_access_latency_us: float | None = None,
     ) -> bool:
         """Record a physical batch only when every completed key is sourced."""
         key_list = list(keys)
@@ -1298,6 +1321,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     key_list,
                     logical_position_by_key=logical_position_by_key,
                     position_basis=position_basis,
+                    external_kv_access_batch_latency_us=(
+                        external_kv_access_batch_latency_us
+                    ),
+                    external_kv_access_latency_us=(
+                        external_kv_access_latency_us
+                    ),
                 ),
             )
             return False
@@ -1354,6 +1383,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     key_list,
                     logical_position_by_key=logical_position_by_key,
                     position_basis=position_basis,
+                    external_kv_access_batch_latency_us=(
+                        external_kv_access_batch_latency_us
+                    ),
+                    external_kv_access_latency_us=(
+                        external_kv_access_latency_us
+                    ),
                 ),
             )
             return False
@@ -1366,6 +1401,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 source_by_key,
                 logical_position_by_key,
                 position_basis,
+                external_kv_access_batch_latency_us,
+                external_kv_access_latency_us,
             ),
         )
         return True
@@ -1779,6 +1816,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> LoadStoreSpec:
         key_list = list(keys)
+        prepare_started_ns = time.perf_counter_ns() if key_list else None
         scan = self._promotion_scans.pop(req_context.req_id, None)
         direct_positions = self._direct_ready_prefix_positions.pop(
             req_context.req_id, None
@@ -1843,9 +1881,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     source_by_key=source_by_key,
                     logical_position_by_key=positions,
                     position_basis=position_basis,
-                    prepared_ns=(
-                        time.perf_counter_ns() if cost_feedback_enabled else 0
-                    ),
+                    prepared_ns=prepare_started_ns,
                 )
             )
         self._release_promotion_plan(req_context.req_id, "gpu_load_prepared")
@@ -1921,6 +1957,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     ) -> None:
         key_list = list(keys)
         super().complete_load(key_list, req_context)
+        completed_ns = time.perf_counter_ns()
         attribution = self._external_gpu_load_attributions.pop(
             req_context.req_id, None
         )
@@ -1931,24 +1968,31 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 False,
             )
         )
+        batch_latency_us: float | None = None
+        per_physical_key_block_latency_us: float | None = None
         if (
-            cost_feedback_enabled
-            and attribution is not None
-            and attribution.prepared_ns
+            attribution is not None
+            and attribution.prepared_ns is not None
             and key_list
         ):
-            transfer_us = (
-                (time.perf_counter_ns() - attribution.prepared_ns)
-                / 1_000.0
-                / len(key_list)
+            batch_latency_us = (
+                completed_ns - attribution.prepared_ns
+            ) / 1_000.0
+            per_physical_key_block_latency_us = (
+                batch_latency_us / len(key_list)
             )
+        if (
+            cost_feedback_enabled
+            and per_physical_key_block_latency_us is not None
+            and per_physical_key_block_latency_us >= 0
+        ):
             cost_by_source: dict[str, float] = {}
             for source in attribution.source_by_key.values():
                 source_name = str(source.get("source", ""))
                 recovery_cost = cost_by_source.get(source_name)
                 if recovery_cost is None:
                     recovery_cost = self._coordinator.record_external_gpu_load_cost(
-                        source_name, transfer_us
+                        source_name, per_physical_key_block_latency_us
                     )
                     cost_by_source[source_name] = recovery_cost
                 source["recovery_cost_us"] = recovery_cost
@@ -1966,6 +2010,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 {} if attribution is None else attribution.source_by_key,
                 None if attribution is None else attribution.logical_position_by_key,
                 "prepare_key_order" if attribution is None else attribution.position_basis,
+                batch_latency_us,
+                per_physical_key_block_latency_us,
             )
             if (
                 recorded
