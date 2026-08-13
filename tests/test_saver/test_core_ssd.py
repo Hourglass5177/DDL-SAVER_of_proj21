@@ -14,7 +14,9 @@ from vllm.v1.kv_offload.tiering.base import JobMetadata
 
 from src.integration.vllm.offloading import ssd_tier as ssd_module
 from src.integration.vllm.offloading.io_executor import CancelDisposition
+from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
 from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.integration.vllm.offloading.policy import PromotionSourceSlotOffer
 from src.integration.vllm.offloading.ssd_tier import SAVERSSDSecondaryTier
 
 
@@ -984,6 +986,112 @@ def test_source_slot_exchange_selects_deepest_complete_interleaved_group(tmp_pat
         ]
         assert mutation["applied_release_units"] == [2]
     finally:
+        tier.shutdown()
+
+
+def test_source_slot_exchange_preserves_payloads_for_reordered_cpu_slots(
+    tmp_path,
+):
+    rows = np.zeros((10, 96), dtype=np.uint8)
+    incoming = [_key(120), _key(121)]
+    token_keys = [incoming[1], incoming[0]]
+    victims = [_key(122), _key(123)]
+    payloads = {
+        incoming[0]: np.full(rows.shape[1], 0x17, dtype=np.uint8),
+        incoming[1]: np.full(rows.shape[1], 0xE3, dtype=np.uint8),
+    }
+    rows[0] = payloads[incoming[0]]
+    rows[1] = payloads[incoming[1]]
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(tmp_path, rows, capacity_bytes=4 * slot_size)
+
+    primary = SimpleNamespace()
+    primary.prepare_read = lambda _keys, _context: SimpleNamespace(
+        block_ids=np.asarray([2, 3], dtype=np.int64)
+    )
+    primary.complete_read = lambda _keys, _context: None
+    primary.complete_write = lambda _keys, _context, _success: None
+
+    allocated = [incoming[0], incoming[1]]
+    cpu_block_ids = [5, 7]
+
+    def reserve_promotion_exact(_keys, _context, offer):
+        assert list(_keys) == token_keys
+        assert offer.victim_keys == tuple(victims)
+        return SimpleNamespace(
+            keys_to_store=allocated,
+            store_spec=SimpleNamespace(
+                block_ids=np.asarray(cpu_block_ids, dtype=np.int64)
+            ),
+            evicted_keys=list(victims),
+        )
+
+    primary.reserve_promotion_exact = reserve_promotion_exact
+
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager.primary_tier = primary
+    manager.secondary_tiers = [tier]
+    manager._saver_metrics = _RecordingMetrics()
+    manager._saver_hash_block_size = 16
+    manager._promotion_plans = {}
+    manager._promotion_reserved_refs = {}
+    manager._promotion_job_tokens = {}
+    manager._promotion_key_jobs = {}
+    manager._promotion_scans = {}
+    manager._promotion_bypass = set()
+    manager._external_lookup_position_bases = {}
+    manager._direct_ready_prefix_positions = {}
+    manager._transfer_jobs = {}
+    manager._job_id_counter = 0
+    manager._backing_block_bytes = rows.shape[1]
+
+    context = ReqContext("reordered-payload")
+    scan = SimpleNamespace(
+        req_context=context,
+        keys=token_keys,
+        logical_position_base=0,
+    )
+    offer = PromotionSourceSlotOffer(
+        victim_keys=tuple(victims),
+        exchange_keys=tuple(victims),
+        initial_safe_blocks=0,
+    )
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1]))
+        assert _finished(tier, 1).success
+
+        manager._start_source_slot_exchange(
+            scan,
+            prefix_keys=set(token_keys),
+            ready_keys=[],
+            load_keys=token_keys,
+            missing_by_tier={tier: token_keys},
+            dependencies={},
+            offer=offer,
+            now_ns=1,
+        )
+        deadline = time.monotonic() + 3
+        while manager._transfer_jobs and time.monotonic() < deadline:
+            manager._process_finished_jobs()
+            time.sleep(0.005)
+        assert manager._transfer_jobs == {}
+
+        np.testing.assert_array_equal(rows[5], payloads[incoming[0]])
+        np.testing.assert_array_equal(rows[7], payloads[incoming[1]])
+        assert not tier.lookup(incoming[0], ReqContext("source-consumed"))
+        assert not tier.lookup(incoming[1], ReqContext("source-consumed"))
+        assert tier.lookup(victims[0], ReqContext("victim-published"))
+        assert tier.lookup(victims[1], ReqContext("victim-published"))
+
+        tier.submit_store(_job(3, incoming, [5, 7]))
+        assert _finished(tier, 3).success
+        rows[8:10].fill(0)
+        tier.submit_load(_job(4, incoming, [8, 9]))
+        assert _finished(tier, 4).success
+        np.testing.assert_array_equal(rows[8], payloads[incoming[0]])
+        np.testing.assert_array_equal(rows[9], payloads[incoming[1]])
+    finally:
+        manager._release_promotion_plan(context.req_id, "test_cleanup")
         tier.shutdown()
 
 

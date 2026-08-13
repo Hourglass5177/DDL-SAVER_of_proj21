@@ -165,6 +165,36 @@ def test_regret2_hot_path_profiling_aggregates_one_event_per_request(
         assert profile[field] > 0
 
 
+def test_native_victim_replacement_preserves_free_queue_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    first = _offload_key(20)
+    second = _offload_key(21)
+
+    monkeypatch.setattr(
+        coordinator,
+        "select_regret2_eviction",
+        lambda *_args, **_kwargs: ((second, first), None, "test"),
+    )
+
+    token, handles = coordinator.prepare_native_victims(
+        "ordered",
+        (
+            (0, 100, first),
+            (1, 101, None),
+            (2, 102, second),
+        ),
+        (0, 1),
+    )
+
+    assert token is None
+    assert handles == (0, 1, 2)
+
+
 def test_native_cli_passes_regret2_hot_path_profiling_to_extra_config(
     tmp_path,
 ) -> None:

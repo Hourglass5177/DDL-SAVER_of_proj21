@@ -2306,8 +2306,12 @@ class SAVERPolicyCoordinator:
             for handle in native_handles
             if candidates[handle][2] is None
         ]
+        # BlockPool's native allocator returns free blocks in queue order.  Keep
+        # that ordering contract even when the policy replaces the victim set:
+        # the expert controls *which* blocks are reused, not the order in which
+        # those physical pages are assigned to the request's logical blocks.
         selected_handles = tuple(
-            (*blank_handles, *(handle_by_key[key] for key in selected_keys))
+            sorted((*blank_handles, *(handle_by_key[key] for key in selected_keys)))
         )
         if profile is not None:
             _accumulate_hot_path(
