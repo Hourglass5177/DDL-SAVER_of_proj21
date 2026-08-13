@@ -172,13 +172,11 @@ class ExpectedRecoveryPlanner:
             raise ValueError(f"unknown expert: {expert}")
         if candidate.fallback_cost is None:
             raise ValueError("expected recovery cost requires fallback_cost")
-        # Reuse frequency is a robust ordinal signal, but the current online
-        # counters do not calibrate an absolute reuse probability: for recurring
-        # content reuse_count and clean_seen_count grow almost in lockstep.  Keep
-        # that strong ordinal evidence intact and rank the true expected
-        # recovery product only inside an equal-evidence bucket.  The log form
-        # preserves product ordering without numerical underflow and prevents
-        # a noisy cost estimate from crossing a reuse-frequency boundary.
+        # Rank the actual expected recovery loss.  Frequency, recency, and
+        # recovery cost are deliberately allowed to trade off: preserving a
+        # never-reused block that requires full recomputation can be worse than
+        # evicting a somewhat hotter block with a cheap complete CPU replica.
+        # The log form preserves product ordering without underflow.
         log_erc = (
             -math.inf
             if candidate.fallback_cost == 0.0
@@ -187,9 +185,9 @@ class ExpectedRecoveryPlanner:
             - candidate.clean_age / _HORIZON
         )
         return (
+            log_erc,
             candidate.reuse_count,
             candidate.clean_seen_count,
-            log_erc,
             candidate.lru_event,
             -candidate.token_start,
             stable,

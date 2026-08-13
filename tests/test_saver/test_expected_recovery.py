@@ -107,7 +107,7 @@ def _access(
     )
 
 
-def test_rank_robust_cost_expert_preserves_frequency_boundaries() -> None:
+def test_cost_expert_trades_reuse_probability_against_recovery_cost() -> None:
     planner = ExpectedRecoveryPlanner()
     hot = _candidate("hot", units=2, reuse=10, seen=10, source="cpu", cost=0.1)
     cold = _candidate("cold", units=2, reuse=0, seen=0, source="recompute", cost=1.0)
@@ -117,7 +117,7 @@ def test_rank_robust_cost_expert_preserves_frequency_boundaries() -> None:
     assert plans is not None
     assert tuple(plan.expert for plan in plans) == EXPERTS
     assert all(plan.total_release_units == 2 for plan in plans)
-    assert plans[2].content_ids == ("cold",)
+    assert plans[2].content_ids == ("hot",)
     assert planner.q(hot) == pytest.approx(11 / 12)
     assert planner.p(hot) == pytest.approx(11 / 12)
     assert planner.erc(hot) == pytest.approx(11 / 120)
@@ -951,11 +951,9 @@ def test_online_equivalent_plan_and_online_support_cohort_are_fail_closed() -> N
         )
         online_candidates = copy.deepcopy(snapshot["candidates"])
         if mode == "unsafe":
-            online_candidates[2]["reuse_count"] = 1
+            online_candidates[1]["clean_age"] = 256
         elif mode == "different":
-            online_candidates[0]["reuse_count"] = 0
-            online_candidates[1]["reuse_count"] = 1
-            online_candidates[2]["reuse_count"] = 1
+            online_candidates[0]["clean_age"] = 512
         snapshot["online_candidates"] = online_candidates
         if mode == "censored":
             factual = next(
