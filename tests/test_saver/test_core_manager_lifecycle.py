@@ -245,6 +245,8 @@ class _Primary:
         self.touch_calls = []
         self.exact_reserve_success = True
         self.exact_reserve_calls = []
+        self.destructive_reserve_calls = []
+        self.destructive_victims = []
         self.reserve_promotion_success = True
         self.reserve_promotion_calls = []
         self.reserve_promotion_evicted_keys = []
@@ -304,6 +306,19 @@ class _Primary:
             keys_to_store=keys,
             store_spec=CPULoadStoreSpec(np.arange(300, 300 + len(keys))),
             evicted_keys=list(self.reserve_promotion_evicted_keys),
+        )
+
+    def reserve_promotion_destructive(self, keys, context):
+        keys = list(keys)
+        self.destructive_reserve_calls.append((keys, context.req_id))
+        for key in self.destructive_victims:
+            self.state.pop(key, None)
+        for key in keys:
+            self.state[key] = None
+        return PrepareStoreOutput(
+            keys_to_store=keys,
+            store_spec=CPULoadStoreSpec(np.arange(400, 400 + len(keys))),
+            evicted_keys=list(self.destructive_victims),
         )
 
     def pop_promotion_source_slot_offer(self):
@@ -985,6 +1000,7 @@ def test_large_promotion_can_drop_last_copy_without_source_slot_exchange(
     primary.state.update({key: True for key in victims})
     primary.reserve_promotion_success = False
     primary.next_promotion_source_slot_offer = offer
+    primary.destructive_victims = victims
     manager = _manager(primary, tier)
     manager._promotion_destructive_threshold_blocks = 2
     monkeypatch.setattr(
@@ -995,8 +1011,8 @@ def test_large_promotion_can_drop_last_copy_without_source_slot_exchange(
 
     assert manager._reserve_scan(_scan("destructive", incoming))
 
-    assert primary.exact_reserve_calls == [
-        (incoming, "destructive", offer)
+    assert primary.destructive_reserve_calls == [
+        (incoming, "destructive")
     ]
     assert tier.source_exchange_submissions == []
     assert len(tier.jobs) == 1
@@ -1014,7 +1030,7 @@ def test_large_promotion_can_drop_last_copy_without_source_slot_exchange(
         "success": True,
         "request_id": "destructive",
         "incoming_ssd_blocks": 2,
-        "dropped_last_copy_blocks": 2,
+        "evicted_cpu_blocks": 2,
         "threshold_blocks": 2,
     }
     manager._release_promotion_plan("destructive", "gpu_load_prepared")

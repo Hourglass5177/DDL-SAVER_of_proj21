@@ -3252,6 +3252,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self._pending_eviction_request_id = ""
         self._pending_eviction_generation: int | None = None
         self._pending_promotion_eviction = False
+        self._pending_destructive_promotion = False
         self._eviction_shortfall: dict[str, int | str] | None = None
         self._promotion_eviction_action: dict[str, int] | None = None
         self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
@@ -3262,6 +3263,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         plan: PromotionSourceSlotOffer | None = None,
         *,
         promotion: bool = False,
+        destructive_promotion: bool = False,
     ) -> None:
         self._pending_eviction_request_id = req_id
         self._pending_eviction_generation = self.coordinator._chain_generations.get(
@@ -3269,12 +3271,14 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         )
         self._pending_source_slot_offer = plan
         self._pending_promotion_eviction = promotion
+        self._pending_destructive_promotion = destructive_promotion
 
     def discard_staged_eviction(self) -> None:
         self._pending_eviction_request_id = ""
         self._pending_eviction_generation = None
         self._pending_source_slot_offer = None
         self._pending_promotion_eviction = False
+        self._pending_destructive_promotion = False
 
     def pop_eviction_shortfall(self) -> dict[str, int | str] | None:
         summary = self._eviction_shortfall
@@ -3469,10 +3473,12 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         request_id = self._pending_eviction_request_id
         generation = self._pending_eviction_generation
         promotion = self._pending_promotion_eviction
+        destructive_promotion = self._pending_destructive_promotion
         self._pending_source_slot_offer = None
         self._pending_eviction_request_id = ""
         self._pending_eviction_generation = None
         self._pending_promotion_eviction = False
+        self._pending_destructive_promotion = False
         if n == 0:
             if exact_plan is None:
                 return []
@@ -3485,7 +3491,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         if (
             exact_plan is None
             and self.coordinator.policy_mode == "regret2"
-            and not promotion
+            and (not promotion or destructive_promotion)
         ):
 
             def legal(candidate: ResidentCandidate) -> bool:
@@ -3495,7 +3501,10 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         block is None
                         or block.ref_cnt != 0
                         or key in protected
-                        or not self.coordinator.can_evict_without_backing(key)
+                        or (
+                            not destructive_promotion
+                            and not self.coordinator.can_evict_without_backing(key)
+                        )
                     ):
                         return False
                 return True

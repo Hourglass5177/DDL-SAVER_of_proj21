@@ -129,11 +129,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         *,
         plan: PromotionSourceSlotOffer | None = None,
         promotion: bool = False,
+        destructive_promotion: bool = False,
     ) -> PrepareStoreOutput | None:
         self._policy.stage_eviction_once(
             req_context.req_id,
             plan,
             promotion=promotion,
+            destructive_promotion=destructive_promotion,
         )
         try:
             return super().prepare_store(keys, req_context)
@@ -453,6 +455,23 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             req_context,
             plan=offer,
             promotion=True,
+        )
+
+    def reserve_promotion_destructive(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        """Use the indexed Regret2 plan while permitting last-copy loss."""
+
+        self._policy.pop_eviction_shortfall()
+        self._policy.pop_promotion_eviction_action()
+        self._policy.pop_promotion_source_slot_offer()
+        return self._prepare_cpu_store(
+            keys,
+            req_context,
+            promotion=True,
+            destructive_promotion=True,
         )
 
     def deferred_backing_candidates(
@@ -1579,10 +1598,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 and offer.initial_safe_blocks == 0
             )
             if destructive:
-                reserve = self.primary_tier.reserve_promotion_exact(
+                reserve = self.primary_tier.reserve_promotion_destructive(
                     missing_keys,
                     scan.req_context,
-                    offer,
                 )
                 if reserve is not None:
                     self._saver_metrics.record(
@@ -1590,7 +1608,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         success=True,
                         request_id=req_id,
                         incoming_ssd_blocks=len(missing_keys),
-                        dropped_last_copy_blocks=len(offer.victim_keys),
+                        evicted_cpu_blocks=len(reserve.evicted_keys),
                         threshold_blocks=(
                             self._promotion_destructive_threshold_blocks
                         ),
