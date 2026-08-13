@@ -53,6 +53,8 @@ _EXPECTED_RECOVERY_ACTIVE_MODES = frozenset(
     {"plan_only", "online", "direct"}
 )
 _EXPECTED_RECOVERY_DIRECT_TIERS = frozenset({"gpu", "cpu", "ssd"})
+_EXPECTED_RECOVERY_PARETO_ABS_TOL = 1e-12
+_EXPECTED_RECOVERY_PARETO_REL_TOL = 1e-9
 
 
 @dataclass(frozen=True)
@@ -137,6 +139,119 @@ def _accumulate_hot_path(
     profile[field] = profile.get(field, 0) + value
 
 
+def _expected_recovery_pareto_tolerance(
+    left: float,
+    right: float,
+    *,
+    abs_tol: float,
+    rel_tol: float,
+) -> float:
+    return max(abs_tol, rel_tol * max(abs(left), abs(right)))
+
+
+def _score_expected_recovery_plan(
+    plan: ResidentCandidatePlan,
+    *,
+    current_clean_serial: int,
+) -> tuple[tuple[float, float] | None, str | None]:
+    reuse_risk = 0.0
+    recovery_loss = 0.0
+    for candidate in plan.candidates:
+        recovery = candidate.recovery
+        if recovery is None:
+            return None, "missing_recovery_metadata"
+        if recovery.fallback_cost is None:
+            return None, "missing_fallback_cost"
+        clean_age = current_clean_serial - recovery.last_clean_serial
+        if clean_age < 0:
+            return None, "clean_serial_regression"
+        probability = (
+            (recovery.reuse_count + 1.0)
+            / (recovery.clean_seen_count + 2.0)
+            * 2.0 ** (-clean_age / 64.0)
+        )
+        units = float(candidate.release_units)
+        reuse_risk += probability * units
+        recovery_loss += probability * recovery.fallback_cost * units
+    if not math.isfinite(reuse_risk) or not math.isfinite(recovery_loss):
+        return None, "non_finite_score"
+    return (reuse_risk, recovery_loss), None
+
+
+def _gate_expected_recovery_direct_pareto(
+    *,
+    current_clean_serial: int,
+    lru: ResidentCandidatePlan,
+    reuse: ResidentCandidatePlan,
+    recovery: ResidentCandidatePlan,
+    strict_new: bool,
+    abs_tol: float = _EXPECTED_RECOVERY_PARETO_ABS_TOL,
+    rel_tol: float = _EXPECTED_RECOVERY_PARETO_REL_TOL,
+) -> tuple[bool, str, dict[str, dict[str, float]]]:
+    """Pure physical-hit-first Pareto gate for diagnostic direct plans."""
+
+    if not strict_new:
+        return False, "not_strict_new", {}
+
+    scores: dict[str, dict[str, float]] = {}
+    for name, plan in (
+        ("lru", lru),
+        ("reuse_prefix", reuse),
+        ("expected_recovery_cost", recovery),
+    ):
+        score, error = _score_expected_recovery_plan(
+            plan, current_clean_serial=current_clean_serial
+        )
+        if score is None:
+            return False, cast(str, error), scores
+        scores[name] = {
+            "expected_reuse_risk": score[0],
+            "expected_recovery_loss": score[1],
+        }
+
+    candidate = scores["expected_recovery_cost"]
+    baselines = (scores["lru"], scores["reuse_prefix"])
+
+    def no_worse(field: str, baseline: dict[str, float]) -> bool:
+        candidate_value = candidate[field]
+        baseline_value = baseline[field]
+        return candidate_value <= baseline_value + (
+            _expected_recovery_pareto_tolerance(
+                candidate_value,
+                baseline_value,
+                abs_tol=abs_tol,
+                rel_tol=rel_tol,
+            )
+        )
+
+    if not all(
+        no_worse("expected_reuse_risk", baseline)
+        for baseline in baselines
+    ):
+        return False, "expected_reuse_risk_regression", scores
+    if not all(
+        no_worse("expected_recovery_loss", baseline)
+        for baseline in baselines
+    ):
+        return False, "expected_recovery_loss_regression", scores
+
+    candidate_loss = candidate["expected_recovery_loss"]
+    strict_loss_improvement = any(
+        candidate_loss
+        < baseline["expected_recovery_loss"]
+        - _expected_recovery_pareto_tolerance(
+            candidate_loss,
+            baseline["expected_recovery_loss"],
+            abs_tol=abs_tol,
+            rel_tol=rel_tol,
+        )
+        for baseline in baselines
+    )
+    if not strict_loss_improvement:
+        return False, "no_strict_recovery_loss_improvement", scores
+    return True, "eligible", scores
+
+
 class SAVERPolicyCoordinator:
     """Own request observations, SSD staging state and chain feedback."""
 
@@ -161,6 +276,7 @@ class SAVERPolicyCoordinator:
         expected_recovery_mode: str | None = None,
         expected_recovery_shadow: bool = False,
         expected_recovery_direct_tiers: Collection[str] | None = None,
+        expected_recovery_direct_pareto: bool = False,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -232,6 +348,25 @@ class SAVERPolicyCoordinator:
         ):
             raise ValueError(
                 "expected_recovery_direct_tiers requires expected_recovery_mode=direct"
+            )
+        self.expected_recovery_direct_pareto = bool(
+            expected_recovery_direct_pareto
+        )
+        if (
+            self.expected_recovery_direct_pareto
+            and self.expected_recovery_mode != "direct"
+        ):
+            raise ValueError(
+                "expected_recovery_direct_pareto requires "
+                "expected_recovery_mode=direct"
+            )
+        if (
+            self.expected_recovery_direct_pareto
+            and "gpu" in self.expected_recovery_direct_tiers
+        ):
+            raise ValueError(
+                "expected_recovery_direct_pareto does not support an explicit "
+                "gpu direct tier"
             )
         if self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES and (
             self.policy_mode != "regret2"
@@ -876,6 +1011,9 @@ class SAVERPolicyCoordinator:
         recovery_content_ids: Iterable[bytes] = (),
         recovery_fallback_sources: Iterable[str] = (),
         selected_direct: bool = False,
+        pareto_eligible: bool | None = None,
+        pareto_reason: str = "not_applicable",
+        pareto_scores: dict[str, dict[str, float]] | None = None,
     ) -> int | None:
         if self.expected_recovery_mode not in _EXPECTED_RECOVERY_ACTIVE_MODES:
             return None
@@ -910,7 +1048,9 @@ class SAVERPolicyCoordinator:
             for source in fallback_sources
         )
         online_ready = self._expected_recovery_online_ready()
-        if self.expected_recovery_mode != "online":
+        if pareto_eligible is not None:
+            eligibility_reason = pareto_reason
+        elif self.expected_recovery_mode != "online":
             eligibility_reason = "mode_not_online"
         elif tier != "gpu":
             eligibility_reason = "tier_not_gpu"
@@ -936,6 +1076,15 @@ class SAVERPolicyCoordinator:
         stats["selected_strict_new"] += int(
             selected_direct and strict_new
         )
+        if pareto_eligible is not None:
+            stats.setdefault("pareto_eligible", 0)
+            stats.setdefault("pareto_rejected", 0)
+            stats["pareto_eligible"] += int(pareto_eligible)
+            stats["pareto_rejected"] += int(not pareto_eligible)
+            if not pareto_eligible:
+                reason_field = f"pareto_reject_{pareto_reason}"
+                stats.setdefault(reason_field, 0)
+                stats[reason_field] += 1
         self._expected_recovery_decision_sequence += 1
         decision_id = self._expected_recovery_decision_sequence
         if self.metrics is not None:
@@ -965,6 +1114,10 @@ class SAVERPolicyCoordinator:
                 source_safe=source_safe,
                 backing_safe=backing_safe,
                 eligibility_reason=eligibility_reason,
+                pareto_enabled=self.expected_recovery_direct_pareto,
+                pareto_eligible=pareto_eligible,
+                pareto_reason=pareto_reason,
+                pareto_scores=pareto_scores or {},
             )
         if selected_direct and tier == "gpu":
             self._expected_recovery_pending_decisions[
@@ -1402,10 +1555,38 @@ class SAVERPolicyCoordinator:
                 source == "cpu_primary"
                 for source in recovery_plan.fallback_sources
             )
+        direct_enabled = self._expected_recovery_direct_enabled(tier_name)
+        pareto_applies = bool(
+            self.expected_recovery_direct_pareto
+            and tier_name in {"cpu", "ssd"}
+            and direct_enabled
+        )
+        pareto_eligible: bool | None = None
+        pareto_reason = "not_applicable"
+        pareto_scores: dict[str, dict[str, float]] = {}
+        if pareto_applies:
+            if recovery is None:
+                pareto_eligible = False
+                pareto_reason = "plan_unavailable"
+            else:
+                pareto_eligible, pareto_reason, pareto_scores = (
+                    _gate_expected_recovery_direct_pareto(
+                        current_clean_serial=(
+                            self._expected_recovery_clean_serial
+                        ),
+                        lru=lru,
+                        reuse=value,
+                        recovery=recovery,
+                        strict_new=recovery_strict_new,
+                    )
+                )
         direct_recovery = bool(
             recovery is not None
             and (
-                self._expected_recovery_direct_enabled(tier_name)
+                (
+                    direct_enabled
+                    and (not pareto_applies or pareto_eligible is True)
+                )
                 or (
                     self.expected_recovery_mode == "online"
                     and tier_name == "gpu"
@@ -1478,6 +1659,9 @@ class SAVERPolicyCoordinator:
                 else ()
             ),
             selected_direct=direct_recovery,
+            pareto_eligible=pareto_eligible,
+            pareto_reason=pareto_reason,
+            pareto_scores=pareto_scores,
         )
         if self.expected_recovery_shadow:
             legal_candidates = self.resident_candidates.snapshot_legal(

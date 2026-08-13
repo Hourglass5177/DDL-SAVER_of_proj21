@@ -115,6 +115,25 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError(
                 "expected_recovery_direct_tiers requires expected_recovery_mode=direct"
             )
+        self.expected_recovery_direct_pareto = bool(
+            self.extra_config.get("expected_recovery_direct_pareto", False)
+        )
+        if (
+            self.expected_recovery_direct_pareto
+            and self.expected_recovery_mode != "direct"
+        ):
+            raise ValueError(
+                "expected_recovery_direct_pareto requires "
+                "expected_recovery_mode=direct"
+            )
+        if (
+            self.expected_recovery_direct_pareto
+            and "gpu" in self.expected_recovery_direct_tiers
+        ):
+            raise ValueError(
+                "expected_recovery_direct_pareto does not support an explicit "
+                "gpu direct tier"
+            )
         if (
             configured_recovery_mode is not None
             and legacy_shadow
@@ -323,6 +342,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             expected_recovery_shadow=self.expected_recovery_shadow,
             expected_recovery_direct_tiers=(
                 self.expected_recovery_direct_tiers
+            ),
+            expected_recovery_direct_pareto=(
+                self.expected_recovery_direct_pareto
             ),
         )
         primary = SAVERPrimaryTierOffloadingManager(

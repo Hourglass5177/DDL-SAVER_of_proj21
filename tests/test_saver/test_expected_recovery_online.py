@@ -10,12 +10,18 @@ import pytest
 from src.integration.vllm.offloading.policy import (
     SAVERPolicyCoordinator,
     Tier,
+    _gate_expected_recovery_direct_pareto,
 )
-from src.saver.engine.resident_index import ResidentRecoveryMetadata
 from src.runtime.native_runner import (
     build_run_contract,
     build_server_command,
     parse_args,
+)
+from src.saver.engine.resident_index import (
+    ResidentCandidate,
+    ResidentCandidatePlan,
+    ResidentRecoveryMetadata,
+    ResidentValue,
 )
 
 
@@ -70,6 +76,69 @@ def _seed_indexed_candidates(
     return first, recovery, value
 
 
+def _set_indexed_recovery(
+    coordinator: SAVERPolicyCoordinator,
+    tier: Tier,
+    key: bytes,
+    *,
+    reuse: int,
+    seen: int,
+    last_serial: int,
+    cost: float | None,
+) -> None:
+    coordinator.resident_candidates.update_recovery_metadata(
+        tier.name.lower(),
+        coordinator.content_id(key),
+        ResidentRecoveryMetadata(
+            reuse,
+            seen,
+            last_serial,
+            "recompute",
+            cost,
+        ),
+    )
+
+
+def _pareto_plan(
+    expert: str,
+    content: int,
+    *,
+    reuse: int,
+    seen: int,
+    last_serial: int,
+    cost: float | None,
+    include_metadata: bool = True,
+) -> ResidentCandidatePlan:
+    key = _key(content)
+    recovery = (
+        ResidentRecoveryMetadata(
+            reuse,
+            seen,
+            last_serial,
+            "recompute",
+            cost,
+        )
+        if include_metadata
+        else None
+    )
+    return ResidentCandidatePlan(
+        expert,
+        (
+            ResidentCandidate(
+                tier="cpu",
+                logical_content_id=key,
+                physical_keys=(key,),
+                release_units=1,
+                lru_event=content,
+                value=ResidentValue(),
+                event_sequence=content,
+                residency_epoch=content,
+                recovery=recovery,
+            ),
+        ),
+    )
+
+
 def _offloading_spec(monkeypatch, extra_config: dict[str, Any]):
     from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
@@ -112,6 +181,8 @@ def test_native_expected_recovery_mode_is_explicit_and_default_off(
     assert config["expected_recovery_mode"] == mode
     assert args.expected_recovery_direct_tiers == []
     assert config["expected_recovery_direct_tiers"] == []
+    assert args.expected_recovery_direct_pareto is False
+    assert config["expected_recovery_direct_pareto"] is False
     assert config["expected_recovery_shadow"] is (mode == "shadow")
 
 
@@ -145,6 +216,51 @@ def test_native_direct_tiers_repeat_into_config_and_run_contract(tmp_path) -> No
     assert args.expected_recovery_direct_tiers == ["gpu", "ssd"]
     assert config["expected_recovery_direct_tiers"] == ["gpu", "ssd"]
     assert contract["expected_recovery_direct_tiers"] == ["gpu", "ssd"]
+
+
+def test_native_direct_pareto_repeats_into_config_and_run_contract(
+    tmp_path,
+) -> None:
+    args = _native_args(
+        tmp_path,
+        "--expected-recovery-mode",
+        "direct",
+        "--expected-recovery-direct-tier",
+        "cpu",
+        "--expected-recovery-direct-pareto",
+    )
+    command = build_server_command(
+        args, metrics_dir=tmp_path / "events", run_id="pareto"
+    )
+    config = json.loads(
+        command[command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+    contract = build_run_contract(
+        args,
+        tmp_path / "trace.jsonl",
+        tmp_path / "manifest.json",
+        {"arrival_process": {"request_rate": 3.0}},
+    )
+
+    assert config["expected_recovery_direct_pareto"] is True
+    assert contract["expected_recovery_direct_pareto"] is True
+
+
+def test_native_direct_pareto_requires_direct_mode(tmp_path) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(tmp_path, "--expected-recovery-direct-pareto")
+
+
+def test_native_direct_pareto_rejects_explicit_gpu_tier(tmp_path) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(
+            tmp_path,
+            "--expected-recovery-mode",
+            "direct",
+            "--expected-recovery-direct-tier",
+            "gpu",
+            "--expected-recovery-direct-pareto",
+        )
 
 
 @pytest.mark.parametrize("mode", ("off", "shadow", "plan_only", "online"))
@@ -231,6 +347,21 @@ def test_policy_rejects_direct_tiers_outside_direct_mode() -> None:
             expected_recovery_direct_tiers=("gpu",),
         )
 
+    with pytest.raises(ValueError, match="requires expected_recovery_mode=direct"):
+        SAVERPolicyCoordinator(
+            block_tokens=16,
+            policy_mode="regret2",
+            expected_recovery_direct_pareto=True,
+        )
+    with pytest.raises(ValueError, match="explicit gpu direct tier"):
+        SAVERPolicyCoordinator(
+            block_tokens=16,
+            policy_mode="regret2",
+            expected_recovery_mode="direct",
+            expected_recovery_direct_tiers=("gpu",),
+            expected_recovery_direct_pareto=True,
+        )
+
 
 def test_spec_validates_and_normalizes_direct_tiers(monkeypatch) -> None:
     spec = _offloading_spec(
@@ -253,6 +384,39 @@ def test_spec_rejects_direct_tiers_outside_direct_mode(monkeypatch) -> None:
                 "policy_mode": "regret2",
                 "expected_recovery_mode": "online",
                 "expected_recovery_direct_tiers": ["gpu"],
+            },
+        )
+
+
+def test_spec_validates_direct_pareto_scope(monkeypatch) -> None:
+    spec = _offloading_spec(
+        monkeypatch,
+        {
+            "policy_mode": "regret2",
+            "expected_recovery_mode": "direct",
+            "expected_recovery_direct_tiers": ["cpu", "ssd"],
+            "expected_recovery_direct_pareto": True,
+        },
+    )
+    assert spec.expected_recovery_direct_pareto is True
+
+    with pytest.raises(ValueError, match="requires expected_recovery_mode=direct"):
+        _offloading_spec(
+            monkeypatch,
+            {
+                "policy_mode": "regret2",
+                "expected_recovery_mode": "online",
+                "expected_recovery_direct_pareto": True,
+            },
+        )
+    with pytest.raises(ValueError, match="explicit gpu direct tier"):
+        _offloading_spec(
+            monkeypatch,
+            {
+                "policy_mode": "regret2",
+                "expected_recovery_mode": "direct",
+                "expected_recovery_direct_tiers": ["gpu"],
+                "expected_recovery_direct_pareto": True,
             },
         )
 
@@ -451,6 +615,279 @@ def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
         "cpu",
         "cpu_indexed",
     )]["selected_strict_new"] == 1
+
+
+def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+        expected_recovery_direct_pareto=True,
+    )
+    coordinator._expected_recovery_clean_serial = 64
+    lru = _pareto_plan(
+        "lru", 101, reuse=3, seen=8, last_serial=64, cost=0.8
+    )
+    reuse = _pareto_plan(
+        "reuse_prefix", 102, reuse=2, seen=8, last_serial=64, cost=0.8
+    )
+    recovery = _pareto_plan(
+        "expected_recovery_cost",
+        103,
+        reuse=1,
+        seen=8,
+        last_serial=64,
+        cost=0.5,
+    )
+
+    eligible, reason, scores = _gate_expected_recovery_direct_pareto(
+        current_clean_serial=coordinator._expected_recovery_clean_serial,
+        lru=lru,
+        reuse=reuse,
+        recovery=recovery,
+        strict_new=True,
+    )
+
+    assert eligible is True
+    assert reason == "eligible"
+    assert scores["expected_recovery_cost"]["expected_reuse_risk"] < (
+        scores["reuse_prefix"]["expected_reuse_risk"]
+    )
+    assert scores["expected_recovery_cost"]["expected_recovery_loss"] < (
+        scores["lru"]["expected_recovery_loss"]
+    )
+
+
+def test_direct_pareto_rejects_physical_hit_risk_regression() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+        expected_recovery_direct_pareto=True,
+    )
+    coordinator._expected_recovery_clean_serial = 64
+    lru = _pareto_plan(
+        "lru", 104, reuse=1, seen=8, last_serial=64, cost=0.9
+    )
+    reuse = _pareto_plan(
+        "reuse_prefix", 105, reuse=2, seen=8, last_serial=64, cost=0.9
+    )
+    recovery = _pareto_plan(
+        "expected_recovery_cost",
+        106,
+        reuse=3,
+        seen=8,
+        last_serial=64,
+        cost=0.1,
+    )
+
+    eligible, reason, _scores = _gate_expected_recovery_direct_pareto(
+        current_clean_serial=coordinator._expected_recovery_clean_serial,
+        lru=lru,
+        reuse=reuse,
+        recovery=recovery,
+        strict_new=True,
+    )
+
+    assert eligible is False
+    assert reason == "expected_reuse_risk_regression"
+
+
+def test_direct_pareto_rejects_recovery_cost_regression() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+        expected_recovery_direct_pareto=True,
+    )
+    coordinator._expected_recovery_clean_serial = 64
+    lru = _pareto_plan(
+        "lru", 107, reuse=3, seen=8, last_serial=64, cost=0.1
+    )
+    reuse = _pareto_plan(
+        "reuse_prefix", 108, reuse=2, seen=8, last_serial=64, cost=0.1
+    )
+    recovery = _pareto_plan(
+        "expected_recovery_cost",
+        109,
+        reuse=1,
+        seen=8,
+        last_serial=64,
+        cost=0.9,
+    )
+
+    eligible, reason, _scores = _gate_expected_recovery_direct_pareto(
+        current_clean_serial=coordinator._expected_recovery_clean_serial,
+        lru=lru,
+        reuse=reuse,
+        recovery=recovery,
+        strict_new=True,
+    )
+
+    assert eligible is False
+    assert reason == "expected_recovery_loss_regression"
+
+
+def test_direct_pareto_requires_one_strict_recovery_cost_improvement() -> None:
+    baseline = _pareto_plan(
+        "lru", 115, reuse=1, seen=8, last_serial=64, cost=0.5
+    )
+    reuse = _pareto_plan(
+        "reuse_prefix", 116, reuse=1, seen=8, last_serial=64, cost=0.5
+    )
+    recovery = _pareto_plan(
+        "expected_recovery_cost",
+        117,
+        reuse=1,
+        seen=8,
+        last_serial=64,
+        cost=0.5,
+    )
+
+    eligible, reason, _scores = _gate_expected_recovery_direct_pareto(
+        current_clean_serial=64,
+        lru=baseline,
+        reuse=reuse,
+        recovery=recovery,
+        strict_new=True,
+    )
+
+    assert eligible is False
+    assert reason == "no_strict_recovery_loss_improvement"
+
+
+@pytest.mark.parametrize(
+    ("recovery", "reason"),
+    (
+        (
+            _pareto_plan(
+                "expected_recovery_cost",
+                112,
+                reuse=0,
+                seen=0,
+                last_serial=64,
+                cost=0.1,
+                include_metadata=False,
+            ),
+            "missing_recovery_metadata",
+        ),
+        (
+            _pareto_plan(
+                "expected_recovery_cost",
+                113,
+                reuse=0,
+                seen=0,
+                last_serial=64,
+                cost=None,
+            ),
+            "missing_fallback_cost",
+        ),
+        (
+            _pareto_plan(
+                "expected_recovery_cost",
+                114,
+                reuse=0,
+                seen=0,
+                last_serial=65,
+                cost=0.1,
+            ),
+            "clean_serial_regression",
+        ),
+    ),
+)
+def test_direct_pareto_missing_or_invalid_evidence_fails_closed(
+    recovery: ResidentCandidatePlan,
+    reason: str,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+        expected_recovery_direct_pareto=True,
+    )
+    coordinator._expected_recovery_clean_serial = 64
+    lru = _pareto_plan(
+        "lru", 110, reuse=2, seen=8, last_serial=64, cost=0.8
+    )
+    reuse = _pareto_plan(
+        "reuse_prefix", 111, reuse=1, seen=8, last_serial=64, cost=0.8
+    )
+
+    eligible, actual_reason, _scores = (
+        _gate_expected_recovery_direct_pareto(
+            current_clean_serial=(
+                coordinator._expected_recovery_clean_serial
+            ),
+            lru=lru,
+            reuse=reuse,
+            recovery=recovery,
+            strict_new=True,
+        )
+    )
+
+    assert eligible is False
+    assert actual_reason == reason
+
+
+def test_direct_pareto_rejection_falls_back_to_two_experts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+        expected_recovery_direct_pareto=True,
+        metrics=metrics,
+    )
+    first, recovery_key, value = _seed_indexed_candidates(coordinator)
+    coordinator._expected_recovery_clean_serial = 64
+    for key, reuse, seen, cost in (
+        (first, 1, 8, 0.9),
+        (value, 2, 8, 0.9),
+        (recovery_key, 3, 8, 0.1),
+    ):
+        _set_indexed_recovery(
+            coordinator,
+            Tier.CPU,
+            key,
+            reuse=reuse,
+            seen=seen,
+            last_serial=64,
+            cost=cost,
+        )
+    candidates = {
+        candidate.logical_content_id: candidate
+        for candidate in coordinator.resident_candidates.snapshot_legal(
+            "cpu", lambda _candidate: True
+        )
+    }
+    forced_recovery = ResidentCandidatePlan(
+        "expected_recovery_cost",
+        (candidates[coordinator.content_id(recovery_key)],),
+    )
+    monkeypatch.setattr(
+        coordinator.resident_candidates,
+        "recovery_plan",
+        lambda *_args, **_kwargs: forced_recovery,
+    )
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="pareto-risk-fallback",
+        legal=lambda _candidate: True,
+    )
+
+    assert result is not None
+    assert result[1] is not None
+    assert result[2] == "regret2_indexed_expert"
+    assert result[0] != (recovery_key,)
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["pareto_eligible"] is False
+    assert opportunity["pareto_reason"] == (
+        "expected_reuse_risk_regression"
+    )
 
 
 @pytest.mark.parametrize(

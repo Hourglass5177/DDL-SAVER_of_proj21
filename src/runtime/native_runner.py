@@ -108,6 +108,9 @@ def build_server_command(
         "expected_recovery_direct_tiers": list(
             args.expected_recovery_direct_tiers
         ),
+        "expected_recovery_direct_pareto": bool(
+            args.expected_recovery_direct_pareto
+        ),
         "expected_recovery_shadow": args.expected_recovery_mode == "shadow",
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
@@ -1156,6 +1159,9 @@ def build_run_contract(
         "expected_recovery_direct_tiers": list(
             args.expected_recovery_direct_tiers
         ),
+        "expected_recovery_direct_pareto": bool(
+            args.expected_recovery_direct_pareto
+        ),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
         contract.update(
@@ -1938,6 +1944,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
     )
     parser.add_argument(
+        "--expected-recovery-direct-pareto",
+        action="store_true",
+        help=(
+            "gate indexed CPU/SSD direct selection on expected-recovery "
+            "Pareto dominance"
+        ),
+    )
+    parser.add_argument(
         "--expected-recovery-shadow",
         action="store_true",
         help="compatibility alias for --expected-recovery-mode=shadow",
@@ -2017,6 +2031,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(
             "--expected-recovery-direct-tier requires "
             "--expected-recovery-mode=direct"
+        )
+    if (
+        args.expected_recovery_direct_pareto
+        and args.expected_recovery_mode != "direct"
+    ):
+        parser.error(
+            "--expected-recovery-direct-pareto requires "
+            "--expected-recovery-mode=direct"
+        )
+    if (
+        args.expected_recovery_direct_pareto
+        and "gpu" in args.expected_recovery_direct_tiers
+    ):
+        parser.error(
+            "--expected-recovery-direct-pareto does not support an explicit "
+            "gpu direct tier"
         )
     if (args.cpu_gb > 0 or args.ssd_gb > 0) and any(
         value in {
