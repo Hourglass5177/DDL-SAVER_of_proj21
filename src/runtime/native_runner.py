@@ -1874,7 +1874,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--expected-recovery-mode",
-        choices=("off", "shadow", "plan_only", "online"),
+        choices=("off", "shadow", "plan_only", "online", "direct"),
         default="off",
     )
     parser.add_argument(

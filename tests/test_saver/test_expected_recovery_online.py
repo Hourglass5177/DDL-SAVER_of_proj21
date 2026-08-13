@@ -72,6 +72,7 @@ def _seed_indexed_candidates(
         (("--expected-recovery-mode", "shadow"), "shadow"),
         (("--expected-recovery-mode", "plan_only"), "plan_only"),
         (("--expected-recovery-mode", "online"), "online"),
+        (("--expected-recovery-mode", "direct"), "direct"),
     ],
 )
 def test_native_expected_recovery_mode_is_explicit_and_default_off(
@@ -125,15 +126,15 @@ def test_run_contract_distinguishes_expected_recovery_modes(tmp_path) -> None:
     assert off_contract != online_contract
 
 
-@pytest.mark.parametrize("mode", ("plan_only", "online"))
+@pytest.mark.parametrize("mode", ("plan_only", "online", "direct"))
 def test_expected_recovery_active_modes_require_regret2_v2(mode: str) -> None:
-    with pytest.raises(ValueError, match="requires regret2 v2"):
+    with pytest.raises(ValueError, match="require regret2 v2"):
         SAVERPolicyCoordinator(
             block_tokens=16,
             policy_mode="lru",
             expected_recovery_mode=mode,
         )
-    with pytest.raises(ValueError, match="requires regret2 v2"):
+    with pytest.raises(ValueError, match="require regret2 v2"):
         SAVERPolicyCoordinator(
             block_tokens=16,
             policy_mode="regret2",
@@ -154,12 +155,19 @@ def test_tracking_modes_do_not_enable_shadow_events() -> None:
         policy_mode="regret2",
         expected_recovery_mode="online",
     )
+    direct = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+    )
 
     assert off.expected_recovery_tracking_enabled is False
     assert plan_only.expected_recovery_tracking_enabled is True
     assert online.expected_recovery_tracking_enabled is True
+    assert direct.expected_recovery_tracking_enabled is True
     assert plan_only.expected_recovery_shadow is False
     assert online.expected_recovery_shadow is False
+    assert direct.expected_recovery_shadow is False
 
 
 def test_online_constructs_three_expert_engine_but_plan_only_does_not() -> None:
@@ -225,7 +233,14 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
     assert plan_only._expected_recovery_plan_stats[(
         "cpu",
         "cpu_indexed",
-    )] == {"plans": 1, "available": 1, "differs_from_lru": 1}
+    )] == {
+        "plans": 1,
+        "available": 1,
+        "same_as_lru": 0,
+        "same_as_reuse": 0,
+        "strict_new": 1,
+        "selected_strict_new": 0,
+    }
     assert metrics.named("expected_recovery_plan_status") == []
 
 
@@ -256,7 +271,7 @@ def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
     assert coordinator._expected_recovery_plan_stats[(
         "cpu",
         "cpu_indexed",
-    )]["differs_from_lru"] == 1
+    )]["strict_new"] == 1
 
 
 def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
@@ -290,11 +305,76 @@ def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
     ] == 0
 
 
-def test_online_gpu_plan_preserves_last_copy_partition_quota() -> None:
+def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
+    metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
-        expected_recovery_mode="online",
+        expected_recovery_mode="direct",
+        metrics=metrics,
+    )
+    _first, recovery, _value = _seed_indexed_candidates(coordinator)
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="direct-indexed",
+        legal=lambda _candidate: True,
+    )
+
+    assert result == ((recovery,), None, "expected_recovery_direct")
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["arbitrations"] == 0
+    assert metrics.named("regret2_plan_selected")[-1]["expert"] == (
+        "expected_recovery_cost"
+    )
+    assert coordinator._expected_recovery_plan_stats[(
+        "cpu",
+        "cpu_indexed",
+    )]["selected_strict_new"] == 1
+
+
+def test_direct_missing_cost_matches_two_expert_fallback() -> None:
+    disabled = SAVERPolicyCoordinator(block_tokens=16, policy_mode="regret2")
+    direct = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+    )
+    keys = (_key(14), _key(15))
+    for coordinator in (disabled, direct):
+        for key in keys:
+            coordinator.mark_cpu_resident(key, True)
+            coordinator.mark_ssd_result(key, success=True)
+
+    disabled_result = disabled.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.SSD,
+        request_id="same",
+        legal=lambda _candidate: True,
+    )
+    direct_result = direct.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.SSD,
+        request_id="same",
+        legal=lambda _candidate: True,
+    )
+
+    assert direct_result == disabled_result
+    assert direct._expected_recovery_plan_stats[(
+        "ssd",
+        "ssd_indexed",
+    )]["available"] == 0
+
+
+@pytest.mark.parametrize("mode", ("online", "direct"))
+def test_online_gpu_plan_preserves_last_copy_partition_quota(
+    mode: str,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode=mode,
     )
     copied = (_key(20), _key(21))
     unique = (_key(22), _key(23))
@@ -305,7 +385,8 @@ def test_online_gpu_plan_preserves_last_copy_partition_quota() -> None:
     for token_start, key in enumerate((*copied, *unique)):
         coordinator._state(key).token_start = token_start * 16
     assert coordinator.regret2_engine is not None
-    coordinator.regret2_engine._tiers["gpu"].scores[:] = [0.0, 0.0, 10.0]
+    if mode == "online":
+        coordinator.regret2_engine._tiers["gpu"].scores[:] = [0.0, 0.0, 10.0]
 
     result = coordinator.select_regret2_eviction(
         (*copied, *unique),

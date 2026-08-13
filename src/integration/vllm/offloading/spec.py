@@ -79,9 +79,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             "shadow",
             "plan_only",
             "online",
+            "direct",
         }:
             raise ValueError(
-                "expected_recovery_mode must be off, shadow, plan_only or online"
+                "expected_recovery_mode must be off, shadow, plan_only, online or direct"
             )
         if (
             configured_recovery_mode is not None
@@ -91,12 +92,12 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError(
                 "expected_recovery_shadow conflicts with expected_recovery_mode"
             )
-        if self.expected_recovery_mode in {"plan_only", "online"} and (
+        if self.expected_recovery_mode in {"plan_only", "online", "direct"} and (
             self.policy_mode != "regret2"
             or self.regret2_selection_semantics != "v2"
         ):
             raise ValueError(
-                "expected recovery plan_only/online requires regret2 v2"
+                "expected recovery active modes require regret2 v2"
             )
         self.expected_recovery_shadow = self.expected_recovery_mode == "shadow"
         if self.policy_mode not in {"chain", "lru", "regret2"}:
