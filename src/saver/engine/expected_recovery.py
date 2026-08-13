@@ -546,6 +546,10 @@ def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
             )
         )
         added_ids = set(action.online_erc_plan_content_ids) - baseline_ids
+        added_non_cpu_ids = {
+            content_id for content_id in added_ids
+            if source_by_id.get(content_id) != "cpu_primary"
+        }
         fields.update(
             {
                 "online_plan_ids": action.online_erc_plan_content_ids,
@@ -556,9 +560,13 @@ def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
                 "delta_source_safe": action.online_erc_delta_source_safe,
                 "selected_delta_safe": action.online_erc_selected_delta_safe,
                 "selected_added_group_count": len(added_ids),
+                "selected_added_ids": tuple(sorted(added_ids, key=_stable_id)),
                 "selected_added_non_cpu_count": sum(
                     source_by_id.get(content_id) != "cpu_primary"
                     for content_id in added_ids
+                ),
+                "selected_added_non_cpu_ids": tuple(
+                    sorted(added_non_cpu_ids, key=_stable_id)
                 ),
                 "online_support": action.online_support,
             }
@@ -993,6 +1001,22 @@ def evaluate_expected_recovery(
         "max_added_non_cpu_groups": max(
             (x.get("selected_added_non_cpu_count", 0) for x in strict_demand),
             default=0,
+        ),
+        "unique_non_cpu_content_count": len(
+            {
+                content_id
+                for result in strict_demand
+                for content_id in result.get("selected_added_non_cpu_ids", ())
+            }
+        ),
+        "future_reused_action_count": sum(
+            any(
+                attribution["content_id"]
+                in set(result.get("selected_added_non_cpu_ids", ()))
+                and attribution["cost"] > 0.0
+                for attribution in result["attributions"]
+            )
+            for result in strict_demand
         ),
     }
 
@@ -1907,6 +1931,8 @@ def _evaluate_expected_recovery_events(
         "added_group_count": 0,
         "added_non_cpu_group_count": 0,
         "max_added_non_cpu_groups": 0,
+        "unique_non_cpu_content_count": 0,
+        "future_reused_action_count": 0,
     }
     sidecar_totals = {
         "snapshot_count": 0,
