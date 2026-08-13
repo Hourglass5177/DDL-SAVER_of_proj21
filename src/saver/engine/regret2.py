@@ -1,17 +1,18 @@
-"""Transactional two-expert regret arbitration for complete tier plans.
+"""Transactional two/three-expert regret arbitration for complete tier plans.
 
 The engine owns logical policy state only.  Callers generate legal complete
 plans, execute them, and report exact terminal application.  No allocator slot
-or physical block identifier enters this module.
+or physical block identifier enters this module.  The default online roster
+preserves the original two-expert policy; feedback-v2 may opt into a third
+expert and may submit any two/three-expert subset of that fixed roster.
 """
 
 from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
-
 
 REGRET2_POLICY_ID = "tiered-two-expert-regret2.v2"
 REGRET2_EXPERTS = ("lru", "reuse_prefix")
@@ -102,6 +103,9 @@ class _TierState:
     currents: list[float]
     selections: list[int]
     feedback_updates: int = 0
+    subset_currents: dict[tuple[int, ...], list[float]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -109,6 +113,7 @@ class _SelectedDecision:
     request_id: str
     tier: str
     plans: tuple[Regret2Plan, ...]
+    participants: tuple[int, ...]
     selected_expert: int
 
 
@@ -126,6 +131,7 @@ class _AppliedDecision:
     request_id: str
     tier: str
     plans: tuple[Regret2Plan, ...]
+    participants: tuple[int, ...]
     selected_expert: int
     candidates: dict[bytes, _ActionCandidate]
     remaining: set[bytes]
@@ -140,6 +146,7 @@ class _AttributionEvent:
     token: int
     logical_content_id: bytes
     v2_losses: tuple[float, ...] | None
+    v2_participants: tuple[int, ...] | None
     legacy_losses: tuple[float, ...] | None
     source: str
     mode: str
@@ -187,15 +194,34 @@ class Regret2Engine:
         *,
         pending_capacity: int = REGRET2_PENDING_CAPACITY,
         selection_semantics: str = "v2",
+        experts: tuple[str, ...] = REGRET2_EXPERTS,
     ) -> None:
         selection_semantics = str(selection_semantics)
         if selection_semantics not in _SELECTION_SEMANTICS:
             raise ValueError(
                 "selection_semantics must be v2, legacy_v1 or legacy_only"
             )
+        if isinstance(experts, (str, bytes)):
+            raise TypeError("experts must be a collection of expert names")
+        experts = tuple(experts)
+        if (
+            len(experts) not in {2, 3}
+            or any(not isinstance(expert, str) or not expert for expert in experts)
+            or len(set(experts)) != len(experts)
+        ):
+            raise ValueError("experts must contain two or three unique names")
+        if selection_semantics != "v2" and experts != REGRET2_EXPERTS:
+            raise ValueError(
+                "custom or three-expert rosters require v2 selection semantics"
+            )
         self._pending_capacity = int(pending_capacity)
         self._selection_semantics = selection_semantics
-        expert_count = len(REGRET2_EXPERTS)
+        self._experts = experts
+        self._expert_indices = {
+            expert: index for index, expert in enumerate(self._experts)
+        }
+        self._all_experts = tuple(range(len(self._experts)))
+        expert_count = len(self._experts)
         self._tiers = {
             tier: _TierState(
                 [0.0] * expert_count,
@@ -263,37 +289,73 @@ class Regret2Engine:
     def cost_feedback_enabled(self) -> bool:
         return self._selection_semantics != "legacy_only"
 
-    @staticmethod
-    def _same_units(plans: tuple[Regret2Plan, ...]) -> bool:
-        return bool(
-            len(plans) == len(REGRET2_EXPERTS)
-            and all(plan.complete for plan in plans)
-            and all(
-                plan.total_release_units == plans[0].total_release_units
+    def _normalized_plans(
+        self, plans: tuple[Regret2Plan, ...]
+    ) -> tuple[tuple[Regret2Plan, ...], tuple[int, ...]] | None:
+        plans = tuple(plans)
+        if len(plans) not in {2, 3} or len(plans) > len(self._experts):
+            return None
+        if not all(isinstance(plan, Regret2Plan) and plan.complete for plan in plans):
+            return None
+        by_expert = {plan.expert: plan for plan in plans}
+        if (
+            len(by_expert) != len(plans)
+            or any(expert not in self._expert_indices for expert in by_expert)
+            or any(
+                plan.total_release_units != plans[0].total_release_units
                 for plan in plans[1:]
             )
+        ):
+            return None
+        normalized = tuple(
+            by_expert[expert] for expert in self._experts if expert in by_expert
         )
+        participants = tuple(
+            self._expert_indices[plan.expert] for plan in normalized
+        )
+        return normalized, participants
+
+    def _same_units(self, plans: tuple[Regret2Plan, ...]) -> bool:
+        return self._normalized_plans(plans) is not None
 
     def _weights(
         self,
         tier: str,
         tiers: dict[str, _TierState] | None = None,
+        participants: tuple[int, ...] | None = None,
     ) -> tuple[float, ...]:
         states = self._selection_tiers if tiers is None else tiers
         scores = states[tier].scores
-        best = max(scores)
-        return tuple(math.exp(self.eta * (score - best)) for score in scores)
-
-    def _smooth_weighted_choice(self, tier: str) -> int:
-        state = self._selection_tiers[tier]
-        weights = self._weights(tier)
-        for expert, weight in enumerate(weights):
-            state.currents[expert] += weight
-        selected = max(
-            range(len(weights)),
-            key=lambda expert: (state.currents[expert], -expert),
+        selected = self._all_experts if participants is None else participants
+        best = max(scores[expert] for expert in selected)
+        return tuple(
+            math.exp(self.eta * (scores[expert] - best))
+            for expert in selected
         )
-        state.currents[selected] -= sum(weights)
+
+    def _smooth_weighted_choice(
+        self, tier: str, participants: tuple[int, ...]
+    ) -> int:
+        state = self._selection_tiers[tier]
+        weights = self._weights(tier, participants=participants)
+        currents = (
+            state.currents
+            if participants == self._all_experts
+            else state.subset_currents.setdefault(
+                participants, [0.0] * len(participants)
+            )
+        )
+        for position, weight in enumerate(weights):
+            currents[position] += weight
+        selected_position = max(
+            range(len(weights)),
+            key=lambda position: (
+                currents[position],
+                -participants[position],
+            ),
+        )
+        currents[selected_position] -= sum(weights)
+        selected = participants[selected_position]
         state.selections[selected] += 1
         return selected
 
@@ -304,12 +366,14 @@ class Regret2Engine:
         plans: tuple[Regret2Plan, ...],
     ) -> Regret2Decision | None:
         tier = str(tier).lower()
-        if tier not in self._tiers or not self._same_units(plans):
+        normalized = self._normalized_plans(plans)
+        if tier not in self._tiers or normalized is None:
             return None
-        if tuple(plan.expert for plan in plans) != REGRET2_EXPERTS:
-            return None
-        if frozenset(plans[0].logical_content_ids) == frozenset(
-            plans[1].logical_content_ids
+        plans, participants = normalized
+        first_content_ids = frozenset(plans[0].logical_content_ids)
+        if all(
+            frozenset(plan.logical_content_ids) == first_content_ids
+            for plan in plans[1:]
         ):
             return None
         if len(self._selected) + len(self._actions) >= self._pending_capacity:
@@ -326,23 +390,35 @@ class Regret2Engine:
                 return None
             self._remove_action(expired)
 
-        selected_expert = self._smooth_weighted_choice(tier)
+        selected_expert = self._smooth_weighted_choice(tier, participants)
         self._next_token += 1
         token = self._next_token
         request_id = str(request_id)
         selected = _SelectedDecision(
-            request_id, tier, tuple(plans), selected_expert
+            request_id,
+            tier,
+            plans,
+            participants,
+            selected_expert,
         )
         self._selected[token] = selected
         self._selected_by_request.setdefault(request_id, set()).add(token)
-        disagreement = plans[0].logical_content_ids != plans[1].logical_content_ids
+        disagreement = any(
+            frozenset(plan.logical_content_ids) != first_content_ids
+            for plan in plans[1:]
+        )
         self._arbitrations += 1
         self._disagreements += int(disagreement)
+        chosen = next(
+            plan
+            for plan in plans
+            if self._expert_indices[plan.expert] == selected_expert
+        )
         return Regret2Decision(
             token,
             tier,
-            plans[selected_expert].expert,
-            plans[selected_expert],
+            chosen.expert,
+            chosen,
             disagreement,
         )
 
@@ -367,9 +443,10 @@ class Regret2Engine:
     def _action_candidates(
         self, plans: tuple[Regret2Plan, ...]
     ) -> dict[bytes, _ActionCandidate]:
-        expert_count = len(REGRET2_EXPERTS)
+        expert_count = len(self._experts)
         staged: dict[bytes, dict[str, list[Any]]] = {}
-        for expert, plan in enumerate(plans):
+        for plan in plans:
+            expert = self._expert_indices[plan.expert]
             total = float(plan.total_release_units)
             for index, (content_id, units) in enumerate(
                 zip(plan.logical_content_ids, plan.release_units)
@@ -445,7 +522,11 @@ class Regret2Engine:
         selected = self._selected.get(int(token))
         if selected is None:
             return False
-        chosen = selected.plans[selected.selected_expert]
+        chosen = next(
+            plan
+            for plan in selected.plans
+            if self._expert_indices[plan.expert] == selected.selected_expert
+        )
         if (
             chosen.logical_content_ids != tuple(logical_content_ids)
             or chosen.release_units != tuple(release_units)
@@ -477,6 +558,7 @@ class Regret2Engine:
             selected.request_id,
             selected.tier,
             selected.plans,
+            selected.participants,
             selected.selected_expert,
             candidates,
             set(candidates),
@@ -495,7 +577,8 @@ class Regret2Engine:
         action = self._legacy_open.pop(int(token), None)
         if action is None:
             return
-        for expert, plan in enumerate(action.plans):
+        for plan in action.plans:
+            expert = self._expert_indices[plan.expert]
             for content_id in plan.logical_content_ids:
                 refs = self._legacy_candidate_index.get(content_id)
                 if refs is None:
@@ -514,7 +597,8 @@ class Regret2Engine:
         self, token: int, action: _LegacyAppliedDecision
     ) -> None:
         self._legacy_open[int(token)] = action
-        for expert, plan in enumerate(action.plans):
+        for plan in action.plans:
+            expert = self._expert_indices[plan.expert]
             total = float(plan.total_release_units)
             for content_id, units in zip(
                 plan.logical_content_ids, plan.release_units
@@ -592,7 +676,7 @@ class Regret2Engine:
         if not self._epoch_matches(candidate, epoch):
             return "epoch_mismatch"
 
-        losses = [0.0] * len(REGRET2_EXPERTS)
+        losses = [0.0] * len(self._experts)
         selected_in_plan = action.selected_expert in candidate.experts
         if selected_in_plan:
             if cost is None:
@@ -640,7 +724,7 @@ class Regret2Engine:
     ) -> tuple[tuple[float, ...], str, str] | None:
         if _SOURCE_DEPTH.get(str(source), 0) <= _TIER_DEPTH[action.tier]:
             return None
-        losses = [0.0] * len(REGRET2_EXPERTS)
+        losses = [0.0] * len(self._experts)
         for expert in candidate.experts:
             share = candidate.shares[expert]
             assert share is not None
@@ -718,6 +802,7 @@ class Regret2Engine:
                 token,
                 logical_content_id,
                 result[0] if result is not None else None,
+                action.participants if result is not None else None,
                 legacy_result[0] if legacy_result is not None else None,
                 attributed_source,
                 mode,
@@ -787,7 +872,7 @@ class Regret2Engine:
                 str(request_id), _LegacyFeedback({}, [])
             )
             losses = feedback.losses_by_tier.setdefault(
-                action.tier, [0.0] * len(REGRET2_EXPERTS)
+                action.tier, [0.0] * len(self._experts)
             )
             losses[ref.expert] += ref.share
             self._sequence += 1
@@ -859,7 +944,10 @@ class Regret2Engine:
             committed.append((event, action))
 
         v2_losses_by_tier = [
-            [0.0] * len(REGRET2_EXPERTS) for _tier in self._tiers
+            [0.0] * len(self._experts) for _tier in self._tiers
+        ]
+        v2_participants_by_tier: list[set[int]] = [
+            set() for _tier in self._tiers
         ]
         feedback_tier_updates = [False] * len(self._tiers)
         v2_tier_updates = [False] * len(self._tiers)
@@ -867,6 +955,10 @@ class Regret2Engine:
             tier_index = _TIER_DEPTH[action.tier]
             feedback_tier_updates[tier_index] = True
             if event.v2_losses is not None:
+                assert event.v2_participants is not None
+                v2_participants_by_tier[tier_index].update(
+                    event.v2_participants
+                )
                 for expert, loss in enumerate(event.v2_losses):
                     v2_losses_by_tier[tier_index][expert] += loss
                 v2_tier_updates[tier_index] = True
@@ -874,7 +966,7 @@ class Regret2Engine:
                 totals = self._legacy_pending_losses.setdefault(
                     event.request_id, {}
                 ).setdefault(
-                    action.tier, [0.0] * len(REGRET2_EXPERTS)
+                    action.tier, [0.0] * len(self._experts)
                 )
                 for expert, loss in enumerate(event.legacy_losses):
                     totals[expert] += loss
@@ -883,7 +975,8 @@ class Regret2Engine:
             tier_index = _TIER_DEPTH[tier]
             if not v2_tier_updates[tier_index]:
                 continue
-            for expert, loss in enumerate(v2_losses_by_tier[tier_index]):
+            for expert in v2_participants_by_tier[tier_index]:
+                loss = v2_losses_by_tier[tier_index][expert]
                 state.scores[expert] = state.scores[expert] * self.decay - loss
             state.feedback_updates += 1
         updates = sum(feedback_tier_updates)
@@ -918,7 +1011,7 @@ class Regret2Engine:
             losses_by_tier = self._legacy_pending_losses.pop(request_id, {})
             for tier, state in self._selection_tiers.items():
                 losses = losses_by_tier.get(
-                    tier, [0.0] * len(REGRET2_EXPERTS)
+                    tier, [0.0] * len(self._experts)
                 )
                 for expert, loss in enumerate(losses):
                     state.scores[expert] = (
@@ -975,7 +1068,7 @@ class Regret2Engine:
         if commit_allowed:
             for tier, state in self._selection_tiers.items():
                 losses = feedback.losses_by_tier.get(
-                    tier, [0.0] * len(REGRET2_EXPERTS)
+                    tier, [0.0] * len(self._experts)
                 )
                 for expert, loss in enumerate(losses):
                     state.scores[expert] = (
@@ -1105,25 +1198,50 @@ class Regret2Engine:
         )
         pending_capacity = self._pending_capacity
         selection_semantics = self._selection_semantics
+        experts = self._experts
         self.__init__(
             pending_capacity=pending_capacity,
             selection_semantics=selection_semantics,
+            experts=experts,
         )
         self._censors["reset"] = reset_censors
 
     def _tier_summary(
         self, tiers: dict[str, _TierState]
     ) -> dict[str, dict[str, Any]]:
-        return {
-            tier: {
+        summary: dict[str, dict[str, Any]] = {}
+        for tier, state in tiers.items():
+            weights = self._weights(tier, tiers)
+            smooth_currents = (
+                (self._all_experts, state.currents),
+                *tuple(sorted(state.subset_currents.items())),
+            )
+            summary[tier] = {
                 "scores": tuple(state.scores),
-                "weights": self._weights(tier, tiers),
+                "weights": weights,
                 "currents": tuple(state.currents),
                 "selections": tuple(state.selections),
+                "scores_by_expert": dict(zip(self._experts, state.scores)),
+                "weights_by_expert": dict(zip(self._experts, weights)),
+                "currents_by_expert": dict(zip(self._experts, state.currents)),
+                "selections_by_expert": dict(
+                    zip(self._experts, state.selections)
+                ),
+                "smooth_currents_by_participants": tuple(
+                    {
+                        "experts": tuple(
+                            self._experts[expert] for expert in participants
+                        ),
+                        "currents_by_expert": {
+                            self._experts[expert]: currents[position]
+                            for position, expert in enumerate(participants)
+                        },
+                    }
+                    for participants, currents in smooth_currents
+                ),
                 "feedback_updates": state.feedback_updates,
             }
-            for tier, state in tiers.items()
-        }
+        return summary
 
     def state_summary(self) -> dict[str, Any]:
         if self._selection_semantics == "legacy_only":
@@ -1155,11 +1273,12 @@ class Regret2Engine:
             "policy_id": self.policy_id,
             "eta": self.eta,
             "decay": self.decay,
-            "experts": REGRET2_EXPERTS,
+            "experts": self._experts,
+            "online_roster": self._experts,
             "feedback_semantics": "transactional-cost-aware-v2",
             "selection_semantics": self._selection_semantics,
             "experts_by_tier": {
-                tier: REGRET2_EXPERTS for tier in self._tiers
+                tier: self._experts for tier in self._tiers
             },
             "pending_capacity": self._pending_capacity,
             "tiers": selection_tiers,

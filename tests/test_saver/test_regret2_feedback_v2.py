@@ -10,6 +10,12 @@ from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
 from src.runtime.native_runner import build_server_command, parse_args
 from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
 
+_THREE_EXPERTS = (
+    "lru",
+    "reuse_prefix",
+    "expected_recovery_cost",
+)
+
 
 def _plan(
     expert: str,
@@ -28,7 +34,7 @@ def _plan(
 def _select_and_close(
     engine: Regret2Engine,
     request_id: str,
-    plans: tuple[Regret2Plan, Regret2Plan],
+    plans: tuple[Regret2Plan, ...],
     *,
     tier: str = "gpu",
 ):
@@ -612,6 +618,234 @@ def test_reset_censors_pending_action() -> None:
     summary = engine.state_summary()
     assert summary["reset_censors"] == 1
     assert summary["open_decisions"] == 0
+
+
+def test_three_expert_agreement_uses_every_available_named_plan() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    agreement = (
+        _plan("lru", (b"shared", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"shared", 1, "cpu_primary", 0.2)),
+        _plan(
+            "expected_recovery_cost",
+            (b"shared", 1, "cpu_primary", 0.2),
+        ),
+    )
+    assert engine.select("gpu", "agreement", agreement) is None
+
+    disagreement = (
+        agreement[0],
+        agreement[1],
+        _plan(
+            "expected_recovery_cost",
+            (b"third-only", 2, "recompute", 0.8),
+        ),
+    )
+    decision = engine.select("gpu", "disagreement", disagreement)
+
+    assert decision is not None
+    assert decision.disagreement is True
+    assert decision.expert == "lru"
+    assert decision.plan is disagreement[0]
+    assert engine.state_summary()["arbitrations"] == 1
+
+
+def test_plan_tuple_order_is_not_used_as_the_global_expert_index() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    plans = (
+        _plan(
+            "expected_recovery_cost",
+            (b"recovery", 2, "recompute", 0.8),
+        ),
+        _plan("reuse_prefix", (b"reuse", 1, "cpu_primary", 0.2)),
+    )
+
+    decision = _select_and_close(engine, "action", plans)
+
+    assert decision.expert == "reuse_prefix"
+    assert decision.plan is plans[1]
+    assert engine.finish_request(
+        "action", commit_allowed=True
+    ).published_decisions == 1
+
+
+def test_each_participating_expert_set_has_independent_smooth_currents() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    by_expert = {
+        "lru": _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
+        "reuse_prefix": _plan(
+            "reuse_prefix", (b"reuse", 2, "recompute", 0.8)
+        ),
+        "expected_recovery_cost": _plan(
+            "expected_recovery_cost",
+            (b"recovery", 3, "recompute", 0.6),
+        ),
+    }
+
+    def choose(request_id: str, experts: tuple[str, ...]) -> str:
+        decision = engine.select(
+            "gpu", request_id, tuple(by_expert[name] for name in experts)
+        )
+        assert decision is not None
+        assert engine.discard(decision.token)
+        return decision.expert
+
+    assert choose("pair-lru-reuse-1", ("reuse_prefix", "lru")) == "lru"
+    assert choose(
+        "pair-lru-recovery", ("expected_recovery_cost", "lru")
+    ) == "lru"
+    assert choose("all", tuple(reversed(_THREE_EXPERTS))) == "lru"
+    assert choose("pair-lru-reuse-2", ("lru", "reuse_prefix")) == (
+        "reuse_prefix"
+    )
+
+    tier = engine.state_summary()["tiers"]["gpu"]
+    assert tier["selections"] == (3, 1, 0)
+    assert tier["selections_by_expert"] == {
+        "lru": 3,
+        "reuse_prefix": 1,
+        "expected_recovery_cost": 0,
+    }
+    assert {
+        entry["experts"]
+        for entry in tier["smooth_currents_by_participants"]
+    } == {
+        _THREE_EXPERTS,
+        ("lru", "reuse_prefix"),
+        ("lru", "expected_recovery_cost"),
+    }
+
+
+def test_feedback_does_not_decay_an_expert_absent_from_the_action() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    first = (
+        _plan("lru", (b"first-chosen", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse-loss", 2, "recompute", 0.8)),
+    )
+    _select_and_close(engine, "first-action", first)
+    engine.finish_request("first-action", commit_allowed=True)
+    assert engine.observe_access(
+        "first-feedback",
+        b"reuse-loss",
+        source="gpu",
+        cost=0.0,
+        epoch=2,
+    ) == 1
+    engine.finish_request("first-feedback", commit_allowed=True)
+    before = engine.state_summary()["tiers"]["gpu"]["scores_by_expert"]
+    assert before == pytest.approx(
+        {
+            "lru": 0.0,
+            "reuse_prefix": -0.8,
+            "expected_recovery_cost": 0.0,
+        }
+    )
+
+    second = (
+        _plan("lru", (b"second-chosen", 3, "cpu_primary", 0.2)),
+        _plan(
+            "expected_recovery_cost",
+            (b"recovery-other", 4, "recompute", 0.6),
+        ),
+    )
+    _select_and_close(engine, "second-action", second)
+    engine.finish_request("second-action", commit_allowed=True)
+    assert engine.observe_access(
+        "second-feedback",
+        b"second-chosen",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=3,
+    ) == 1
+    engine.finish_request("second-feedback", commit_allowed=True)
+
+    after = engine.state_summary()["tiers"]["gpu"]["scores_by_expert"]
+    assert after == pytest.approx(
+        {
+            "lru": -0.4,
+            "reuse_prefix": -0.8,
+            "expected_recovery_cost": 0.0,
+        }
+    )
+
+
+def test_reset_preserves_three_expert_roster_and_named_summary_fields() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    pending = (
+        _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
+        _plan(
+            "expected_recovery_cost",
+            (b"recovery", 2, "recompute", 0.8),
+        ),
+    )
+    assert engine.select("gpu", "pending", pending) is not None
+
+    engine.reset()
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert summary["experts"] == _THREE_EXPERTS
+    assert summary["online_roster"] == _THREE_EXPERTS
+    assert summary["experts_by_tier"] == dict.fromkeys(
+        ("gpu", "cpu", "ssd"), _THREE_EXPERTS
+    )
+    assert tier["scores_by_expert"] == dict.fromkeys(_THREE_EXPERTS, 0.0)
+    assert tier["weights_by_expert"] == dict.fromkeys(_THREE_EXPERTS, 1.0)
+    assert tier["currents_by_expert"] == dict.fromkeys(_THREE_EXPERTS, 0.0)
+    assert tier["selections_by_expert"] == dict.fromkeys(_THREE_EXPERTS, 0)
+    assert summary["reset_censors"] == 1
+
+    post_reset = engine.select(
+        "gpu",
+        "post-reset",
+        (
+            pending[1],
+            _plan("reuse_prefix", (b"reuse", 3, "recompute", 0.7)),
+            pending[0],
+        ),
+    )
+    assert post_reset is not None
+    assert post_reset.expert == "lru"
+
+
+@pytest.mark.parametrize("selection_semantics", ("legacy_v1", "legacy_only"))
+def test_three_expert_roster_is_v2_only(selection_semantics: str) -> None:
+    with pytest.raises(ValueError, match="require v2"):
+        Regret2Engine(
+            selection_semantics=selection_semantics,
+            experts=_THREE_EXPERTS,
+        )
+
+
+@pytest.mark.parametrize(
+    "experts",
+    (
+        ("lru",),
+        ("lru", "lru"),
+        ("lru", "reuse_prefix", "expected_recovery_cost", "fourth"),
+    ),
+)
+def test_online_roster_requires_two_or_three_unique_names(experts) -> None:
+    with pytest.raises(ValueError, match="two or three unique names"):
+        Regret2Engine(experts=experts)
+
+
+def test_online_roster_rejects_a_bare_string() -> None:
+    with pytest.raises(TypeError, match="collection of expert names"):
+        Regret2Engine(experts="lru")
+
+
+def test_action_participants_must_be_unique_roster_members() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    lru = _plan("lru", (b"lru", 1, "cpu_primary", 0.2))
+
+    assert engine.select("gpu", "one", (lru,)) is None
+    assert engine.select("gpu", "duplicate", (lru, lru)) is None
+    assert engine.select(
+        "gpu",
+        "unknown",
+        (lru, _plan("unknown", (b"unknown", 2, "recompute", 0.8))),
+    ) is None
+    assert engine.state_summary()["arbitrations"] == 0
 
 
 def test_legacy_v1_selection_uses_legacy_scores_and_scheduler_state() -> None:
