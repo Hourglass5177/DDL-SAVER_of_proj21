@@ -862,6 +862,10 @@ class SAVERPolicyCoordinator:
         source_safe = bool(fallback_sources) and all(
             source == "cpu_primary" for source in fallback_sources
         )
+        backing_safe = bool(fallback_sources) and all(
+            source in {"cpu_primary", "ssd_promotion"}
+            for source in fallback_sources
+        )
         online_ready = self._expected_recovery_online_ready()
         if self.expected_recovery_mode != "online":
             eligibility_reason = "mode_not_online"
@@ -902,6 +906,7 @@ class SAVERPolicyCoordinator:
                 deep_guard_active=self._expected_recovery_deep_guard_active,
                 recovery_fallback_sources=fallback_sources,
                 source_safe=source_safe,
+                backing_safe=backing_safe,
                 eligibility_reason=eligibility_reason,
             )
         if selected_direct and tier == "gpu":

@@ -272,6 +272,7 @@ class ShadowAction:
     online_erc_plan_content_ids: tuple[Hashable, ...] | None = None
     clean_erc_matches_online_erc: bool | None = None
     online_erc_source_safe: bool | None = None
+    online_erc_backing_safe: bool | None = None
 
     def __post_init__(self) -> None:
         sequence = _integer(self.action_sequence, "action_sequence", minimum=0)
@@ -299,6 +300,7 @@ class ShadowAction:
         online_flags = (
             self.clean_erc_matches_online_erc,
             self.online_erc_source_safe,
+            self.online_erc_backing_safe,
         )
         if online_ids is None:
             if any(flag is not None for flag in online_flags):
@@ -329,6 +331,10 @@ class ShadowAction:
                 )
             if self.online_erc_source_safe and self.tier != "gpu":
                 raise ValueError("online ERC source safety requires the GPU tier")
+            if self.online_erc_backing_safe and self.tier != "gpu":
+                raise ValueError("online ERC backing safety requires the GPU tier")
+            if self.online_erc_source_safe and not self.online_erc_backing_safe:
+                raise ValueError("CPU source safety implies backing safety")
 
         totals = {plan.total_release_units for plan in plans}
         union = {item.content_id: item for plan in plans for item in plan.candidates}
@@ -522,6 +528,7 @@ def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
                 "online_plan_ids": action.online_erc_plan_content_ids,
                 "clean_online_consistent": action.clean_erc_matches_online_erc,
                 "source_safe": action.online_erc_source_safe,
+                "backing_safe": action.online_erc_backing_safe,
                 "online_support": action.online_support,
             }
         )
@@ -897,6 +904,46 @@ def evaluate_expected_recovery(
         "best_existing_loss": online_best_existing,
         "erc_improvement_vs_best_existing": online_improvement,
     }
+    backing_support_paired = tuple(
+        result
+        for result in paired
+        if result.get("clean_online_consistent") is True
+        and result.get("backing_safe") is True
+    )
+    backing_units = sum(result["release_units"] for result in backing_support_paired)
+    backing_losses = {
+        expert: (
+            sum(
+                result["loss_by_expert"][expert] * result["release_units"]
+                for result in backing_support_paired
+            ) / backing_units
+            if backing_units else None
+        )
+        for expert in _EXPERTS
+    }
+    backing_strict = tuple(
+        result for result in backing_support_paired
+        if _distance(actions_by_sequence[result["action_sequence"]]) > 0.0
+    )
+    backing_best = (
+        min(backing_losses[expert] for expert in _EXPERTS[:2])
+        if backing_units else None
+    )
+    backing_erc = backing_losses[_EXPERTS[2]]
+    backing_improvement = (
+        (backing_best - backing_erc) / backing_best
+        if backing_best is not None and backing_erc is not None and backing_best > 0
+        else None
+    )
+    backing_support_cohort = {
+        "paired_action_count": len(backing_support_paired),
+        "paired_request_count": len({x["request_id"] for x in backing_support_paired}),
+        "strict_new_count": len(backing_strict),
+        "strict_new_request_count": len({x["request_id"] for x in backing_strict}),
+        "loss_by_expert": backing_losses,
+        "best_existing_loss": backing_best,
+        "erc_improvement_vs_best_existing": backing_improvement,
+    }
 
     checks = {
         "coverage>=0.95": coverage is not None and coverage >= 0.95,
@@ -921,6 +968,7 @@ def evaluate_expected_recovery(
         "best_existing_loss": best_existing,
         "erc_improvement_vs_best_existing": improvement,
         "online_support_cohort": online_support_cohort,
+        "backing_support_cohort": backing_support_cohort,
         "gate": {
             "passes": all(checks.values()),
             "checks": checks,
@@ -987,6 +1035,7 @@ class _ParsedSnapshot:
     online_erc_plan_content_ids: tuple[Hashable, ...] | None = None
     clean_erc_matches_online_erc: bool | None = None
     online_erc_source_safe: bool | None = None
+    online_erc_backing_safe: bool | None = None
 
     @property
     def plans(self) -> tuple[ExpectedRecoveryPlan, ...] | None:
@@ -1002,6 +1051,7 @@ def _parsed_online_output_fields(snapshot: _ParsedSnapshot) -> dict[str, Any]:
         "online_plan_ids": snapshot.online_erc_plan_content_ids,
         "clean_online_consistent": snapshot.clean_erc_matches_online_erc,
         "source_safe": snapshot.online_erc_source_safe,
+        "backing_safe": snapshot.online_erc_backing_safe,
         "online_support": (
             snapshot.clean_erc_matches_online_erc is True
             and snapshot.online_erc_source_safe is True
@@ -1078,6 +1128,7 @@ def _parse_snapshot_plans(
     online_erc_plan_content_ids = None
     clean_erc_matches_online_erc = None
     online_erc_source_safe = None
+    online_erc_backing_safe = None
     if (
         "online_candidates" in snapshot
         and _name(snapshot["tier"], "tier").lower() == "gpu"
@@ -1130,6 +1181,13 @@ def _parse_snapshot_plans(
                 for candidate in online_plan.candidates
             )
         )
+        online_erc_backing_safe = (
+            _name(snapshot["tier"], "tier").lower() == "gpu"
+            and all(
+                candidate.fallback_source in {"cpu_primary", "ssd_promotion"}
+                for candidate in online_plan.candidates
+            )
+        )
     return _ParsedSnapshot(
         existing_plans=existing_plans,
         erc_plan=erc_plan,
@@ -1137,6 +1195,7 @@ def _parse_snapshot_plans(
         online_erc_plan_content_ids=online_erc_plan_content_ids,
         clean_erc_matches_online_erc=clean_erc_matches_online_erc,
         online_erc_source_safe=online_erc_source_safe,
+        online_erc_backing_safe=online_erc_backing_safe,
     )
 
 
@@ -1513,6 +1572,9 @@ def _reduce_expected_recovery_stream(
                     online_erc_source_safe=(
                         parsed_snapshot.online_erc_source_safe
                     ),
+                    online_erc_backing_safe=(
+                        parsed_snapshot.online_erc_backing_safe
+                    ),
                 )
             )
         except (TypeError, ValueError):
@@ -1743,6 +1805,12 @@ def _evaluate_expected_recovery_events(
     online_support_strict_new_request_count = 0
     online_support_units = 0
     online_support_loss_numerators = dict.fromkeys(_EXPERTS, 0.0)
+    backing_support_count = 0
+    backing_support_request_count = 0
+    backing_support_strict_new_count = 0
+    backing_support_strict_new_request_count = 0
+    backing_support_units = 0
+    backing_support_loss_numerators = dict.fromkeys(_EXPERTS, 0.0)
     sidecar_totals = {
         "snapshot_count": 0,
         "discarded_snapshot_count": 0,
@@ -1797,13 +1865,34 @@ def _evaluate_expected_recovery_events(
         ]["strict_new_request_count"]
         for action in result["paired_actions"]:
             if action.get("online_support") is not True:
+                pass
+            else:
+                online_support_count += 1
+                online_support_units += action["release_units"]
+                for expert in _EXPERTS:
+                    online_support_loss_numerators[expert] += (
+                        action["loss_by_expert"][expert] * action["release_units"]
+                    )
+            if not (
+                action.get("clean_online_consistent") is True
+                and action.get("backing_safe") is True
+            ):
                 continue
-            online_support_count += 1
-            online_support_units += action["release_units"]
+            backing_support_count += 1
+            backing_support_units += action["release_units"]
             for expert in _EXPERTS:
-                online_support_loss_numerators[expert] += (
+                backing_support_loss_numerators[expert] += (
                     action["loss_by_expert"][expert] * action["release_units"]
                 )
+        backing_support_request_count += result["backing_support_cohort"][
+            "paired_request_count"
+        ]
+        backing_support_strict_new_count += result["backing_support_cohort"][
+            "strict_new_count"
+        ]
+        backing_support_strict_new_request_count += result[
+            "backing_support_cohort"
+        ]["strict_new_request_count"]
         for name in sidecar_totals:
             sidecar_totals[name] += metadata[name]
         for name, count in metadata["extraction_errors"].items():
@@ -1859,6 +1948,23 @@ def _evaluate_expected_recovery_events(
         and online_best_existing > 0.0
         else None
     )
+    backing_losses = {
+        expert: (
+            backing_support_loss_numerators[expert] / backing_support_units
+            if backing_support_units else None
+        )
+        for expert in _EXPERTS
+    }
+    backing_best = (
+        min(backing_losses[expert] for expert in _EXPERTS[:2])
+        if backing_support_units else None
+    )
+    backing_erc = backing_losses[_EXPERTS[2]]
+    backing_improvement = (
+        (backing_best - backing_erc) / backing_best
+        if backing_best is not None and backing_erc is not None and backing_best > 0
+        else None
+    )
     result = {
         "experts": _EXPERTS,
         "action_count": total_action_count,
@@ -1881,6 +1987,15 @@ def _evaluate_expected_recovery_events(
             "loss_by_expert": online_support_losses,
             "best_existing_loss": online_best_existing,
             "erc_improvement_vs_best_existing": online_improvement,
+        },
+        "backing_support_cohort": {
+            "paired_action_count": backing_support_count,
+            "paired_request_count": backing_support_request_count,
+            "strict_new_count": backing_support_strict_new_count,
+            "strict_new_request_count": backing_support_strict_new_request_count,
+            "loss_by_expert": backing_losses,
+            "best_existing_loss": backing_best,
+            "erc_improvement_vs_best_existing": backing_improvement,
         },
     }
     checks = _gate_checks(result)

@@ -377,12 +377,14 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
     eligible = 0
     strict_new = 0
     source_safe = 0
+    backing_safe = 0
     for event in opportunities.values():
         reasons[str(event.get("eligibility_reason") or "unknown")] += 1
         selected += int(event.get("selected_direct") is True)
         eligible += int(event.get("eligibility_reason") == "eligible")
         strict_new += int(event.get("strict_new") is True)
         source_safe += int(event.get("source_safe") is True)
+        backing_safe += int(event.get("backing_safe") is True)
     selected_keys = {
         event_key
         for event_key, event in opportunities.items()
@@ -405,6 +407,7 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
         "opportunities": len(opportunities),
         "eligible": eligible,
         "source_safe": source_safe,
+        "backing_safe": backing_safe,
         "strict_new": strict_new,
         "selected": selected,
         "joined_applications": len(joined),

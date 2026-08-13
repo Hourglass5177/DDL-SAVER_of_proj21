@@ -978,8 +978,10 @@ def test_online_equivalent_plan_and_online_support_cohort_are_fail_closed() -> N
     assert by_pid[200]["online_plan_ids"] == ("cc",)
     assert by_pid[200]["clean_online_consistent"] is True
     assert by_pid[200]["source_safe"] is True
+    assert by_pid[200]["backing_safe"] is True
     assert by_pid[200]["online_support"] is True
     assert by_pid[201]["source_safe"] is False
+    assert by_pid[201]["backing_safe"] is True
     assert by_pid[201]["online_support"] is False
     assert by_pid[202]["online_plan_ids"] == ("aa",)
     assert by_pid[202]["clean_online_consistent"] is False
