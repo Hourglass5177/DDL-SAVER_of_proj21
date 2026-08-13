@@ -51,8 +51,8 @@ python -m src.runtime.native_runner \
   --trace tmp/workloads/tier-growing-recall/requests.jsonl \
   --manifest tmp/workloads/tier-growing-recall/manifest.json \
   --output-dir tmp/native/lru --policy lru \
-  --gpu-blocks 160 --cpu-gb 0.217529296875 \
-  --ssd-gb 0.25379669666290283 --request-rate 3 \
+  --gpu-blocks 160 --cpu-gb 0.2109375 \
+  --ssd-gb 0.24610626697540283 --request-rate 3 \
   --max-model-len 2048 --ssd-last-copy-admission \
   --server-arg=--kv-cache-dtype=fp8 \
   --server-arg=--attention-backend=TRITON_ATTN

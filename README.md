@@ -289,8 +289,8 @@ python -m src.runtime.native_runner \
   --output-dir tmp/regret2-runs/lru \
   --policy lru \
   --gpu-blocks 160 \
-  --cpu-gb 0.217529296875 \
-  --ssd-gb 0.25379669666290283 \
+  --cpu-gb 0.2109375 \
+  --ssd-gb 0.24610626697540283 \
   --request-rate 3 \
   --max-model-len 2048 \
   --ssd-last-copy-admission \
@@ -311,8 +311,8 @@ python -m src.runtime.native_runner \
   --reference-result tmp/regret2-runs/lru \
   --output-probe-source any_external \
   --gpu-blocks 160 \
-  --cpu-gb 0.217529296875 \
-  --ssd-gb 0.25379669666290283 \
+  --cpu-gb 0.2109375 \
+  --ssd-gb 0.24610626697540283 \
   --request-rate 3 \
   --max-model-len 2048 \
   --ssd-last-copy-admission \
