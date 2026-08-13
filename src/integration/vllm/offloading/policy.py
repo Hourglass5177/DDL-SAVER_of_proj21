@@ -781,6 +781,7 @@ class SAVERPolicyCoordinator:
             tier=tier,
             path=path,
             mode=self.expected_recovery_mode,
+            baseline_expert="lru",
             available=available,
             differs_from_baseline=available and recovery != baseline,
         )
@@ -1218,7 +1219,7 @@ class SAVERPolicyCoordinator:
             tier=tier_name,
             path=f"{tier_name}_indexed",
             available=recovery is not None,
-            baseline_content_ids=selected.logical_content_ids,
+            baseline_content_ids=lru.logical_content_ids,
             recovery_content_ids=(
                 recovery.logical_content_ids if recovery is not None else ()
             ),
@@ -1576,7 +1577,7 @@ class SAVERPolicyCoordinator:
             tier=tier_name,
             path="gpu_native",
             available=recovery_groups is not None,
-            baseline_content_ids=decision.plan.logical_content_ids,
+            baseline_content_ids=(group.content_id for group in lru_groups),
             recovery_content_ids=(
                 (group.content_id for group in recovery_groups)
                 if recovery_groups is not None
@@ -3045,6 +3046,8 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_request_external_contents.clear()
         self._expected_recovery_pending_snapshots.clear()
         self._cpu_load_cost_us = None
+        self._ssd_load_cost_us = None
+        self._ssd_store_cost_us = None
         self._recompute_cost_us = None
         if self._expected_recovery_lock is None:
             self.resident_candidates.clear()

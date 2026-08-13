@@ -10,7 +10,11 @@ from src.integration.vllm.offloading.policy import (
     SAVERPolicyCoordinator,
     Tier,
 )
-from src.runtime.native_runner import build_server_command, parse_args
+from src.runtime.native_runner import (
+    build_run_contract,
+    build_server_command,
+    parse_args,
+)
 
 
 def _native_args(tmp_path, *extra: str):
@@ -94,6 +98,31 @@ def test_native_rejects_shadow_alias_mode_conflict(tmp_path) -> None:
             "--expected-recovery-mode",
             "online",
         )
+
+
+def test_run_contract_distinguishes_expected_recovery_modes(tmp_path) -> None:
+    manifest = {
+        "point_id": "contract",
+        "arrival_process": {"request_rate": 3.0},
+    }
+    off = _native_args(tmp_path / "off")
+    online = _native_args(
+        tmp_path / "online", "--expected-recovery-mode", "online"
+    )
+
+    off_contract = build_run_contract(
+        off, tmp_path / "trace.jsonl", tmp_path / "manifest.json", manifest
+    )
+    online_contract = build_run_contract(
+        online,
+        tmp_path / "trace.jsonl",
+        tmp_path / "manifest.json",
+        manifest,
+    )
+
+    assert off_contract["expected_recovery_mode"] == "off"
+    assert online_contract["expected_recovery_mode"] == "online"
+    assert off_contract != online_contract
 
 
 @pytest.mark.parametrize("mode", ("plan_only", "online"))
@@ -221,6 +250,9 @@ def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
     assert result[1] is not None
     selected = metrics.named("regret2_plan_selected")[-1]
     assert selected["expert"] == "expected_recovery_cost"
+    status = metrics.named("expected_recovery_plan_status")[-1]
+    assert status["baseline_expert"] == "lru"
+    assert status["differs_from_baseline"] is True
 
 
 def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
@@ -334,3 +366,22 @@ def test_active_resident_index_updates_share_one_lock() -> None:
     assert coordinator.resident_candidates.state_summary()["tiers"]["cpu"][
         "complete_groups"
     ] == 1
+
+
+def test_reset_clears_all_recovery_cost_ewmas() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+    )
+    coordinator._cpu_load_cost_us = 1.0
+    coordinator._ssd_load_cost_us = 2.0
+    coordinator._ssd_store_cost_us = 3.0
+    coordinator._recompute_cost_us = 4.0
+
+    coordinator.reset()
+
+    assert coordinator._cpu_load_cost_us is None
+    assert coordinator._ssd_load_cost_us is None
+    assert coordinator._ssd_store_cost_us is None
+    assert coordinator._recompute_cost_us is None

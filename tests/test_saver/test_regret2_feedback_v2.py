@@ -620,6 +620,28 @@ def test_reset_censors_pending_action() -> None:
     assert summary["open_decisions"] == 0
 
 
+def test_reset_never_reuses_token_for_stale_async_callback() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"other", 2, "recompute", 0.9)),
+    )
+    stale = engine.select("gpu", "before-reset", plans)
+    assert stale is not None
+
+    engine.reset()
+    current = engine.select("gpu", "after-reset", plans)
+    assert current is not None
+    assert current.token > stale.token
+    assert not engine.close_applied(stale.token, (b"chosen",), (1,))
+    assert engine.state_summary()["selected_pending"] == 1
+    assert engine.close_applied(
+        current.token,
+        current.plan.logical_content_ids,
+        current.plan.release_units,
+    )
+
+
 def test_three_expert_agreement_uses_every_available_named_plan() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     agreement = (

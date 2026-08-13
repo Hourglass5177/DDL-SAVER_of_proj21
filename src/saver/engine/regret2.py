@@ -1199,11 +1199,16 @@ class Regret2Engine:
         pending_capacity = self._pending_capacity
         selection_semantics = self._selection_semantics
         experts = self._experts
+        # Tokens may outlive reset in asynchronous GPU/SSD callbacks.  Keep
+        # the allocator monotonic so a stale callback can never close a new
+        # decision that happens to reuse the same integer token.
+        next_token = self._next_token
         self.__init__(
             pending_capacity=pending_capacity,
             selection_semantics=selection_semantics,
             experts=experts,
         )
+        self._next_token = next_token
         self._censors["reset"] = reset_censors
 
     def _tier_summary(

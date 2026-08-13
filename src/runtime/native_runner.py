@@ -1125,6 +1125,7 @@ def build_run_contract(
         "server_arg": list(args.server_arg),
         "store_admission_mode": str(args.store_admission_mode),
         "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
+        "expected_recovery_mode": str(args.expected_recovery_mode),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
         contract.update(
