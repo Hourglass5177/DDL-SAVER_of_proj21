@@ -420,6 +420,7 @@ def _manager(primary, secondary):
     manager._saver_metrics = _Metrics()
     manager._saver_hash_block_size = 16
     manager._promotion_max_owners = 2
+    manager._promotion_destructive_threshold_blocks = 0
     manager._promotion_plans = {}
     manager._promotion_scans = {}
     manager._external_lookup_position_bases = {}
@@ -967,6 +968,56 @@ def test_source_slot_exchange_shared_cancel_keeps_flight_and_exact_publish():
     }
     assert primary.reserve_promotion_calls == []
     manager._release_promotion_plan("exchange-consumer", "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_large_promotion_can_drop_last_copy_without_source_slot_exchange(
+    monkeypatch,
+):
+    incoming = [_key(110, group) for group in (0, 1)]
+    victims = [_key(111, group) for group in (0, 1)]
+    offer = PromotionSourceSlotOffer(
+        victim_keys=tuple(victims),
+        exchange_keys=tuple(victims),
+        initial_safe_blocks=0,
+    )
+    primary, tier = _Primary(4), _Secondary(incoming)
+    primary.state.update({key: True for key in victims})
+    primary.reserve_promotion_success = False
+    primary.next_promotion_source_slot_offer = offer
+    manager = _manager(primary, tier)
+    manager._promotion_destructive_threshold_blocks = 2
+    monkeypatch.setattr(
+        offloading_manager,
+        "SAVERPrimaryTierOffloadingManager",
+        _Primary,
+    )
+
+    assert manager._reserve_scan(_scan("destructive", incoming))
+
+    assert primary.exact_reserve_calls == [
+        (incoming, "destructive", offer)
+    ]
+    assert tier.source_exchange_submissions == []
+    assert len(tier.jobs) == 1
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    assert all(primary.state[key] is True for key in incoming)
+    assert all(key not in primary.state for key in victims)
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_destructive_reservation"
+    )
+    assert event == {
+        "success": True,
+        "request_id": "destructive",
+        "incoming_ssd_blocks": 2,
+        "dropped_last_copy_blocks": 2,
+        "threshold_blocks": 2,
+    }
+    manager._release_promotion_plan("destructive", "gpu_load_prepared")
     _assert_empty(manager)
 
 

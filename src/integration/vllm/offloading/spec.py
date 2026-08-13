@@ -50,6 +50,13 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.ssd_last_copy_admission = bool(
             self.extra_config.get("ssd_last_copy_admission", False)
         )
+        self.promotion_destructive_threshold_blocks = int(
+            self.extra_config.get("promotion_destructive_threshold_blocks", 0)
+        )
+        if self.promotion_destructive_threshold_blocks < 0:
+            raise ValueError(
+                "promotion_destructive_threshold_blocks cannot be negative"
+            )
         if self.ssd_bytes < 0:
             raise ValueError("ssd_bytes_to_use cannot be negative")
         if self.eviction_policy != "lru":
@@ -356,6 +363,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             ssd_last_copy_admission_enabled=last_copy_enabled,
+            promotion_destructive_threshold_blocks=(
+                self.promotion_destructive_threshold_blocks
+            ),
             coordinator=coordinator,
         )
         logger.info(

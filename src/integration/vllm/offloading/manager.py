@@ -558,6 +558,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         ssd_last_copy_admission_enabled: bool,
+        promotion_destructive_threshold_blocks: int,
         coordinator: SAVERPolicyCoordinator,
         **kwargs,
     ) -> None:
@@ -605,6 +606,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_max_inflight_jobs = max(1, int(backing_max_inflight_jobs))
         self._ssd_last_copy_admission_enabled = bool(
             ssd_last_copy_admission_enabled
+        )
+        self._promotion_destructive_threshold_blocks = max(
+            0, int(promotion_destructive_threshold_blocks)
         )
         self._backing_pressure_active = False
         self._backing_pressure_episode = 0
@@ -1567,7 +1571,35 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 if isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager)
                 else None
             )
-            if offer is not None and len(missing_by_tier) == 1:
+            destructive = bool(
+                offer is not None
+                and self._promotion_destructive_threshold_blocks
+                and len(missing_keys)
+                >= self._promotion_destructive_threshold_blocks
+                and offer.initial_safe_blocks == 0
+            )
+            if destructive:
+                reserve = self.primary_tier.reserve_promotion_exact(
+                    missing_keys,
+                    scan.req_context,
+                    offer,
+                )
+                if reserve is not None:
+                    self._saver_metrics.record(
+                        "promotion_destructive_reservation",
+                        success=True,
+                        request_id=req_id,
+                        incoming_ssd_blocks=len(missing_keys),
+                        dropped_last_copy_blocks=len(offer.victim_keys),
+                        threshold_blocks=(
+                            self._promotion_destructive_threshold_blocks
+                        ),
+                    )
+            if (
+                reserve is None
+                and offer is not None
+                and len(missing_by_tier) == 1
+            ):
                 self._start_source_slot_exchange(
                     scan,
                     prefix_keys=prefix_keys,
@@ -1579,12 +1611,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     now_ns=now_ns,
                 )
                 return True
-            if ready_keys:
-                self.primary_tier.complete_read(ready_keys, scan.req_context)
-            if self._promotion_plans or self.primary_tier.has_inflight_blocks():
-                return False
-            self._mark_promotion_bypass(req_id, "cpu_allocation_unavailable")
-            return True
+            if reserve is None:
+                if ready_keys:
+                    self.primary_tier.complete_read(
+                        ready_keys, scan.req_context
+                    )
+                if self._promotion_plans or self.primary_tier.has_inflight_blocks():
+                    return False
+                self._mark_promotion_bypass(req_id, "cpu_allocation_unavailable")
+                return True
         allocated = list(reserve.keys_to_store) if reserve is not None else []
         if set(allocated) != set(missing_keys):
             if allocated:

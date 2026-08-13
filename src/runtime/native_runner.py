@@ -94,6 +94,9 @@ def build_server_command(
         "ssd_persistence_mode": "run",
         "ssd_backing_mode": "deferred",
         "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
+        "promotion_destructive_threshold_blocks": int(
+            args.promotion_destructive_threshold_blocks
+        ),
         "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
         "regret2_selection_semantics": args.regret2_selection_semantics,
@@ -1125,6 +1128,9 @@ def build_run_contract(
         "server_arg": list(args.server_arg),
         "store_admission_mode": str(args.store_admission_mode),
         "ssd_last_copy_admission": bool(args.ssd_last_copy_admission),
+        "promotion_destructive_threshold_blocks": int(
+            args.promotion_destructive_threshold_blocks
+        ),
         "expected_recovery_mode": str(args.expected_recovery_mode),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
@@ -1913,6 +1919,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
     parser.add_argument("--ssd-last-copy-admission", action="store_true")
+    parser.add_argument(
+        "--promotion-destructive-threshold-blocks",
+        type=int,
+        default=0,
+        help=(
+            "experiment: for promotions at or above this size, drop an "
+            "unbacked CPU victim set instead of source-slot exchange; 0 disables"
+        ),
+    )
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-concurrency", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
