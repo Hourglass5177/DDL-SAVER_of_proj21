@@ -1012,6 +1012,45 @@ def test_regret2_scan_drift_materializes_fixed_recall_and_mix_accesses():
     )
 
 
+def test_regret2_scan_drift_shadow_adds_only_an_unscored_observation_tail():
+    point = build_regret2_point("regret2-scan-drift-shadow-544")
+    tokenizer = _CharacterTokenizer()
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    manifest = build_canonical_manifest(point, rows, tokenizer, request_rate=3.0)
+
+    assert len(point.requests) == len(rows) == 544
+    cooldown = _phase_requests(point, "feedback-cooldown")
+    assert len(cooldown) == 64
+    assert len({request.leaf_id for request in cooldown}) == 16
+    assert [request.leaf_id for request in cooldown[:16]] * 4 == [
+        request.leaf_id for request in cooldown
+    ]
+    assert point.score_phases == tuple(
+        window["window_id"] for window in manifest["scored_windows"][2:10]
+    )
+    assert [window["score"] for window in manifest["scored_windows"]] == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert len(
+        {
+            request_id
+            for window in manifest["scored_windows"]
+            if window["score"] is True
+            for request_id in window["request_ids"]
+        }
+    ) == 384
+
+
 def test_regret2_branch_tier_has_real_growth_edges_and_materialized_parent_lcp():
     point = build_regret2_point("regret2-branch-tier-480")
     tokenizer = _CharacterTokenizer()

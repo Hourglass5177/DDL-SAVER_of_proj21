@@ -1330,19 +1330,23 @@ def _build_regret2_windowed_point(
     point_id: str,
     *,
     phase_order: tuple[str, ...],
+    scored_phase_order: tuple[str, ...] | None = None,
     nodes: list[ContentNode],
     requests: list[RequestSpec],
     session_count: int,
     description: str,
 ) -> WorkloadPointSpec:
     """Finish a deterministic ten-window regret2 qualification trace."""
-    if len(phase_order) != 10:
+    qualification_phases = scored_phase_order or phase_order
+    if len(qualification_phases) != 10:
         raise ValueError("regret2 qualification traces need ten windows")
+    if phase_order[:10] != qualification_phases:
+        raise ValueError("regret2 qualification windows must lead the trace")
     phase_counts = {
         phase: sum(request.phase == phase for request in requests)
-        for phase in phase_order
+        for phase in qualification_phases
     }
-    if phase_counts != {phase: 48 for phase in phase_order}:
+    if phase_counts != {phase: 48 for phase in qualification_phases}:
         raise ValueError("each regret2 qualification window needs 48 requests")
     if list(dict.fromkeys(request.phase for request in requests)) != list(phase_order):
         raise ValueError("regret2 qualification windows must remain contiguous")
@@ -1385,19 +1389,22 @@ def _build_regret2_windowed_point(
         description,
         capacity_blocks=576,
         tier_capacity=tier_capacity,
-        score_phases=phase_order[2:],
+        score_phases=qualification_phases[2:],
         output_probe=False,
         output_probe_expected_source=None,
         trace_kind="regret2",
         session_count=session_count,
         epoch_count=len(phase_order),
-        scored_window_phases=phase_order[2:],
+        scored_window_phases=qualification_phases[2:],
     )
 
 
-def build_regret2_scan_drift_point() -> WorkloadPointSpec:
-    point_id = "regret2-scan-drift-480"
-    phase_order = (
+def _build_regret2_scan_drift_point(
+    point_id: str,
+    *,
+    observation_tail_requests: int = 0,
+) -> WorkloadPointSpec:
+    qualification_phases = (
         "old-hot-warm",
         "pressure",
         "old-recall",
@@ -1409,6 +1416,7 @@ def build_regret2_scan_drift_point() -> WorkloadPointSpec:
         "return-36-12",
         "old-rerecall",
     )
+    phase_order = qualification_phases
     nodes: list[ContentNode] = []
     leaves: dict[tuple[str, int], str] = {}
 
@@ -1476,15 +1484,50 @@ def build_regret2_scan_drift_point() -> WorkloadPointSpec:
         for index in range(16):
             append(9, "old", index)
 
+    if observation_tail_requests:
+        cooldown_phase = "feedback-cooldown"
+        phase_order += (cooldown_phase,)
+        for offset in range(observation_tail_requests):
+            old_index = offset % 16
+            requests.append(
+                RequestSpec(
+                    request_id=f"{point_id}-cooldown-{offset:03d}",
+                    timestamp=float(len(requests)),
+                    leaf_id=leaves[("old", old_index)],
+                    suffix_blocks=0,
+                    suffix_tokens=1,
+                    output_tokens=OUTPUT_TOKENS,
+                    phase=cooldown_phase,
+                    scenario=cooldown_phase,
+                    tenant_id=f"old-{old_index:03d}",
+                    epoch=10,
+                    score_window=cooldown_phase,
+                )
+            )
+
     return _build_regret2_windowed_point(
         point_id,
         phase_order=phase_order,
+        scored_phase_order=qualification_phases,
         nodes=nodes,
         requests=requests,
         session_count=32,
         description=(
             "Fixed-order old/new drift separated by independent pressure and scan roots."
         ),
+    )
+
+
+def build_regret2_scan_drift_point() -> WorkloadPointSpec:
+    return _build_regret2_scan_drift_point("regret2-scan-drift-480")
+
+
+def build_regret2_scan_drift_shadow_point() -> WorkloadPointSpec:
+    """Add an unscored clean-serial tail so the final shadow actions mature."""
+
+    return _build_regret2_scan_drift_point(
+        "regret2-scan-drift-shadow-544",
+        observation_tail_requests=64,
     )
 
 
@@ -1719,6 +1762,7 @@ def build_regret2_workloads() -> tuple[WorkloadPointSpec, ...]:
         build_regret2_smoke_point(),
         build_regret2_long_trace_point(),
         build_regret2_scan_drift_point(),
+        build_regret2_scan_drift_shadow_point(),
         build_regret2_branch_tier_point(),
         build_regret2_stable_rag_point(),
         build_regret2_extension_point(),
@@ -1732,6 +1776,7 @@ def build_regret2_point(point_id: str) -> WorkloadPointSpec:
         "regret2-smoke": "regret2-smoke-64",
         "regret2-long": "regret2-long-480",
         "regret2-scan-drift": "regret2-scan-drift-480",
+        "regret2-scan-drift-shadow": "regret2-scan-drift-shadow-544",
         "regret2-branch-tier": "regret2-branch-tier-480",
         "regret2-stable-rag": "regret2-stable-rag-480",
         "regret2-extension": "regret2-extension-800",
@@ -1774,6 +1819,7 @@ __all__ = [
     "build_regret2_mechanism_point",
     "build_regret2_point",
     "build_regret2_scan_drift_point",
+    "build_regret2_scan_drift_shadow_point",
     "build_regret2_smoke_point",
     "build_regret2_stable_rag_point",
     "build_regret2_workloads",
