@@ -1532,39 +1532,44 @@ def build_regret2_scan_drift_shadow_point() -> WorkloadPointSpec:
 
 
 def build_regret2_recovery_cost_contrast_point() -> WorkloadPointSpec:
-    """Exercise cost-aware choices across real CPU/SSD/recompute pressure."""
+    """Create repeated CPU-safe versus deep-backed GPU challenge slots."""
 
     point_id = "regret2-recovery-cost-contrast-shadow-544"
     qualification_phases = (
-        "cpu-bootstrap",
-        "cpu-maturity",
-        "spill-one",
-        "tiered-recall",
-        "spill-two",
-        "overflow-seed",
-        "contrast-a",
-        "contrast-b",
-        "contrast-c",
-        "contrast-verify",
+        "source-seed",
+        "source-equalize",
+        "source-seal",
+        "source-mature",
+        "challenge-a",
+        "challenge-b",
+        "challenge-c",
+        "challenge-d",
+        "challenge-e",
+        "challenge-f",
     )
     cooldown_phase = "feedback-cooldown"
     phase_order = (*qualification_phases, cooldown_phase)
     nodes: list[ContentNode] = []
-    candidates: list[str] = []
-    pressure: list[list[str]] = [[], [], []]
+    cpu_candidates: list[str] = []
+    deep_candidates: list[str] = []
+    provenance: list[str] = []
+    pressure: list[str] = []
 
     # Names are trace-audit identities only.  The policy sees opaque content
     # keys and real residency/cost observations, never these classes.
-    for group in range(8):
-        for kind in ("c", "s", "r"):
-            leaf = f"{point_id}-candidate-{kind}-{group:02d}"
+    for index in range(12):
+        for kind, target in (("s", deep_candidates), ("c", cpu_candidates)):
+            leaf = f"{point_id}-candidate-{kind}-{index:02d}"
             nodes.append(ContentNode(leaf, None, 8))
-            candidates.append(leaf)
-    for wave in range(3):
-        for index in range(24):
-            leaf = f"{point_id}-pressure-{wave}-{index:02d}"
-            nodes.append(ContentNode(leaf, None, 8))
-            pressure[wave].append(leaf)
+            target.append(leaf)
+    for index in range(24):
+        leaf = f"{point_id}-provenance-{index:02d}"
+        nodes.append(ContentNode(leaf, None, 8))
+        provenance.append(leaf)
+    for index in range(32):
+        leaf = f"{point_id}-pressure-{index:02d}"
+        nodes.append(ContentNode(leaf, None, 8))
+        pressure.append(leaf)
 
     requests: list[RequestSpec] = []
 
@@ -1580,55 +1585,69 @@ def build_regret2_recovery_cost_contrast_point() -> WorkloadPointSpec:
                 output_tokens=OUTPUT_TOKENS,
                 phase=phase,
                 scenario=phase,
-                tenant_id=f"root-{ordinal % 24:02d}",
+                tenant_id=leaf,
                 epoch=phase_index,
                 score_window=phase,
             )
         )
 
-    # Two equal observations per root keep every candidate in the same
-    # frequency bucket.  Rotating order prevents one audit class from gaining
-    # a permanent LRU advantage.
-    candidate_orders = (
-        tuple(candidates),
-        tuple(candidates),
-        tuple(candidates),
-        tuple(candidates[8:] + candidates[:8]),
-        tuple(candidates[16:] + candidates[:16]),
-        tuple(reversed(candidates)),
-    )
-    for phase_index, order in zip((0, 1), candidate_orders[:2]):
-        for repeat in range(2):
-            for ordinal, leaf in enumerate(order):
-                append(phase_index, leaf, repeat * 24 + ordinal)
-    for phase_index, wave in ((2, 0),):
-        for repeat in range(2):
-            for ordinal, leaf in enumerate(pressure[wave]):
-                append(phase_index, leaf, repeat * 24 + ordinal)
-    for repeat in range(2):
-        for ordinal, leaf in enumerate(candidate_orders[2]):
-            append(3, leaf, repeat * 24 + ordinal)
-    for phase_index, wave in ((4, 1), (5, 2)):
-        for repeat in range(2):
-            for ordinal, leaf in enumerate(pressure[wave]):
-                append(phase_index, leaf, repeat * 24 + ordinal)
-    for phase_index, order in zip((6, 7, 8, 9), candidate_orders[2:]):
-        for repeat in range(2):
-            for ordinal, leaf in enumerate(order):
-                append(phase_index, leaf, repeat * 24 + ordinal)
+    # Seed 192 provenance blocks before the 96 deep and 96 CPU-safe candidate
+    # blocks.  Candidate pairs always use S then C, preserving equal
+    # reuse/seen evidence while making S older at a matched token offset.
+    for ordinal, leaf in enumerate(provenance):
+        append(0, leaf, ordinal)
+    for index, (deep, cpu) in enumerate(zip(deep_candidates, cpu_candidates)):
+        append(0, deep, 24 + index * 2)
+        append(0, cpu, 25 + index * 2)
+
+    # Equalize candidate evidence, then introduce 192 pressure blocks.
+    for index, (deep, cpu) in enumerate(zip(deep_candidates, cpu_candidates)):
+        append(1, deep, index * 2)
+        append(1, cpu, index * 2 + 1)
+    for ordinal, leaf in enumerate(pressure[:24]):
+        append(1, leaf, 24 + ordinal)
+
+    # Seal the remaining pressure footprint.  Repeating those eight roots
+    # fills the 48-request window without changing the 640-block working set.
+    for index, (deep, cpu) in enumerate(zip(deep_candidates, cpu_candidates)):
+        append(2, deep, index * 2)
+        append(2, cpu, index * 2 + 1)
+    for repeat in range(3):
+        for offset, leaf in enumerate(pressure[24:]):
+            append(2, leaf, 24 + repeat * 8 + offset)
+
+    # W3 matures physical source observations.  W4-W9 are six independent
+    # scored windows with twelve declared S/C challenge slots apiece.  Two
+    # pressure accesses after every pair immediately re-arm GPU pressure.
+    for phase_index in range(3, 10):
+        rotation = (phase_index - 3) * 2
+        for slot in range(12):
+            pair = (slot + phase_index - 3) % 12
+            append(phase_index, deep_candidates[pair], slot * 4)
+            append(phase_index, cpu_candidates[pair], slot * 4 + 1)
+            append(
+                phase_index,
+                pressure[(rotation + slot * 2) % len(pressure)],
+                slot * 4 + 2,
+            )
+            append(
+                phase_index,
+                pressure[(rotation + slot * 2 + 1) % len(pressure)],
+                slot * 4 + 3,
+            )
 
     for offset in range(64):
         requests.append(
             RequestSpec(
                 request_id=f"{point_id}-cooldown-{offset:03d}",
                 timestamp=float(len(requests)),
-                leaf_id=candidates[offset % len(candidates)],
+                leaf_id=(deep_candidates + cpu_candidates)[offset % 24],
                 suffix_blocks=0,
                 suffix_tokens=1,
                 output_tokens=OUTPUT_TOKENS,
                 phase=cooldown_phase,
                 scenario=cooldown_phase,
-                tenant_id=f"root-{offset % len(candidates):02d}",
+                tenant_id=(deep_candidates + cpu_candidates)[offset % 24],
                 epoch=10,
                 score_window=cooldown_phase,
             )
@@ -1640,10 +1659,10 @@ def build_regret2_recovery_cost_contrast_point() -> WorkloadPointSpec:
         scored_phase_order=qualification_phases,
         nodes=nodes,
         requests=requests,
-        session_count=96,
+        session_count=80,
         description=(
-            "Equal-frequency candidates repeatedly recalled after real CPU, "
-            "SSD, and overflow pressure expose recovery-cost-aware choices."
+            "Matched S/C candidates and per-slot pressure repeatedly expose "
+            "CPU-safe versus deep-backed recovery-cost choices."
         ),
     )
     point = replace(

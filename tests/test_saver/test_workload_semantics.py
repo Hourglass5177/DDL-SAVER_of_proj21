@@ -1064,11 +1064,11 @@ def test_regret2_recovery_cost_contrast_has_equal_frequency_and_tier_pressure():
         64,
     ]
     assert [zone for _phase, zone in point.tier_capacity.expected_zone_by_phase] == [
-        "cpu",
-        "cpu",
         "ssd",
         "ssd",
-        "ssd",
+        "overflow",
+        "overflow",
+        "overflow",
         "overflow",
         "overflow",
         "overflow",
@@ -1093,15 +1093,7 @@ def test_regret2_recovery_cost_contrast_has_equal_frequency_and_tier_pressure():
         False,
     ]
 
-    candidate_phases = {
-        "cpu-bootstrap",
-        "cpu-maturity",
-        "tiered-recall",
-        "contrast-a",
-        "contrast-b",
-        "contrast-c",
-        "contrast-verify",
-    }
+    candidate_phases = set(phases[:10])
     candidates = {
         request.leaf_id
         for request in point.requests
@@ -1116,7 +1108,7 @@ def test_regret2_recovery_cost_contrast_has_equal_frequency_and_tier_pressure():
             )
             for leaf in candidates
         }
-        assert set(counts.values()) == {2}
+        assert set(counts.values()) == {1}
     assert {
         point.node_map()[leaf].block_count for leaf in candidates
     } == {8}
@@ -1126,8 +1118,22 @@ def test_regret2_recovery_cost_contrast_has_equal_frequency_and_tier_pressure():
     )
     pressure = manifest["resource_pool"]["tier_pressure_contract"]
     assert list(pressure["working_set_blocks_by_phase"].values()) == [
-        192, 192, 384, 384, 576, 768, 768, 768, 768, 768, 768
+        384, 576, 640, 640, 640, 640, 640, 640, 640, 640, 640
     ]
+    assert point.session_count == len({row["session_id"] for row in rows}) == 80
+
+    for phase in phases[4:10]:
+        phase_requests = _phase_requests(point, phase)
+        assert len(phase_requests) == 48
+        for slot in range(12):
+            deep, cpu, pressure_a, pressure_b = phase_requests[
+                slot * 4 : slot * 4 + 4
+            ]
+            assert "-candidate-s-" in deep.leaf_id
+            assert "-candidate-c-" in cpu.leaf_id
+            assert deep.leaf_id.rsplit("-", 1)[-1] == cpu.leaf_id.rsplit("-", 1)[-1]
+            assert "-pressure-" in pressure_a.leaf_id
+            assert "-pressure-" in pressure_b.leaf_id
 
 
 def test_regret2_branch_tier_has_real_growth_edges_and_materialized_parent_lcp():
