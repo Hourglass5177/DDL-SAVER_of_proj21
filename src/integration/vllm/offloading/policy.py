@@ -260,6 +260,9 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_snapshots: dict[
             tuple[str, str, tuple[bytes, ...]], int
         ] = {}
+        self._expected_recovery_plan_stats: dict[
+            tuple[str, str], dict[str, int]
+        ] = {}
         self.resident_candidates = ResidentCandidateIndex(
             ("cpu", "ssd"),
             enable_expected_recovery=self.expected_recovery_mode
@@ -419,7 +422,7 @@ class SAVERPolicyCoordinator:
             self.expected_kv_groups,
             self._resident_value(key),
         )
-        self._refresh_expected_recovery_content(
+        self._refresh_expected_recovery_content_unlocked(
             self.content_id(key), self._state(key).latest_request_id
         )
 
@@ -445,7 +448,7 @@ class SAVERPolicyCoordinator:
             int(get_offload_group_idx(key)),
             key,
         )
-        self._refresh_expected_recovery_content(
+        self._refresh_expected_recovery_content_unlocked(
             self.content_id(key), self._state(key).latest_request_id
         )
 
@@ -593,16 +596,24 @@ class SAVERPolicyCoordinator:
     def _refresh_expected_recovery_content(
         self, content_id: bytes, request_id: str
     ) -> None:
+        self._refresh_expected_recovery_contents((content_id,), request_id)
+
+    def _refresh_expected_recovery_contents(
+        self, content_ids: Iterable[bytes], request_id: str
+    ) -> None:
+        values = tuple(dict.fromkeys(content_ids))
         lock = self._expected_recovery_lock
         if lock is not None:
             with lock:
-                self._refresh_expected_recovery_content_unlocked(
-                    content_id, request_id
-                )
+                for content_id in values:
+                    self._refresh_expected_recovery_content_unlocked(
+                        content_id, request_id
+                    )
             return
-        self._refresh_expected_recovery_content_unlocked(
-            content_id, request_id
-        )
+        for content_id in values:
+            self._refresh_expected_recovery_content_unlocked(
+                content_id, request_id
+            )
 
     def _refresh_expected_recovery_content_unlocked(
         self, content_id: bytes, request_id: str
@@ -767,23 +778,22 @@ class SAVERPolicyCoordinator:
         baseline_content_ids: Iterable[bytes],
         recovery_content_ids: Iterable[bytes] = (),
     ) -> None:
-        if self.metrics is None or self.expected_recovery_mode not in {
+        if self.expected_recovery_mode not in {
             "plan_only",
             "online",
         }:
             return
         baseline = frozenset(baseline_content_ids)
         recovery = frozenset(recovery_content_ids)
-        self.metrics.record(
-            "expected_recovery_plan_status",
-            success=True,
-            request_id=request_id,
-            tier=tier,
-            path=path,
-            mode=self.expected_recovery_mode,
-            baseline_expert="lru",
-            available=available,
-            differs_from_baseline=available and recovery != baseline,
+        del request_id
+        stats = self._expected_recovery_plan_stats.setdefault(
+            (tier, path),
+            {"plans": 0, "available": 0, "differs_from_lru": 0},
+        )
+        stats["plans"] += 1
+        stats["available"] += int(available)
+        stats["differs_from_lru"] += int(
+            available and recovery != baseline
         )
 
     def _record_expected_recovery_event(
@@ -1998,10 +2008,13 @@ class SAVERPolicyCoordinator:
                 "gpu_native",
             )
         if self.expected_recovery_mode in {"plan_only", "online"}:
-            for group in self._complete_regret2_groups(applied_keys):
-                self._refresh_expected_recovery_content(
-                    group.content_id, request_id
-                )
+            self._refresh_expected_recovery_contents(
+                (
+                    group.content_id
+                    for group in self._complete_regret2_groups(applied_keys)
+                ),
+                request_id,
+            )
 
     def _stage_gpu_access(
         self,
@@ -2208,10 +2221,10 @@ class SAVERPolicyCoordinator:
                     access_tier="gpu",
                 )
             if self.expected_recovery_mode in {"plan_only", "online"}:
-                for group in complete_groups:
-                    self._refresh_expected_recovery_content(
-                        group.content_id, request_id
-                    )
+                self._refresh_expected_recovery_contents(
+                    (group.content_id for group in complete_groups),
+                    request_id,
+                )
         feedback_groups = 0
         if self.regret2_engine is not None:
             recomputed = tuple(
@@ -2460,8 +2473,9 @@ class SAVERPolicyCoordinator:
             recovery_contents = self._finish_expected_recovery_request(
                 req_id, commit_allowed=commit_allowed
             )
-            for content_id in recovery_contents:
-                self._refresh_expected_recovery_content(content_id, req_id)
+            self._refresh_expected_recovery_contents(
+                recovery_contents, req_id
+            )
         elif self.expected_recovery_tracking_enabled:
             self._expected_recovery_request_external_contents.pop(req_id, None)
         feedback_done_ns = time.perf_counter_ns() if profile is not None else 0
@@ -3045,6 +3059,7 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_request_complete_contents.clear()
         self._expected_recovery_request_external_contents.clear()
         self._expected_recovery_pending_snapshots.clear()
+        self._expected_recovery_plan_stats.clear()
         self._cpu_load_cost_us = None
         self._ssd_load_cost_us = None
         self._ssd_store_cost_us = None
@@ -3067,6 +3082,12 @@ class SAVERPolicyCoordinator:
             "regret2_policy_summary",
             success=True,
             state=summary,
+            expected_recovery_plans={
+                f"{tier}:{path}": dict(stats)
+                for (tier, path), stats in sorted(
+                    self._expected_recovery_plan_stats.items()
+                )
+            },
             observed_cost_us={
                 "cpu_load_per_block": self._cpu_load_cost_us,
                 "ssd_load_per_block": self._ssd_load_cost_us,

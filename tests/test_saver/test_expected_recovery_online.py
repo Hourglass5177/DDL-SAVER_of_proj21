@@ -222,8 +222,11 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
     assert disabled.regret2_engine.state_summary() == (
         plan_only.regret2_engine.state_summary()
     )
-    status = metrics.named("expected_recovery_plan_status")
-    assert status and status[-1]["available"] is True
+    assert plan_only._expected_recovery_plan_stats[(
+        "cpu",
+        "cpu_indexed",
+    )] == {"plans": 1, "available": 1, "differs_from_lru": 1}
+    assert metrics.named("expected_recovery_plan_status") == []
 
 
 def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
@@ -250,9 +253,10 @@ def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
     assert result[1] is not None
     selected = metrics.named("regret2_plan_selected")[-1]
     assert selected["expert"] == "expected_recovery_cost"
-    status = metrics.named("expected_recovery_plan_status")[-1]
-    assert status["baseline_expert"] == "lru"
-    assert status["differs_from_baseline"] is True
+    assert coordinator._expected_recovery_plan_stats[(
+        "cpu",
+        "cpu_indexed",
+    )]["differs_from_lru"] == 1
 
 
 def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
@@ -276,8 +280,10 @@ def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
     )
 
     assert result is not None
-    status = metrics.named("expected_recovery_plan_status")[-1]
-    assert status["available"] is False
+    assert coordinator._expected_recovery_plan_stats[(
+        "ssd",
+        "ssd_indexed",
+    )]["available"] == 0
     summary = coordinator.regret2_engine.state_summary()
     assert summary["tiers"]["ssd"]["selections_by_expert"][
         "expected_recovery_cost"
