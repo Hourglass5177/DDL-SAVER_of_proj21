@@ -266,6 +266,7 @@ class SAVERPolicyCoordinator:
             tuple[str, str], dict[str, int]
         ] = {}
         self._expected_recovery_ssd_share_ewma: float | None = None
+        self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False
         self.resident_candidates = ResidentCandidateIndex(
             ("cpu", "ssd"),
@@ -818,6 +819,7 @@ class SAVERPolicyCoordinator:
     ) -> None:
         if self.expected_recovery_mode != "online" or total_groups <= 0:
             return
+        self._expected_recovery_source_samples += 1
         share = ssd_groups / total_groups
         current = self._expected_recovery_ssd_share_ewma
         self._expected_recovery_ssd_share_ewma = (
@@ -828,6 +830,12 @@ class SAVERPolicyCoordinator:
                 self._expected_recovery_deep_guard_active = False
         elif self._expected_recovery_ssd_share_ewma >= 0.5:
             self._expected_recovery_deep_guard_active = True
+
+    def _expected_recovery_online_ready(self) -> bool:
+        return bool(
+            self._expected_recovery_source_samples >= 48
+            and not self._expected_recovery_deep_guard_active
+        )
 
     def _record_expected_recovery_event(
         self, event: str, **fields: Any
@@ -1221,7 +1229,7 @@ class SAVERPolicyCoordinator:
                 or (
                     self.expected_recovery_mode == "online"
                     and tier_name != "cpu"
-                    and not self._expected_recovery_deep_guard_active
+                    and self._expected_recovery_online_ready()
                 )
             )
             and recovery is not None
@@ -1582,7 +1590,7 @@ class SAVERPolicyCoordinator:
         if (
             contextual_recovery
             and self.expected_recovery_mode == "online"
-            and self._expected_recovery_deep_guard_active
+            and not self._expected_recovery_online_ready()
         ):
             contextual_recovery = False
         if (
@@ -3183,6 +3191,7 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_snapshots.clear()
         self._expected_recovery_plan_stats.clear()
         self._expected_recovery_ssd_share_ewma = None
+        self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False
         self._cpu_load_cost_us = None
         self._ssd_load_cost_us = None
@@ -3219,6 +3228,8 @@ class SAVERPolicyCoordinator:
             },
             expected_recovery_source_guard={
                 "ssd_share_ewma": self._expected_recovery_ssd_share_ewma,
+                "source_samples": self._expected_recovery_source_samples,
+                "online_ready": self._expected_recovery_online_ready(),
                 "deep_guard_active": self._expected_recovery_deep_guard_active,
             },
         )

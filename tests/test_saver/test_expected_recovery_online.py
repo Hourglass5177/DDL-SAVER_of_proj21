@@ -420,6 +420,8 @@ def test_online_deep_source_guard_is_hysteretic_and_resettable() -> None:
     assert coordinator._expected_recovery_ssd_share_ewma == pytest.approx(
         0.5217031
     )
+    assert coordinator._expected_recovery_source_samples == 8
+    assert coordinator._expected_recovery_online_ready() is False
     assert coordinator._expected_recovery_deep_guard_active is True
 
     for _ in range(4):
@@ -433,6 +435,7 @@ def test_online_deep_source_guard_is_hysteretic_and_resettable() -> None:
 
     coordinator.reset()
     assert coordinator._expected_recovery_ssd_share_ewma is None
+    assert coordinator._expected_recovery_source_samples == 0
     assert coordinator._expected_recovery_deep_guard_active is False
 
 
@@ -489,6 +492,7 @@ def test_online_gpu_plan_preserves_last_copy_partition_quota(
         coordinator.mark_cpu_resident(key, True)
     for token_start, key in enumerate((*copied, *unique)):
         coordinator._state(key).token_start = token_start * 16
+    coordinator._expected_recovery_source_samples = 48
     assert coordinator.regret2_engine is not None
 
     result = coordinator.select_regret2_eviction(
