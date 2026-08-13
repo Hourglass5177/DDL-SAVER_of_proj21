@@ -19,6 +19,8 @@ REGRET2_EXPERTS = ("lru", "reuse_prefix")
 REGRET2_ETA = 0.5
 REGRET2_DECAY = 63.0 / 64.0
 REGRET2_PENDING_CAPACITY = 4096
+REGRET2_THIRD_EXPERT = "expected_recovery_cost"
+REGRET2_THIRD_EXPERT_PRIOR_MAX = 8.0
 
 _UNSET_COST = object()
 _SELECTION_SEMANTICS = ("v2", "legacy_v1", "legacy_only")
@@ -104,6 +106,7 @@ class _TierState:
     scores: list[float]
     currents: list[float]
     selections: list[int]
+    clean_feedback_counts: list[int]
     feedback_updates: int = 0
     subset_currents: dict[tuple[int, ...], list[float]] = field(
         default_factory=dict
@@ -209,6 +212,7 @@ class Regret2Engine:
         selection_semantics: str = "v2",
         loss_semantics: str = "recovery_cost_v2",
         experts: tuple[str, ...] = REGRET2_EXPERTS,
+        third_expert_prior: float = 0.0,
     ) -> None:
         selection_semantics = str(selection_semantics)
         if selection_semantics not in _SELECTION_SEMANTICS:
@@ -242,10 +246,23 @@ class Regret2Engine:
             raise ValueError(
                 "custom or three-expert rosters require v2 selection semantics"
             )
+        if isinstance(third_expert_prior, bool) or not isinstance(
+            third_expert_prior, (int, float)
+        ):
+            raise TypeError("third_expert_prior must be numeric")
+        third_expert_prior = float(third_expert_prior)
+        if (
+            not math.isfinite(third_expert_prior)
+            or not 0.0
+            <= third_expert_prior
+            <= REGRET2_THIRD_EXPERT_PRIOR_MAX
+        ):
+            raise ValueError("third_expert_prior must be in [0, 8]")
         self._pending_capacity = int(pending_capacity)
         self._selection_semantics = selection_semantics
         self._loss_semantics = loss_semantics
         self._experts = experts
+        self._third_expert_prior = third_expert_prior
         self._expert_indices = {
             expert: index for index, expert in enumerate(self._experts)
         }
@@ -256,6 +273,7 @@ class Regret2Engine:
                 [0.0] * expert_count,
                 [0.0] * expert_count,
                 [0] * expert_count,
+                [0] * expert_count,
             )
             for tier in ("gpu", "cpu", "ssd")
         }
@@ -265,6 +283,7 @@ class Regret2Engine:
                 tier: _TierState(
                     [0.0] * expert_count,
                     [0.0] * expert_count,
+                    [0] * expert_count,
                     [0] * expert_count,
                 )
                 for tier in ("gpu", "cpu", "ssd")
@@ -364,12 +383,29 @@ class Regret2Engine:
         participants: tuple[int, ...] | None = None,
     ) -> tuple[float, ...]:
         states = self._selection_tiers if tiers is None else tiers
-        scores = states[tier].scores
+        state = states[tier]
+        scores = state.scores
         selected = self._all_experts if participants is None else participants
-        best = max(scores[expert] for expert in selected)
-        return tuple(
-            math.exp(self.eta * (scores[expert] - best))
+        effective_scores = tuple(
+            scores[expert] - self._effective_prior_penalty(state, expert)
             for expert in selected
+        )
+        best = max(effective_scores)
+        return tuple(
+            math.exp(self.eta * (score - best)) for score in effective_scores
+        )
+
+    def _effective_prior_penalty(
+        self, state: _TierState, expert: int
+    ) -> float:
+        if (
+            self._selection_semantics != "v2"
+            or len(self._experts) != 3
+            or self._experts[expert] != REGRET2_THIRD_EXPERT
+        ):
+            return 0.0
+        return self._third_expert_prior * self.decay ** (
+            state.clean_feedback_counts[expert]
         )
 
     def _smooth_weighted_choice(
@@ -934,10 +970,23 @@ class Regret2Engine:
             candidate = action.candidates[logical_content_id]
             legacy_result = None
             if legacy:
-                result = self._legacy_losses(action, candidate, source=source)
+                legacy_attribution = self._legacy_losses(
+                    action, candidate, source=source
+                )
                 if self._selection_semantics in {"legacy_v1", "legacy_only"}:
-                    legacy_result = result
+                    legacy_result = legacy_attribution
                     result = None
+                elif legacy_attribution is None:
+                    result = None
+                else:
+                    losses, attributed_source, mode = legacy_attribution
+                    result = _LossAttribution(
+                        losses,
+                        attributed_source,
+                        mode,
+                        (0.0,) * len(self._experts),
+                        losses,
+                    )
             else:
                 result = (
                     None
@@ -1171,6 +1220,7 @@ class Regret2Engine:
             for expert in v2_participants_by_tier[tier_index]:
                 loss = v2_losses_by_tier[tier_index][expert]
                 state.scores[expert] = state.scores[expert] * self.decay - loss
+                state.clean_feedback_counts[expert] += 1
             state.feedback_updates += 1
         updates = sum(feedback_tier_updates)
 
@@ -1397,6 +1447,7 @@ class Regret2Engine:
         selection_semantics = self._selection_semantics
         loss_semantics = self._loss_semantics
         experts = self._experts
+        third_expert_prior = self._third_expert_prior
         # Tokens may outlive reset in asynchronous GPU/SSD callbacks.  Keep
         # the allocator monotonic so a stale callback can never close a new
         # decision that happens to reuse the same integer token.
@@ -1406,6 +1457,7 @@ class Regret2Engine:
             selection_semantics=selection_semantics,
             loss_semantics=loss_semantics,
             experts=experts,
+            third_expert_prior=third_expert_prior,
         )
         self._next_token = next_token
         self._censors["reset"] = reset_censors
@@ -1416,6 +1468,12 @@ class Regret2Engine:
         summary: dict[str, dict[str, Any]] = {}
         for tier, state in tiers.items():
             weights = self._weights(tier, tiers)
+            third_expert = self._expert_indices.get(REGRET2_THIRD_EXPERT)
+            effective_third_expert_penalty = (
+                self._effective_prior_penalty(state, third_expert)
+                if third_expert is not None
+                else 0.0
+            )
             smooth_currents = (
                 (self._all_experts, state.currents),
                 *tuple(sorted(state.subset_currents.items())),
@@ -1425,11 +1483,18 @@ class Regret2Engine:
                 "weights": weights,
                 "currents": tuple(state.currents),
                 "selections": tuple(state.selections),
+                "clean_feedback_counts": tuple(state.clean_feedback_counts),
                 "scores_by_expert": dict(zip(self._experts, state.scores)),
                 "weights_by_expert": dict(zip(self._experts, weights)),
                 "currents_by_expert": dict(zip(self._experts, state.currents)),
                 "selections_by_expert": dict(
                     zip(self._experts, state.selections)
+                ),
+                "clean_feedback_counts_by_expert": dict(
+                    zip(self._experts, state.clean_feedback_counts)
+                ),
+                "third_expert_effective_penalty": (
+                    effective_third_expert_penalty
                 ),
                 "smooth_currents_by_participants": tuple(
                     {
@@ -1477,6 +1542,7 @@ class Regret2Engine:
             "policy_id": self.policy_id,
             "eta": self.eta,
             "decay": self.decay,
+            "third_expert_prior": self._third_expert_prior,
             "experts": self._experts,
             "online_roster": self._experts,
             "feedback_semantics": (

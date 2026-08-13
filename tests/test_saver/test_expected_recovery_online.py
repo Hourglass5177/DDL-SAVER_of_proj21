@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -272,6 +273,90 @@ def test_native_online_risk_budget_repeats_into_config_and_contract(
     assert args.expected_recovery_online_risk_budget == pytest.approx(0.05)
     assert config["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
     assert contract["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
+
+
+def test_native_third_expert_prior_repeats_into_spec_config_and_contract(
+    tmp_path, monkeypatch
+) -> None:
+    default = _native_args(tmp_path)
+    args = _native_args(
+        tmp_path,
+        "--expected-recovery-mode",
+        "online",
+        "--regret2-third-expert-prior",
+        "4.5",
+    )
+    command = build_server_command(
+        args, metrics_dir=tmp_path / "events", run_id="third-prior"
+    )
+    config = json.loads(
+        command[command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+    contract = build_run_contract(
+        args,
+        tmp_path / "trace.jsonl",
+        tmp_path / "manifest.json",
+        {"arrival_process": {"request_rate": 3.0}},
+    )
+    spec = _offloading_spec(
+        monkeypatch,
+        {
+            "policy_mode": "regret2",
+            "expected_recovery_mode": "online",
+            "regret2_third_expert_prior": 4.5,
+        },
+    )
+
+    assert default.regret2_third_expert_prior == 0.0
+    assert args.regret2_third_expert_prior == pytest.approx(4.5)
+    assert config["regret2_third_expert_prior"] == pytest.approx(4.5)
+    assert contract["regret2_third_expert_prior"] == pytest.approx(4.5)
+    assert spec.regret2_third_expert_prior == pytest.approx(4.5)
+
+    inactive = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        regret2_third_expert_prior=4.5,
+    )
+    online = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        regret2_third_expert_prior=4.5,
+    )
+    assert inactive.regret2_engine is not None
+    assert online.regret2_engine is not None
+    assert inactive.regret2_engine.state_summary()["tiers"]["gpu"][
+        "weights"
+    ] == (1.0, 1.0)
+    assert online.regret2_engine.state_summary()["tiers"]["gpu"][
+        "weights_by_expert"
+    ]["expected_recovery_cost"] == pytest.approx(math.exp(-2.25))
+
+
+@pytest.mark.parametrize("prior", ("-0.01", "8.01", "nan", "inf"))
+def test_native_third_expert_prior_validates_range(
+    tmp_path, prior: str
+) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(
+            tmp_path,
+            "--regret2-third-expert-prior",
+            prior,
+        )
+
+
+def test_spec_validates_third_expert_prior(monkeypatch) -> None:
+    with pytest.raises(ValueError, match=r"must be in \[0, 8\]"):
+        _offloading_spec(
+            monkeypatch,
+            {"regret2_third_expert_prior": 8.1},
+        )
+    with pytest.raises(TypeError, match="must be numeric"):
+        _offloading_spec(
+            monkeypatch,
+            {"regret2_third_expert_prior": True},
+        )
 
 
 @pytest.mark.parametrize("epsilon", ("-0.01", "0.251", "nan", "inf"))

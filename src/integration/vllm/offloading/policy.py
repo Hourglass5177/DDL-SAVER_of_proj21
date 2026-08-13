@@ -286,6 +286,7 @@ class SAVERPolicyCoordinator:
         policy_mode: str = "chain",
         regret2_selection_semantics: str = "v2",
         regret2_loss_semantics: str = "recovery_cost_v2",
+        regret2_third_expert_prior: float = 0.0,
         regret2_hot_path_profiling: bool = False,
         expected_recovery_mode: str | None = None,
         expected_recovery_shadow: bool = False,
@@ -342,6 +343,16 @@ class SAVERPolicyCoordinator:
             raise ValueError(
                 "physical_hit_cost_v3 requires regret2 selection semantics v2"
             )
+        if isinstance(regret2_third_expert_prior, bool) or not isinstance(
+            regret2_third_expert_prior, (int, float)
+        ):
+            raise TypeError("regret2_third_expert_prior must be numeric")
+        self.regret2_third_expert_prior = float(regret2_third_expert_prior)
+        if (
+            not math.isfinite(self.regret2_third_expert_prior)
+            or not 0.0 <= self.regret2_third_expert_prior <= 8.0
+        ):
+            raise ValueError("regret2_third_expert_prior must be in [0, 8]")
         self.expected_recovery_mode = str(
             expected_recovery_mode
             if expected_recovery_mode is not None
@@ -455,6 +466,7 @@ class SAVERPolicyCoordinator:
             Regret2Engine(
                 selection_semantics=regret2_selection_semantics,
                 loss_semantics=regret2_loss_semantics,
+                third_expert_prior=self.regret2_third_expert_prior,
                 experts=(
                     _ONLINE_REGRET2_EXPERTS
                     if self.expected_recovery_mode == "online"

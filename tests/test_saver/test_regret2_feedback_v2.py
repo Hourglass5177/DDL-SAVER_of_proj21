@@ -737,6 +737,175 @@ def test_each_participating_expert_set_has_independent_smooth_currents() -> None
     }
 
 
+def test_third_expert_prior_penalizes_only_effective_weight() -> None:
+    assert Regret2Engine(experts=_THREE_EXPERTS).state_summary() == (
+        Regret2Engine(
+            experts=_THREE_EXPERTS, third_expert_prior=0.0
+        ).state_summary()
+    )
+    engine = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+
+    assert summary["third_expert_prior"] == pytest.approx(4.5)
+    assert tier["scores_by_expert"] == dict.fromkeys(_THREE_EXPERTS, 0.0)
+    assert tier["weights_by_expert"] == pytest.approx(
+        {
+            "lru": 1.0,
+            "reuse_prefix": 1.0,
+            "expected_recovery_cost": math.exp(-2.25),
+        }
+    )
+    assert tier["third_expert_effective_penalty"] == pytest.approx(4.5)
+    assert tier["clean_feedback_counts_by_expert"] == dict.fromkeys(
+        _THREE_EXPERTS, 0
+    )
+
+    two_expert = Regret2Engine(third_expert_prior=4.5).state_summary()
+    assert two_expert["tiers"]["gpu"]["weights"] == (1.0, 1.0)
+    assert two_expert["tiers"]["gpu"][
+        "third_expert_effective_penalty"
+    ] == 0.0
+
+
+def test_unselected_third_expert_learns_once_per_clean_request_tier() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
+    plans = (
+        _plan(
+            "lru",
+            (b"lru-a", 1, "cpu_primary", 0.2),
+            (b"lru-b", 2, "cpu_primary", 0.2),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"reuse-a", 3, "recompute", 0.8),
+            (b"reuse-b", 4, "recompute", 0.8),
+        ),
+        _plan(
+            "expected_recovery_cost",
+            (b"recovery-a", 5, "recompute", 0.6),
+            (b"recovery-b", 6, "recompute", 0.6),
+        ),
+    )
+    initial_weight = engine.state_summary()["tiers"]["gpu"][
+        "weights_by_expert"
+    ]["expected_recovery_cost"]
+    decision = _select_and_close(engine, "action", plans)
+    assert decision.expert == "lru"
+    engine.finish_request("action", commit_allowed=True)
+    assert engine.observe_access(
+        "feedback", b"lru-a", source="cpu_primary", cost=0.0, epoch=1
+    ) == 1
+    assert engine.observe_access(
+        "feedback", b"lru-b", source="cpu_primary", cost=0.0, epoch=2
+    ) == 1
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 1
+
+    tier = engine.state_summary()["tiers"]["gpu"]
+    assert tier["scores_by_expert"] == dict.fromkeys(_THREE_EXPERTS, 0.0)
+    assert tier["clean_feedback_counts_by_expert"] == dict.fromkeys(
+        _THREE_EXPERTS, 1
+    )
+    assert tier["third_expert_effective_penalty"] == pytest.approx(
+        4.5 * (63.0 / 64.0)
+    )
+    assert tier["weights_by_expert"]["expected_recovery_cost"] > initial_weight
+
+
+def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> None:
+    all_plans = (
+        _plan("lru", (b"abort-lru", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"abort-reuse", 2, "recompute", 0.8)),
+        _plan(
+            "expected_recovery_cost",
+            (b"abort-recovery", 3, "recompute", 0.6),
+        ),
+    )
+    aborted = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
+    decision = _select_and_close(aborted, "abort-action", all_plans)
+    aborted.finish_request("abort-action", commit_allowed=True)
+    assert aborted.observe_access(
+        "aborted-feedback",
+        decision.plan.logical_content_ids[0],
+        source="cpu_primary",
+        cost=0.0,
+        epoch=1,
+    ) == 1
+    aborted.finish_request("aborted-feedback", commit_allowed=False)
+    assert aborted.state_summary()["tiers"]["gpu"][
+        "clean_feedback_counts"
+    ] == (0, 0, 0)
+
+    censored = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
+    decision = _select_and_close(censored, "censor-action", all_plans)
+    censored.finish_request("censor-action", commit_allowed=True)
+    assert censored.observe_access(
+        "censored-feedback",
+        decision.plan.logical_content_ids[0],
+        source="cpu_primary",
+        cost=None,
+        epoch=1,
+    ) == 0
+    censored.finish_request("censored-feedback", commit_allowed=True)
+    assert censored.state_summary()["tiers"]["gpu"][
+        "clean_feedback_counts"
+    ] == (0, 0, 0)
+
+    absent = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
+    pair = all_plans[:2]
+    decision = _select_and_close(absent, "pair-action", pair)
+    absent.finish_request("pair-action", commit_allowed=True)
+    assert absent.observe_access(
+        "pair-feedback",
+        decision.plan.logical_content_ids[0],
+        source="cpu_primary",
+        cost=0.0,
+        epoch=1,
+    ) == 1
+    absent.finish_request("pair-feedback", commit_allowed=True)
+    assert absent.state_summary()["tiers"]["gpu"][
+        "clean_feedback_counts_by_expert"
+    ] == {
+        "lru": 1,
+        "reuse_prefix": 1,
+        "expected_recovery_cost": 0,
+    }
+
+
+def test_reset_preserves_third_expert_prior_and_clears_feedback_counts() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
+    plans = (
+        _plan("lru", (b"reset-lru", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reset-reuse", 2, "recompute", 0.8)),
+        _plan(
+            "expected_recovery_cost",
+            (b"reset-recovery", 3, "recompute", 0.6),
+        ),
+    )
+    decision = _select_and_close(engine, "reset-action", plans)
+    engine.finish_request("reset-action", commit_allowed=True)
+    engine.observe_access(
+        "reset-feedback",
+        decision.plan.logical_content_ids[0],
+        source="cpu_primary",
+        cost=0.0,
+        epoch=1,
+    )
+    engine.finish_request("reset-feedback", commit_allowed=True)
+
+    engine.reset()
+
+    summary = engine.state_summary()
+    assert summary["third_expert_prior"] == pytest.approx(4.5)
+    assert summary["tiers"]["gpu"]["clean_feedback_counts"] == (0, 0, 0)
+    assert summary["tiers"]["gpu"][
+        "third_expert_effective_penalty"
+    ] == pytest.approx(4.5)
+
+
 def test_feedback_does_not_decay_an_expert_absent_from_the_action() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     first = (

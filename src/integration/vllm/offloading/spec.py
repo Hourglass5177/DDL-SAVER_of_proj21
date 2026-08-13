@@ -88,6 +88,19 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError(
                 "physical_hit_cost_v3 requires regret2_selection_semantics=v2"
             )
+        raw_third_expert_prior = self.extra_config.get(
+            "regret2_third_expert_prior", 0.0
+        )
+        if isinstance(raw_third_expert_prior, bool) or not isinstance(
+            raw_third_expert_prior, (int, float)
+        ):
+            raise TypeError("regret2_third_expert_prior must be numeric")
+        self.regret2_third_expert_prior = float(raw_third_expert_prior)
+        if (
+            not math.isfinite(self.regret2_third_expert_prior)
+            or not 0.0 <= self.regret2_third_expert_prior <= 8.0
+        ):
+            raise ValueError("regret2_third_expert_prior must be in [0, 8]")
         self.regret2_hot_path_profiling = bool(
             self.extra_config.get("regret2_hot_path_profiling", False)
         )
@@ -386,6 +399,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
             regret2_selection_semantics=self.regret2_selection_semantics,
             regret2_loss_semantics=self.regret2_loss_semantics,
+            regret2_third_expert_prior=self.regret2_third_expert_prior,
             regret2_hot_path_profiling=self.regret2_hot_path_profiling,
             expected_recovery_mode=self.expected_recovery_mode,
             expected_recovery_shadow=self.expected_recovery_shadow,
