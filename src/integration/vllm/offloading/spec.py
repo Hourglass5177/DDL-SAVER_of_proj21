@@ -91,6 +91,30 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError(
                 "expected_recovery_mode must be off, shadow, plan_only, online or direct"
             )
+        configured_direct_tiers = self.extra_config.get(
+            "expected_recovery_direct_tiers", ()
+        )
+        if configured_direct_tiers is None:
+            configured_direct_tiers = ()
+        if isinstance(configured_direct_tiers, str):
+            raise TypeError("expected_recovery_direct_tiers must be a sequence")
+        self.expected_recovery_direct_tiers = frozenset(
+            str(tier).lower() for tier in configured_direct_tiers
+        )
+        invalid_direct_tiers = self.expected_recovery_direct_tiers.difference(
+            {"gpu", "cpu", "ssd"}
+        )
+        if invalid_direct_tiers:
+            raise ValueError(
+                "expected_recovery_direct_tiers must contain only gpu, cpu or ssd"
+            )
+        if (
+            self.expected_recovery_direct_tiers
+            and self.expected_recovery_mode != "direct"
+        ):
+            raise ValueError(
+                "expected_recovery_direct_tiers requires expected_recovery_mode=direct"
+            )
         if (
             configured_recovery_mode is not None
             and legacy_shadow
@@ -297,6 +321,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             regret2_hot_path_profiling=self.regret2_hot_path_profiling,
             expected_recovery_mode=self.expected_recovery_mode,
             expected_recovery_shadow=self.expected_recovery_shadow,
+            expected_recovery_direct_tiers=(
+                self.expected_recovery_direct_tiers
+            ),
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,

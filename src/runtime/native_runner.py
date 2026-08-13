@@ -105,6 +105,9 @@ def build_server_command(
             args.regret2_hot_path_profiling
         ),
         "expected_recovery_mode": str(args.expected_recovery_mode),
+        "expected_recovery_direct_tiers": list(
+            args.expected_recovery_direct_tiers
+        ),
         "expected_recovery_shadow": args.expected_recovery_mode == "shadow",
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
@@ -1150,6 +1153,9 @@ def build_run_contract(
             args.promotion_destructive_threshold_blocks
         ),
         "expected_recovery_mode": str(args.expected_recovery_mode),
+        "expected_recovery_direct_tiers": list(
+            args.expected_recovery_direct_tiers
+        ),
     }
     if args.active_kv_streaming or args.active_kv_scratch_blocks:
         contract.update(
@@ -1925,6 +1931,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="off",
     )
     parser.add_argument(
+        "--expected-recovery-direct-tier",
+        dest="expected_recovery_direct_tiers",
+        action="append",
+        choices=("gpu", "cpu", "ssd"),
+        default=[],
+    )
+    parser.add_argument(
         "--expected-recovery-shadow",
         action="store_true",
         help="compatibility alias for --expected-recovery-mode=shadow",
@@ -1997,6 +2010,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "--expected-recovery-mode"
             )
         args.expected_recovery_mode = "shadow"
+    if (
+        args.expected_recovery_direct_tiers
+        and args.expected_recovery_mode != "direct"
+    ):
+        parser.error(
+            "--expected-recovery-direct-tier requires "
+            "--expected-recovery-mode=direct"
+        )
     if (args.cpu_gb > 0 or args.ssd_gb > 0) and any(
         value in {
             "--kv-cache-dtype=fp8_per_token_head",

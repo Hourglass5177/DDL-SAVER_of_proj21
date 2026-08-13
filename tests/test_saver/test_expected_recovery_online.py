@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -53,6 +54,7 @@ def _key(content: int, group: int = 0) -> bytes:
 
 def _seed_indexed_candidates(
     coordinator: SAVERPolicyCoordinator,
+    tier: Tier = Tier.CPU,
 ) -> tuple[bytes, bytes, bytes]:
     first, recovery, value = _key(1), _key(2), _key(3)
     coordinator._recompute_cost_us = 100.0
@@ -61,8 +63,27 @@ def _seed_indexed_candidates(
     for token_start, key in enumerate((first, recovery, value)):
         state = coordinator._state(key)
         state.token_start = token_start * 16
-        coordinator.mark_cpu_resident(key, True)
+        if tier == Tier.CPU:
+            coordinator.mark_cpu_resident(key, True)
+        else:
+            coordinator.mark_ssd_result(key, success=True)
     return first, recovery, value
+
+
+def _offloading_spec(monkeypatch, extra_config: dict[str, Any]):
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    from src.integration.vllm.offloading.spec import SAVEROffloadingSpec
+
+    def initialize_base(self, _vllm_config, _kv_cache_config) -> None:
+        self.extra_config = extra_config
+        self.num_blocks = 1
+        self.kv_bytes_per_offloaded_block = 1
+        self.hash_block_size = 16
+        self.eviction_policy = "lru"
+
+    monkeypatch.setattr(CPUOffloadingSpec, "__init__", initialize_base)
+    return SAVEROffloadingSpec(SimpleNamespace(), SimpleNamespace())
 
 
 @pytest.mark.parametrize(
@@ -89,7 +110,64 @@ def test_native_expected_recovery_mode_is_explicit_and_default_off(
 
     assert args.expected_recovery_mode == mode
     assert config["expected_recovery_mode"] == mode
+    assert args.expected_recovery_direct_tiers == []
+    assert config["expected_recovery_direct_tiers"] == []
     assert config["expected_recovery_shadow"] is (mode == "shadow")
+
+
+def test_native_direct_tiers_repeat_into_config_and_run_contract(tmp_path) -> None:
+    args = _native_args(
+        tmp_path,
+        "--expected-recovery-mode",
+        "direct",
+        "--expected-recovery-direct-tier",
+        "gpu",
+        "--expected-recovery-direct-tier",
+        "ssd",
+    )
+    command = build_server_command(
+        args, metrics_dir=tmp_path / "events", run_id="tiers"
+    )
+    config = json.loads(
+        command[command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+    manifest = {
+        "point_id": "direct-tiers",
+        "arrival_process": {"request_rate": 3.0},
+    }
+    contract = build_run_contract(
+        args,
+        tmp_path / "trace.jsonl",
+        tmp_path / "manifest.json",
+        manifest,
+    )
+
+    assert args.expected_recovery_direct_tiers == ["gpu", "ssd"]
+    assert config["expected_recovery_direct_tiers"] == ["gpu", "ssd"]
+    assert contract["expected_recovery_direct_tiers"] == ["gpu", "ssd"]
+
+
+@pytest.mark.parametrize("mode", ("off", "shadow", "plan_only", "online"))
+def test_native_direct_tier_requires_direct_mode(tmp_path, mode: str) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(
+            tmp_path,
+            "--expected-recovery-mode",
+            mode,
+            "--expected-recovery-direct-tier",
+            "gpu",
+        )
+
+
+def test_native_direct_tier_rejects_unknown_tier(tmp_path) -> None:
+    with pytest.raises(SystemExit):
+        _native_args(
+            tmp_path,
+            "--expected-recovery-mode",
+            "direct",
+            "--expected-recovery-direct-tier",
+            "remote",
+        )
 
 
 def test_native_rejects_shadow_alias_mode_conflict(tmp_path) -> None:
@@ -141,6 +219,41 @@ def test_expected_recovery_active_modes_require_regret2_v2(mode: str) -> None:
             policy_mode="regret2",
             regret2_selection_semantics="legacy_only",
             expected_recovery_mode=mode,
+        )
+
+
+def test_policy_rejects_direct_tiers_outside_direct_mode() -> None:
+    with pytest.raises(ValueError, match="requires expected_recovery_mode=direct"):
+        SAVERPolicyCoordinator(
+            block_tokens=16,
+            policy_mode="regret2",
+            expected_recovery_mode="online",
+            expected_recovery_direct_tiers=("gpu",),
+        )
+
+
+def test_spec_validates_and_normalizes_direct_tiers(monkeypatch) -> None:
+    spec = _offloading_spec(
+        monkeypatch,
+        {
+            "policy_mode": "regret2",
+            "expected_recovery_mode": "direct",
+            "expected_recovery_direct_tiers": ["GPU", "ssd"],
+        },
+    )
+
+    assert spec.expected_recovery_direct_tiers == frozenset({"gpu", "ssd"})
+
+
+def test_spec_rejects_direct_tiers_outside_direct_mode(monkeypatch) -> None:
+    with pytest.raises(ValueError, match="requires expected_recovery_mode=direct"):
+        _offloading_spec(
+            monkeypatch,
+            {
+                "policy_mode": "regret2",
+                "expected_recovery_mode": "online",
+                "expected_recovery_direct_tiers": ["gpu"],
+            },
         )
 
 
@@ -338,6 +451,40 @@ def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
         "cpu",
         "cpu_indexed",
     )]["selected_strict_new"] == 1
+
+
+@pytest.mark.parametrize(
+    ("tier", "direct_tiers", "selected_direct"),
+    (
+        (Tier.CPU, ("cpu",), True),
+        (Tier.CPU, ("ssd",), False),
+        (Tier.SSD, ("ssd",), True),
+        (Tier.SSD, ("gpu",), False),
+    ),
+)
+def test_direct_indexed_tier_selector_controls_cpu_and_ssd(
+    tier: Tier,
+    direct_tiers: tuple[str, ...],
+    selected_direct: bool,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+        expected_recovery_direct_tiers=direct_tiers,
+    )
+    _first, recovery, _value = _seed_indexed_candidates(coordinator, tier)
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=tier,
+        request_id=f"direct-{tier.name.lower()}",
+        legal=lambda _candidate: True,
+    )
+
+    assert result is not None
+    assert (result[2] == "expected_recovery_direct") is selected_direct
+    assert (result[0] == (recovery,)) is selected_direct
 
 
 def test_direct_indexed_path_uses_bucketed_cost_age_product() -> None:
@@ -593,6 +740,61 @@ def test_online_gpu_plan_preserves_last_copy_partition_quota(
     assert set(result[0]) == {*copied, unique[0]}
     assert sum(key in copied for key in result[0]) == 2
     assert sum(key in unique for key in result[0]) == 1
+
+
+@pytest.mark.parametrize(
+    ("direct_tiers", "selected_direct"),
+    (
+        ((), True),
+        (("gpu",), True),
+        (("cpu",), False),
+        (("ssd",), False),
+    ),
+)
+def test_direct_gpu_native_tier_selector(
+    monkeypatch: pytest.MonkeyPatch,
+    direct_tiers: tuple[str, ...],
+    selected_direct: bool,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="direct",
+        expected_recovery_direct_tiers=direct_tiers,
+    )
+    first, recovery, value = _key(90), _key(91), _key(92)
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    for token_start, key in enumerate((first, recovery, value)):
+        coordinator._state(key).token_start = token_start * 16
+        coordinator.mark_cpu_resident(key, True)
+    coordinator._step = 10
+    coordinator._state(first).last_access_step = 9
+    coordinator._state(recovery).last_access_step = 0
+    coordinator._state(value).last_access_step = 8
+    recovery_content_id = coordinator.content_id(recovery)
+
+    def select_recovery(groups, *_args, **_kwargs):
+        return tuple(
+            group
+            for group in groups
+            if group.content_id == recovery_content_id
+        )
+
+    monkeypatch.setattr(
+        coordinator, "_expected_recovery_group_plan", select_recovery
+    )
+
+    result = coordinator.select_regret2_eviction(
+        (first, recovery, value),
+        1,
+        tier=Tier.GPU,
+        request_id="direct-gpu-native",
+    )
+
+    assert result is not None
+    assert (result[2] == "expected_recovery_direct") is selected_direct
+    assert (result[0] == (recovery,)) is selected_direct
 
 
 def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:

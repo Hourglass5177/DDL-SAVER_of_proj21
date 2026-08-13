@@ -178,6 +178,9 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
     assert config["kv_connector_extra_config"][
         "regret2_selection_semantics"
     ] == "v2"
+    assert config["kv_connector_extra_config"][
+        "expected_recovery_direct_tiers"
+    ] == []
     assert parsed.store_admission_mode == "adaptive"
     assert config["kv_connector_extra_config"]["store_admission_mode"] == "adaptive"
     assert parsed.ssd_last_copy_admission is False
@@ -223,6 +226,7 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         manifest,
     )
     assert contract["ssd_last_copy_admission"] is True
+    assert contract["expected_recovery_direct_tiers"] == []
 
 
 @pytest.mark.parametrize(

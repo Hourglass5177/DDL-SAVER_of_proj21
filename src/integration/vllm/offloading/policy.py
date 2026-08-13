@@ -52,6 +52,7 @@ class Tier(IntEnum):
 _EXPECTED_RECOVERY_ACTIVE_MODES = frozenset(
     {"plan_only", "online", "direct"}
 )
+_EXPECTED_RECOVERY_DIRECT_TIERS = frozenset({"gpu", "cpu", "ssd"})
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,7 @@ class SAVERPolicyCoordinator:
         regret2_hot_path_profiling: bool = False,
         expected_recovery_mode: str | None = None,
         expected_recovery_shadow: bool = False,
+        expected_recovery_direct_tiers: Collection[str] | None = None,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -211,6 +213,25 @@ class SAVERPolicyCoordinator:
         if expected_recovery_shadow and self.expected_recovery_mode != "shadow":
             raise ValueError(
                 "expected_recovery_shadow conflicts with expected_recovery_mode"
+            )
+        if isinstance(expected_recovery_direct_tiers, str):
+            raise TypeError("expected_recovery_direct_tiers must be a collection")
+        self.expected_recovery_direct_tiers = frozenset(
+            str(tier).lower()
+            for tier in (expected_recovery_direct_tiers or ())
+        )
+        if not self.expected_recovery_direct_tiers.issubset(
+            _EXPECTED_RECOVERY_DIRECT_TIERS
+        ):
+            raise ValueError(
+                "expected_recovery_direct_tiers must contain only gpu, cpu or ssd"
+            )
+        if (
+            self.expected_recovery_direct_tiers
+            and self.expected_recovery_mode != "direct"
+        ):
+            raise ValueError(
+                "expected_recovery_direct_tiers requires expected_recovery_mode=direct"
             )
         if self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES and (
             self.policy_mode != "regret2"
@@ -325,6 +346,17 @@ class SAVERPolicyCoordinator:
         return (
             f"{get_offload_block_hash(key).hex()}:"
             f"g{int(get_offload_group_idx(key))}"
+        )
+
+    def _expected_recovery_direct_enabled(self, tier: Tier | str) -> bool:
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        return self.expected_recovery_mode == "direct" and (
+            not self.expected_recovery_direct_tiers
+            or tier_name in self.expected_recovery_direct_tiers
         )
 
     def _state(self, key: OffloadKey) -> _SignalState:
@@ -1373,7 +1405,7 @@ class SAVERPolicyCoordinator:
         direct_recovery = bool(
             recovery is not None
             and (
-                self.expected_recovery_mode == "direct"
+                self._expected_recovery_direct_enabled(tier_name)
                 or (
                     self.expected_recovery_mode == "online"
                     and tier_name == "gpu"
@@ -1821,7 +1853,7 @@ class SAVERPolicyCoordinator:
         contextual_recovery = bool(
             recovery_groups is not None
             and (
-                self.expected_recovery_mode == "direct"
+                self._expected_recovery_direct_enabled("gpu")
                 or (
                     self.expected_recovery_mode == "online"
                     and recovery_strict_new
