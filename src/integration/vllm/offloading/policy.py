@@ -236,11 +236,7 @@ class SAVERPolicyCoordinator:
         self.regret2_engine = (
             Regret2Engine(
                 selection_semantics=regret2_selection_semantics,
-                experts=(
-                    (*REGRET2_EXPERTS, "expected_recovery_cost")
-                    if self.expected_recovery_mode == "online"
-                    else REGRET2_EXPERTS
-                ),
+                experts=REGRET2_EXPERTS,
             )
             if self.policy_mode == "regret2"
             else None
@@ -1195,20 +1191,17 @@ class SAVERPolicyCoordinator:
             if recovery is not None
             else None
         )
-        active_plans = (
-            (*base_plans, recovery_plan)
-            if self.expected_recovery_mode in {"online", "direct"}
-            and recovery_plan is not None
-            else base_plans
-        )
+        active_plans = base_plans
         experts_agree = all(
             frozenset(plan.logical_content_ids)
             == frozenset(active_plans[0].logical_content_ids)
             for plan in active_plans[1:]
         )
         direct_recovery = (
-            self.expected_recovery_mode == "direct" and recovery is not None
+            self.expected_recovery_mode in {"online", "direct"}
+            and recovery is not None
         )
+        recovery_reason = f"expected_recovery_{self.expected_recovery_mode}"
         snapshot_done_ns = time.perf_counter_ns() if profile is not None else 0
         if profile is not None:
             _accumulate_hot_path(
@@ -1318,7 +1311,7 @@ class SAVERPolicyCoordinator:
             cast(tuple[OffloadKey, ...], selected.physical_keys),
             None if experts_agree or direct_recovery else decision.token,
             (
-                "expected_recovery_direct"
+                recovery_reason
                 if direct_recovery
                 else "regret2_experts_agree"
                 if experts_agree
@@ -1551,18 +1544,17 @@ class SAVERPolicyCoordinator:
             if recovery_groups is not None
             else None
         )
-        active_plans = (
-            (*base_plans, recovery_plan)
-            if self.expected_recovery_mode in {"online", "direct"}
-            and recovery_plan is not None
-            else base_plans
-        )
+        active_plans = base_plans
         experts_agree = all(
             frozenset(plan.logical_content_ids)
             == frozenset(active_plans[0].logical_content_ids)
             for plan in active_plans[1:]
         )
-        if experts_agree:
+        contextual_recovery = (
+            self.expected_recovery_mode in {"online", "direct"}
+            and recovery_groups is not None
+        )
+        if experts_agree and not contextual_recovery:
             self._record_expected_recovery_plan_status(
                 request_id=request_id,
                 tier=tier_name,
@@ -1607,10 +1599,7 @@ class SAVERPolicyCoordinator:
                 None,
                 "regret2_experts_agree",
             )
-        if (
-            self.expected_recovery_mode == "direct"
-            and recovery_groups is not None
-        ):
+        if contextual_recovery:
             selected = tuple(
                 key for group in recovery_groups for key in group.keys
             )
@@ -1639,9 +1628,15 @@ class SAVERPolicyCoordinator:
                     expert="expected_recovery_cost",
                     release_units=required_units,
                     disagreement=True,
-                    candidate_source="expected_recovery_direct",
+                    candidate_source=(
+                        f"expected_recovery_{self.expected_recovery_mode}"
+                    ),
                 )
-            return selected, None, "expected_recovery_direct"
+            return (
+                selected,
+                None,
+                f"expected_recovery_{self.expected_recovery_mode}",
+            )
         decision = engine.select(
             tier_name,
             request_id,

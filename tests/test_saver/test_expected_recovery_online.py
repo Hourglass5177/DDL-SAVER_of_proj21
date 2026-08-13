@@ -170,7 +170,7 @@ def test_tracking_modes_do_not_enable_shadow_events() -> None:
     assert direct.expected_recovery_shadow is False
 
 
-def test_online_constructs_three_expert_engine_but_plan_only_does_not() -> None:
+def test_online_contextual_gate_keeps_two_expert_fallback_engine() -> None:
     plan_only = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
@@ -191,11 +191,11 @@ def test_online_constructs_three_expert_engine_but_plan_only_does_not() -> None:
     assert online.regret2_engine.state_summary()["online_roster"] == (
         "lru",
         "reuse_prefix",
-        "expected_recovery_cost",
     )
     online.reset()
-    assert online.regret2_engine.state_summary()["online_roster"][-1] == (
-        "expected_recovery_cost"
+    assert online.regret2_engine.state_summary()["online_roster"] == (
+        "lru",
+        "reuse_prefix",
     )
 
 
@@ -254,7 +254,6 @@ def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
     )
     _first, recovery, _value = _seed_indexed_candidates(coordinator)
     assert coordinator.regret2_engine is not None
-    coordinator.regret2_engine._tiers["cpu"].scores[:] = [0.0, 0.0, 10.0]
 
     result = coordinator.select_indexed_regret2_eviction(
         1,
@@ -263,9 +262,7 @@ def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
         legal=lambda _candidate: True,
     )
 
-    assert result is not None
-    assert result[0] == (recovery,)
-    assert result[1] is not None
+    assert result == ((recovery,), None, "expected_recovery_online")
     selected = metrics.named("regret2_plan_selected")[-1]
     assert selected["expert"] == "expected_recovery_cost"
     assert coordinator._expected_recovery_plan_stats[(
@@ -300,9 +297,7 @@ def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
         "ssd_indexed",
     )]["available"] == 0
     summary = coordinator.regret2_engine.state_summary()
-    assert summary["tiers"]["ssd"]["selections_by_expert"][
-        "expected_recovery_cost"
-    ] == 0
+    assert summary["tiers"]["ssd"]["selections"] == (0, 0)
 
 
 def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
@@ -385,8 +380,6 @@ def test_online_gpu_plan_preserves_last_copy_partition_quota(
     for token_start, key in enumerate((*copied, *unique)):
         coordinator._state(key).token_start = token_start * 16
     assert coordinator.regret2_engine is not None
-    if mode == "online":
-        coordinator.regret2_engine._tiers["gpu"].scores[:] = [0.0, 0.0, 10.0]
 
     result = coordinator.select_regret2_eviction(
         (*copied, *unique),
@@ -406,11 +399,10 @@ def test_online_discard_closes_unapplied_selection_token() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
-        expected_recovery_mode="online",
+        expected_recovery_mode="plan_only",
     )
     first, recovery, _value = _seed_indexed_candidates(coordinator)
     assert coordinator.regret2_engine is not None
-    coordinator.regret2_engine._tiers["cpu"].scores[:] = [0.0, 0.0, 10.0]
     result = coordinator.select_indexed_regret2_eviction(
         1,
         tier=Tier.CPU,
@@ -420,9 +412,10 @@ def test_online_discard_closes_unapplied_selection_token() -> None:
     assert result is not None and result[1] is not None
 
     assert not coordinator.close_regret2_eviction(
-        result[1], result[0], (first,)
+        result[1], result[0], (recovery,)
     )
-    assert result[0] == (recovery,)
+    assert result[0] == (first,)
+    assert result[0] != (recovery,)
     assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
 
 
