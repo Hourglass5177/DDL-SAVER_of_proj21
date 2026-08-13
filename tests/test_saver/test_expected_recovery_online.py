@@ -1989,6 +1989,56 @@ def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
     ] == [False, True, False, False]
 
 
+def test_online_risk_budget_frontier_keeps_both_feasible_baselines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    lru, recovery, reuse = _seed_online_risk_budget_candidates(coordinator)
+    original = coordinator.resident_candidates.online_recovery_frontier
+    recovery_content_id = coordinator.content_id(recovery)
+
+    def truncated_frontier(*args, **kwargs):
+        return tuple(
+            candidate
+            for candidate in original(*args, **kwargs)
+            if candidate.logical_content_id == recovery_content_id
+        )
+
+    monkeypatch.setattr(
+        coordinator.resident_candidates,
+        "online_recovery_frontier",
+        truncated_frontier,
+    )
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="risk-budget-baseline-union",
+        legal=lambda _candidate: True,
+    )
+
+    assert result is not None
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["online_frontier_nodes"] == 1
+    assert opportunity["planner_candidate_nodes"] == 3
+    assert opportunity["fail_reason"] is None
+    assert {
+        coordinator.content_id(key) for key in (lru, recovery, reuse)
+    } == {
+        candidate.logical_content_id
+        for candidate in coordinator.resident_candidates.snapshot_legal(
+            "cpu", lambda _candidate: True
+        )
+    }
+
+
 def test_online_greedy_risk_budget_uses_bounded_frontier_and_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

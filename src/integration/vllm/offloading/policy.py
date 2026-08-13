@@ -1201,6 +1201,9 @@ class SAVERPolicyCoordinator:
                 "online_frontier_nodes": details.get(
                     "online_frontier_nodes", 0
                 ),
+                "planner_candidate_nodes": details.get(
+                    "planner_candidate_nodes", 0
+                ),
                 "cache_hit": bool(details.get("cache_hit", False)),
                 "fail_reason": details.get("fail_reason"),
                 "lru_risk": details.get("lru_risk"),
@@ -1610,6 +1613,20 @@ class SAVERPolicyCoordinator:
             tier, selection_count, legal, **frontier_bounds
         )
         diagnostics["online_frontier_nodes"] = len(frontier)
+        # The bounded probability-first frontier is an optimization search
+        # window, not permission to drop the two trusted feasible plans.  In
+        # large capacity actions either baseline can extend beyond the first
+        # 64 probability nodes; omitting those candidates made the risk-budget
+        # problem spuriously infeasible.  Add both baselines to the planner
+        # universe while preserving frontier order and de-duplicating by
+        # logical content.  The pure planner retains its hard candidate cap.
+        planner_candidates: dict[Any, ResidentCandidate] = {}
+        for candidate in (*frontier, *lru.candidates, *reuse.candidates):
+            planner_candidates.setdefault(
+                candidate.logical_content_id, candidate
+            )
+        frontier = tuple(planner_candidates.values())
+        diagnostics["planner_candidate_nodes"] = len(frontier)
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         snapshots: dict[bytes, CandidateSnapshot] = {}
 
