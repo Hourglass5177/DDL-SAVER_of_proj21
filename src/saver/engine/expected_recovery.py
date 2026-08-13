@@ -537,6 +537,15 @@ def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
         "tier": action.tier,
     }
     if action.online_erc_plan_content_ids is not None:
+        baseline_ids = set(action.baseline_plan.content_ids)
+        source_by_id = dict(
+            zip(
+                action.online_erc_plan_content_ids,
+                action.online_erc_fallback_sources or (),
+                strict=False,
+            )
+        )
+        added_ids = set(action.online_erc_plan_content_ids) - baseline_ids
         fields.update(
             {
                 "online_plan_ids": action.online_erc_plan_content_ids,
@@ -546,6 +555,11 @@ def _action_output_fields(action: ShadowAction) -> dict[str, Any]:
                 "online_fallback_sources": action.online_erc_fallback_sources,
                 "delta_source_safe": action.online_erc_delta_source_safe,
                 "selected_delta_safe": action.online_erc_selected_delta_safe,
+                "selected_added_group_count": len(added_ids),
+                "selected_added_non_cpu_count": sum(
+                    source_by_id.get(content_id) != "cpu_primary"
+                    for content_id in added_ids
+                ),
                 "online_support": action.online_support,
             }
         )
@@ -961,6 +975,26 @@ def evaluate_expected_recovery(
         "best_existing_loss": backing_best,
         "erc_improvement_vs_best_existing": backing_improvement,
     }
+    strict_demand = tuple(
+        result
+        for result in paired
+        if result.get("online_plan_ids") is not None
+        and _distance(actions_by_sequence[result["action_sequence"]]) > 0.0
+    )
+    demand_shadow = {
+        "strict_action_count": len(strict_demand),
+        "strict_request_count": len({x["request_id"] for x in strict_demand}),
+        "added_group_count": sum(
+            x.get("selected_added_group_count", 0) for x in strict_demand
+        ),
+        "added_non_cpu_group_count": sum(
+            x.get("selected_added_non_cpu_count", 0) for x in strict_demand
+        ),
+        "max_added_non_cpu_groups": max(
+            (x.get("selected_added_non_cpu_count", 0) for x in strict_demand),
+            default=0,
+        ),
+    }
 
     checks = {
         "coverage>=0.95": coverage is not None and coverage >= 0.95,
@@ -986,6 +1020,7 @@ def evaluate_expected_recovery(
         "erc_improvement_vs_best_existing": improvement,
         "online_support_cohort": online_support_cohort,
         "selected_delta_support_cohort": delta_support_cohort,
+        "demand_shadow": demand_shadow,
         "gate": {
             "passes": all(checks.values()),
             "checks": checks,
@@ -1866,6 +1901,13 @@ def _evaluate_expected_recovery_events(
     backing_support_strict_new_request_count = 0
     backing_support_units = 0
     backing_support_loss_numerators = dict.fromkeys(_EXPERTS, 0.0)
+    demand_totals = {
+        "strict_action_count": 0,
+        "strict_request_count": 0,
+        "added_group_count": 0,
+        "added_non_cpu_group_count": 0,
+        "max_added_non_cpu_groups": 0,
+    }
     sidecar_totals = {
         "snapshot_count": 0,
         "discarded_snapshot_count": 0,
@@ -1948,6 +1990,12 @@ def _evaluate_expected_recovery_events(
         backing_support_strict_new_request_count += result[
             "selected_delta_support_cohort"
         ]["strict_new_request_count"]
+        for name in demand_totals:
+            value = result["demand_shadow"][name]
+            if name == "max_added_non_cpu_groups":
+                demand_totals[name] = max(demand_totals[name], value)
+            else:
+                demand_totals[name] += value
         for name in sidecar_totals:
             sidecar_totals[name] += metadata[name]
         for name, count in metadata["extraction_errors"].items():
@@ -2052,6 +2100,7 @@ def _evaluate_expected_recovery_events(
             "best_existing_loss": backing_best,
             "erc_improvement_vs_best_existing": backing_improvement,
         },
+        "demand_shadow": demand_totals,
     }
     checks = _gate_checks(result)
     extraction_coverage = (
