@@ -1198,7 +1198,13 @@ class SAVERPolicyCoordinator:
             for plan in active_plans[1:]
         )
         direct_recovery = (
-            self.expected_recovery_mode in {"online", "direct"}
+            (
+                self.expected_recovery_mode == "direct"
+                or (
+                    self.expected_recovery_mode == "online"
+                    and tier_name != "cpu"
+                )
+            )
             and recovery is not None
         )
         recovery_reason = f"expected_recovery_{self.expected_recovery_mode}"

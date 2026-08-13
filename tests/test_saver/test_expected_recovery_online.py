@@ -244,7 +244,7 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
     assert metrics.named("expected_recovery_plan_status") == []
 
 
-def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
+def test_online_cpu_context_keeps_shallow_two_expert_fallback() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -252,7 +252,7 @@ def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
         expected_recovery_mode="online",
         metrics=metrics,
     )
-    _first, recovery, _value = _seed_indexed_candidates(coordinator)
+    first, _recovery, _value = _seed_indexed_candidates(coordinator)
     assert coordinator.regret2_engine is not None
 
     result = coordinator.select_indexed_regret2_eviction(
@@ -262,13 +262,19 @@ def test_online_indexed_path_can_select_expected_recovery_expert() -> None:
         legal=lambda _candidate: True,
     )
 
-    assert result == ((recovery,), None, "expected_recovery_online")
+    assert result is not None
+    assert result[0] == (first,)
+    assert result[1] is not None
     selected = metrics.named("regret2_plan_selected")[-1]
-    assert selected["expert"] == "expected_recovery_cost"
+    assert selected["expert"] == "lru"
     assert coordinator._expected_recovery_plan_stats[(
         "cpu",
         "cpu_indexed",
     )]["strict_new"] == 1
+    assert coordinator._expected_recovery_plan_stats[(
+        "cpu",
+        "cpu_indexed",
+    )]["selected_strict_new"] == 0
 
 
 def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
