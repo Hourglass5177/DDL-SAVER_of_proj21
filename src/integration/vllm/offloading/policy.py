@@ -52,6 +52,7 @@ class Tier(IntEnum):
 _EXPECTED_RECOVERY_ACTIVE_MODES = frozenset(
     {"plan_only", "online", "direct"}
 )
+_ONLINE_REGRET2_EXPERTS = (*REGRET2_EXPERTS, "expected_recovery_cost")
 _EXPECTED_RECOVERY_DIRECT_TIERS = frozenset({"gpu", "cpu", "ssd"})
 _EXPECTED_RECOVERY_PARETO_ABS_TOL = 1e-12
 _EXPECTED_RECOVERY_PARETO_REL_TOL = 1e-9
@@ -399,7 +400,11 @@ class SAVERPolicyCoordinator:
         self.regret2_engine = (
             Regret2Engine(
                 selection_semantics=regret2_selection_semantics,
-                experts=REGRET2_EXPERTS,
+                experts=(
+                    _ONLINE_REGRET2_EXPERTS
+                    if self.expected_recovery_mode == "online"
+                    else REGRET2_EXPERTS
+                ),
             )
             if self.policy_mode == "regret2"
             else None
@@ -439,6 +444,7 @@ class SAVERPolicyCoordinator:
             ("cpu", "ssd"),
             enable_expected_recovery=self.expected_recovery_mode
             in {"plan_only", "direct"},
+            enable_online_recovery=self.expected_recovery_mode == "online",
         )
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._cpu_blocks: dict[OffloadKey, BlockStatus] = {}
@@ -1011,6 +1017,8 @@ class SAVERPolicyCoordinator:
         recovery_content_ids: Iterable[bytes] = (),
         recovery_fallback_sources: Iterable[str] = (),
         selected_direct: bool = False,
+        selected_recovery: bool = False,
+        recovery_participating: bool = False,
         pareto_eligible: bool | None = None,
         pareto_reason: str = "not_applicable",
         pareto_scores: dict[str, dict[str, float]] | None = None,
@@ -1052,16 +1060,16 @@ class SAVERPolicyCoordinator:
             eligibility_reason = pareto_reason
         elif self.expected_recovery_mode != "online":
             eligibility_reason = "mode_not_online"
-        elif tier != "gpu":
-            eligibility_reason = "tier_not_gpu"
-        elif not online_ready:
+        elif tier == "gpu" and not online_ready:
             eligibility_reason = "source_guard_not_ready"
         elif not available:
             eligibility_reason = "plan_unavailable"
         elif not strict_new:
             eligibility_reason = "not_strict_new"
-        elif not source_safe:
+        elif tier == "gpu" and not source_safe:
             eligibility_reason = "fallback_not_cpu_primary"
+        elif not recovery_participating:
+            eligibility_reason = "plan_not_participating"
         else:
             eligibility_reason = "eligible"
         if self.expected_recovery_mode == "online":
@@ -1074,7 +1082,7 @@ class SAVERPolicyCoordinator:
         stats["same_as_reuse"] += int(same_as_reuse)
         stats["strict_new"] += int(strict_new)
         stats["selected_strict_new"] += int(
-            selected_direct and strict_new
+            (selected_direct or selected_recovery) and strict_new
         )
         if pareto_eligible is not None:
             stats.setdefault("pareto_eligible", 0)
@@ -1101,6 +1109,8 @@ class SAVERPolicyCoordinator:
                 same_as_reuse=same_as_reuse,
                 strict_new=strict_new,
                 selected_direct=selected_direct,
+                selected_recovery=selected_recovery,
+                recovery_participating=recovery_participating,
                 application_join_required=(
                     selected_direct
                     and self.expected_recovery_mode == "online"
@@ -1425,6 +1435,13 @@ class SAVERPolicyCoordinator:
                 required_units,
                 legal,
             )
+            if (
+                indexed is not None
+                and self.expected_recovery_mode == "online"
+            ):
+                recovery = self.resident_candidates.online_recovery_plan(
+                    tier_name, required_units, legal
+                )
         else:
             with lock:
                 indexed = self.resident_candidates.plans(
@@ -1513,6 +1530,16 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             ),
         )
+        recovery_strict_new = False
+        if recovery is not None:
+            _, _, recovery_strict_new = (
+                self._expected_recovery_plan_relationship(
+                    available=True,
+                    baseline_content_ids=lru.logical_content_ids,
+                    reuse_content_ids=value.logical_content_ids,
+                    recovery_content_ids=recovery.logical_content_ids,
+                )
+            )
         recovery_plan = (
             self._regret2_plan(
                 "expected_recovery_cost",
@@ -1532,29 +1559,26 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             )
             if recovery is not None
+            and (
+                self.expected_recovery_mode != "online"
+                or recovery_strict_new
+            )
             else None
         )
-        active_plans = base_plans
+        active_plans = (
+            (*base_plans, recovery_plan)
+            if (
+                self.expected_recovery_mode == "online"
+                and recovery_strict_new
+                and recovery_plan is not None
+            )
+            else base_plans
+        )
         experts_agree = all(
             frozenset(plan.logical_content_ids)
             == frozenset(active_plans[0].logical_content_ids)
             for plan in active_plans[1:]
         )
-        recovery_strict_new = False
-        recovery_source_safe = False
-        if recovery is not None:
-            _, _, recovery_strict_new = (
-                self._expected_recovery_plan_relationship(
-                    available=True,
-                    baseline_content_ids=lru.logical_content_ids,
-                    reuse_content_ids=value.logical_content_ids,
-                    recovery_content_ids=recovery.logical_content_ids,
-                )
-            )
-            recovery_source_safe = bool(recovery_plan.fallback_sources) and all(
-                source == "cpu_primary"
-                for source in recovery_plan.fallback_sources
-            )
         direct_enabled = self._expected_recovery_direct_enabled(tier_name)
         pareto_applies = bool(
             self.expected_recovery_direct_pareto
@@ -1582,18 +1606,9 @@ class SAVERPolicyCoordinator:
                 )
         direct_recovery = bool(
             recovery is not None
+            and direct_enabled
             and (
-                (
-                    direct_enabled
-                    and (not pareto_applies or pareto_eligible is True)
-                )
-                or (
-                    self.expected_recovery_mode == "online"
-                    and tier_name == "gpu"
-                    and self._expected_recovery_online_ready()
-                    and recovery_strict_new
-                    and recovery_source_safe
-                )
+                not pareto_applies or pareto_eligible is True
             )
         )
         recovery_reason = f"expected_recovery_{self.expected_recovery_mode}"
@@ -1659,6 +1674,12 @@ class SAVERPolicyCoordinator:
                 else ()
             ),
             selected_direct=direct_recovery,
+            selected_recovery=(
+                not direct_recovery
+                and not experts_agree
+                and selected_expert == "expected_recovery_cost"
+            ),
+            recovery_participating=len(active_plans) == 3,
             pareto_eligible=pareto_eligible,
             pareto_reason=pareto_reason,
             pareto_scores=pareto_scores,
@@ -2012,12 +2033,6 @@ class SAVERPolicyCoordinator:
             if recovery_groups is not None
             else None
         )
-        active_plans = base_plans
-        experts_agree = all(
-            frozenset(plan.logical_content_ids)
-            == frozenset(active_plans[0].logical_content_ids)
-            for plan in active_plans[1:]
-        )
         recovery_strict_new = False
         if recovery_groups is not None:
             _, _, recovery_strict_new = (
@@ -2034,31 +2049,30 @@ class SAVERPolicyCoordinator:
                     ),
                 )
             )
-        contextual_recovery = bool(
+        direct_recovery = bool(
             recovery_groups is not None
-            and (
-                self._expected_recovery_direct_enabled("gpu")
-                or (
-                    self.expected_recovery_mode == "online"
-                    and recovery_strict_new
-                )
-            )
+            and self._expected_recovery_direct_enabled("gpu")
         )
-        if (
-            contextual_recovery
-            and self.expected_recovery_mode == "online"
+        online_recovery = bool(
+            self.expected_recovery_mode == "online"
+            and recovery_strict_new
             and recovery_plan is not None
-            and any(
-                source != "cpu_primary"
+            and all(
+                source == "cpu_primary"
                 for source in recovery_plan.fallback_sources
             )
-        ):
-            # Only an existing complete CPU replica makes GPU eviction
-            # placement-neutral.  SSD-backed victims stall future requests;
-            # unique victims demote into CPU and can displace shallow replicas
-            # into SSD.  Keep direct mode unconstrained for diagnosis.
-            contextual_recovery = False
-        if experts_agree and not contextual_recovery:
+        )
+        active_plans = (
+            (*base_plans, recovery_plan)
+            if online_recovery and recovery_plan is not None
+            else base_plans
+        )
+        experts_agree = all(
+            frozenset(plan.logical_content_ids)
+            == frozenset(active_plans[0].logical_content_ids)
+            for plan in active_plans[1:]
+        )
+        if experts_agree and not direct_recovery:
             self._record_expected_recovery_plan_status(
                 request_id=request_id,
                 tier=tier_name,
@@ -2121,7 +2135,7 @@ class SAVERPolicyCoordinator:
                 None,
                 "regret2_experts_agree",
             )
-        if contextual_recovery:
+        if direct_recovery:
             selected = tuple(
                 key for group in recovery_groups for key in group.keys
             )
@@ -2194,6 +2208,10 @@ class SAVERPolicyCoordinator:
                 if recovery_plan is not None
                 else ()
             ),
+            selected_recovery=(
+                decision.expert == "expected_recovery_cost"
+            ),
+            recovery_participating=online_recovery,
         )
         if self.expected_recovery_shadow:
             self._record_expected_recovery_snapshot(

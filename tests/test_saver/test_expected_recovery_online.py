@@ -452,7 +452,7 @@ def test_tracking_modes_do_not_enable_shadow_events() -> None:
     assert online._expected_recovery_lock is None
 
 
-def test_online_contextual_gate_keeps_two_expert_fallback_engine() -> None:
+def test_online_mode_uses_fixed_three_expert_roster_only() -> None:
     plan_only = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
@@ -473,9 +473,26 @@ def test_online_contextual_gate_keeps_two_expert_fallback_engine() -> None:
     assert online.regret2_engine.state_summary()["online_roster"] == (
         "lru",
         "reuse_prefix",
+        "expected_recovery_cost",
     )
     online.reset()
     assert online.regret2_engine.state_summary()["online_roster"] == (
+        "lru",
+        "reuse_prefix",
+        "expected_recovery_cost",
+    )
+
+
+@pytest.mark.parametrize("mode", ("off", "shadow", "plan_only", "direct"))
+def test_non_online_modes_keep_two_expert_roster(mode: str) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode=mode,
+    )
+
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["online_roster"] == (
         "lru",
         "reuse_prefix",
     )
@@ -526,7 +543,7 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
     assert metrics.named("expected_recovery_plan_status") == []
 
 
-def test_online_cpu_context_keeps_shallow_two_expert_fallback() -> None:
+def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -549,17 +566,21 @@ def test_online_cpu_context_keeps_shallow_two_expert_fallback() -> None:
     assert result[1] is not None
     selected = metrics.named("regret2_plan_selected")[-1]
     assert selected["expert"] == "lru"
-    assert coordinator._expected_recovery_plan_stats[(
+    stats = coordinator._expected_recovery_plan_stats[(
         "cpu",
         "cpu_indexed",
-    )]["available"] == 0
-    assert coordinator._expected_recovery_plan_stats[(
-        "cpu",
-        "cpu_indexed",
-    )]["selected_strict_new"] == 0
+    )]
+    assert stats["available"] == 1
+    assert stats["same_as_lru"] == 1
+    assert stats["strict_new"] == 0
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["recovery_participating"] is False
+    assert coordinator.regret2_engine.state_summary()["tiers"]["cpu"][
+        "selections"
+    ] == (1, 0, 0)
 
 
-def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
+def test_online_index_does_not_require_fallback_readiness() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -567,8 +588,11 @@ def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
         expected_recovery_mode="online",
         metrics=metrics,
     )
-    keys = (_key(10), _key(11))
-    for key in keys:
+    keys = (_key(10), _key(11), _key(12))
+    for token_start, key in enumerate(keys):
+        state = coordinator._state(key)
+        state.token_start = token_start * 16
+        state.last_access_step = (64, 0, 128)[token_start]
         coordinator.mark_cpu_resident(key, True)
         coordinator.mark_ssd_result(key, success=True)
 
@@ -580,12 +604,106 @@ def test_missing_recovery_cost_fails_closed_to_two_experts() -> None:
     )
 
     assert result is not None
-    assert coordinator._expected_recovery_plan_stats[(
+    stats = coordinator._expected_recovery_plan_stats[(
         "ssd",
         "ssd_indexed",
-    )]["available"] == 0
+    )]
+    assert stats["available"] == 1
+    assert stats["strict_new"] == 1
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["recovery_participating"] is True
+    assert opportunity["eligibility_reason"] == "eligible"
     summary = coordinator.regret2_engine.state_summary()
-    assert summary["tiers"]["ssd"]["selections"] == (0, 0)
+    assert summary["tiers"]["ssd"]["selections"] == (1, 0, 0)
+
+
+def test_online_index_only_snapshots_fallbacks_for_selected_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+    )
+    keys = tuple(_key(content) for content in range(20, 52))
+    for ordinal, key in enumerate(keys):
+        state = coordinator._state(key)
+        state.token_start = ordinal * 16
+        state.last_access_step = (
+            0 if ordinal == 1 else 64 + ordinal
+        )
+        coordinator.mark_cpu_resident(key, True)
+
+    probed: list[bytes] = []
+
+    def fallback_snapshot(
+        _tier: str, candidate_keys: tuple[bytes, ...], _request_id: str
+    ) -> tuple[str, float]:
+        probed.append(candidate_keys[0])
+        return "recompute", 1.0
+
+    monkeypatch.setattr(
+        coordinator, "_fallback_snapshot", fallback_snapshot
+    )
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="bounded-fallback-snapshots",
+        legal=lambda _candidate: True,
+    )
+
+    assert result is not None
+    assert set(probed) == {keys[0], keys[1], keys[-1]}
+    assert len(probed) == 3
+
+
+def test_online_indexed_third_expert_returns_closable_token() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        metrics=metrics,
+    )
+    first, recovery, value = _key(53), _key(54), _key(55)
+    coordinator._recompute_cost_us = 100.0
+    for token_start, key in enumerate((first, recovery, value)):
+        state = coordinator._state(key)
+        state.token_start = token_start * 16
+        state.last_access_step = (64, 0, 128)[token_start]
+        coordinator.mark_cpu_resident(key, True)
+
+    results = []
+    for ordinal in range(3):
+        result = coordinator.select_indexed_regret2_eviction(
+            1,
+            tier=Tier.CPU,
+            request_id=f"online-indexed-{ordinal}",
+            legal=lambda _candidate: True,
+        )
+        assert result is not None
+        results.append(result)
+        if ordinal < 2:
+            assert coordinator.discard_regret2_selection(result[1])
+
+    selected = results[-1]
+    assert [result[0] for result in results] == [
+        (first,),
+        (value,),
+        (recovery,),
+    ]
+    assert selected[1] is not None
+    assert selected[2] == "regret2_indexed_expert"
+    assert coordinator.close_regret2_eviction(
+        selected[1], selected[0], selected[0]
+    )
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["selected_direct"] is False
+    assert opportunity["selected_recovery"] is True
+    assert opportunity["recovery_participating"] is True
 
 
 def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
@@ -1339,7 +1457,7 @@ def test_online_equivalent_recovery_uses_two_expert_path_without_join(
     assert metrics.named("erc_decision_applied") == []
 
 
-def test_online_selected_decision_has_joinable_opportunity_and_close_event() -> None:
+def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -1359,29 +1477,64 @@ def test_online_selected_decision_has_joinable_opportunity_and_close_event() -> 
     coordinator._state(value).last_access_step = 8
     coordinator._expected_recovery_source_samples = 48
 
-    result = coordinator.select_regret2_eviction(
-        (first, recovery, value),
-        1,
-        tier=Tier.GPU,
-        request_id="joinable",
-    )
+    results = []
+    for ordinal in range(3):
+        result = coordinator.select_regret2_eviction(
+            (first, recovery, value),
+            1,
+            tier=Tier.GPU,
+            request_id=f"online-gpu-{ordinal}",
+        )
+        assert result is not None
+        results.append(result)
+        if ordinal < 2:
+            assert coordinator.discard_regret2_selection(result[1])
 
-    assert result is not None
-    assert result[2] == "expected_recovery_online"
+    result = results[-1]
+    assert result[0] == (recovery,)
+    assert result[1] is not None
+    assert result[2] == "regret2_expert"
+    assert [item[0] for item in results] == [
+        (first,),
+        (value,),
+        (recovery,),
+    ]
     opportunity = metrics.named("erc_decision_opportunity")[-1]
     assert opportunity["eligibility_reason"] == "eligible"
     assert opportunity["same_as_lru"] is False
     assert opportunity["same_as_reuse"] is False
     assert opportunity["strict_new"] is True
-    assert opportunity["selected_direct"] is True
-    assert opportunity["application_join_required"] is True
-    assert len(coordinator._expected_recovery_pending_decisions) == 1
-    selected = tuple((index, index, key) for index, key in enumerate(result[0]))
-    coordinator.close_native_victims("joinable", None, selected, selected)
-    applied = metrics.named("erc_decision_applied")[-1]
-    assert applied["decision_id"] == opportunity["decision_id"]
-    assert applied["success"] is True
+    assert opportunity["selected_direct"] is False
+    assert opportunity["selected_recovery"] is True
+    assert opportunity["recovery_participating"] is True
+    assert opportunity["application_join_required"] is False
     assert coordinator._expected_recovery_pending_decisions == {}
+    selected = tuple((index, index, key) for index, key in enumerate(result[0]))
+    coordinator.close_native_victims(
+        "online-gpu-2", result[1], selected, selected
+    )
+    assert metrics.named("erc_decision_applied") == []
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+    assert coordinator.regret2_engine.finish_request(
+        "online-gpu-2", commit_allowed=True
+    ).published_decisions == 1
+    recovery_content = coordinator.content_id(recovery)
+    assert coordinator.regret2_engine.observe_access(
+        "online-gpu-feedback",
+        recovery_content,
+        source="cpu_primary",
+        cost=0.1,
+        epoch=None,
+        access_tier="cpu",
+    ) == 1
+    assert coordinator.regret2_engine.finish_request(
+        "online-gpu-feedback", commit_allowed=True
+    ).feedback_updates == 1
+    scores = coordinator.regret2_engine.state_summary()["tiers"]["gpu"][
+        "scores_by_expert"
+    ]
+    assert scores["expected_recovery_cost"] == pytest.approx(-0.1)
 
 
 def test_online_discard_closes_unapplied_selection_token() -> None:

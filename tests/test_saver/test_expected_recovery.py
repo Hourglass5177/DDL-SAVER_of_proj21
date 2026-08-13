@@ -107,7 +107,7 @@ def _access(
     )
 
 
-def test_cost_expert_trades_reuse_probability_against_recovery_cost() -> None:
+def test_cost_expert_prioritizes_hit_probability_before_recovery_cost() -> None:
     planner = ExpectedRecoveryPlanner()
     hot = _candidate("hot", units=2, reuse=10, seen=10, source="cpu", cost=0.1)
     cold = _candidate("cold", units=2, reuse=0, seen=0, source="recompute", cost=1.0)
@@ -117,10 +117,12 @@ def test_cost_expert_trades_reuse_probability_against_recovery_cost() -> None:
     assert plans is not None
     assert tuple(plan.expert for plan in plans) == EXPERTS
     assert all(plan.total_release_units == 2 for plan in plans)
-    assert plans[2].content_ids == ("hot",)
+    assert plans[2].content_ids == ("cold",)
     assert planner.q(hot) == pytest.approx(11 / 12)
     assert planner.p(hot) == pytest.approx(11 / 12)
     assert planner.erc(hot) == pytest.approx(11 / 120)
+    assert planner.p(cold) < planner.p(hot)
+    assert planner.erc(cold) > planner.erc(hot)
 
     cheap = _candidate("cheap", reuse=2, seen=3, age=1, cost=0.1)
     expensive = _candidate("expensive", reuse=2, seen=3, age=1, cost=0.9)

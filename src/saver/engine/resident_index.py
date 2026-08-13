@@ -233,6 +233,7 @@ class ResidentCandidateIndex:
         tiers: Iterable[str] = ("cpu", "ssd"),
         *,
         enable_expected_recovery: bool = False,
+        enable_online_recovery: bool = False,
     ) -> None:
         tier_names = tuple(str(tier).lower() for tier in tiers)
         self._groups: dict[str, dict[Hashable, _ResidentGroup]] = {
@@ -248,6 +249,12 @@ class ResidentCandidateIndex:
         self._recovery_heaps: dict[str, _PriorityQueue] = (
             {tier: _PriorityQueue() for tier in tier_names}
             if self._expected_recovery_enabled
+            else {}
+        )
+        self._online_recovery_enabled = bool(enable_online_recovery)
+        self._online_recovery_heaps: dict[str, _PriorityQueue] = (
+            {tier: _PriorityQueue() for tier in tier_names}
+            if self._online_recovery_enabled
             else {}
         )
         self._event_sequence = 0
@@ -278,6 +285,8 @@ class ResidentCandidateIndex:
             self._value_heaps[tier] = _PriorityQueue()
             if self._expected_recovery_enabled:
                 self._recovery_heaps[tier] = _PriorityQueue()
+            if self._online_recovery_enabled:
+                self._online_recovery_heaps[tier] = _PriorityQueue()
         return tier
 
     @staticmethod
@@ -330,6 +339,31 @@ class ResidentCandidateIndex:
             cls._stable_id(logical_content_id),
         )
 
+    @classmethod
+    def _online_recovery_priority(
+        cls,
+        logical_content_id: Hashable,
+        group: _ResidentGroup,
+    ) -> tuple[Any, ...]:
+        """Return the online hit-risk key maintained from physical access state."""
+
+        value = group.value()
+        log_p = (
+            math.log2(
+                (value.reuse_count + 1.0)
+                / (value.request_seen_count + 2.0)
+            )
+            + value.last_access_step / 64.0
+        )
+        return (
+            log_p,
+            value.reuse_count,
+            value.request_seen_count,
+            group.lru_event,
+            -value.token_start,
+            cls._stable_id(logical_content_id),
+        )
+
     def _publish_priority(
         self, tier: str, logical_content_id: Hashable, group: _ResidentGroup
     ) -> None:
@@ -345,6 +379,12 @@ class ResidentCandidateIndex:
             self._value_priority(group),
             group.version,
         )
+        if self._online_recovery_enabled:
+            self._online_recovery_heaps[tier].set(
+                logical_content_id,
+                self._online_recovery_priority(logical_content_id, group),
+                group.version,
+            )
         self._publish_recovery_priority(tier, logical_content_id, group)
 
     def _publish_recovery_priority(
@@ -474,6 +514,8 @@ class ResidentCandidateIndex:
         if not group.complete:
             self._lru_heaps[tier].remove(logical_content_id)
             self._value_heaps[tier].remove(logical_content_id)
+            if self._online_recovery_enabled:
+                self._online_recovery_heaps[tier].remove(logical_content_id)
             if self._expected_recovery_enabled:
                 self._recovery_heaps[tier].remove(logical_content_id)
         return event
@@ -650,6 +692,47 @@ class ResidentCandidateIndex:
             "expected_recovery_cost", tuple(selected)
         )
 
+    def online_recovery_plan(
+        self,
+        tier: str,
+        required_units: int,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> ResidentCandidatePlan | None:
+        """Return an online probability-first plan without fallback probes."""
+
+        if not self._online_recovery_enabled:
+            return None
+        tier = self._tier(tier)
+        heap = self._online_recovery_heaps[tier]
+        selected: list[ResidentCandidate] = []
+        released = 0
+        for item in heap.iter_ordered():
+            if released >= required_units:
+                break
+            logical_content_id = item[2]
+            version = item[1]
+            group = self._groups[tier].get(logical_content_id)
+            if (
+                group is None
+                or not group.complete
+                or group.version != version
+                or item[0]
+                != self._online_recovery_priority(logical_content_id, group)
+            ):
+                continue
+            candidate = self._snapshot(tier, logical_content_id, group)
+            if released + candidate.release_units > required_units:
+                continue
+            if not legal(candidate):
+                continue
+            selected.append(candidate)
+            released += candidate.release_units
+        if released != required_units:
+            return None
+        return ResidentCandidatePlan(
+            "expected_recovery_cost", tuple(selected)
+        )
+
     def plans(
         self,
         tier: str,
@@ -669,6 +752,7 @@ class ResidentCandidateIndex:
         self.__init__(
             tiers,
             enable_expected_recovery=self._expected_recovery_enabled,
+            enable_online_recovery=self._online_recovery_enabled,
         )
 
     def state_summary(self) -> dict[str, Any]:
@@ -694,6 +778,11 @@ class ResidentCandidateIndex:
             for tier, tier_summary in summary["tiers"].items():
                 tier_summary["recovery_queue_entries"] = len(
                     self._recovery_heaps[tier]
+                )
+        if self._online_recovery_enabled:
+            for tier, tier_summary in summary["tiers"].items():
+                tier_summary["online_recovery_queue_entries"] = len(
+                    self._online_recovery_heaps[tier]
                 )
         return summary
 
