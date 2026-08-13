@@ -407,7 +407,7 @@ def test_direct_missing_cost_matches_two_expert_fallback() -> None:
     )]["available"] == 0
 
 
-def test_online_deep_source_guard_is_hysteretic_and_resettable() -> None:
+def test_online_deep_source_guard_is_hysteretic_after_source_maturity() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
@@ -416,26 +416,25 @@ def test_online_deep_source_guard_is_hysteretic_and_resettable() -> None:
     coordinator._observe_expected_recovery_source_mix(
         ssd_groups=0, total_groups=1
     )
-    for _ in range(7):
+    for _ in range(47):
         coordinator._observe_expected_recovery_source_mix(
             ssd_groups=1, total_groups=1
         )
 
-    assert coordinator._expected_recovery_ssd_share_ewma == pytest.approx(
-        0.5217031
-    )
-    assert coordinator._expected_recovery_source_samples == 8
+    assert coordinator._expected_recovery_ssd_share_ewma is not None
+    assert coordinator._expected_recovery_ssd_share_ewma >= 0.5
+    assert coordinator._expected_recovery_source_samples == 48
     assert coordinator._expected_recovery_online_ready() is False
     assert coordinator._expected_recovery_deep_guard_active is True
 
-    for _ in range(4):
+    for _ in range(10):
         coordinator._observe_expected_recovery_source_mix(
             ssd_groups=0, total_groups=1
         )
-    assert coordinator._expected_recovery_ssd_share_ewma == pytest.approx(
-        0.34228940391
-    )
+    assert coordinator._expected_recovery_ssd_share_ewma is not None
+    assert coordinator._expected_recovery_ssd_share_ewma <= 0.35
     assert coordinator._expected_recovery_deep_guard_active is False
+    assert coordinator._expected_recovery_online_ready() is True
     coordinator.reset()
     assert coordinator._expected_recovery_ssd_share_ewma is None
     assert coordinator._expected_recovery_source_samples == 0
@@ -635,6 +634,72 @@ def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
     assert opportunity["source_safe"] is False
 
 
+@pytest.mark.parametrize(
+    ("equivalent_expert", "recovery_index"),
+    (("lru", 0), ("reuse_prefix", 1)),
+)
+def test_online_equivalent_recovery_uses_two_expert_path_without_join(
+    monkeypatch: pytest.MonkeyPatch,
+    equivalent_expert: str,
+    recovery_index: int,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        metrics=metrics,
+    )
+    keys = (_key(68), _key(69))
+    for token_start, key in enumerate(keys):
+        coordinator._state(key).token_start = token_start * 16
+        coordinator.mark_cpu_resident(key, True)
+    coordinator._state(keys[0]).reuse_count = 5
+    coordinator._expected_recovery_source_samples = 48
+    recovery_content_id = coordinator.content_id(keys[recovery_index])
+
+    def equivalent_recovery(groups, *_args, **_kwargs):
+        return tuple(
+            group
+            for group in groups
+            if group.content_id == recovery_content_id
+        )
+
+    monkeypatch.setattr(
+        coordinator,
+        "_expected_recovery_group_plan",
+        equivalent_recovery,
+    )
+
+    result = coordinator.select_regret2_eviction(
+        keys,
+        1,
+        tier=Tier.GPU,
+        request_id=f"same-as-{equivalent_expert}",
+    )
+
+    assert result is not None
+    assert result[1] is not None
+    assert result[2] == "regret2_expert"
+    assert metrics.named("regret2_plan_selected")[-1]["expert"] in {
+        "lru",
+        "reuse_prefix",
+    }
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity[f"same_as_{'lru' if recovery_index == 0 else 'reuse'}"] is True
+    assert opportunity["strict_new"] is False
+    assert opportunity["eligibility_reason"] == "not_strict_new"
+    assert opportunity["selected_direct"] is False
+    assert opportunity["application_join_required"] is False
+    assert coordinator._expected_recovery_pending_decisions == {}
+
+    selected = tuple((index, index, key) for index, key in enumerate(result[0]))
+    coordinator.close_native_victims(
+        f"same-as-{equivalent_expert}", result[1], selected, selected
+    )
+    assert metrics.named("erc_decision_applied") == []
+
+
 def test_online_selected_decision_has_joinable_opportunity_and_close_event() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
@@ -666,12 +731,18 @@ def test_online_selected_decision_has_joinable_opportunity_and_close_event() -> 
     assert result[2] == "expected_recovery_online"
     opportunity = metrics.named("erc_decision_opportunity")[-1]
     assert opportunity["eligibility_reason"] == "eligible"
+    assert opportunity["same_as_lru"] is False
+    assert opportunity["same_as_reuse"] is False
+    assert opportunity["strict_new"] is True
     assert opportunity["selected_direct"] is True
+    assert opportunity["application_join_required"] is True
+    assert len(coordinator._expected_recovery_pending_decisions) == 1
     selected = tuple((index, index, key) for index, key in enumerate(result[0]))
     coordinator.close_native_victims("joinable", None, selected, selected)
     applied = metrics.named("erc_decision_applied")[-1]
     assert applied["decision_id"] == opportunity["decision_id"]
     assert applied["success"] is True
+    assert coordinator._expected_recovery_pending_decisions == {}
 
 
 def test_online_discard_closes_unapplied_selection_token() -> None:

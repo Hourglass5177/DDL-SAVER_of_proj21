@@ -813,6 +813,25 @@ class SAVERPolicyCoordinator:
             fallback_cost=fallback[1],
         )
 
+    @staticmethod
+    def _expected_recovery_plan_relationship(
+        *,
+        available: bool,
+        baseline_content_ids: Iterable[bytes],
+        reuse_content_ids: Iterable[bytes],
+        recovery_content_ids: Iterable[bytes],
+    ) -> tuple[bool, bool, bool]:
+        baseline = frozenset(baseline_content_ids)
+        reuse = frozenset(reuse_content_ids)
+        recovery = frozenset(recovery_content_ids)
+        same_as_lru = available and recovery == baseline
+        same_as_reuse = available and recovery == reuse
+        return (
+            same_as_lru,
+            same_as_reuse,
+            available and not same_as_lru and not same_as_reuse,
+        )
+
     def _record_expected_recovery_plan_status(
         self,
         *,
@@ -831,9 +850,6 @@ class SAVERPolicyCoordinator:
         baseline_ids = tuple(baseline_content_ids)
         reuse_ids = tuple(reuse_content_ids)
         recovery_ids = tuple(recovery_content_ids)
-        baseline = frozenset(baseline_ids)
-        reuse = frozenset(reuse_ids)
-        recovery = frozenset(recovery_ids)
         fallback_sources = tuple(str(value) for value in recovery_fallback_sources)
         stats = self._expected_recovery_plan_stats.setdefault(
             (tier, path),
@@ -846,19 +862,14 @@ class SAVERPolicyCoordinator:
                 "selected_strict_new": 0,
             },
         )
-        stats["plans"] += 1
-        stats["available"] += int(available)
-        same_as_lru = available and recovery == baseline
-        same_as_reuse = available and recovery == reuse
-        strict_new = available and not same_as_lru and not same_as_reuse
-        stats["same_as_lru"] += int(same_as_lru)
-        stats["same_as_reuse"] += int(same_as_reuse)
-        stats["strict_new"] += int(strict_new)
-        stats["selected_strict_new"] += int(
-            selected_direct and strict_new
+        same_as_lru, same_as_reuse, strict_new = (
+            self._expected_recovery_plan_relationship(
+                available=available,
+                baseline_content_ids=baseline_ids,
+                reuse_content_ids=reuse_ids,
+                recovery_content_ids=recovery_ids,
+            )
         )
-        self._expected_recovery_decision_sequence += 1
-        decision_id = self._expected_recovery_decision_sequence
         source_safe = bool(fallback_sources) and all(
             source == "cpu_primary" for source in fallback_sources
         )
@@ -875,12 +886,26 @@ class SAVERPolicyCoordinator:
             eligibility_reason = "source_guard_not_ready"
         elif not available:
             eligibility_reason = "plan_unavailable"
-        elif not source_safe:
-            eligibility_reason = "fallback_not_cpu_primary"
         elif not strict_new:
             eligibility_reason = "not_strict_new"
+        elif not source_safe:
+            eligibility_reason = "fallback_not_cpu_primary"
         else:
             eligibility_reason = "eligible"
+        if self.expected_recovery_mode == "online":
+            selected_direct = bool(
+                selected_direct and eligibility_reason == "eligible"
+            )
+        stats["plans"] += 1
+        stats["available"] += int(available)
+        stats["same_as_lru"] += int(same_as_lru)
+        stats["same_as_reuse"] += int(same_as_reuse)
+        stats["strict_new"] += int(strict_new)
+        stats["selected_strict_new"] += int(
+            selected_direct and strict_new
+        )
+        self._expected_recovery_decision_sequence += 1
+        decision_id = self._expected_recovery_decision_sequence
         if self.metrics is not None:
             self.metrics.record(
                 "erc_decision_opportunity",
@@ -1330,16 +1355,33 @@ class SAVERPolicyCoordinator:
             == frozenset(active_plans[0].logical_content_ids)
             for plan in active_plans[1:]
         )
-        direct_recovery = (
-            (
+        recovery_strict_new = False
+        recovery_source_safe = False
+        if recovery is not None:
+            _, _, recovery_strict_new = (
+                self._expected_recovery_plan_relationship(
+                    available=True,
+                    baseline_content_ids=lru.logical_content_ids,
+                    reuse_content_ids=value.logical_content_ids,
+                    recovery_content_ids=recovery.logical_content_ids,
+                )
+            )
+            recovery_source_safe = bool(recovery_plan.fallback_sources) and all(
+                source == "cpu_primary"
+                for source in recovery_plan.fallback_sources
+            )
+        direct_recovery = bool(
+            recovery is not None
+            and (
                 self.expected_recovery_mode == "direct"
                 or (
                     self.expected_recovery_mode == "online"
-                    and tier_name != "cpu"
+                    and tier_name == "gpu"
                     and self._expected_recovery_online_ready()
+                    and recovery_strict_new
+                    and recovery_source_safe
                 )
             )
-            and recovery is not None
         )
         recovery_reason = f"expected_recovery_{self.expected_recovery_mode}"
         snapshot_done_ns = time.perf_counter_ns() if profile is not None else 0
@@ -1760,9 +1802,31 @@ class SAVERPolicyCoordinator:
             == frozenset(active_plans[0].logical_content_ids)
             for plan in active_plans[1:]
         )
-        contextual_recovery = (
-            self.expected_recovery_mode in {"online", "direct"}
-            and recovery_groups is not None
+        recovery_strict_new = False
+        if recovery_groups is not None:
+            _, _, recovery_strict_new = (
+                self._expected_recovery_plan_relationship(
+                    available=True,
+                    baseline_content_ids=(
+                        group.content_id for group in lru_groups
+                    ),
+                    reuse_content_ids=(
+                        group.content_id for group in value_groups
+                    ),
+                    recovery_content_ids=(
+                        group.content_id for group in recovery_groups
+                    ),
+                )
+            )
+        contextual_recovery = bool(
+            recovery_groups is not None
+            and (
+                self.expected_recovery_mode == "direct"
+                or (
+                    self.expected_recovery_mode == "online"
+                    and recovery_strict_new
+                )
+            )
         )
         if (
             contextual_recovery

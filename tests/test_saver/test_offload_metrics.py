@@ -265,6 +265,38 @@ def test_erc_decision_funnel_does_not_require_direct_cpu_join(tmp_path):
     assert funnel["valid"] is True
 
 
+def test_erc_decision_funnel_excludes_non_strict_selected_and_applied(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "erc-equivalent", "scheduler")
+    metrics.record(
+        "erc_decision_opportunity",
+        segment_id=0,
+        success=True,
+        decision_id=1,
+        eligibility_reason="not_strict_new",
+        source_safe=True,
+        strict_new=False,
+        selected_direct=True,
+        application_join_required=True,
+    )
+    metrics.record(
+        "erc_decision_applied",
+        segment_id=0,
+        success=True,
+        decision_id=1,
+    )
+
+    funnel = aggregate_metrics(tmp_path, "erc-equivalent")[
+        "erc_decision_funnel"
+    ]
+
+    assert funnel["selected"] == 0
+    assert funnel["joined_applications"] == 0
+    assert funnel["exact_applied"] == 0
+    assert funnel["missing_applications"] == 0
+    assert funnel["orphan_applications"] == 0
+    assert funnel["valid"] is True
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os
