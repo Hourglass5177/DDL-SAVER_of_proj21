@@ -35,7 +35,7 @@ from .workload_identity import (
 
 EVIDENCE_BINDING_SCHEMA_VERSION = "saver.native-evidence-binding.v2"
 NATIVE_RESULT_CONTENT_SEAL_SCHEMA_VERSION = "saver.native-result-content-seal.v1"
-RUN_PROFILE_SCHEMA_VERSION = "saver.native-run-profile.v1"
+RUN_PROFILE_SCHEMA_VERSION = "saver.native-run-profile.v2"
 REGISTERED_TRACE_SCHEMA_VERSION = "saver.registered-native-trace.v1"
 NATIVE_RESULT_CONTENT_SEAL_FIELD = "native_result_content_seal"
 NATIVE_RESULT_CONTENT_SEAL_DIGEST_FIELD = "native_result_content_seal_digest"
@@ -688,7 +688,6 @@ class NativeRunProfile:
     ssd_filesystem_digest: str
     client_contract_digest: str
     vllm_version: str
-    request_rate: float
     gpu_blocks: int
     cpu_bytes: int
     ssd_bytes: int
@@ -751,7 +750,6 @@ class NativeRunProfile:
         ):
             raise ValueError("native run profile integer geometry is invalid")
         positive_floats = (
-            self.request_rate,
             self.gpu_memory_utilization,
             self.resource_sample_interval_s,
             self.request_timeout_s,

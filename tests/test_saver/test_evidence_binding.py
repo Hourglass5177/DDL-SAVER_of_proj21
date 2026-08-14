@@ -111,7 +111,6 @@ def _profile() -> NativeRunProfile:
         ssd_filesystem_digest="1" * 64,
         client_contract_digest="2" * 64,
         vllm_version="0.23.0",
-        request_rate=4.0,
         gpu_blocks=160,
         cpu_bytes=1024,
         ssd_bytes=2048,

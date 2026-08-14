@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 from src.runtime.prefix_reuse_metrics import build_physical_prefix_reuse
@@ -48,7 +49,7 @@ def _unavailable(reason: str) -> dict[str, Any]:
 
 
 _EXTERNAL_KV_ACCESS_SOURCES = ("cpu_primary", "ssd_promotion")
-_EXTERNAL_KV_ACCESS_SCHEMA = "saver.external-kv-access-latency.v1"
+_EXTERNAL_KV_ACCESS_SCHEMA = "saver.external-kv-access-latency.v2"
 _EXTERNAL_KV_ACCESS_DEFINITION = (
     "external CPU/SSD-to-GPU recovery access latency from prepare_load entry "
     "through complete_load completion; not time to first token (TTFT)"
@@ -65,9 +66,13 @@ def _unavailable_external_kv_access_latency(reason: str) -> dict[str, Any]:
         "batch_count": 0,
         "physical_key_blocks": 0,
         "physical_key_tokens": 0,
+        "sum_batch_latency_us": None,
         "mean": None,
         "physical_key_block_weighted_mean": None,
         "physical_key_token_weighted_mean": None,
+        "batch_arithmetic_mean": None,
+        "headline_unit": "us_per_physical_key_block",
+        "batch_unit": "us_per_external_load_batch",
         "by_source": {
             source: {
                 "available": False,
@@ -83,6 +88,8 @@ def _unavailable_external_kv_access_latency(reason: str) -> dict[str, Any]:
 def build_native_external_kv_access_latency(
     requests: list[dict[str, Any]],
     saver: dict[str, Any],
+    *,
+    request_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Build a physical-unit-weighted external recovery latency metric."""
     external = saver.get("external_gpu_loads")
@@ -90,6 +97,9 @@ def build_native_external_kv_access_latency(
         return _unavailable_external_kv_access_latency(
             "external_gpu_load_telemetry_missing"
         )
+    if external.get("valid") is not True:
+        reasons = external.get("invalid_reasons") or ["external_gpu_loads_invalid"]
+        return _unavailable_external_kv_access_latency(str(reasons[0]))
     signatures = external.get("completed_request_signatures")
     if not isinstance(signatures, list):
         return _unavailable_external_kv_access_latency(
@@ -97,7 +107,21 @@ def build_native_external_kv_access_latency(
         )
 
     canonical_ids = {str(request["request_id"]) for request in requests}
-    samples: list[tuple[float, int, int, dict[str, int]]] = []
+    if len(canonical_ids) != len(requests):
+        return _unavailable_external_kv_access_latency(
+            "canonical_request_ids_not_unique"
+        )
+    selected_ids = (
+        None if request_ids is None else tuple(str(value) for value in request_ids)
+    )
+    if selected_ids is not None and (
+        not selected_ids
+        or len(set(selected_ids)) != len(selected_ids)
+        or not set(selected_ids).issubset(canonical_ids)
+    ):
+        return _unavailable_external_kv_access_latency("selected_request_ids_invalid")
+    selected_set = None if selected_ids is None else set(selected_ids)
+    samples: list[dict[str, Any]] = []
     for signature in signatures:
         if not isinstance(signature, dict):
             return _unavailable_external_kv_access_latency(
@@ -106,21 +130,20 @@ def build_native_external_kv_access_latency(
         request_id = str(signature.get("request_id") or "")
         if request_id.removeprefix("cmpl-").startswith("probe-"):
             continue
-        if resolve_canonical_request_id(request_id, canonical_ids) is None:
+        canonical_id = resolve_canonical_request_id(request_id, canonical_ids)
+        if canonical_id is None:
             return _unavailable_external_kv_access_latency(
                 "completed_request_signature_unmatched"
             )
+        if selected_set is not None and canonical_id not in selected_set:
+            continue
         latency = signature.get("external_kv_access_latency_us")
         if not isinstance(latency, dict) or latency.get("valid") is not True:
             reasons = (
-                latency.get("invalid_reasons")
-                if isinstance(latency, dict)
-                else None
+                latency.get("invalid_reasons") if isinstance(latency, dict) else None
             )
             reason = str(reasons[0]) if reasons else "latency_missing"
-            return _unavailable_external_kv_access_latency(
-                f"{request_id}:{reason}"
-            )
+            return _unavailable_external_kv_access_latency(f"{request_id}:{reason}")
         per_block = latency.get("per_physical_key_block_latency_us")
         batch_latency = latency.get("batch_latency_us")
         if (
@@ -173,32 +196,36 @@ def build_native_external_kv_access_latency(
             for source in _EXTERNAL_KV_ACCESS_SOURCES
         }
         samples.append(
-            (
-                float(per_block),
-                physical_blocks,
-                physical_tokens,
-                source_counts,
-            )
+            {
+                "request_id": canonical_id,
+                "batch_latency_us": float(batch_latency),
+                "per_block_latency_us": float(per_block),
+                "physical_blocks": physical_blocks,
+                "physical_tokens": physical_tokens,
+                "source_counts": source_counts,
+            }
         )
 
     if not samples:
-        return _unavailable_external_kv_access_latency(
-            "no_external_physical_loads"
-        )
+        return _unavailable_external_kv_access_latency("no_external_physical_loads")
 
-    physical_blocks = sum(sample[1] for sample in samples)
-    physical_tokens = sum(sample[2] for sample in samples)
-    block_numerator = sum(sample[0] * sample[1] for sample in samples)
-    token_numerator = sum(sample[0] * sample[2] for sample in samples)
+    physical_blocks = sum(sample["physical_blocks"] for sample in samples)
+    physical_tokens = sum(sample["physical_tokens"] for sample in samples)
+    sum_batch_latency = sum(sample["batch_latency_us"] for sample in samples)
+    token_numerator = sum(
+        sample["per_block_latency_us"] * sample["physical_tokens"] for sample in samples
+    )
     by_source: dict[str, Any] = {}
     for source in _EXTERNAL_KV_ACCESS_SOURCES:
-        source_blocks = sum(sample[3][source] for sample in samples)
+        source_blocks = sum(sample["source_counts"][source] for sample in samples)
         source_tokens = sum(
-            sample[3][source] * (sample[2] // sample[1])
+            sample["source_counts"][source]
+            * (sample["physical_tokens"] // sample["physical_blocks"])
             for sample in samples
         )
         source_numerator = sum(
-            sample[0] * sample[3][source] for sample in samples
+            sample["per_block_latency_us"] * sample["source_counts"][source]
+            for sample in samples
         )
         by_source[source] = {
             "available": source_blocks > 0,
@@ -206,7 +233,7 @@ def build_native_external_kv_access_latency(
             "physical_key_tokens": source_tokens,
             "mean": source_numerator / source_blocks if source_blocks else None,
         }
-    block_mean = block_numerator / physical_blocks
+    block_mean = sum_batch_latency / physical_blocks
     return {
         "schema_version": _EXTERNAL_KV_ACCESS_SCHEMA,
         "definition": _EXTERNAL_KV_ACCESS_DEFINITION,
@@ -214,12 +241,88 @@ def build_native_external_kv_access_latency(
         "valid": True,
         "invalid_reasons": [],
         "batch_count": len(samples),
+        "request_count": len({sample["request_id"] for sample in samples}),
+        "selected_request_count": (
+            len(requests) if selected_ids is None else len(selected_ids)
+        ),
         "physical_key_blocks": physical_blocks,
         "physical_key_tokens": physical_tokens,
+        "sum_batch_latency_us": sum_batch_latency,
         "mean": block_mean,
         "physical_key_block_weighted_mean": block_mean,
         "physical_key_token_weighted_mean": token_numerator / physical_tokens,
+        "batch_arithmetic_mean": sum_batch_latency / len(samples),
+        "headline_unit": "us_per_physical_key_block",
+        "batch_unit": "us_per_external_load_batch",
         "by_source": by_source,
+    }
+
+
+def select_physical_prefix_reuse(
+    metric: dict[str, Any],
+    request_ids: Sequence[str],
+    *,
+    window_id: str,
+) -> dict[str, Any]:
+    """Derive one exact scored-window aggregate from physical per-request rows."""
+
+    selected_ids = tuple(str(value) for value in request_ids)
+    invalid_reasons: list[str] = []
+    if not window_id:
+        invalid_reasons.append("window_id_missing")
+    if not selected_ids or len(set(selected_ids)) != len(selected_ids):
+        invalid_reasons.append("selected_request_ids_invalid")
+    rows = metric.get("per_request")
+    if not isinstance(rows, list):
+        invalid_reasons.append("physical_per_request_missing")
+        rows = []
+    by_id: dict[str, dict[str, Any]] = {}
+    duplicates: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            invalid_reasons.append("physical_per_request_invalid")
+            continue
+        request_id = str(row.get("request_id") or "")
+        if not request_id:
+            invalid_reasons.append("physical_request_id_missing")
+        elif request_id in by_id:
+            duplicates.add(request_id)
+        else:
+            by_id[request_id] = row
+    if duplicates:
+        invalid_reasons.append("physical_request_ids_not_unique")
+    missing = [request_id for request_id in selected_ids if request_id not in by_id]
+    if missing:
+        invalid_reasons.append("selected_physical_requests_missing")
+    selected = [by_id[request_id] for request_id in selected_ids if request_id in by_id]
+    for row in selected:
+        if row.get("valid") is not True:
+            reasons = row.get("invalid_reasons") or ["invalid"]
+            invalid_reasons.extend(
+                f"{row.get('request_id')}:{reason}" for reason in reasons
+            )
+    valid = not invalid_reasons and len(selected) == len(selected_ids)
+    eligible = sum(int(row["eligible_tokens"]) for row in selected) if valid else None
+    continuous = (
+        sum(int(row["continuous_reused_tokens"]) for row in selected) if valid else None
+    )
+    ordinary = (
+        sum(int(row["ordinary_reused_tokens"]) for row in selected) if valid else None
+    )
+    return {
+        "schema_version": "saver.scored-physical-prefix-reuse.v1",
+        "window_id": window_id,
+        "valid": valid,
+        "invalid_reasons": invalid_reasons,
+        "request_ids": list(selected_ids),
+        "request_count": len(selected_ids),
+        "eligible_tokens": eligible,
+        "continuous_reused_tokens": continuous,
+        "continuous_reuse_rate": (
+            continuous / eligible if valid and eligible else None
+        ),
+        "ordinary_reused_tokens": ordinary,
+        "ordinary_reuse_rate": ordinary / eligible if valid and eligible else None,
     }
 
 
@@ -269,9 +372,7 @@ def build_native_physical_prefix_reuse(
         if not isinstance(active, dict):
             return _unavailable("active_kv_streaming_telemetry_invalid")
         if active.get("valid") is not True:
-            reasons = active.get("invalid_reasons") or [
-                "active_kv_streaming_invalid"
-            ]
+            reasons = active.get("invalid_reasons") or ["active_kv_streaming_invalid"]
             return _unavailable(str(reasons[0]))
         if active.get("available") is True:
             active_signatures = active.get("completed_request_signatures", [])
@@ -287,8 +388,8 @@ def build_native_physical_prefix_reuse(
                 source_blocks = int(signature.get("source_blocks", 0) or 0)
                 if signature.get("success") is not True or source_blocks <= 0:
                     return _unavailable("active_kv_streaming_signature_invalid")
-                active_tokens[offset] = (
-                    source_blocks * int(requests[offset]["block_tokens"])
+                active_tokens[offset] = source_blocks * int(
+                    requests[offset]["block_tokens"]
                 )
 
     signatures_by_offset: dict[int, list[dict[str, Any]]] = {}
@@ -304,7 +405,12 @@ def build_native_physical_prefix_reuse(
         block_tokens = int(signature.get("block_tokens", 0) or 0)
         groups = int(signature.get("expected_kv_groups", 0) or 0)
         sources = signature.get("key_sources")
-        if block_tokens <= 0 or groups <= 0 or not isinstance(sources, list) or not sources:
+        if (
+            block_tokens <= 0
+            or groups <= 0
+            or not isinstance(sources, list)
+            or not sources
+        ):
             return _unavailable("completed_request_geometry_invalid")
         if not all(
             isinstance(item, dict)
@@ -352,7 +458,6 @@ def build_native_physical_prefix_reuse(
             if signature.get("position_scope") != "full_prefix":
                 return _unavailable("external_logical_position_unavailable")
             sources = list(signature["key_sources"])
-            source_positions = sorted({int(item["logical_position"]) for item in sources})
             for item in sources:
                 position = int(item["logical_position"])
                 pair_identity = (position, int(item["group_index"]))
@@ -432,4 +537,5 @@ __all__ = [
     "build_native_external_kv_access_latency",
     "build_native_physical_prefix_reuse",
     "resolve_canonical_request_id",
+    "select_physical_prefix_reuse",
 ]

@@ -11,6 +11,8 @@
   loss/selection semantics、ERC 模式、risk budget 与 prefix-closure 模式；正式入口不接受自由覆盖。
 - native profile 绑定模型内容、路由、vLLM/torch/Python、GPU 与 cache geometry、并发、表示、服务参数和
   run-scoped storage 配置。三臂比较只允许 policy arm 不同，公共数据面必须逐字段相同。
+  到达过程由 trace 中逐请求的全局 offset 与 manifest client contract 唯一确定，不存在可覆盖的
+  `request_rate`。
 
 这些对象使用 canonical JSON SHA-256 digest，并写入 `NativeEvidenceBinding`。原始 trace、manifest、模型和
 执行字节另存为 input snapshot；resume 时重新计算，而不是信任结果里的旧摘要。
