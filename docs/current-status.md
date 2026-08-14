@@ -1,4 +1,20 @@
-# DDL-SAVER 当前状态（2026-08-13）
+# DDL-SAVER 当前状态（2026-08-14）
+
+## 2026-08-14 prefix-closure shadow 里程碑
+
+已接入恢复成本感知完整前缀价值的第一阶段观测桥，但仍保持 **shadow-only、默认关闭**。它从锁定的
+vLLM 0.23.0 GPU APC 生命周期、CPU primary 与 SSD catalog 收集权威逻辑位置、完整 KV group 和
+ready/not-ready 转换，构建有界的 committed prefix index；当前只输出 successor groups/tokens/bytes
+及 censor 原因，不参与 admission、victim 选择或 Regret2 权重更新。
+
+独立审计发现并已修复四项问题：shadow-only GPU 回调曾污染 live policy 状态；重复 GPU 物理 block 的
+首个副本逐出曾被误报为内容消失；request metadata overflow 曾静默保留不完整 index；position/capacity
+censor 曾未进入汇总。现在 lru、chain、regret2 的 off-vs-shadow 差分测试要求所有非 adapter 状态、动作、
+victim、admission 与 takeover 完全一致；overflow 粘性 fail-closed，只有显式 reset/repopulate 才恢复。
+
+该阶段通过 90 项聚焦测试，补丁对 pristine vLLM 0.23.0 的 `git apply --check --whitespace=error-all`
+通过。它是后续 bounded GPU 第三专家的可信特征基础，**不是性能收益，也尚未晋级 online**。下一步先完成
+8+2 workload 与执行 evidence 的正式接线，再基于 shadow coverage/独立性门槛决定在线接管。
 
 ## 2026-08-13 最新固定点（优先于下方历史记录）
 

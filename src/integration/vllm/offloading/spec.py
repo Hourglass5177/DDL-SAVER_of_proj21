@@ -41,6 +41,11 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.active_kv_scratch_blocks = int(
             self.extra_config.get("active_kv_scratch_blocks", 64)
         )
+        self.prefix_closure_mode = str(
+            self.extra_config.get("prefix_closure_mode", "off")
+        ).lower()
+        if self.prefix_closure_mode not in {"off", "shadow"}:
+            raise ValueError("prefix_closure_mode must be off or shadow")
         if self.active_kv_streaming and self.active_kv_scratch_blocks != 64:
             raise ValueError("active_kv_scratch_blocks must be 64")
         if self.num_blocks < 1:
@@ -429,6 +434,11 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             ),
             expected_recovery_online_planner=(
                 self.expected_recovery_online_planner
+            ),
+            prefix_closure_mode=self.prefix_closure_mode,
+            logical_group_bytes=(
+                self.kv_bytes_per_offloaded_block
+                * len(self.kv_cache_config.kv_cache_groups)
             ),
         )
         primary = SAVERPrimaryTierOffloadingManager(

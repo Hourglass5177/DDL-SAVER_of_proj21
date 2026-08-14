@@ -16,9 +16,11 @@ git apply /path/to/proj21/patches/vllm/v0.23.0-gpu-apc-hook.patch
 python -m pip install -e .
 ```
 
-`native_runner` 加载 `SAVEROffloadingConnector`。`lru` 与 `chain` 不注册 GPU hook；`regret2` 仅在
-`expected_kv_groups == 1` 时注册有界 admission/victim hook，hybrid 模型走原生路径。三种模式都由
-vLLM 拥有 allocator、ref count 和物理 load/store。
+`native_runner` 加载 `SAVEROffloadingConnector`。默认 `--prefix-closure-mode off` 时，`lru` 与
+`chain` 不注册 GPU hook；`regret2` 仅在 `expected_kv_groups == 1` 时注册有界 admission/victim hook。
+显式 `--prefix-closure-mode shadow` 会为三种策略增加 adapter-only 生命周期观测，但不得启用 live
+feedback 或改变动作；hybrid 模型的 victim 选择仍保持原生路径。三种模式都由 vLLM 拥有 allocator、
+ref count 和物理 load/store。
 
 首次进入环境记录 GPU/driver/CUDA、CPU/cgroup、RAM、SSD、依赖和模型身份。每个结果由 runner 记录
 commit/dirty、核心环境、完整 argv、run contract 和工件路径。
@@ -75,6 +77,17 @@ python -m src.runtime.native_runner \
 # 生产热路径候选；默认仍为 off
 --expected-recovery-mode online
 ```
+
+完整前缀价值第一阶段只能以 shadow 运行：
+
+```bash
+--prefix-closure-mode shadow
+```
+
+结果的 `saver.prefix_closure_shadow` 必须同时报告 available candidates、position/generic censor、commit
+failure 与 selected/applied mismatch。该开关当前只验证特征覆盖和动作等价，不能作为三专家收益计入指标。
+任何 request/residency/deferred metadata overflow 都必须 fail-closed；不能把 unavailable successor value
+当作零外部性。
 
 `shadow` 的 `result.json` 会包含 `expected_recovery_shadow` 与对应工件路径。报告至少检查 paired coverage、
 censor rate、strict-new 数量、`loss_by_expert` 和 gate；仅有动作分歧不能证明在线收益。`online` 必须与同提交

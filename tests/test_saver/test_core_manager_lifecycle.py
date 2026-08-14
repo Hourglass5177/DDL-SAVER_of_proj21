@@ -219,6 +219,7 @@ def test_strictly_colder_overflow_vetoes_complete_new_tail_once(
 
 class _Coordinator:
     expected_kv_groups = 2
+    prefix_closure_enabled = False
 
     def observe_lookup(self, *_args):
         return None
@@ -443,6 +444,7 @@ def _manager(primary, secondary):
     manager._promotion_plans = {}
     manager._promotion_scans = {}
     manager._external_lookup_position_bases = {}
+    manager._external_lookup_verified_positions = {}
     manager._direct_ready_prefix_positions = {}
     manager._promotion_bypass = set()
     manager._promotion_reserved_refs = {}

@@ -11,7 +11,6 @@ from itertools import chain
 from typing import Any
 
 import numpy as np
-
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadKey,
@@ -26,12 +25,12 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 
+from .metrics import OffloadMetrics
 from .policy import (
     PromotionSourceSlotOffer,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
-from .metrics import OffloadMetrics
 
 
 @dataclass
@@ -305,6 +304,16 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 self._recent_store_blocks * 0.5,
             )
         return result
+
+    def complete_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        success: bool = True,
+    ) -> None:
+        key_list = list(keys)
+        super().complete_store(key_list, req_context, success)
+        self._coordinator.complete_cpu_store(key_list)
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         super().touch(keys, req_context)
@@ -596,6 +605,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_plans: dict[str, _PromotionPlan] = {}
         self._promotion_scans: dict[str, _PromotionScan] = {}
         self._external_lookup_position_bases: dict[str, int] = {}
+        self._external_lookup_verified_positions: dict[
+            str, tuple[OffloadKey, int]
+        ] = {}
         self._direct_ready_prefix_positions: dict[
             str, dict[OffloadKey, int]
         ] = {}
@@ -644,12 +656,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     @property
     def gpu_apc_hook(self) -> SAVERPolicyCoordinator | None:
+        if self._coordinator.prefix_closure_enabled:
+            return self._coordinator
         if (
             self._coordinator.regret2_engine is None
             or self._coordinator.expected_kv_groups != 1
         ):
             return None
         return self._coordinator
+
+    @property
+    def external_position_tracking_enabled(self) -> bool:
+        return self._coordinator.prefix_closure_enabled
 
     @property
     def active_kv_scratch_block_ids(self) -> tuple[int, ...]:
@@ -796,6 +814,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_bypass.add(req_id)
         self._promotion_scans.pop(req_id, None)
         self._external_lookup_position_bases.pop(req_id, None)
+        self._external_lookup_verified_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._saver_metrics.record(
             "promotion_fallback", success=True, request_id=req_id, reason=reason
@@ -817,9 +836,68 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     def set_external_lookup_position_base(
         self, req_id: str, logical_block_position: int
     ) -> None:
-        self._external_lookup_position_bases[req_id] = int(
-            logical_block_position
+        if self._coordinator.prefix_closure_enabled:
+            if (
+                isinstance(logical_block_position, bool)
+                or not isinstance(logical_block_position, int)
+                or logical_block_position < 0
+            ):
+                raise ValueError(
+                    "external lookup logical position base must be a "
+                    "non-negative integer"
+                )
+            position = logical_block_position
+        else:
+            position = int(logical_block_position)
+        self._external_lookup_position_bases[req_id] = position
+        if self._coordinator.prefix_closure_enabled:
+            self._external_lookup_verified_positions.pop(req_id, None)
+
+    def set_external_lookup_position(
+        self,
+        req_id: str,
+        key: OffloadKey,
+        relative_position: int,
+    ) -> None:
+        """Accept one upstream-provided offset for the immediately next lookup."""
+        if not self._coordinator.prefix_closure_enabled:
+            return
+        base = self._external_lookup_position_bases.get(req_id)
+        if (
+            base is None
+            or isinstance(relative_position, bool)
+            or not isinstance(relative_position, int)
+            or relative_position < 0
+            or req_id in self._external_lookup_verified_positions
+        ):
+            self._coordinator.censor_prefix_request(
+                req_id,
+                reason="external_position_unverified",
+                source="external_lookup",
+            )
+            self._external_lookup_verified_positions.pop(req_id, None)
+            return
+        self._external_lookup_verified_positions[req_id] = (
+            key,
+            base + relative_position,
         )
+
+    def _consume_external_lookup_position(
+        self,
+        req_id: str,
+        key: OffloadKey,
+    ) -> int | None:
+        verified = self._external_lookup_verified_positions.pop(
+            req_id, None
+        )
+        if verified is None or verified[0] != key:
+            self._coordinator.censor_prefix_request(
+                req_id,
+                reason="external_position_unverified",
+                source="external_lookup",
+            )
+            return None
+        return verified[1]
 
     @staticmethod
     def _append_scan_key(scan: _PromotionScan, key: OffloadKey) -> None:
@@ -991,6 +1069,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         req_id = req_context.req_id
+        if self._coordinator.prefix_closure_enabled:
+            logical_position = self._consume_external_lookup_position(
+                req_id, key
+            )
+            if logical_position is not None:
+                self._coordinator.observe_prefix_lookup(
+                    key,
+                    req_id,
+                    logical_position=logical_position,
+                )
         self._coordinator.observe_lookup(key, req_id)
         self._maybe_process_finished_jobs()
         if req_id in self._promotion_bypass:
@@ -1826,6 +1914,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 scan.keys, scan.logical_position_base
             )
         self._external_lookup_position_bases.pop(req_context.req_id, None)
+        self._external_lookup_verified_positions.pop(
+            req_context.req_id, None
+        )
         try:
             spec = super().prepare_load(key_list, req_context)
         except Exception:
@@ -2252,6 +2343,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_bypass.discard(req_id)
         self._promotion_scans.pop(req_id, None)
         self._external_lookup_position_bases.pop(req_id, None)
+        self._external_lookup_verified_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._external_gpu_load_attributions.pop(req_id, None)
 
@@ -2283,6 +2375,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_plans.clear()
         self._promotion_scans.clear()
         self._external_lookup_position_bases.clear()
+        self._external_lookup_verified_positions.clear()
         self._direct_ready_prefix_positions.clear()
         self._promotion_bypass.clear()
         self._promotion_reserved_refs.clear()

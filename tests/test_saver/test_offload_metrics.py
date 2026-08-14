@@ -98,6 +98,174 @@ def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):
     }
 
 
+def test_prefix_closure_shadow_does_not_score_censored_candidates_as_zero(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "closure-shadow", "scheduler")
+    metrics.record(
+        "prefix_closure_gpu_candidate",
+        success=True,
+        available=True,
+        successor_groups=3,
+        successor_tokens=48,
+        successor_bytes=1200,
+        censor_reason=None,
+    )
+    metrics.record(
+        "prefix_closure_gpu_candidate",
+        success=True,
+        available=False,
+        successor_groups=None,
+        successor_tokens=None,
+        successor_bytes=None,
+        censor_reason="no_membership",
+    )
+    metrics.record(
+        "prefix_closure_gpu_candidate_batch",
+        success=True,
+        available=False,
+        candidate_count=65,
+        successor_groups=None,
+        successor_tokens=None,
+        successor_bytes=None,
+        censor_reason="candidate_window_exceeded",
+    )
+    metrics.record(
+        "prefix_closure_gpu_action",
+        success=False,
+        reason="selected_applied_mismatch",
+    )
+    metrics.record(
+        "prefix_closure_position_censored",
+        success=False,
+        reason="invalid_position",
+    )
+    metrics.record(
+        "prefix_closure_censored",
+        success=False,
+        reason="residency_metadata_capacity",
+    )
+    metrics.flush()
+
+    shadow = aggregate_metrics(tmp_path, "closure-shadow")[
+        "prefix_closure_shadow"
+    ]
+
+    assert shadow["available_candidate_records"] == 1
+    assert shadow["censored_candidate_records"] == 1
+    assert shadow["censored_batch_blocks"] == 65
+    assert shadow["position_censored_records"] == 1
+    assert shadow["generic_censored_records"] == 1
+    assert shadow["censor_reasons"] == {
+        "no_membership": 1,
+        "candidate_window_exceeded": 1,
+        "invalid_position": 1,
+        "residency_metadata_capacity": 1,
+    }
+    assert shadow["successor_distributions"]["successor_groups"] == {
+        "count": 1,
+        "mean": 3.0,
+        "p50": 3.0,
+        "p95": 3.0,
+        "p99": 3.0,
+        "max": 3.0,
+    }
+    assert shadow["selected_applied_mismatches"] == 1
+
+
+def test_prefix_closure_position_censor_alone_is_present(tmp_path) -> None:
+    metrics = OffloadMetrics(str(tmp_path), "position-only", "scheduler")
+    metrics.record(
+        "prefix_closure_position_censored",
+        success=False,
+        reason="position_conflict",
+    )
+    metrics.flush()
+
+    shadow = aggregate_metrics(tmp_path, "position-only")[
+        "prefix_closure_shadow"
+    ]
+
+    assert shadow["position_censored_records"] == 1
+    assert shadow["generic_censored_records"] == 0
+    assert shadow["censor_reasons"] == {"position_conflict": 1}
+    assert shadow["successor_distributions"]["successor_groups"][
+        "count"
+    ] == 0
+
+
+def test_prefix_closure_generic_capacity_censor_alone_is_present(
+    tmp_path,
+) -> None:
+    metrics = OffloadMetrics(str(tmp_path), "capacity-only", "scheduler")
+    metrics.record(
+        "prefix_closure_censored",
+        success=False,
+        reason="residency_metadata_capacity",
+    )
+    metrics.flush()
+
+    shadow = aggregate_metrics(tmp_path, "capacity-only")[
+        "prefix_closure_shadow"
+    ]
+
+    assert shadow["position_censored_records"] == 0
+    assert shadow["generic_censored_records"] == 1
+    assert shadow["censor_reasons"] == {
+        "residency_metadata_capacity": 1
+    }
+
+
+def test_prefix_closure_commit_failures_and_malformed_records_fail_closed(
+    tmp_path,
+) -> None:
+    metrics = OffloadMetrics(str(tmp_path), "closure-malformed", "scheduler")
+    metrics.record(
+        "prefix_closure_commit",
+        success=False,
+        reason="position_gap",
+    )
+    metrics.record(
+        "prefix_closure_commit",
+        success="invalid",
+        reason="malformed_success",
+    )
+    metrics.record(
+        "prefix_closure_gpu_candidate",
+        success=True,
+        available="invalid",
+        successor_groups=999,
+        successor_tokens=999,
+        successor_bytes=999,
+    )
+    metrics.record(
+        "prefix_closure_gpu_candidate_batch",
+        success=True,
+        available=False,
+        candidate_count="invalid",
+        censor_reason="malformed_count",
+    )
+    metrics.flush()
+
+    shadow = aggregate_metrics(tmp_path, "closure-malformed")[
+        "prefix_closure_shadow"
+    ]
+
+    assert shadow["commits"] == 0
+    assert shadow["commit_failures"] == 1
+    assert shadow["malformed_commit_records"] == 1
+    assert shadow["commit_failure_reasons"] == {
+        "position_gap": 1,
+        "malformed_success": 1,
+    }
+    assert shadow["malformed_candidate_records"] == 1
+    assert shadow["malformed_batch_records"] == 1
+    assert shadow["censored_batch_blocks"] == 0
+    assert shadow["successor_distributions"]["successor_groups"][
+        "count"
+    ] == 0
+
+
 def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "tier-path", "scheduler")
     metrics.record(

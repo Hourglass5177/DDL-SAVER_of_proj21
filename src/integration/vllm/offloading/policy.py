@@ -43,6 +43,8 @@ from src.saver.engine.resident_index import (
     ResidentValue,
 )
 
+from .prefix_closure_adapter import PrefixClosureAdapter
+
 
 class Tier(IntEnum):
     GPU = 0
@@ -294,6 +296,8 @@ class SAVERPolicyCoordinator:
         expected_recovery_direct_pareto: bool = False,
         expected_recovery_online_risk_budget: float = 0.0,
         expected_recovery_online_planner: str = "exact",
+        prefix_closure_mode: str = "off",
+        logical_group_bytes: int | None = None,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -319,6 +323,22 @@ class SAVERPolicyCoordinator:
         )
         self.expected_kv_groups = max(1, int(expected_kv_groups))
         self.max_entries = max(1, int(max_entries))
+        self.prefix_closure_mode = str(prefix_closure_mode).lower()
+        if self.prefix_closure_mode not in {"off", "shadow"}:
+            raise ValueError("prefix_closure_mode must be off or shadow")
+        self.prefix_closure_enabled = self.prefix_closure_mode == "shadow"
+        if self.prefix_closure_enabled:
+            if (
+                isinstance(logical_group_bytes, bool)
+                or not isinstance(logical_group_bytes, int)
+                or logical_group_bytes <= 0
+            ):
+                raise ValueError(
+                    "logical_group_bytes must be positive in prefix closure shadow mode"
+                )
+            self.logical_group_bytes = logical_group_bytes
+        else:
+            self.logical_group_bytes = None
         self.policy_mode = str(policy_mode).lower()
         if self.policy_mode not in {"lru", "chain", "regret2"}:
             raise ValueError("policy_mode must be lru, chain or regret2")
@@ -562,6 +582,21 @@ class SAVERPolicyCoordinator:
         self._gpu_access_staged: dict[
             str, OrderedDict[OffloadKey, tuple[int, bool]]
         ] = {}
+        self._prefix_closure = (
+            PrefixClosureAdapter(
+                block_tokens=self.block_tokens,
+                logical_group_bytes=cast(int, self.logical_group_bytes),
+                expected_group_count=self.expected_kv_groups,
+                metrics=self.metrics,
+            )
+            if self.prefix_closure_enabled
+            else None
+        )
+        self.prefix_closure_index = (
+            self._prefix_closure.index
+            if self._prefix_closure is not None
+            else None
+        )
 
     @staticmethod
     def content_id(key: OffloadKey) -> bytes:
@@ -575,6 +610,79 @@ class SAVERPolicyCoordinator:
             f"{get_offload_block_hash(key).hex()}:"
             f"g{int(get_offload_group_idx(key))}"
         )
+
+    def begin_gpu_apc_reset(self) -> None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.begin_gpu_reset()
+
+    def complete_gpu_apc_reset(self) -> None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.complete_gpu_reset()
+
+    def evict_gpu_apc(self, key: OffloadKey) -> None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.publish_physical(
+                "gpu", key, ready=False, state="not_ready"
+            )
+
+    def censor_native_victims(
+        self,
+        request_id: str,
+        candidate_count: int,
+        reason: str,
+    ) -> None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.censor_gpu_candidates(
+                request_id,
+                candidate_count=candidate_count,
+                reason=reason,
+            )
+
+    def censor_prefix_request(
+        self,
+        request_id: str,
+        *,
+        reason: str,
+        source: str,
+    ) -> None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.censor_request(
+                request_id,
+                reason=reason,
+                source=source,
+            )
+
+    def _publish_prefix_physical_event(
+        self,
+        tier: str,
+        key: OffloadKey,
+        *,
+        ready: bool,
+        state: str,
+    ) -> None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.publish_physical(
+                tier,
+                key,
+                ready=ready,
+                state=state,
+            )
+
+    def _publish_prefix_physical_events(
+        self,
+        tier: str,
+        keys: Iterable[OffloadKey],
+        *,
+        ready: bool,
+        state: str,
+    ) -> None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.publish_many(
+                tier,
+                keys,
+                ready=ready,
+                state=state,
+            )
 
     def _expected_recovery_direct_enabled(self, tier: Tier | str) -> bool:
         tier_name = (
@@ -631,11 +739,22 @@ class SAVERPolicyCoordinator:
 
     @property
     def victim_selection_enabled(self) -> bool:
-        return self.regret2_engine is not None
+        return (
+            self.regret2_engine is not None
+            and self.expected_kv_groups == 1
+        )
+
+    @property
+    def victim_observation_enabled(self) -> bool:
+        return self.prefix_closure_enabled
 
     @property
     def access_tracking_enabled(self) -> bool:
         return self.regret2_engine is not None
+
+    @property
+    def prefix_closure_tracking_enabled(self) -> bool:
+        return self.prefix_closure_enabled
 
     def _complete_regret2_groups(
         self, keys: Iterable[OffloadKey]
@@ -2978,6 +3097,14 @@ class SAVERPolicyCoordinator:
                     (candidate_done_ns - started_ns) / 1_000.0,
                 )
             return None, None
+        if not self.victim_selection_enabled:
+            if self._prefix_closure is not None:
+                self._prefix_closure.record_gpu_decision(
+                    request_id,
+                    candidates,
+                    cached_native,
+                )
+            return None, None
         result = self.select_regret2_eviction(
             (key for _handle, _block_id, key in candidates if key is not None),
             len(cached_native),
@@ -2995,6 +3122,12 @@ class SAVERPolicyCoordinator:
                 (selection_done_ns - candidate_done_ns) / 1_000.0,
             )
         if result is None:
+            if self._prefix_closure is not None:
+                self._prefix_closure.record_gpu_decision(
+                    request_id,
+                    candidates,
+                    cached_native,
+                )
             if profile is not None:
                 _accumulate_hot_path(
                     profile,
@@ -3003,6 +3136,12 @@ class SAVERPolicyCoordinator:
                 )
             return None, None
         selected_keys, token, _reason = result
+        if self._prefix_closure is not None:
+            self._prefix_closure.record_gpu_decision(
+                request_id,
+                candidates,
+                selected_keys,
+            )
         handle_by_key = {
             key: handle
             for handle, _block_id, key in candidates
@@ -3043,6 +3182,12 @@ class SAVERPolicyCoordinator:
     ) -> None:
         selected_keys = tuple(key for _handle, _block_id, key in selected)
         applied_keys = tuple(key for _handle, _block_id, key in applied)
+        if self._prefix_closure is not None:
+            self._prefix_closure.close_gpu_decision(
+                request_id,
+                selected_keys,
+                applied_keys,
+            )
         selected_content_ids = tuple(
             group.content_id
             for group in self._complete_regret2_groups(selected_keys)
@@ -3121,6 +3266,8 @@ class SAVERPolicyCoordinator:
         request_id: str,
         candidates: Sequence[tuple[int, OffloadKey]],
     ) -> None:
+        if not self.access_tracking_enabled:
+            return
         profiles = self._regret2_hot_path_profiles
         profile = (
             profiles.setdefault(request_id, {})
@@ -3143,6 +3290,8 @@ class SAVERPolicyCoordinator:
         request_id: str,
         candidates: Sequence[tuple[int, OffloadKey]],
     ) -> None:
+        if not self.access_tracking_enabled:
+            return
         profiles = self._regret2_hot_path_profiles
         profile = (
             profiles.setdefault(request_id, {})
@@ -3200,6 +3349,8 @@ class SAVERPolicyCoordinator:
             )
 
     def complete_access(self, request_id: str, completed_blocks: int) -> None:
+        if not self.access_tracking_enabled:
+            return
         profiles = self._regret2_hot_path_profiles
         profile = (
             profiles.setdefault(request_id, {})
@@ -3387,6 +3538,29 @@ class SAVERPolicyCoordinator:
                 (finished_ns - profile_started_ns) / 1_000.0,
             )
 
+    def observe_prefix_closure_access(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, OffloadKey]],
+    ) -> None:
+        """Observe GPU positions in the adapter without live feedback."""
+
+        if self._prefix_closure is not None:
+            self._prefix_closure.observe_gpu_access(request_id, candidates)
+
+    def complete_prefix_closure_access(
+        self,
+        request_id: str,
+        completed_blocks: int,
+    ) -> None:
+        """Publish adapter GPU readiness without touching live feedback."""
+
+        if self._prefix_closure is not None:
+            self._prefix_closure.complete_gpu_access(
+                request_id,
+                completed_blocks,
+            )
+
     def begin_request(self, req_id: str) -> bool:
         created = req_id not in self._active_request_ids
         self._active_request_ids.add(req_id)
@@ -3406,9 +3580,29 @@ class SAVERPolicyCoordinator:
         self.begin_request(req_id)
         self._observe_order(keys, req_id, int(block_tokens or self.block_tokens))
 
-    def observe_lookup(self, key: OffloadKey, req_id: str) -> None:
+    def observe_lookup(
+        self,
+        key: OffloadKey,
+        req_id: str,
+    ) -> None:
         self.begin_request(req_id)
         self._observe_order((key,), req_id, self.block_tokens)
+
+    def observe_prefix_lookup(
+        self,
+        key: OffloadKey,
+        req_id: str,
+        *,
+        logical_position: int,
+    ) -> None:
+        """Observe an authoritative external position in the shadow adapter."""
+
+        if self._prefix_closure is not None:
+            self._prefix_closure.observe_positions(
+                req_id,
+                ((logical_position, key),),
+                source="external_lookup",
+            )
 
     def _observe_order(
         self,
@@ -3498,6 +3692,11 @@ class SAVERPolicyCoordinator:
         profiles = self._regret2_hot_path_profiles
         profile = profiles.get(req_id) if profiles is not None else None
         finish_started_ns = time.perf_counter_ns() if profile is not None else 0
+        if self._prefix_closure is not None:
+            self._prefix_closure.finish_request(
+                req_id,
+                commit_allowed=commit_allowed,
+            )
         self._expected_recovery_risk_plan_cache.pop(req_id, None)
         was_active = req_id in self._active_request_ids
         self._active_request_ids.discard(req_id)
@@ -3618,6 +3817,8 @@ class SAVERPolicyCoordinator:
     ) -> None:
         self._expected_recovery_risk_plan_cache.pop(req_id, None)
         if created:
+            if self._prefix_closure is not None:
+                self._prefix_closure.abort_request_start(req_id)
             self._active_request_ids.discard(req_id)
             generation = self._chain_generations.pop(req_id, None)
             if generation is not None and self.eviction_engine is not None:
@@ -3895,15 +4096,36 @@ class SAVERPolicyCoordinator:
         self._cpu_blocks[key] = block
         self._state(key).cpu_resident = True
         self.publish_resident(Tier.CPU, key)
+        self._publish_prefix_physical_event(
+            "cpu", key, ready=False, state="pending"
+        )
 
     def mark_cpu_resident(self, key: OffloadKey, resident: bool) -> None:
         self._state(key).cpu_resident = bool(resident)
         if resident:
             self.publish_resident(Tier.CPU, key)
+            self._publish_prefix_physical_event(
+                "cpu", key, ready=False, state="pending"
+            )
         else:
             self.retire_resident(Tier.CPU, key)
             self._cpu_blocks.pop(key, None)
             self._urgent_backing.pop(key, None)
+            self._publish_prefix_physical_event(
+                "cpu", key, ready=False, state="not_ready"
+            )
+
+    def complete_cpu_store(self, keys: Iterable[OffloadKey]) -> None:
+        if self.prefix_closure_index is None:
+            return
+        for key in keys:
+            ready = self.cpu_is_ready(key)
+            self._publish_prefix_physical_event(
+                "cpu",
+                key,
+                ready=ready,
+                state="ready" if ready else "failed",
+            )
 
     def cpu_is_ready(self, key: OffloadKey) -> bool:
         state = self._states.get(key)
@@ -3946,6 +4168,9 @@ class SAVERPolicyCoordinator:
         state = self._state(key)
         state.ssd_backing_state = "pending"
         self._inflight_backing.add(key)
+        self._publish_prefix_physical_event(
+            "ssd", key, ready=False, state="pending"
+        )
 
     def mark_ssd_result(self, key: OffloadKey, *, success: bool) -> None:
         state = self._state(key)
@@ -3959,15 +4184,36 @@ class SAVERPolicyCoordinator:
         else:
             self.retire_resident(Tier.SSD, key)
             state.ssd_backing_attempts += 1
+        self._publish_prefix_physical_event(
+            "ssd",
+            key,
+            ready=bool(success),
+            state="ready" if success else "failed",
+        )
+
+    def mark_ssd_cancelled(self, key: OffloadKey) -> None:
+        state = self._state(key)
+        self._inflight_backing.discard(key)
+        state.ssd_backing_state = "failed"
+        self.retire_resident(Tier.SSD, key)
+        state.ssd_backing_attempts += 1
+        self._publish_prefix_physical_event(
+            "ssd", key, ready=False, state="cancelled"
+        )
 
     def mark_ssd_skipped(self, key: OffloadKey, *, reason: str) -> None:
-        del reason
+        if str(reason).lower() in {"canceled", "cancelled"}:
+            self.mark_ssd_cancelled(key)
+            return
         state = self._state(key)
         self._inflight_backing.discard(key)
         state.ssd_resident = False
         state.ssd_backing_state = "failed"
         self.retire_resident(Tier.SSD, key)
         state.ssd_backing_attempts += 1
+        self._publish_prefix_physical_event(
+            "ssd", key, ready=False, state="failed"
+        )
 
     def observe_ssd_resident(self, key: OffloadKey) -> None:
         state = self._state(key)
@@ -3975,6 +4221,9 @@ class SAVERPolicyCoordinator:
         state.ssd_backing_state = "resident"
         state.ssd_backing_attempts = 0
         self.publish_resident(Tier.SSD, key)
+        self._publish_prefix_physical_event(
+            "ssd", key, ready=True, state="ready"
+        )
 
     def mark_ssd_absent(self, key: OffloadKey) -> None:
         state = self._state(key)
@@ -3984,6 +4233,9 @@ class SAVERPolicyCoordinator:
         self.retire_resident(Tier.SSD, key)
         if was_resident:
             state.ssd_backing_attempts = 0
+        self._publish_prefix_physical_event(
+            "ssd", key, ready=False, state="not_ready"
+        )
 
     def mark_ssd_absent_by_id(self, key_id: str) -> None:
         key = self._keys_by_text.get(key_id)
@@ -4154,6 +4406,8 @@ class SAVERPolicyCoordinator:
         self._recompute_profiles.clear()
         self._content_epochs.clear()
         self._content_epoch_sequence = 0
+        if self._prefix_closure is not None:
+            self._prefix_closure.reset()
         self._expected_recovery_snapshot_sequence = 0
         self._expected_recovery_action_sequence = 0
         self._expected_recovery_mutation_sequence = 0

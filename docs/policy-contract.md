@@ -36,6 +36,13 @@ last-copy 或绕过 placement legality；`direct` 仅用于诊断。普通 CPU p
 策略不得使用 phase、scenario、tenant、未来访问、物理 slot ID 或 resident 全表扫描；不得直接修改
 payload、SSD catalog、ref count 或异步任务状态。
 
-`lru`和`chain`不注册GPU APC hook。`regret2`仅在`expected_kv_groups == 1`时注册锁定vLLM补丁提供的
-admission/victim hook；hybrid模型保持原生路径。vLLM仍拥有allocator、ref count与slot生命周期，
-策略仅在原生候选集合内选择keep/demote/drop并接收实际应用结果。
+默认 prefix-closure `off` 时，`lru`和`chain`不注册GPU APC hook。显式 `shadow` 可为三种模式注册
+adapter-only observation/readiness 回调，但这些回调不得调用 `begin_request/_observe_order/touch` 等 live
+feedback，也不得改变 admission、victim、placement takeover 或专家状态。`regret2`仅在
+`expected_kv_groups == 1`时注册锁定vLLM补丁提供的 live admission/victim hook；hybrid模型保持原生
+victim路径。vLLM仍拥有allocator、ref count与slot生命周期，策略仅在原生候选集合内选择
+keep/demote/drop并接收实际应用结果。
+
+prefix-closure index 只提交 clean、逻辑位置从 0 连续、KV group 完整的请求。ready 状态必须来自物理完成
+事件；同一 key 有多个 GPU 物理副本时只在最后一个副本逐出后发布 absent。所有有界 metadata overflow
+都将相关 tier 标为 unknown，并保持不可用直到显式 reset/repopulate；unavailable 值不得进入数值评分。

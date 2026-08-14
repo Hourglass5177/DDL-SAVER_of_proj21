@@ -101,6 +101,7 @@ def build_server_command(
         ),
         "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
+        "prefix_closure_mode": str(args.prefix_closure_mode),
         "regret2_selection_semantics": args.regret2_selection_semantics,
         "regret2_loss_semantics": args.regret2_loss_semantics,
         "regret2_third_expert_prior": float(
@@ -257,6 +258,10 @@ async def _completion(
         "max_tokens": int(request["output_tokens"]),
         "temperature": 0.0,
         "ignore_eos": True,
+        # Canonical materialization and execution-time identity both tokenize
+        # without implicit BOS/EOS tokens.  Pin the OpenAI API behavior instead
+        # of relying on vLLM's default.
+        "add_special_tokens": False,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -1201,6 +1206,7 @@ def build_run_contract(
         "cpu_gb": float(args.cpu_gb),
         "ssd_gb": float(args.ssd_gb),
         "block_size": int(args.block_size),
+        "add_special_tokens": False,
         "max_model_len": int(args.max_model_len),
         "max_concurrency": int(args.max_concurrency),
         "gpu_memory_utilization": float(args.gpu_memory_utilization),
@@ -2042,6 +2048,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--regret2-hot-path-profiling",
         action="store_true",
+    )
+    parser.add_argument(
+        "--prefix-closure-mode",
+        choices=("off", "shadow"),
+        default="off",
     )
     parser.add_argument(
         "--expected-recovery-mode",

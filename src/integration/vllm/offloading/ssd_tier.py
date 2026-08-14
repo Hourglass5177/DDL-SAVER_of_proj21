@@ -1772,6 +1772,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     else frozenset()
                 )
                 self._release_keys_locked(pending.active_keys - retained)
+                resident_key_ids = frozenset(
+                    key_id
+                    for key_id in pending.keys
+                    if key_id in self._catalog
+                )
                 if pending.origin == "promotion_source_slot_exchange":
                     self._source_slot_exchange_results[job_id] = (
                         _SourceSlotExchangeResult(
@@ -1785,19 +1790,28 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             finished.append(JobResult(job_id=job_id, success=outcome.success))
             if self._coordinator is not None:
                 if pending.direction == "store":
-                    completed = set(outcome.completed_keys) | set(outcome.existing_keys)
                     skipped = set(outcome.resource_skipped_keys)
                     intentional_skipped = set(outcome.intentional_skipped_keys)
+                    cancelled = str(outcome.failure_code).lower() in {
+                        "canceled",
+                        "cancelled",
+                    }
                     for key_id, key in pending.keys.items():
                         if key_id in intentional_skipped:
                             continue
-                        if key_id in skipped:
+                        if key_id in resident_key_ids:
+                            self._coordinator.mark_ssd_result(
+                                key, success=True
+                            )
+                        elif cancelled:
+                            self._coordinator.mark_ssd_cancelled(key)
+                        elif key_id in skipped:
                             self._coordinator.mark_ssd_skipped(
                                 key, reason=outcome.failure_code
                             )
                         else:
                             self._coordinator.mark_ssd_result(
-                                key, success=key_id in completed
+                                key, success=False
                             )
                 elif exchange is None:
                     self._coordinator.mark_load_result(

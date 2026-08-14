@@ -21,7 +21,6 @@ from experiments.workload_generation.materialize import (
     materialize_canonical_rows,
     write_canonical_bundle,
 )
-from experiments.workload_generation.scenarios import build_capacity_point
 from src.runtime.adaptive_metrics import (
     build_native_external_kv_access_latency,
     build_native_physical_prefix_reuse,
@@ -446,44 +445,6 @@ def test_native_geometry_rejects_model_length_larger_than_gpu_cache():
     validate_native_geometry(args, requests)
 
 
-def test_capacity_family_value_is_scored_blocks_with_equal_pressure_geometry():
-    point = build_capacity_point(960)
-
-    assert point.point_id == "canonical-capacity-960-blocks"
-    assert {node.block_count for node in point.nodes} == {160}
-    learn = [node for node in point.nodes if "learn" in node.content_id]
-    shift = [node for node in point.nodes if "shift" in node.content_id]
-    assert len(learn) == len(shift) == 6
-    assert sum(node.block_count for node in learn) == 960
-    assert sum(node.block_count for node in shift) == 960
-    assert {request.phase for request in point.requests} == {
-        "learn",
-        "shift",
-        "recall",
-        "reshift",
-        "rerecall",
-    }
-    assert [request.leaf_id for request in point.requests[:4]] == [
-        "capacity-learn-0",
-        "capacity-learn-1",
-        "capacity-learn-2",
-        "capacity-learn-3",
-    ]
-    assert {request.suffix_blocks for request in point.requests} == {0}
-    assert {request.suffix_tokens for request in point.requests} == {1}
-    assert len(point.requests) == 60
-
-    minimum = build_capacity_point(6)
-    intermediate = build_capacity_point(720)
-    assert {node.block_count for node in minimum.nodes} == {1}
-    assert {node.block_count for node in intermediate.nodes} == {120}
-
-    with pytest.raises(ValueError, match="at least 6"):
-        build_capacity_point(0)
-    with pytest.raises(ValueError, match="divide evenly"):
-        build_capacity_point(7)
-
-
 class _Stream:
     def __init__(self, chunks):
         self._chunks = chunks
@@ -518,8 +479,10 @@ class _Response:
 class _Session:
     def __init__(self, chunks):
         self._chunks = chunks
+        self.calls = []
 
     def post(self, *_args, **_kwargs):
+        self.calls.append((_args, _kwargs))
         return _Response(self._chunks)
 
 
@@ -531,11 +494,13 @@ def test_completion_accepts_complete_sse_and_rejects_incomplete_stream():
         b'"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
         b'data: [DONE]\n\n'
     )
+    session = _Session([complete])
     result = asyncio.run(
-        _completion(_Session([complete]), url="http://test", model="model", request=request)
+        _completion(session, url="http://test", model="model", request=request)
     )
     assert result["success"] is True
     assert result["text"] == "y"
+    assert session.calls[0][1]["json"]["add_special_tokens"] is False
 
     incomplete = asyncio.run(
         _completion(

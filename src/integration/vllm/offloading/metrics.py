@@ -216,6 +216,138 @@ def _load_events(root: Path, run_id: str) -> tuple[list[dict[str, Any]], list[st
     return events, errors
 
 
+def _prefix_closure_shadow(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    candidates = [
+        event
+        for event in events
+        if event.get("event") == "prefix_closure_gpu_candidate"
+    ]
+    batches = [
+        event
+        for event in events
+        if event.get("event") == "prefix_closure_gpu_candidate_batch"
+    ]
+    actions = [
+        event
+        for event in events
+        if event.get("event") == "prefix_closure_gpu_action"
+    ]
+    commits = [
+        event
+        for event in events
+        if event.get("event") == "prefix_closure_commit"
+    ]
+    position_censors = [
+        event
+        for event in events
+        if event.get("event") == "prefix_closure_position_censored"
+    ]
+    generic_censors = [
+        event
+        for event in events
+        if event.get("event") == "prefix_closure_censored"
+    ]
+    if not (
+        candidates
+        or batches
+        or actions
+        or commits
+        or position_censors
+        or generic_censors
+    ):
+        return None
+
+    available = [event for event in candidates if event.get("available") is True]
+    censored_reasons: dict[str, int] = defaultdict(int)
+    for event in (*candidates, *batches, *position_censors, *generic_censors):
+        reason = event.get(
+            "censor_reason"
+            if event.get("event")
+            in {
+                "prefix_closure_gpu_candidate",
+                "prefix_closure_gpu_candidate_batch",
+            }
+            else "reason"
+        )
+        if reason:
+            censored_reasons[str(reason)] += 1
+
+    commit_failure_reasons: dict[str, int] = defaultdict(int)
+    for event in commits:
+        if event.get("success") is True:
+            continue
+        reason = event.get("reason")
+        if reason:
+            commit_failure_reasons[str(reason)] += 1
+
+    def valid_batch_candidate_count(event: dict[str, Any]) -> bool:
+        count = event.get("candidate_count")
+        return bool(
+            isinstance(count, int)
+            and not isinstance(count, bool)
+            and count >= 0
+        )
+
+    def batch_candidate_count(event: dict[str, Any]) -> int:
+        return (
+            int(event["candidate_count"])
+            if valid_batch_candidate_count(event)
+            else 0
+        )
+
+    successor_fields = (
+        "successor_groups",
+        "successor_tokens",
+        "successor_bytes",
+    )
+    distributions = {
+        field: _distribution(
+            [
+                float(event[field])
+                for event in available
+                if isinstance(event.get(field), (int, float))
+                and not isinstance(event.get(field), bool)
+            ]
+        )
+        for field in successor_fields
+    }
+    return {
+        "candidate_records": len(candidates),
+        "available_candidate_records": len(available),
+        "censored_candidate_records": len(candidates) - len(available),
+        "censored_batch_blocks": sum(
+            batch_candidate_count(event) for event in batches
+        ),
+        "position_censored_records": len(position_censors),
+        "generic_censored_records": len(generic_censors),
+        "censor_reasons": dict(censored_reasons),
+        "successor_distributions": distributions,
+        "actions": len(actions),
+        "selected_applied_mismatches": sum(
+            event.get("reason") == "selected_applied_mismatch"
+            for event in actions
+        ),
+        "commits": sum(event.get("success") is True for event in commits),
+        "commit_failures": sum(
+            event.get("success") is False for event in commits
+        ),
+        "malformed_commit_records": sum(
+            event.get("success") is not True
+            and event.get("success") is not False
+            for event in commits
+        ),
+        "commit_failure_reasons": dict(commit_failure_reasons),
+        "malformed_candidate_records": sum(
+            event.get("available") is not True
+            and event.get("available") is not False
+            for event in candidates
+        ),
+        "malformed_batch_records": sum(
+            not valid_batch_candidate_count(event) for event in batches
+        ),
+    }
+
+
 def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize completed GPU loads while preserving complete KV groups."""
     signatures: list[dict[str, Any]] = []
@@ -782,6 +914,7 @@ def aggregate_metrics(
     external = _completed_external_loads(events)
     active_kv_streaming = _completed_active_kv_streaming(events)
     erc_decision_funnel = _erc_decision_funnel(events)
+    prefix_closure_shadow = _prefix_closure_shadow(events)
     expected_recovery_events = [
         event
         for event in events
@@ -864,6 +997,8 @@ def aggregate_metrics(
     }
     if expected_recovery_shadow is not None:
         summary["expected_recovery_shadow"] = expected_recovery_shadow
+    if prefix_closure_shadow is not None:
+        summary["prefix_closure_shadow"] = prefix_closure_shadow
     return summary
 
 

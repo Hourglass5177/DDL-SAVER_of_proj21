@@ -2,8 +2,8 @@
 
 | 路径 | 用途 |
 |---|---|
-| `src/integration/vllm/offloading/` | OffloadingSpec、CPU/SSD manager、策略 adapter、I/O 与事件 |
-| `src/saver/engine/` | chain survival、regret2在线专家、逻辑resident index与tier exchange |
+| `src/integration/vllm/offloading/` | OffloadingSpec、CPU/SSD manager、策略 adapter、prefix-closure 生命周期桥、I/O 与事件 |
+| `src/saver/engine/` | chain survival、Regret2 在线专家、prefix-closure index、逻辑 resident index 与 tier exchange |
 | `src/runtime/native_runner.py` | canonical 原生服务、arrival replay、结果与物理指标 |
 | `src/runtime/competition_metrics.py` | 容量/RPS 边界、SLO goodput 与比赛汇总 |
 | `src/runtime/prefix_reuse_metrics.py` | 连续 prefix / scatter reducer |
@@ -18,3 +18,7 @@
 
 新增代码应进入上述现有所有权，不创建第二套 runner、catalog、payload store、策略 adapter 或指标
 authority。GPU hook 的 vLLM 补丁单独放在明确的 vendor/patch 边界，避免把整份上游源码混入主包。
+
+`prefix_closure.py` 只拥有有界、提交后的逻辑前缀关系；`prefix_closure_adapter.py` 只把 GPU/CPU/SSD
+生命周期转换为 ready 状态和 shadow telemetry。默认 `off` 时不创建该索引；`shadow` 不得调用 live
+feedback 或改变任何放置动作。
