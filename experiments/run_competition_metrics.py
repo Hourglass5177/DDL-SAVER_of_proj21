@@ -506,8 +506,9 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                 "regret2",
                 (
                     "--ssd-last-copy-admission",
+                    "--regret2-loss-semantics=physical_hit_cost_v3",
                     "--expected-recovery-mode=online",
-                    "--expected-recovery-online-risk-budget=0.25",
+                    "--expected-recovery-online-risk-budget=0.05",
                     "--expected-recovery-online-planner=greedy",
                     "--regret2-third-expert-prior=4.5",
                 ),

@@ -881,6 +881,13 @@ def test_capacity_runner_compares_regret2_experts_on_common_dataplane(
         "--expected-recovery-online-planner=greedy" in call["extra_native_args"]
         for call in three_calls
     )
+    assert all(
+        "--regret2-loss-semantics=physical_hit_cost_v3"
+        in call["extra_native_args"]
+        and "--expected-recovery-online-risk-budget=0.05"
+        in call["extra_native_args"]
+        for call in three_calls
+    )
 
 
 def test_capacity_runner_inherits_closed_pairwise_points_without_native(
