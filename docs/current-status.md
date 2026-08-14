@@ -37,6 +37,10 @@
   `Request.prefill_stats` 生命周期，并沿 lookup、promotion scan/plan、load attribution 和 reducer 传递；只有首次
   prefill 参与跨请求物理前缀归因。抢占后的请求内恢复仍纳入外部访问延迟和严格 KV-group 校验，但不冒充跨请求
   命中，也不会因与首次位置重叠而误判整次运行无效。
+- load 的逻辑位置以 vLLM 当前 lookup batch 逐键提供的 offset 为权威来源，与 promotion 的 CPU/SSD 来源归因
+  解耦。只有全部 loaded key 都有无冲突的验证位置时才授予 `full_prefix`；位置缺失、重复冲突或不完整 batch
+  均降为 `load_batch_only`。这同时覆盖多 KV-group、异步 pending→ready 重试和逆序 lookup，promotion scan/plan
+  不得用派生顺序覆盖上游位置。
 
 ## 本地检查
 
@@ -44,6 +48,9 @@
 `compileall` 和 `git diff --check` 通过；违规的内容摘要与内容封存实现已从 `src/experiments/tests` 删除。
 随后针对 SSD 精确容量与 matrix 恢复绑定完成 `61 passed, 20 warnings` 的定向复核；首次 prefill 与抢占恢复
 归因修复完成 `166 passed, 2 warnings` 的定向复核，并完成 Release 全仓 `670 passed, 20 warnings` 复核。
+lookup batch 权威位置修复及独立审计后，相关生命周期、prefix closure、scorecard 与 runner 回归完成
+`136 passed, 2 warnings`，并完成 Release 全仓 `675 passed, 20 warnings` 复核；受影响文件 Ruff、
+`compileall` 与 `git diff --check` 通过。
 测试通过不等于云端性能收益，只有完整 8+2 scorecard 产生后才可讨论五指标结论：
 
 ```bash
@@ -61,8 +68,10 @@ Release 全仓复核。云端独立目录的首个 160-request LongDoc/LRU smoke
 `29376/29376=100%`，总 token 吞吐 `1640.86 token/s`，外部 KV 访问延迟
 `1681.42 us/physical-key-block`；实际 cache geometry 为 GPU/CPU/SSD=`160/192/224`，event barrier、quiescence、
 输出资格、tier pressure 与资源采样均有效。该点 WSS=144，属于低压正确性 smoke，不能用于性能收益结论。
-800-request、WSS=576 的原生诊断进一步发现：vLLM API 的 `cached_tokens` 只覆盖首次 scheduled prefill，而
-后续抢占恢复仍会产生合法 external-load 事件。旧 bridge 会把这种事件误判为跨请求复用不一致；仅按 logical
-position 截断又无法处理非零首次命中与后续恢复重叠。当前实现已经改为显式批次身份，旧运行仅保留作根因证据，
-不进入正式结论。下一步是在新事件合同上重跑该三臂代表点，再决定正式 8+2 容量轴的执行顺序。第三专家收益在
-合格三臂云端结果产生前保持“尚未证实”。
+800-request、WSS=576 的原生诊断进一步发现两个测量合同缺口：vLLM API 的 `cached_tokens` 只覆盖首次
+scheduled prefill，而后续抢占恢复仍会产生合法 external-load；此外一个首次 CPU 恢复 batch 因 promotion 临时
+状态丢失而退回不可信的 `prepare_key_order`。当前实现分别用显式 prefill 生命周期和逐键验证的 lookup batch
+位置闭合；独立审计发现并阻断了 promotion 派生位置覆盖权威位置的问题，逆序、冲突、异步重试和 promotion-plan
+路径均已加入回归。旧运行仅保留作根因证据，不进入正式结论。下一步是在新事件合同上重跑该三臂代表点，再根据
+真实 ERC 漏斗决定策略单变量优化与正式 8+2 容量轴执行顺序。第三专家收益在合格三臂云端结果产生前保持
+“尚未证实”。

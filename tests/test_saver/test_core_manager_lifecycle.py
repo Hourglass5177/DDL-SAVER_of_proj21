@@ -224,6 +224,12 @@ class _Coordinator:
     def observe_lookup(self, *_args):
         return None
 
+    def observe_prefix_lookup(self, *_args, **_kwargs):
+        return None
+
+    def censor_prefix_request(self, *_args, **_kwargs):
+        return None
+
     def decide_load(self, *_args, **_kwargs):
         return SAVERDecision("load", True, Tier.GPU, 1, "accepted")
 
@@ -446,6 +452,7 @@ def _manager(primary, secondary):
     manager._external_lookup_position_bases = {}
     manager._external_lookup_initial_prefills = {}
     manager._external_lookup_verified_positions = {}
+    manager._external_lookup_batch_positions = {}
     manager._direct_ready_prefix_positions = {}
     manager._promotion_bypass = set()
     manager._promotion_reserved_refs = {}
@@ -519,6 +526,7 @@ def _assert_empty(manager):
     assert manager._promotion_plans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._external_lookup_initial_prefills == {}
+    assert manager._external_lookup_batch_positions == {}
     assert manager._direct_ready_prefix_positions == {}
     assert manager._promotion_reserved_refs == {}
     assert manager._promotion_job_tokens == {}
@@ -1237,7 +1245,7 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
     manager.complete_load(load_keys, context)
 
     event = next(
-        fields
+        {"event": name, **fields}
         for name, fields in manager._saver_metrics.events
         if name == "external_gpu_load_completed"
     )
@@ -1372,7 +1380,16 @@ def test_failed_gpu_load_does_not_commit_ssd_recency(monkeypatch):
     assert tier.touch_calls == []
 
 
-def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
+@pytest.mark.parametrize(
+    ("verified", "expected_basis", "expected_position"),
+    [
+        (False, "promotion_plan_prefix", 6),
+        (True, "verified_lookup_prefix", 9),
+    ],
+)
+def test_promotion_subset_keeps_authoritative_position(
+    monkeypatch, verified, expected_basis, expected_position
+):
     cpu_keys = [_key(37, group) for group in (0, 1)]
     ssd_keys = [_key(38, group) for group in (0, 1)]
     scan_keys = [*cpu_keys, *ssd_keys]
@@ -1384,6 +1401,11 @@ def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
     manager._reserve_scan(_scan(context.req_id, scan_keys, base=5))
     tier.finish(True)
     manager._process_finished_jobs()
+    if verified:
+        manager._external_lookup_batch_positions[context.req_id] = {
+            key: expected_position for key in ssd_keys
+        }
+        manager._external_lookup_initial_prefills[context.req_id] = True
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "prepare_load",
@@ -1402,10 +1424,10 @@ def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
         for name, fields in manager._saver_metrics.events
         if name == "external_gpu_load_completed"
     )
-    assert event["position_basis"] == "promotion_plan_prefix"
+    assert event["position_basis"] == expected_basis
     assert [row["logical_position"] for row in event["key_position_pairs"]] == [
-        6,
-        6,
+        expected_position,
+        expected_position,
     ]
     assert {row["source"] for row in event["key_source_classes"]} == {
         "ssd_promotion"
@@ -1527,12 +1549,202 @@ def test_scan_external_key_remains_batch_local(monkeypatch):
     assert manager._promotion_scans == {}
 
 
+def test_verified_lookup_positions_override_promotion_scan_order(monkeypatch):
+    first = [_key(47, group) for group in (0, 1)]
+    second = [_key(48, group) for group in (0, 1)]
+    load_keys = [*first, *second]
+    primary, tier = _Primary(4), _Secondary([])
+    primary.state.update({key: True for key in load_keys})
+    manager = _manager(primary, tier)
+    manager._coordinator.prefix_closure_enabled = True
+    context = ReqContext("verified-lookup")
+
+    manager.set_external_lookup_position_base(
+        context.req_id, 11, initial_prefill=True
+    )
+    for relative_position, keys in enumerate((first, second)):
+        for key in keys:
+            manager.set_external_lookup_position(
+                context.req_id, key, relative_position
+            )
+            assert manager.lookup(key, context) is True
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.prepare_load(load_keys, context)
+    manager.complete_load(load_keys, context)
+
+    event = next(
+        {"event": name, **fields}
+        for name, fields in manager._saver_metrics.events
+        if name == "external_gpu_load_completed"
+    )
+    assert event["position_basis"] == "verified_lookup_prefix"
+    assert event["prefill_scope"] == "initial"
+    assert [row["logical_position"] for row in event["key_position_pairs"]] == [
+        11,
+        11,
+        12,
+        12,
+    ]
+    signature = _completed_external_loads([event])[
+        "completed_request_signatures"
+    ][0]
+    assert signature["position_scope"] == "full_prefix"
+
+
+def test_conflicting_verified_lookup_positions_fail_closed(monkeypatch):
+    load_keys = [_key(49, group) for group in (0, 1)]
+    primary, tier = _Primary(2), _Secondary([])
+    primary.state.update({key: True for key in load_keys})
+    manager = _manager(primary, tier)
+    manager._coordinator.prefix_closure_enabled = True
+    context = ReqContext("verified-conflict")
+
+    manager.set_external_lookup_position_base(
+        context.req_id, 0, initial_prefill=True
+    )
+    for relative_position in (0, 1):
+        for key in load_keys:
+            manager.set_external_lookup_position(
+                context.req_id, key, relative_position
+            )
+            assert manager.lookup(key, context) is True
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.prepare_load(load_keys, context)
+    manager.complete_load(load_keys, context)
+
+    event = next(
+        {"event": name, **fields}
+        for name, fields in manager._saver_metrics.events
+        if name == "external_gpu_load_completed"
+    )
+    assert event["position_basis"] == "prepare_key_order"
+    signature = _completed_external_loads([event])[
+        "completed_request_signatures"
+    ][0]
+    assert signature["position_scope"] == "load_batch_only"
+
+
+def test_verified_lookup_positions_preserve_reverse_scan(monkeypatch):
+    load_keys = [_key(50), _key(51)]
+    primary, tier = _Primary(2), _Secondary([])
+    primary.state.update({key: True for key in load_keys})
+    manager = _manager(primary, tier)
+    manager._coordinator.prefix_closure_enabled = True
+    manager._coordinator.expected_kv_groups = 1
+    context = ReqContext("verified-reverse")
+
+    manager.set_external_lookup_position_base(
+        context.req_id, 7, initial_prefill=False
+    )
+    for key, relative_position in zip(load_keys, (1, 0)):
+        manager.set_external_lookup_position(
+            context.req_id, key, relative_position
+        )
+        assert manager.lookup(key, context) is True
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.prepare_load(load_keys, context)
+    manager.complete_load(load_keys, context)
+
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "external_gpu_load_completed"
+    )
+    assert event["position_basis"] == "verified_lookup_prefix"
+    assert event["prefill_scope"] == "post_preemption"
+    assert [row["logical_position"] for row in event["key_position_pairs"]] == [
+        8,
+        7,
+    ]
+
+
+def test_verified_lookup_positions_rebuild_after_async_retry(monkeypatch):
+    load_keys = [_key(52, group) for group in (0, 1)]
+    primary, tier = _Primary(2), _Secondary(load_keys)
+    manager = _manager(primary, tier)
+    manager._coordinator.prefix_closure_enabled = True
+    context = ReqContext("verified-retry")
+
+    manager.set_external_lookup_position_base(
+        context.req_id, 4, initial_prefill=True
+    )
+    for key in load_keys:
+        manager.set_external_lookup_position(context.req_id, key, 0)
+        assert manager.lookup(key, context) is None
+    manager._finalize_promotion_scans()
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    manager.set_external_lookup_position_base(
+        context.req_id, 4, initial_prefill=True
+    )
+    for key in load_keys:
+        manager.set_external_lookup_position(context.req_id, key, 0)
+        assert manager.lookup(key, context) is True
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.prepare_load(load_keys, context)
+    manager.complete_load(load_keys, context)
+
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "external_gpu_load_completed"
+    )
+    assert event["position_basis"] == "verified_lookup_prefix"
+    assert event["prefill_scope"] == "initial"
+    assert [row["logical_position"] for row in event["key_position_pairs"]] == [
+        4,
+        4,
+    ]
+
+
 def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     primary, tier = _Primary(2), _Secondary([])
     manager = _manager(primary, tier)
     manager._promotion_scans["terminal"] = _scan("terminal", [_key(44)])
     manager._external_lookup_position_bases["terminal"] = 2
     manager._external_lookup_initial_prefills["terminal"] = True
+    manager._external_lookup_batch_positions["terminal"] = {_key(44): 2}
     manager._direct_ready_prefix_positions["terminal"] = ({_key(45): 0}, True)
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
@@ -1544,16 +1756,19 @@ def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._external_lookup_initial_prefills == {}
+    assert manager._external_lookup_batch_positions == {}
     assert manager._direct_ready_prefix_positions == {}
 
     manager._promotion_scans["shutdown"] = _scan("shutdown", [_key(45)])
     manager._external_lookup_position_bases["shutdown"] = 3
     manager._external_lookup_initial_prefills["shutdown"] = False
+    manager._external_lookup_batch_positions["shutdown"] = {_key(45): 3}
     manager._direct_ready_prefix_positions["shutdown"] = ({_key(46): 0}, False)
     manager.shutdown()
     assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._external_lookup_initial_prefills == {}
+    assert manager._external_lookup_batch_positions == {}
     assert manager._direct_ready_prefix_positions == {}
 
 

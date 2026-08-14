@@ -612,6 +612,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_lookup_verified_positions: dict[
             str, tuple[OffloadKey, int]
         ] = {}
+        self._external_lookup_batch_positions: dict[
+            str, dict[OffloadKey, int | None]
+        ] = {}
         self._direct_ready_prefix_positions: dict[
             str, tuple[dict[OffloadKey, int], bool]
         ] = {}
@@ -821,6 +824,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_lookup_position_bases.pop(req_id, None)
         self._external_lookup_initial_prefills.pop(req_id, None)
         self._external_lookup_verified_positions.pop(req_id, None)
+        self._external_lookup_batch_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._saver_metrics.record(
             "promotion_fallback", success=True, request_id=req_id, reason=reason
@@ -866,6 +870,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_lookup_initial_prefills[req_id] = bool(initial_prefill)
         if self._coordinator.prefix_closure_enabled:
             self._external_lookup_verified_positions.pop(req_id, None)
+            self._external_lookup_batch_positions[req_id] = {}
 
     def set_external_lookup_position(
         self,
@@ -911,7 +916,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 source="external_lookup",
             )
             return None
-        return verified[1]
+        logical_position = verified[1]
+        positions = self._external_lookup_batch_positions.setdefault(req_id, {})
+        prior = positions.get(key)
+        if prior is not None and prior != logical_position:
+            self._coordinator.censor_prefix_request(
+                req_id,
+                reason="external_position_conflict",
+                source="external_lookup",
+            )
+            positions[key] = None
+        elif key not in positions:
+            positions[key] = logical_position
+        return logical_position
 
     @staticmethod
     def _append_scan_key(scan: _PromotionScan, key: OffloadKey) -> None:
@@ -1984,6 +2001,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         direct_ready = self._direct_ready_prefix_positions.pop(
             req_context.req_id, None
         )
+        verified_positions = self._external_lookup_batch_positions.pop(
+            req_context.req_id, None
+        )
+        verified_initial_prefill = self._external_lookup_initial_prefills.get(
+            req_context.req_id, False
+        )
         direct_positions = None if direct_ready is None else direct_ready[0]
         initial_prefill = False if direct_ready is None else direct_ready[1]
         if direct_positions is None and scan is not None:
@@ -2004,7 +2027,25 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         plan = self._promotion_plans.get(req_context.req_id)
         positions = self._logical_position_by_key(key_list)
         position_basis = "prepare_key_order"
-        if (
+        verified_complete = (
+            verified_positions is not None
+            and all(
+                isinstance(verified_positions.get(key), int)
+                for key in key_list
+            )
+        )
+        if verified_complete:
+            positions = {
+                key: int(verified_positions[key]) for key in key_list
+            }
+            position_basis = "verified_lookup_prefix"
+            initial_prefill = verified_initial_prefill
+        elif verified_positions is not None:
+            # Upstream positions are authoritative.  An incomplete or
+            # conflicting observed batch must not regain full-prefix status
+            # through promotion bookkeeping derived from scan order.
+            pass
+        elif (
             plan is not None
             and all(key in plan.logical_position_by_key for key in key_list)
         ):
@@ -2429,6 +2470,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_lookup_position_bases.pop(req_id, None)
         self._external_lookup_initial_prefills.pop(req_id, None)
         self._external_lookup_verified_positions.pop(req_id, None)
+        self._external_lookup_batch_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._external_gpu_load_attributions.pop(req_id, None)
 
@@ -2462,6 +2504,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_lookup_position_bases.clear()
         self._external_lookup_initial_prefills.clear()
         self._external_lookup_verified_positions.clear()
+        self._external_lookup_batch_positions.clear()
         self._direct_ready_prefix_positions.clear()
         self._promotion_bypass.clear()
         self._promotion_reserved_refs.clear()

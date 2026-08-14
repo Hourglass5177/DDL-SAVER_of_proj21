@@ -202,6 +202,7 @@ def test_external_positions_preserve_base_and_fail_closed_on_repeats_gaps() -> N
     manager._external_lookup_position_bases = {}
     manager._external_lookup_initial_prefills = {}
     manager._external_lookup_verified_positions = {}
+    manager._external_lookup_batch_positions = {}
 
     prefix = (_key(20), _key(21))
     suffix = (_key(22), _key(23))
