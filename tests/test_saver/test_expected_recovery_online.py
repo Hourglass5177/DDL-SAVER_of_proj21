@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+from itertools import combinations
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,6 +19,7 @@ from src.runtime.native_runner import (
     build_server_command,
     parse_args,
 )
+from src.saver.engine.expected_recovery import ExpectedRecoveryPlanner
 from src.saver.engine.resident_index import (
     ResidentCandidate,
     ResidentCandidatePlan,
@@ -1878,6 +1880,27 @@ def _seed_online_risk_budget_candidates(
     return lru, recovery, reuse
 
 
+def _seed_gpu_risk_budget_candidates(
+    coordinator: SAVERPolicyCoordinator,
+    features: tuple[tuple[int, int, int], ...],
+) -> tuple[bytes, ...]:
+    coordinator._step = 256
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator._expected_recovery_source_samples = 48
+    keys = tuple(_key(120 + ordinal) for ordinal in range(len(features)))
+    for ordinal, (key, (reuse, seen, age)) in enumerate(
+        zip(keys, features)
+    ):
+        state = coordinator._state(key)
+        state.token_start = ordinal * 16
+        state.reuse_count = reuse
+        state.finished_owners = seen
+        state.last_access_step = coordinator._step - age
+        coordinator.mark_cpu_resident(key, True)
+    return keys
+
+
 def test_online_risk_budget_ignores_unavailable_baseline_retries() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
@@ -2137,7 +2160,7 @@ def test_online_zero_risk_budget_keeps_probability_only_fast_path(
     assert "cache_hit" not in opportunity
 
 
-def test_online_risk_budget_skips_gpu_third_expert_hot_path() -> None:
+def test_online_risk_budget_gpu_third_expert_participates_and_closes() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -2146,28 +2169,452 @@ def test_online_risk_budget_skips_gpu_third_expert_hot_path() -> None:
         expected_recovery_online_risk_budget=0.05,
         metrics=metrics,
     )
-    keys = (_key(93), _key(94), _key(95))
-    coordinator._step = 64
+    keys = _seed_gpu_risk_budget_candidates(
+        coordinator,
+        (
+            (4, 4, 0),
+            (5, 5, 128),
+            (3, 5, 96),
+            (0, 0, 0),
+            (1, 1, 0),
+        ),
+    )
+
+    results = []
+    for ordinal in range(3):
+        result = coordinator.select_regret2_eviction(
+            keys,
+            2,
+            tier=Tier.GPU,
+            request_id=f"risk-budget-gpu-{ordinal}",
+        )
+        assert result is not None
+        results.append(result)
+        if ordinal < 2:
+            assert coordinator.discard_regret2_selection(result[1])
+
+    recovery = (keys[1], keys[2])
+    assert [set(result[0]) for result in results] == [
+        {keys[0], keys[1]},
+        {keys[3], keys[4]},
+        set(recovery),
+    ]
+    result = results[-1]
+    assert result[1] is not None
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["planner"] == "greedy_swap"
+    assert opportunity["cache_hit"] is False
+    assert opportunity["strict_new"] is True
+    assert opportunity["recovery_participating"] is True
+    assert opportunity["selected_recovery"] is True
+    assert opportunity["risk"] <= opportunity["risk_budget"]
+    assert opportunity["loss"] < min(
+        opportunity["lru_loss"], opportunity["reuse_loss"]
+    )
+    assert all(
+        partition["risk"] <= partition["budget"]
+        for partition in opportunity["risk_budget_partitions"]
+    )
+
+    rows = tuple((index, index, key) for index, key in enumerate(result[0]))
+    coordinator.close_native_victims(
+        "risk-budget-gpu-2", result[1], rows, rows
+    )
+    assert coordinator._expected_recovery_pending_decisions == {}
+    assert metrics.named("erc_decision_applied")[-1]["success"] is True
+
+
+def test_gpu_risk_budget_prepare_maps_third_plan_inside_bounded_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    keys = _seed_gpu_risk_budget_candidates(
+        coordinator,
+        (
+            (4, 4, 0),
+            (5, 5, 128),
+            (3, 5, 96),
+            (0, 0, 0),
+            (1, 1, 0),
+        ),
+    )
+    rows = tuple(
+        (handle, 300 + handle, key) for handle, key in enumerate(keys)
+    )
+    monkeypatch.setattr(
+        coordinator.resident_candidates,
+        "online_recovery_frontier",
+        lambda *_args, **_kwargs: pytest.fail(
+            "bounded GPU planner scanned the resident index"
+        ),
+    )
+
+    assert coordinator.prepare_native_victims(
+        "bounded-gpu-0", rows, (0, 1)
+    ) == (None, None)
+    second_token, second_handles = coordinator.prepare_native_victims(
+        "bounded-gpu-1", rows, (0, 1)
+    )
+    assert second_token is not None
+    assert second_handles == (3, 4)
+    assert coordinator.discard_regret2_selection(second_token)
+
+    token, handles = coordinator.prepare_native_victims(
+        "bounded-gpu-2", rows, (0, 1)
+    )
+    assert token is not None
+    assert handles == (1, 2)
+    selected = tuple(rows[handle] for handle in handles)
+    coordinator.close_native_victims(
+        "bounded-gpu-2", token, selected, selected
+    )
+
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["recovery_participating"] is True
+    assert opportunity["selected_recovery"] is True
+    assert opportunity["risk_budget_partitions"][0]["partition"] == "copied"
+    assert metrics.named("erc_decision_applied")[-1]["success"] is True
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_reason"),
+    (
+        ("cpu_not_ready", "all_insufficient_cpu_ready"),
+        ("ssd_only", "all_insufficient_cpu_ready"),
+        ("missing_cost", "all_insufficient_cpu_ready"),
+        ("unknown_source", "all_insufficient_cpu_ready"),
+        ("immature", "source_guard_not_ready"),
+        ("deep_guard", "source_guard_not_ready"),
+    ),
+)
+def test_gpu_risk_budget_untrusted_fallback_or_source_guard_uses_two_experts(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected_reason: str,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    keys = (_key(180), _key(181), _key(182))
+    coordinator._step = 128
     coordinator._recompute_cost_us = 100.0
     coordinator._cpu_load_cost_us = 10.0
+    coordinator._expected_recovery_source_samples = 48
     for ordinal, key in enumerate(keys):
         state = coordinator._state(key)
         state.token_start = ordinal * 16
-        state.last_access_step = ordinal * 8
-        coordinator.mark_cpu_resident(key, True)
-    coordinator._expected_recovery_source_samples = 48
+        state.last_access_step = ordinal * 32
+        if failure not in {"cpu_not_ready", "ssd_only"}:
+            coordinator.mark_cpu_resident(key, True)
+        if failure == "ssd_only":
+            coordinator.mark_ssd_result(key, success=True)
+    if failure == "missing_cost":
+        coordinator._cpu_load_cost_us = None
+    elif failure == "unknown_source":
+        monkeypatch.setattr(
+            coordinator,
+            "_fallback_snapshot",
+            lambda *_args, **_kwargs: ("unknown", 0.1),
+        )
+    elif failure == "immature":
+        coordinator._expected_recovery_source_samples = 47
+    elif failure == "deep_guard":
+        coordinator._expected_recovery_deep_guard_active = True
 
     result = coordinator.select_regret2_eviction(
         keys,
         1,
         tier=Tier.GPU,
-        request_id="risk-budget-gpu-p-only",
+        request_id=f"gpu-fail-{failure}",
     )
 
     assert result is not None
-    assert result[2] == "regret2_expert"
-    assert metrics.named("erc_decision_opportunity") == []
-    assert metrics.named("regret2_plan_selected")[-1]["expert"] in {
-        "lru",
-        "reuse_prefix",
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["recovery_participating"] is False
+    assert opportunity["selected_recovery"] is False
+    assert opportunity["fail_reason"] == expected_reason
+    assert coordinator._expected_recovery_pending_decisions == {}
+
+
+def test_gpu_risk_budget_incomplete_or_duplicate_window_fails_closed() -> None:
+    duplicate = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+    )
+    key = _key(190)
+    assert duplicate.select_regret2_eviction(
+        (key, key),
+        1,
+        tier=Tier.GPU,
+        request_id="duplicate",
+    ) is None
+
+    incomplete = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_kv_groups=2,
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+    )
+    assert incomplete.select_regret2_eviction(
+        (_key(191, 0),),
+        1,
+        tier=Tier.GPU,
+        request_id="incomplete",
+    ) is None
+
+
+def test_gpu_risk_budget_does_not_borrow_last_copy_partition_quota() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    copied = (_key(192), _key(193))
+    unique = (_key(194), _key(195))
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator._expected_recovery_source_samples = 48
+    for ordinal, key in enumerate((*copied, *unique)):
+        coordinator._state(key).token_start = ordinal * 16
+    for key in copied:
+        coordinator.mark_cpu_resident(key, True)
+
+    result = coordinator.select_regret2_eviction(
+        (*copied, *unique),
+        3,
+        tier=Tier.GPU,
+        request_id="fixed-partitions",
+        preserve_last_copy=True,
+    )
+
+    assert result is not None
+    assert sum(key in copied for key in result[0]) == 2
+    assert sum(key in unique for key in result[0]) == 1
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity["recovery_participating"] is False
+    assert opportunity["fail_reason"] == "unique_insufficient_cpu_ready"
+
+
+@pytest.mark.parametrize(
+    ("features", "required_units"),
+    (
+        (
+            (
+                (4, 4, 0),
+                (5, 5, 128),
+                (3, 5, 96),
+                (0, 0, 0),
+                (1, 1, 0),
+            ),
+            2,
+        ),
+        (
+            (
+                (4, 4, 0),
+                (4, 4, 8),
+                (4, 4, 16),
+                (6, 6, 128),
+                (5, 6, 112),
+                (7, 8, 120),
+                (0, 0, 0),
+                (1, 1, 0),
+            ),
+            3,
+        ),
+    ),
+)
+def test_gpu_bounded_greedy_matches_small_exhaustive_oracle(
+    features: tuple[tuple[int, int, int], ...],
+    required_units: int,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+    )
+    keys = _seed_gpu_risk_budget_candidates(coordinator, features)
+    groups = coordinator._complete_regret2_groups(keys)
+    lru = coordinator._take_regret2_groups(groups, required_units)
+    reuse = coordinator._take_regret2_groups(
+        sorted(groups, key=coordinator._regret2_value_priority),
+        required_units,
+    )
+    assert lru is not None and reuse is not None
+
+    fallback_cache: dict[bytes, tuple[str, float | None]] = {}
+    recovery, participating, details = (
+        coordinator._gpu_online_risk_budget_group_plan(
+            groups,
+            required_units,
+            lru_groups=lru,
+            reuse_groups=reuse,
+            copied_groups=(),
+            copied_units=None,
+            unique_groups=(),
+            unique_units=None,
+            request_id="small-oracle",
+            fallback_cache=fallback_cache,
+        )
+    )
+    assert recovery is not None and participating
+
+    snapshots = {
+        group.content_id: coordinator._expected_recovery_candidate_snapshot(
+            content_id=group.content_id,
+            keys=group.keys,
+            release_units=group.release_units,
+            lru_event=group.lru_order,
+            tier="gpu",
+            request_id="small-oracle",
+            fallback_cache=fallback_cache,
+            feature_mode="online",
+        )
+        for group in groups
     }
+    planner = ExpectedRecoveryPlanner()
+    budget = min(
+        planner.risk(snapshots[group.content_id] for group in lru),
+        planner.risk(snapshots[group.content_id] for group in reuse),
+    ) + coordinator.expected_recovery_online_risk_budget * required_units
+    feasible = tuple(
+        plan
+        for plan in combinations(groups, required_units)
+        if planner.risk(snapshots[group.content_id] for group in plan)
+        <= budget
+    )
+    oracle = min(
+        feasible,
+        key=lambda plan: (
+            planner.loss(snapshots[group.content_id] for group in plan),
+            planner.risk(snapshots[group.content_id] for group in plan),
+            tuple(group.content_id for group in plan),
+        ),
+    )
+    assert tuple(group.content_id for group in recovery) == tuple(
+        group.content_id for group in oracle
+    )
+    assert details["risk"] <= details["budget"]
+
+    repeated, repeated_participating, repeated_details = (
+        coordinator._gpu_online_risk_budget_group_plan(
+            groups,
+            required_units,
+            lru_groups=lru,
+            reuse_groups=reuse,
+            copied_groups=(),
+            copied_units=None,
+            unique_groups=(),
+            unique_units=None,
+            request_id="small-oracle",
+            fallback_cache={},
+        )
+    )
+    assert repeated is not None and repeated_participating
+    assert tuple(group.content_id for group in repeated) == tuple(
+        group.content_id for group in recovery
+    )
+    assert repeated_details == details
+
+
+@pytest.mark.parametrize(
+    ("features", "same_as"),
+    (
+        (((0, 0, 128), (1, 1, 64), (2, 2, 0)), "lru"),
+        (((4, 4, 0), (1, 1, 0), (0, 2, 128)), "reuse"),
+    ),
+)
+def test_gpu_risk_budget_equal_to_baseline_retains_two_expert_subset(
+    features: tuple[tuple[int, int, int], ...],
+    same_as: str,
+) -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    keys = _seed_gpu_risk_budget_candidates(
+        coordinator,
+        features,
+    )
+
+    result = coordinator.select_regret2_eviction(
+        keys,
+        1,
+        tier=Tier.GPU,
+        request_id="erc-equals-lru",
+    )
+
+    assert result is not None
+    opportunity = metrics.named("erc_decision_opportunity")[-1]
+    assert opportunity[f"same_as_{same_as}"] is True
+    assert opportunity["recovery_participating"] is False
+    assert opportunity["fail_reason"] == "not_strict_new"
+
+
+def test_gpu_risk_budget_mismatch_discards_regret_and_erc_application() -> None:
+    metrics = _Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        metrics=metrics,
+    )
+    keys = _seed_gpu_risk_budget_candidates(
+        coordinator,
+        (
+            (4, 4, 0),
+            (5, 5, 128),
+            (3, 5, 96),
+            (0, 0, 0),
+            (1, 1, 0),
+        ),
+    )
+    result = None
+    for ordinal in range(3):
+        result = coordinator.select_regret2_eviction(
+            keys,
+            2,
+            tier=Tier.GPU,
+            request_id=f"mismatch-{ordinal}",
+        )
+        assert result is not None
+        if ordinal < 2:
+            assert coordinator.discard_regret2_selection(result[1])
+    assert result is not None and result[1] is not None
+    selected = tuple(
+        (index, index, key) for index, key in enumerate(result[0])
+    )
+    applied = selected[:1]
+
+    coordinator.close_native_victims(
+        "mismatch-2", result[1], selected, applied
+    )
+
+    assert coordinator._expected_recovery_pending_decisions == {}
+    assert metrics.named("erc_decision_applied")[-1]["success"] is False
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+    assert coordinator.regret2_engine.state_summary()["provisional_actions"] == 0

@@ -14,6 +14,23 @@ iterator，1,536,000 events 的验证峰值 RSS 为 16,424 KiB。
 主审复跑 35 项 v3/语义测试通过；子任务另完成 5,325/5,325 全轴构建、3,000 请求物化和百万事件压力
 验证。正式定义与生成方式见[业务 workload v3](business-workloads.md)。
 
+## 2026-08-14 GPU 有界第三专家里程碑
+
+positive-risk ERC 已从“只影响 CPU/SSD”修复为可进入 vLLM 原生最多 64 个 GPU victim 的动作窗口。
+规划器只使用窗口内完整、无重复、已有完整 CPU primary 且恢复成本有限的逻辑组；copied/unique last-copy
+分区各自保持 LRU 已确定的释放配额，不能跨分区借 risk budget。合并计划还需精确释放、总风险不超预算、
+动作严格不同，并且 expected loss 同时严格优于 LRU 与 reuse-prefix，之后仍由 Regret2 仲裁，不 direct
+takeover。
+
+native handle/key/block 映射必须一一对应；blank 保留原物理位置。候选与原生动作等价时返回 native 路径且
+丢弃 selection token；selected/applied 不一致、重复或不完整 group 都 fail-closed，不更新 Regret2/ERC。
+主审复跑 193 项 expected-recovery/feedback 测试和 10 项新增 GPU 映射门禁通过。完整 GPU hook 套件另有 6 项
+既有 prefix-closure 回调测试因本机 conda 内已安装的 vLLM 0.23.0 补丁版本落后而失败；正式本地/云端运行前
+必须重新应用仓库锁定补丁并通过 28/28，不能忽略。
+
+该里程碑证明第三专家已进入关键 GPU 动作空间，不等于已经产生性能收益；收益与热路径开销必须由新 8+2
+原生矩阵验证。
+
 ## 2026-08-14 benchmark evidence 里程碑
 
 已冻结 workload token/APC 身份、三臂注册和 native 结果内容封印的底层合同。正式比较只能按

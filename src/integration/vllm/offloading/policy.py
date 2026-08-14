@@ -149,7 +149,7 @@ class _RiskBudgetPlanCacheEntry:
 
 
 def _accumulate_hot_path(
-    profile: dict[str, int | float], field: str, value: int | float
+    profile: dict[str, int | float], field: str, value: float
 ) -> None:
     profile[field] = profile.get(field, 0) + value
 
@@ -1297,7 +1297,7 @@ class SAVERPolicyCoordinator:
             details = dict(risk_budget_details or {})
             if tier == "gpu":
                 details.setdefault(
-                    "fail_reason", "gpu_p_only_last_copy_partition"
+                    "fail_reason", "plan_unavailable"
                 )
                 details.setdefault("cache_hit", False)
             risk_budget_fields = {
@@ -1330,6 +1330,7 @@ class SAVERPolicyCoordinator:
                 "reuse_risk": details.get("reuse_risk"),
                 "lru_loss": details.get("lru_loss"),
                 "reuse_loss": details.get("reuse_loss"),
+                "risk_budget_partitions": details.get("partitions", ()),
             }
             stats.setdefault("risk_budget_plans", 0)
             stats.setdefault("risk_budget_cache_hits", 0)
@@ -1475,21 +1476,21 @@ class SAVERPolicyCoordinator:
         experts_agree = frozenset(plans[0].logical_content_ids) == frozenset(
             plans[1].logical_content_ids
         )
-        fields: dict[str, Any] = dict(
-            success=True,
-            snapshot_id=snapshot_id,
-            clean_serial=self._expected_recovery_clean_serial,
-            request_id=request_id,
-            tier=tier,
-            path=path,
-            required_units=int(required_units),
-            current_plans=[
+        fields: dict[str, Any] = {
+            "success": True,
+            "snapshot_id": snapshot_id,
+            "clean_serial": self._expected_recovery_clean_serial,
+            "request_id": request_id,
+            "tier": tier,
+            "path": path,
+            "required_units": int(required_units),
+            "current_plans": [
                 self._expected_recovery_plan_fields(plan) for plan in plans
             ],
-            baseline_expert=str(baseline_expert),
-            experts_agree=experts_agree,
-            candidates=candidates,
-        )
+            "baseline_expert": str(baseline_expert),
+            "experts_agree": experts_agree,
+            "candidates": candidates,
+        }
         if online_candidates is not None:
             fields["online_candidates"] = online_candidates
         self._record_expected_recovery_event(
@@ -2370,6 +2371,320 @@ class SAVERPolicyCoordinator:
         by_content = {group.content_id: group for group in groups}
         return tuple(by_content[cast(bytes, content_id)] for content_id in plan.content_ids)
 
+    def _gpu_online_risk_budget_group_plan(
+        self,
+        groups: tuple[_Regret2CandidateGroup, ...],
+        required_units: int,
+        *,
+        lru_groups: tuple[_Regret2CandidateGroup, ...],
+        reuse_groups: tuple[_Regret2CandidateGroup, ...],
+        copied_groups: tuple[_Regret2CandidateGroup, ...],
+        copied_units: int | None,
+        unique_groups: tuple[_Regret2CandidateGroup, ...],
+        unique_units: int | None,
+        request_id: str,
+        fallback_cache: dict[bytes, tuple[str, float | None]],
+    ) -> tuple[
+        tuple[_Regret2CandidateGroup, ...] | None,
+        bool,
+        dict[str, Any],
+    ]:
+        """Build one bounded action-time GPU risk-budget plan.
+
+        The caller supplies the complete bounded hook window.  This path must
+        not consult the resident index: GPU eviction cannot create a CPU copy,
+        so only groups whose CPU fallback is already ready and fully costed
+        may enter the ERC search universe.
+        """
+
+        epsilon = self.expected_recovery_online_risk_budget
+        diagnostics: dict[str, Any] = {
+            "epsilon": epsilon,
+            "planner": "greedy_swap",
+            "cache_hit": False,
+            "online_frontier_nodes": len(groups),
+            "planner_candidate_nodes": 0,
+            "frontier_nodes": 0,
+            "partitions": (),
+        }
+
+        def fail(reason: str) -> tuple[
+            None, bool, dict[str, Any]
+        ]:
+            diagnostics["fail_reason"] = reason
+            return None, False, diagnostics
+
+        if (
+            epsilon <= 0.0
+            or required_units <= 0
+            or not self._expected_recovery_online_ready()
+        ):
+            return fail(
+                "source_guard_not_ready"
+                if epsilon > 0.0
+                else "risk_budget_not_positive"
+            )
+        if self.expected_kv_groups != 1:
+            return fail("unsupported_kv_groups")
+        if len(groups) > 64:
+            return fail("candidate_window_exceeded")
+        if (
+            sum(group.release_units for group in lru_groups)
+            != required_units
+            or sum(group.release_units for group in reuse_groups)
+            != required_units
+        ):
+            return fail("invalid_baseline")
+
+        if copied_units is None:
+            partitions = (
+                ("all", groups, required_units),
+            )
+        else:
+            if unique_units is None:
+                return fail("invalid_partition_quota")
+            partitions = tuple(
+                partition
+                for partition in (
+                    ("copied", copied_groups, copied_units),
+                    ("unique", unique_groups, unique_units),
+                )
+                if partition[2] > 0
+            )
+
+        planner = ExpectedRecoveryPlanner()
+        group_by_content = {group.content_id: group for group in groups}
+        snapshots: dict[bytes, CandidateSnapshot] = {}
+
+        def snapshot(group: _Regret2CandidateGroup) -> CandidateSnapshot:
+            value = snapshots.get(group.content_id)
+            if value is None:
+                value = self._expected_recovery_candidate_snapshot(
+                    content_id=group.content_id,
+                    keys=group.keys,
+                    release_units=group.release_units,
+                    lru_event=group.lru_order,
+                    tier="gpu",
+                    request_id=request_id,
+                    fallback_cache=fallback_cache,
+                    feature_mode="online",
+                )
+                snapshots[group.content_id] = value
+            return value
+
+        selected_parts: list[_Regret2CandidateGroup] = []
+        partition_details: list[dict[str, Any]] = []
+        try:
+            for name, partition_groups, partition_units in partitions:
+                partition_ids = {
+                    group.content_id for group in partition_groups
+                }
+                partition_lru = tuple(
+                    group
+                    for group in lru_groups
+                    if group.content_id in partition_ids
+                )
+                partition_reuse = tuple(
+                    group
+                    for group in reuse_groups
+                    if group.content_id in partition_ids
+                )
+                if (
+                    sum(group.release_units for group in partition_lru)
+                    != partition_units
+                    or sum(
+                        group.release_units for group in partition_reuse
+                    )
+                    != partition_units
+                ):
+                    return fail(f"{name}_invalid_baseline")
+
+                eligible: list[CandidateSnapshot] = []
+                for group in partition_groups:
+                    if not all(self.cpu_is_ready(key) for key in group.keys):
+                        continue
+                    fallback = self._fallback_snapshot(
+                        "gpu", group.keys, request_id
+                    )
+                    source, cost = fallback
+                    if (
+                        source != "cpu_primary"
+                        or isinstance(cost, bool)
+                        or not isinstance(cost, (int, float))
+                        or not math.isfinite(float(cost))
+                        or not 0.0 <= float(cost) <= 1.0
+                    ):
+                        continue
+                    fallback_cache[group.content_id] = (
+                        source,
+                        float(cost),
+                    )
+                    eligible.append(snapshot(group))
+
+                diagnostics["planner_candidate_nodes"] += len(eligible)
+                if sum(
+                    candidate.release_units for candidate in eligible
+                ) < partition_units:
+                    return fail(f"{name}_insufficient_cpu_ready")
+
+                lru_plan = ExpectedRecoveryPlan(
+                    "lru", tuple(snapshot(group) for group in partition_lru)
+                )
+                reuse_plan = ExpectedRecoveryPlan(
+                    "reuse_prefix",
+                    tuple(snapshot(group) for group in partition_reuse),
+                )
+                part_diagnostics: dict[str, Any] = {}
+                planned = planner.plan_risk_budget_greedy(
+                    eligible,
+                    partition_units,
+                    lru_plan,
+                    reuse_plan,
+                    epsilon,
+                    diagnostics=part_diagnostics,
+                )
+                if planned is None:
+                    reason = str(
+                        part_diagnostics.get("fail_reason")
+                        or "plan_unavailable"
+                    )
+                    return fail(f"{name}_{reason}")
+
+                selected = tuple(
+                    group_by_content[cast(bytes, content_id)]
+                    for content_id in planned.content_ids
+                )
+                if (
+                    len({group.content_id for group in selected})
+                    != len(selected)
+                    or sum(group.release_units for group in selected)
+                    != partition_units
+                    or any(
+                        group.content_id not in partition_ids
+                        for group in selected
+                    )
+                ):
+                    return fail(f"{name}_inexact_release")
+
+                part_risk = planner.risk(planned.candidates)
+                part_budget = min(
+                    planner.risk(lru_plan.candidates),
+                    planner.risk(reuse_plan.candidates),
+                ) + epsilon * partition_units
+                if not math.isfinite(part_risk) or part_risk > part_budget:
+                    return fail(f"{name}_risk_budget_exceeded")
+                selected_parts.extend(selected)
+                partition_details.append(
+                    {
+                        "partition": name,
+                        "units": partition_units,
+                        "budget": part_budget,
+                        "risk": part_risk,
+                        "loss": planner.loss(planned.candidates),
+                        "lru_risk": planner.risk(lru_plan.candidates),
+                        "reuse_risk": planner.risk(
+                            reuse_plan.candidates
+                        ),
+                        "lru_loss": planner.loss(lru_plan.candidates),
+                        "reuse_loss": planner.loss(
+                            reuse_plan.candidates
+                        ),
+                        "candidate_count": len(partition_groups),
+                        "costed_candidate_count": len(eligible),
+                        "swaps": int(part_diagnostics.get("swaps", 0)),
+                        "evaluated_pairs": int(
+                            part_diagnostics.get("evaluated_pairs", 0)
+                        ),
+                    }
+                )
+                diagnostics["frontier_nodes"] += int(
+                    part_diagnostics.get("frontier_nodes", 0)
+                )
+                diagnostics["swaps"] = int(
+                    diagnostics.get("swaps", 0)
+                ) + int(part_diagnostics.get("swaps", 0))
+                diagnostics["evaluated_pairs"] = int(
+                    diagnostics.get("evaluated_pairs", 0)
+                ) + int(part_diagnostics.get("evaluated_pairs", 0))
+        except (AssertionError, KeyError, TypeError, ValueError):
+            return fail("invalid_snapshot")
+
+        recovery_groups = tuple(selected_parts)
+        if (
+            len({group.content_id for group in recovery_groups})
+            != len(recovery_groups)
+            or sum(group.release_units for group in recovery_groups)
+            != required_units
+        ):
+            return fail("merged_inexact_release")
+
+        try:
+            recovery_snapshots = tuple(
+                snapshot(group) for group in recovery_groups
+            )
+            lru_snapshots = tuple(snapshot(group) for group in lru_groups)
+            reuse_snapshots = tuple(
+                snapshot(group) for group in reuse_groups
+            )
+        except (TypeError, ValueError):
+            return fail("invalid_merged_snapshot")
+
+        risk = planner.risk(recovery_snapshots)
+        lru_risk = planner.risk(lru_snapshots)
+        reuse_risk = planner.risk(reuse_snapshots)
+        budget = min(lru_risk, reuse_risk) + epsilon * required_units
+        loss = planner.loss(recovery_snapshots)
+        lru_loss = planner.loss(lru_snapshots)
+        reuse_loss = planner.loss(reuse_snapshots)
+        diagnostics.update(
+            {
+                "partitions": tuple(partition_details),
+                "budget": budget,
+                "risk": risk,
+                "loss": loss,
+                "lru_risk": lru_risk,
+                "reuse_risk": reuse_risk,
+                "lru_loss": lru_loss,
+                "reuse_loss": reuse_loss,
+            }
+        )
+        if not math.isfinite(risk) or risk > budget:
+            diagnostics["fail_reason"] = "merged_risk_budget_exceeded"
+            return recovery_groups, False, diagnostics
+
+        _, _, strict_new = self._expected_recovery_plan_relationship(
+            available=True,
+            baseline_content_ids=(
+                group.content_id for group in lru_groups
+            ),
+            reuse_content_ids=(
+                group.content_id for group in reuse_groups
+            ),
+            recovery_content_ids=(
+                group.content_id for group in recovery_groups
+            ),
+        )
+        strict_loss_improvement = bool(
+            isinstance(loss, (int, float))
+            and math.isfinite(float(loss))
+            and isinstance(lru_loss, (int, float))
+            and math.isfinite(float(lru_loss))
+            and isinstance(reuse_loss, (int, float))
+            and math.isfinite(float(reuse_loss))
+            and float(loss) < min(float(lru_loss), float(reuse_loss))
+        )
+        participating = strict_new and strict_loss_improvement
+        diagnostics["strict_new"] = strict_new
+        diagnostics["strict_loss_improvement"] = strict_loss_improvement
+        diagnostics["fail_reason"] = (
+            None
+            if participating
+            else "not_strict_new"
+            if not strict_new
+            else "no_strict_loss_improvement"
+        )
+        return recovery_groups, participating, diagnostics
+
     def select_regret2_eviction(
         self,
         keys: Iterable[OffloadKey],
@@ -2387,7 +2702,12 @@ class SAVERPolicyCoordinator:
             if isinstance(tier, Tier)
             else str(tier).lower()
         )
-        groups = self._complete_regret2_groups(keys)
+        candidate_keys = tuple(keys)
+        if len(candidate_keys) != len(set(candidate_keys)):
+            return None
+        groups = self._complete_regret2_groups(candidate_keys)
+        if sum(group.release_units for group in groups) != len(candidate_keys):
+            return None
         lru_groups = self._take_regret2_groups(groups, required_units)
         if lru_groups is None:
             return None
@@ -2460,14 +2780,15 @@ class SAVERPolicyCoordinator:
             return None
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         recovery_groups: tuple[_Regret2CandidateGroup, ...] | None = None
-        risk_budget_gpu_disabled = bool(
+        risk_budget_gpu_applies = bool(
             self.expected_recovery_mode == "online"
             and self.expected_recovery_online_risk_budget > 0.0
             and tier_name == "gpu"
         )
+        risk_budget_participating = False
+        risk_budget_details: dict[str, Any] | None = None
         recovery_enabled = bool(
             self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES
-            and not risk_budget_gpu_disabled
             and (
                 self.expected_recovery_mode != "online"
                 or (
@@ -2477,7 +2798,24 @@ class SAVERPolicyCoordinator:
             )
         )
         if recovery_enabled:
-            if preserve_last_copy and copied_units is not None:
+            if risk_budget_gpu_applies:
+                (
+                    recovery_groups,
+                    risk_budget_participating,
+                    risk_budget_details,
+                ) = self._gpu_online_risk_budget_group_plan(
+                    groups,
+                    required_units,
+                    lru_groups=lru_groups,
+                    reuse_groups=value_groups,
+                    copied_groups=copied_groups,
+                    copied_units=copied_units,
+                    unique_groups=unique_groups,
+                    unique_units=unique_units,
+                    request_id=request_id,
+                    fallback_cache=fallback_cache,
+                )
+            elif preserve_last_copy and copied_units is not None:
                 copied_recovery = self._expected_recovery_group_plan(
                     copied_groups,
                     copied_units,
@@ -2502,6 +2840,13 @@ class SAVERPolicyCoordinator:
                     request_id=request_id,
                     fallback_cache=fallback_cache,
                 )
+        elif risk_budget_gpu_applies:
+            risk_budget_details = {
+                "epsilon": self.expected_recovery_online_risk_budget,
+                "planner": "greedy_swap",
+                "cache_hit": False,
+                "fail_reason": "source_guard_not_ready",
+            }
         base_plans = (
             self._regret2_plan(
                 REGRET2_EXPERTS[0],
@@ -2577,6 +2922,11 @@ class SAVERPolicyCoordinator:
             self.expected_recovery_mode == "online"
             and recovery_strict_new
             and recovery_plan is not None
+            and (
+                risk_budget_participating
+                if risk_budget_gpu_applies
+                else True
+            )
             and all(
                 source == "cpu_primary"
                 for source in recovery_plan.fallback_sources
@@ -2593,29 +2943,30 @@ class SAVERPolicyCoordinator:
             for plan in active_plans[1:]
         )
         if experts_agree and not direct_recovery:
-            if not risk_budget_gpu_disabled:
-                self._record_expected_recovery_plan_status(
-                    request_id=request_id,
-                    tier=tier_name,
-                    path="gpu_native",
-                    available=recovery_groups is not None,
-                    baseline_content_ids=(
-                        group.content_id for group in lru_groups
-                    ),
-                    reuse_content_ids=(
-                        group.content_id for group in value_groups
-                    ),
-                    recovery_content_ids=(
-                        (group.content_id for group in recovery_groups)
-                        if recovery_groups is not None
-                        else ()
-                    ),
-                    recovery_fallback_sources=(
-                        recovery_plan.fallback_sources
-                        if recovery_plan is not None
-                        else ()
-                    ),
-                )
+            self._record_expected_recovery_plan_status(
+                request_id=request_id,
+                tier=tier_name,
+                path="gpu_native",
+                available=recovery_groups is not None,
+                baseline_content_ids=(
+                    group.content_id for group in lru_groups
+                ),
+                reuse_content_ids=(
+                    group.content_id for group in value_groups
+                ),
+                recovery_content_ids=(
+                    (group.content_id for group in recovery_groups)
+                    if recovery_groups is not None
+                    else ()
+                ),
+                recovery_fallback_sources=(
+                    recovery_plan.fallback_sources
+                    if recovery_plan is not None
+                    else ()
+                ),
+                recovery_participating=online_recovery,
+                risk_budget_details=risk_budget_details,
+            )
             if self.expected_recovery_shadow:
                 self._record_expected_recovery_snapshot(
                     request_id=request_id,
@@ -2714,33 +3065,33 @@ class SAVERPolicyCoordinator:
             for content_id in decision.plan.logical_content_ids
             for key in selected_groups[content_id].keys
         )
-        if not risk_budget_gpu_disabled:
-            self._record_expected_recovery_plan_status(
-                request_id=request_id,
-                tier=tier_name,
-                path="gpu_native",
-                available=recovery_groups is not None,
-                baseline_content_ids=(
-                    group.content_id for group in lru_groups
-                ),
-                reuse_content_ids=(
-                    group.content_id for group in value_groups
-                ),
-                recovery_content_ids=(
-                    (group.content_id for group in recovery_groups)
-                    if recovery_groups is not None
-                    else ()
-                ),
-                recovery_fallback_sources=(
-                    recovery_plan.fallback_sources
-                    if recovery_plan is not None
-                    else ()
-                ),
-                selected_recovery=(
-                    decision.expert == "expected_recovery_cost"
-                ),
-                recovery_participating=online_recovery,
-            )
+        self._record_expected_recovery_plan_status(
+            request_id=request_id,
+            tier=tier_name,
+            path="gpu_native",
+            available=recovery_groups is not None,
+            baseline_content_ids=(
+                group.content_id for group in lru_groups
+            ),
+            reuse_content_ids=(
+                group.content_id for group in value_groups
+            ),
+            recovery_content_ids=(
+                (group.content_id for group in recovery_groups)
+                if recovery_groups is not None
+                else ()
+            ),
+            recovery_fallback_sources=(
+                recovery_plan.fallback_sources
+                if recovery_plan is not None
+                else ()
+            ),
+            selected_recovery=(
+                decision.expert == "expected_recovery_cost"
+            ),
+            recovery_participating=online_recovery,
+            risk_budget_details=risk_budget_details,
+        )
         if self.expected_recovery_shadow:
             self._record_expected_recovery_snapshot(
                 request_id=request_id,
@@ -3064,10 +3415,30 @@ class SAVERPolicyCoordinator:
             else None
         )
         started_ns = time.perf_counter_ns() if profile is not None else 0
-        cached_native = tuple(
-            candidates[handle][2]
-            for handle in native_handles
-            if candidates[handle][2] is not None
+        candidate_rows = tuple(candidates)
+        native = tuple(native_handles)
+        candidate_handles = tuple(row[0] for row in candidate_rows)
+        candidate_block_ids = tuple(row[1] for row in candidate_rows)
+        candidate_cached_keys = tuple(
+            key for _handle, _block_id, key in candidate_rows if key is not None
+        )
+        mapping_valid = bool(
+            0 < len(candidate_rows) <= 64
+            and candidate_handles == tuple(range(len(candidate_rows)))
+            and len(set(candidate_block_ids)) == len(candidate_block_ids)
+            and native == tuple(range(len(native)))
+            and len(native) <= len(candidate_rows)
+            and len(set(candidate_cached_keys))
+            == len(candidate_cached_keys)
+        )
+        cached_native = (
+            tuple(
+                cast(OffloadKey, candidate_rows[handle][2])
+                for handle in native
+                if candidate_rows[handle][2] is not None
+            )
+            if mapping_valid
+            else ()
         )
         candidate_done_ns = (
             time.perf_counter_ns() if profile is not None else 0
@@ -3077,7 +3448,7 @@ class SAVERPolicyCoordinator:
             _accumulate_hot_path(
                 profile,
                 "prepare_native_victims_candidate_keys",
-                sum(key is not None for _handle, _block_id, key in candidates),
+                len(candidate_cached_keys),
             )
             _accumulate_hot_path(
                 profile,
@@ -3089,6 +3460,14 @@ class SAVERPolicyCoordinator:
                 "prepare_native_victims_candidate_us",
                 (candidate_done_ns - started_ns) / 1_000.0,
             )
+        if not mapping_valid:
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    "prepare_native_victims_total_us",
+                    (candidate_done_ns - started_ns) / 1_000.0,
+                )
+            return None, None
         if not cached_native:
             if profile is not None:
                 _accumulate_hot_path(
@@ -3101,12 +3480,12 @@ class SAVERPolicyCoordinator:
             if self._prefix_closure is not None:
                 self._prefix_closure.record_gpu_decision(
                     request_id,
-                    candidates,
+                    candidate_rows,
                     cached_native,
                 )
             return None, None
         result = self.select_regret2_eviction(
-            (key for _handle, _block_id, key in candidates if key is not None),
+            candidate_cached_keys,
             len(cached_native),
             tier=Tier.GPU,
             request_id=request_id,
@@ -3125,7 +3504,7 @@ class SAVERPolicyCoordinator:
             if self._prefix_closure is not None:
                 self._prefix_closure.record_gpu_decision(
                     request_id,
-                    candidates,
+                    candidate_rows,
                     cached_native,
                 )
             if profile is not None:
@@ -3136,25 +3515,70 @@ class SAVERPolicyCoordinator:
                 )
             return None, None
         selected_keys, token, _reason = result
+        selected_groups = self._complete_regret2_groups(selected_keys)
+        selected_complete = bool(
+            len(selected_keys) == len(cached_native)
+            and len(set(selected_keys)) == len(selected_keys)
+            and sum(group.release_units for group in selected_groups)
+            == len(selected_keys)
+        )
+        handles_by_key: dict[OffloadKey, list[int]] = {}
+        for handle, _block_id, key in candidate_rows:
+            if key is not None:
+                handles_by_key.setdefault(key, []).append(handle)
+        mapping_valid = bool(
+            selected_complete
+            and all(
+                len(handles_by_key.get(key, ())) == 1
+                for key in selected_keys
+            )
+        )
+        selected_cached_handles = (
+            tuple(handles_by_key[key][0] for key in selected_keys)
+            if mapping_valid
+            else ()
+        )
+        selected_iter = iter(selected_cached_handles)
+        selected_handles = (
+            tuple(
+                handle if candidate_rows[handle][2] is None else next(selected_iter)
+                for handle in native
+            )
+            if mapping_valid
+            else ()
+        )
+        mapping_valid = bool(
+            mapping_valid
+            and len(selected_handles) == len(native)
+            and len(set(selected_handles)) == len(selected_handles)
+        )
+        if not mapping_valid or selected_keys == cached_native:
+            self.discard_regret2_selection(token)
+            selected_content_ids = tuple(
+                group.content_id for group in selected_groups
+            )
+            self._expected_recovery_pending_decisions.pop(
+                (request_id, "gpu", selected_content_ids), None
+            )
+            if self._prefix_closure is not None:
+                self._prefix_closure.record_gpu_decision(
+                    request_id,
+                    candidate_rows,
+                    cached_native,
+                )
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    "prepare_native_victims_total_us",
+                    (time.perf_counter_ns() - started_ns) / 1_000.0,
+                )
+            return None, None
         if self._prefix_closure is not None:
             self._prefix_closure.record_gpu_decision(
                 request_id,
-                candidates,
+                candidate_rows,
                 selected_keys,
             )
-        handle_by_key = {
-            key: handle
-            for handle, _block_id, key in candidates
-            if key is not None
-        }
-        blank_handles = [
-            handle
-            for handle in native_handles
-            if candidates[handle][2] is None
-        ]
-        selected_handles = tuple(
-            (*blank_handles, *(handle_by_key[key] for key in selected_keys))
-        )
         if profile is not None:
             _accumulate_hot_path(
                 profile,
@@ -3166,12 +3590,7 @@ class SAVERPolicyCoordinator:
                 "prepare_native_victims_total_us",
                 (time.perf_counter_ns() - started_ns) / 1_000.0,
             )
-        return (
-            token,
-            None
-            if selected_handles == tuple(native_handles)
-            else selected_handles,
-        )
+        return token, selected_handles
 
     def close_native_victims(
         self,
@@ -3188,30 +3607,55 @@ class SAVERPolicyCoordinator:
                 selected_keys,
                 applied_keys,
             )
+        selected_groups = self._complete_regret2_groups(selected_keys)
+        applied_groups = self._complete_regret2_groups(applied_keys)
+        selected_complete = bool(
+            len(selected_keys) == len(set(selected_keys))
+            and sum(group.release_units for group in selected_groups)
+            == len(selected_keys)
+        )
+        applied_complete = bool(
+            len(applied_keys) == len(set(applied_keys))
+            and sum(group.release_units for group in applied_groups)
+            == len(applied_keys)
+        )
+        exact_application = bool(
+            selected_complete
+            and applied_complete
+            and selected_keys == applied_keys
+        )
         selected_content_ids = tuple(
-            group.content_id
-            for group in self._complete_regret2_groups(selected_keys)
+            group.content_id for group in selected_groups
         )
-        decision_id = self._expected_recovery_pending_decisions.pop(
-            (request_id, "gpu", selected_content_ids), None
-        )
-        if decision_id is not None and self.metrics is not None:
-            self.metrics.record(
-                "erc_decision_applied",
-                success=selected_keys == applied_keys,
-                decision_id=decision_id,
-                request_id=request_id,
-                tier="gpu",
-                selected_content_ids_hex=[
-                    content_id.hex() for content_id in selected_content_ids
-                ],
-                applied_content_ids_hex=[
-                    group.content_id.hex()
-                    for group in self._complete_regret2_groups(applied_keys)
-                ],
-                selected_key_blocks=len(selected_keys),
-                applied_key_blocks=len(applied_keys),
+        pending_keys = (
+            ((request_id, "gpu", selected_content_ids),)
+            if selected_complete
+            else tuple(
+                key
+                for key in self._expected_recovery_pending_decisions
+                if key[0] == request_id and key[1] == "gpu"
             )
+        )
+        for pending_key in pending_keys:
+            decision_id = self._expected_recovery_pending_decisions.pop(
+                pending_key, None
+            )
+            if decision_id is not None and self.metrics is not None:
+                self.metrics.record(
+                    "erc_decision_applied",
+                    success=exact_application,
+                    decision_id=decision_id,
+                    request_id=request_id,
+                    tier="gpu",
+                    selected_content_ids_hex=[
+                        content_id.hex() for content_id in selected_content_ids
+                    ],
+                    applied_content_ids_hex=[
+                        group.content_id.hex() for group in applied_groups
+                    ],
+                    selected_key_blocks=len(selected_keys),
+                    applied_key_blocks=len(applied_keys),
+                )
         self.close_regret2_eviction(
             token,
             selected_keys,

@@ -79,6 +79,12 @@ vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue �
 
 `lru`与`chain` connector传入`None`；`regret2`传入有界adapter，GPU已计算的完整块仍由原生APC分配和释放。
 
+三专家 online 且 risk budget 为正时，ERC 只能在该 ≤64 窗口内做 bounded greedy swap。它不扫描全局
+resident index、不缓存 scheduler legality，只接纳已有完整 CPU primary 的候选。duplicate-first 先固定
+last-copy 分区和配额；每个分区及合并结果都独立复核 risk budget，第三计划还必须 strict-new 且 expected
+loss 严格优于两个基线。符合条件也只作为 Regret2 第三臂参与；任何映射、不完整组、source maturity、成本
+或 exact-applied 失败都退回两专家/native 路径。
+
 ## 指标
 
 原生 runner 记录 request/output/total-token throughput、goodput、TTFT/E2E、系统资源和 raw tier

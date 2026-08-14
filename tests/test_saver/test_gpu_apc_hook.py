@@ -16,6 +16,8 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_offload.base import ReqContext
 
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+
 
 def _key(content: int, group: int = 0) -> bytes:
     return bytes([content]) * 16 + group.to_bytes(4, "big")
@@ -331,6 +333,133 @@ def test_hook_can_replace_native_victim_by_free_queue_handle() -> None:
     ]
 
 
+@pytest.mark.parametrize("blank_position", (0, 1, 2))
+def test_policy_logical_native_equivalence_preserves_blank_order_without_token(
+    blank_position: int,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+    )
+    coordinator._step = 64
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator._expected_recovery_source_samples = 48
+    native_keys = iter((_key(60), _key(61)))
+    rows = []
+    for handle in range(3):
+        key = None if handle == blank_position else next(native_keys)
+        rows.append((handle, 100 + handle, key))
+        if key is not None:
+            coordinator.mark_cpu_resident(key, True)
+    extra = _key(62)
+    coordinator.mark_cpu_resident(extra, True)
+    rows.append((3, 103, extra))
+
+    token, alternate = coordinator.prepare_native_victims(
+        f"blank-{blank_position}", tuple(rows), (0, 1, 2)
+    )
+
+    assert token is None
+    assert alternate is None
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+
+
+@pytest.mark.parametrize(
+    ("epsilon", "cpu_ready"),
+    ((0.0, True), (0.05, False)),
+)
+def test_policy_zero_epsilon_or_unavailable_erc_keeps_native_handles(
+    epsilon: float,
+    cpu_ready: bool,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=epsilon,
+    )
+    coordinator._step = 64
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator._expected_recovery_source_samples = 48
+    keys = (_key(75), _key(76), _key(77))
+    if cpu_ready:
+        for key in keys:
+            coordinator.mark_cpu_resident(key, True)
+    rows = tuple(
+        (handle, 200 + handle, key) for handle, key in enumerate(keys)
+    )
+
+    assert coordinator.prepare_native_victims(
+        "native-fallback", rows, (0, 1)
+    ) == (None, None)
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+
+
+def test_policy_alternate_mapping_keeps_native_blank_in_physical_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    first, second, replacement, tail = (
+        _key(63),
+        _key(64),
+        _key(65),
+        _key(66),
+    )
+    rows = (
+        (0, 100, first),
+        (1, 101, None),
+        (2, 102, second),
+        (3, 103, replacement),
+        (4, 104, tail),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "select_regret2_eviction",
+        lambda *_args, **_kwargs: ((replacement, tail), None, "test"),
+    )
+
+    token, alternate = coordinator.prepare_native_victims(
+        "blank-alternate", rows, (0, 1, 2)
+    )
+
+    assert token is None
+    assert alternate == (3, 1, 4)
+
+
+@pytest.mark.parametrize(
+    "rows,native",
+    (
+        (((0, 100, _key(67)), (0, 101, _key(68))), (0,)),
+        (((0, 100, _key(67)), (1, 100, _key(68))), (0,)),
+        (((0, 100, _key(67)), (1, 101, _key(67))), (0,)),
+        (((0, 100, _key(67)), (1, 101, _key(68))), (1,)),
+    ),
+)
+def test_policy_invalid_native_mapping_fails_closed(
+    rows: tuple[tuple[int, int, bytes], ...],
+    native: tuple[int, ...],
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+
+    assert coordinator.prepare_native_victims(
+        "invalid-mapping", rows, native
+    ) == (None, None)
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+
+
 @pytest.mark.parametrize("handles", ((0, 0, 2), (-1, 1, 2), (0, 1, 9)))
 def test_invalid_alternate_handles_leave_allocator_unchanged(handles) -> None:
     pool = BlockPool(num_gpu_blocks=6, enable_caching=True, hash_block_size=16)
@@ -386,6 +515,9 @@ def test_blank_native_batch_does_not_call_or_scan_hook_window() -> None:
 
 
 def test_more_than_64_blocks_stays_entirely_native() -> None:
+    source = inspect.getsource(BlockPool.get_new_blocks)
+    assert "not 0 < num_blocks <= 64" in source
+    assert "len(window) < 64" in source
     pool = BlockPool(num_gpu_blocks=70, enable_caching=True, hash_block_size=16)
     blocks = pool.get_new_blocks(65)
     for index, block in enumerate(blocks):
