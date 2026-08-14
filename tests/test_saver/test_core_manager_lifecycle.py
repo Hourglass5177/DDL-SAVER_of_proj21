@@ -560,14 +560,19 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
 
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = Scheduler()
-    request = SimpleNamespace(request_id="base-owner", prefill_stats=object())
+    request = SimpleNamespace(
+        request_id="base-owner", prefill_stats=object(), num_preemptions=0
+    )
 
     assert connector.get_num_new_matched_tokens(request, 96) == (64, True)
-    request.prefill_stats = None
+    request.num_preemptions = 1
     assert connector.get_num_new_matched_tokens(request, 64) == (64, True)
+    request.prefill_stats = None
+    assert connector.get_num_new_matched_tokens(request, 32) == (64, True)
     assert manager.positions == [
         (request.request_id, 3, True),
         (request.request_id, 2, False),
+        (request.request_id, 1, False),
     ]
 
 

@@ -44,6 +44,9 @@ class SAVEROffloadingConnector(OffloadingConnector):
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
+        initial_prefill = (
+            request.prefill_stats is not None and request.num_preemptions == 0
+        )
         if self.connector_scheduler.active_kv_streaming:
             group_config = self.connector_scheduler.config.kv_group_configs[0]
             manager = self.connector_scheduler.manager
@@ -72,7 +75,7 @@ class SAVEROffloadingConnector(OffloadingConnector):
             manager.set_external_lookup_position_base(
                 request.request_id,
                 num_computed_tokens // group_config.offloaded_block_size,
-                initial_prefill=request.prefill_stats is not None,
+                initial_prefill=initial_prefill,
             )
             return self.connector_scheduler.get_num_new_matched_tokens(
                 request, num_computed_tokens
@@ -81,7 +84,7 @@ class SAVEROffloadingConnector(OffloadingConnector):
         self.connector_scheduler.manager.set_external_lookup_position_base(
             request.request_id,
             num_computed_tokens // group_config.offloaded_block_size,
-            initial_prefill=request.prefill_stats is not None,
+            initial_prefill=initial_prefill,
         )
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens

@@ -34,9 +34,11 @@
 - scorecard 每个场景固定输出五个指标组：跨请求有效上下文容量、连续物理复用率、总 token 吞吐、外部 KV 访问
   延迟、资源使用；不跨场景平均。
 - 外部 CPU/SSD→GPU 完成事件显式记录 `prefill_scope=initial|post_preemption`。该身份直接来自 vLLM
-  `Request.prefill_stats` 生命周期，并沿 lookup、promotion scan/plan、load attribution 和 reducer 传递；只有首次
-  prefill 参与跨请求物理前缀归因。抢占后的请求内恢复仍纳入外部访问延迟和严格 KV-group 校验，但不冒充跨请求
-  命中，也不会因与首次位置重叠而误判整次运行无效。
+  `Request.prefill_stats` 与 `num_preemptions` 生命周期，并沿 lookup、promotion scan/plan、load attribution 和
+  reducer 传递；只有未发生抢占的首次 prefill 参与跨请求物理前缀归因。抢占后的请求内恢复仍纳入外部访问延迟
+  和严格 KV-group 校验，但不冒充跨请求命中，也不会因与首次位置重叠而误判整次运行无效。
+- 锁定 vLLM patch 只在 `num_preemptions == 0` 时写入首次 `PrefillStats`，避免首输出前发生抢占时，恢复阶段的
+  GPU-local/external cache 数覆盖 API 初始统计并换一种来源身份进入跨请求物理复用率。
 - load 的逻辑位置以 vLLM 当前 lookup batch 逐键提供的 offset 为权威来源，与 promotion 的 CPU/SSD 来源归因
   解耦。只有全部 loaded key 都有无冲突的验证位置时才授予 `full_prefix`；位置缺失、重复冲突或不完整 batch
   均降为 `load_batch_only`。这同时覆盖多 KV-group、异步 pending→ready 重试和逆序 lookup，promotion scan/plan
@@ -57,6 +59,8 @@ lookup batch 权威位置修复及独立审计后，相关生命周期、prefix 
 `compileall` 与 `git diff --check` 通过。
 三专家 fallback 等价性与分层仲裁修复完成 `159 passed, 2 warnings` 的核心回归，并完成 Release 全仓
 `681 passed, 20 warnings` 复核。
+抢占恢复初始统计修复及一次独立只读审计后，connector、active-KV、native reducer 与 runner bridge 完成
+`134 passed, 20 warnings` 的聚焦回归；锁定 patch 可从当前 vLLM 环境完整反向校验。
 测试通过不等于云端性能收益，只有完整 8+2 scorecard 产生后才可讨论五指标结论：
 
 ```bash
@@ -88,3 +92,8 @@ resource 资格。该单点同时暴露策略回归：连续物理复用率 LRU/
 机会被 source guard 拦截。根因不是“第三专家反馈无效”，而是三专家 arm 在 ERC 缺席时仍用 v3 更新基础专家，
 并且可选 roster 暴露会扰动基础平滑轮转。当前 checkout 已修复这两项语义，下一步必须在全新结果根重跑同一
 三臂点；单个 WSS 点不构成跨请求有效上下文扩展倍数，容量倍数仍只由每场景完整 10 点轴确定。
+
+分层仲裁修复后的首个新结果根中，LRU 已合格，但二专家因一个首输出前抢占恢复 batch 被误标为 initial 而触发
+`initial_external_position_exceeds_api_cached_tokens`，driver 按正确性底线在三专家前停止。根因现已闭合：
+connector 与锁定 vLLM patch 同时区分首次 prefill 和抢占恢复。该失败根只保留作证据，不静默重试；下一步在新
+commit、新结果根运行同一固定点三臂，确认计量资格和策略修复效果。

@@ -220,8 +220,13 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
     pool = BlockPool(num_gpu_blocks=160, enable_caching=True, hash_block_size=16)
     pool.reserve_active_kv_scratch(64)
     scratch_updates = []
+    lookup_scopes = []
+
+    def record_lookup_scope(request_id, position, *, initial_prefill):
+        lookup_scopes.append((request_id, position, initial_prefill))
+
     manager = SimpleNamespace(
-        set_external_lookup_position_base=lambda *args, **kwargs: None,
+        set_external_lookup_position_base=record_lookup_scope,
         set_active_kv_scratch_block_ids=lambda ids: scratch_updates.append(
             tuple(ids)
         ),
@@ -252,6 +257,7 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         active_kv_streaming=True,
         skip_reading_prefix_cache=True,
         prefill_stats=object(),
+        num_preemptions=0,
     )
 
     assert connector.get_num_new_matched_tokens(boundary, 0) == (None, False)
@@ -265,6 +271,11 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         1280,
         True,
     )
+    boundary.num_preemptions = 1
+    assert connector.get_num_new_matched_tokens(boundary, 1280) == (
+        1280,
+        True,
+    )
 
     larger_output = SimpleNamespace(
         request_id="larger-output",
@@ -273,6 +284,7 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         active_kv_streaming=True,
         skip_reading_prefix_cache=True,
         prefill_stats=object(),
+        num_preemptions=0,
     )
     assert connector.get_num_new_matched_tokens(larger_output, 0) == (
         1280,
@@ -283,6 +295,11 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
     assert scratch_updates[-1] == tuple(
         block.block_id for block in pool.active_kv_scratch_blocks
     )
+    assert lookup_scopes[-3:] == [
+        ("boundary", 80, True),
+        ("boundary", 80, False),
+        ("larger-output", 0, True),
+    ]
 
 
 @pytest.mark.parametrize(

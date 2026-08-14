@@ -2052,7 +2052,17 @@ index 889232c..5195ea9 100644
 
                  # try to promote blocked statuses while traversing skipped queue.
                  if self._is_blocked_waiting_status(
-@@ -793,6 +800,7 @@ class Scheduler(SchedulerInterface):
+@@ -656,5 +663,8 @@ class Scheduler(SchedulerInterface):
+                     # Track first scheduled prefill, not post-preemption repeat prefills
+-                    if request.prefill_stats is not None:
++                    if (
++                        request.prefill_stats is not None
++                        and request.num_preemptions == 0
++                    ):
+                         assert num_computed_tokens <= request.num_prompt_tokens
+                         request.prefill_stats.set(
+                             num_prompt_tokens=request.num_prompt_tokens,
+@@ -793,6 +803,7 @@ class Scheduler(SchedulerInterface):
                      if (
                          self.connector_prefix_cache_stats is not None
                          and connector_prefix_cache_queries != 0
