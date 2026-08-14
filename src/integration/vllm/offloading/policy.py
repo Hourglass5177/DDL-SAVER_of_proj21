@@ -4178,6 +4178,9 @@ class SAVERPolicyCoordinator:
             before_physical_miss, before_recovery_cost = (
                 self.regret2_engine.loss_components
             )
+            before_loss_semantics = (
+                self.regret2_engine.applied_loss_semantic_counts
+            )
             commit = self.regret2_engine.finish_request(
                 req_id,
                 commit_allowed=commit_allowed,
@@ -4197,11 +4200,34 @@ class SAVERPolicyCoordinator:
                     physical_miss, recovery_cost = (
                         self.regret2_engine.loss_components
                     )
+                    after_loss_semantics = (
+                        self.regret2_engine.applied_loss_semantic_counts
+                    )
+                    semantic_deltas = {
+                        semantics: (
+                            after_loss_semantics.get(semantics, 0)
+                            - before_loss_semantics.get(semantics, 0)
+                        )
+                        for semantics in after_loss_semantics
+                    }
+                    applied_semantics = tuple(
+                        semantics
+                        for semantics, count in semantic_deltas.items()
+                        if count
+                    )
                     feedback_fields.update(
                         {
                             "loss_semantics": (
+                                "none"
+                                if not applied_semantics
+                                else applied_semantics[0]
+                                if len(applied_semantics) == 1
+                                else "mixed"
+                            ),
+                            "configured_loss_semantics": (
                                 self.regret2_engine.loss_semantics
                             ),
+                            "applied_loss_semantic_counts": semantic_deltas,
                             "physical_miss_loss": (
                                 physical_miss - before_physical_miss
                             ),

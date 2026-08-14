@@ -1,6 +1,6 @@
 # DDL-SAVER 当前状态（2026-08-15）
 
-本页只记录当前 checkout 已实现的合同和本地检查，不记录云端或历史性能收益。
+本页记录当前 checkout 已实现的合同、本地检查和用于下一步决策的阶段性云端证据；单点诊断不写成正式收益。
 
 ## 已实现
 
@@ -41,6 +41,10 @@
   解耦。只有全部 loaded key 都有无冲突的验证位置时才授予 `full_prefix`；位置缺失、重复冲突或不完整 batch
   均降为 `load_batch_only`。这同时覆盖多 KV-group、异步 pending→ready 重试和逆序 lookup，promotion scan/plan
   不得用派生顺序覆盖上游位置。
+- 三专家 Regret2 使用分层平滑仲裁：ERC gate 只决定基础二专家组与第三专家之间的份额，只有 gate 选择基础组时
+  才推进 LRU/reuse 内部轮转，避免可公度周期锁相和正权重专家饥饿；正式 roster 按专家名识别，顺序不影响语义。
+  ERC 未参与的 action 严格使用二专家 `recovery_cost_v2`，ERC 参与时才使用 `physical_hit_cost_v3`。每次 clean
+  feedback 显式报告 configured 与实际 `v2`/`v3`/`mixed` 计数，不能再把 fallback 反馈误标为 v3。
 
 ## 本地检查
 
@@ -51,6 +55,8 @@
 lookup batch 权威位置修复及独立审计后，相关生命周期、prefix closure、scorecard 与 runner 回归完成
 `136 passed, 2 warnings`，并完成 Release 全仓 `675 passed, 20 warnings` 复核；受影响文件 Ruff、
 `compileall` 与 `git diff --check` 通过。
+三专家 fallback 等价性与分层仲裁修复完成 `159 passed, 2 warnings` 的核心回归，并完成 Release 全仓
+`681 passed, 20 warnings` 复核。
 测试通过不等于云端性能收益，只有完整 8+2 scorecard 产生后才可讨论五指标结论：
 
 ```bash
@@ -75,3 +81,10 @@ scheduled prefill，而后续抢占恢复仍会产生合法 external-load；此�
 路径均已加入回归。旧运行仅保留作根因证据，不进入正式结论。下一步是在新事件合同上重跑该三臂代表点，再根据
 真实 ERC 漏斗决定策略单变量优化与正式 8+2 容量轴执行顺序。第三专家收益在合格三臂云端结果产生前保持
 “尚未证实”。
+
+新事件合同上的 LongDoc/WSS=576/n800 三臂固定点已全部通过 correctness、physical、tier pressure、output 与
+resource 资格。该单点同时暴露策略回归：连续物理复用率 LRU/二专家/三专家分别为
+`67.96%/66.79%/60.05%`，三专家仅有 32/1953 个 ERC opportunity 合格、3 次被选且都在 CPU；GPU 的 1814 次
+机会被 source guard 拦截。根因不是“第三专家反馈无效”，而是三专家 arm 在 ERC 缺席时仍用 v3 更新基础专家，
+并且可选 roster 暴露会扰动基础平滑轮转。当前 checkout 已修复这两项语义，下一步必须在全新结果根重跑同一
+三臂点；单个 WSS 点不构成跨请求有效上下文扩展倍数，容量倍数仍只由每场景完整 10 点轴确定。

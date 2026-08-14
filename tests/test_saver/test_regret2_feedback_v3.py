@@ -291,7 +291,7 @@ def test_v3_feedback_abort_rearms_without_training() -> None:
                 _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
                 _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
             ),
-            {"lru": -1.0, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0},
+            {"lru": 0.0, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0},
         ),
         (
             _THREE_EXPERTS,
@@ -326,6 +326,59 @@ def test_v3_two_and_three_expert_subsets_only_update_participants(
     assert engine.state_summary()["tiers"]["gpu"][
         "scores_by_expert"
     ] == pytest.approx(expected)
+
+
+def test_three_expert_fallback_preserves_two_expert_feedback_semantics() -> None:
+    two = Regret2Engine(loss_semantics="recovery_cost_v2")
+    three = _v3_engine(experts=_THREE_EXPERTS)
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"other", 1, 2, "recompute", 1.0)),
+    )
+    for engine in (two, three):
+        _select_and_commit(engine, plans)
+        assert engine.observe_access(
+            "feedback",
+            b"chosen",
+            source="cpu_primary",
+            cost=0.4,
+            epoch=1,
+        ) == 1
+        engine.finish_request("feedback", commit_allowed=True)
+
+    two_scores = two.state_summary()["tiers"]["gpu"]["scores_by_expert"]
+    three_scores = three.state_summary()["tiers"]["gpu"]["scores_by_expert"]
+    assert {
+        expert: three_scores[expert] for expert in ("lru", "reuse_prefix")
+    } == pytest.approx(two_scores)
+    assert three_scores["expected_recovery_cost"] == 0.0
+
+    two_next = two.select("gpu", "next-two", plans)
+    three_next = three.select("gpu", "next-three", plans)
+    assert two_next is not None
+    assert three_next is not None
+    assert three_next.expert == two_next.expert
+
+
+def test_custom_three_expert_subset_keeps_configured_v3_semantics() -> None:
+    engine = _v3_engine(experts=("first", "second", "third"))
+    plans = (
+        _plan("first", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("second", (b"other", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, plans)
+    assert engine.observe_access(
+        "feedback",
+        b"chosen",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=1,
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    assert engine.state_summary()["tiers"]["gpu"]["scores"] == pytest.approx(
+        (-0.02, 0.0, 0.0)
+    )
 
 
 def test_default_v2_matches_explicit_v2_field_for_field() -> None:
@@ -432,8 +485,86 @@ def test_v3_feedback_events_and_summary_report_components() -> None:
         if name == "regret2_policy_summary"
     )
     assert clean["loss_semantics"] == "physical_hit_cost_v3"
+    assert clean["configured_loss_semantics"] == "physical_hit_cost_v3"
+    assert clean["applied_loss_semantic_counts"] == {
+        "recovery_cost_v2": 0,
+        "physical_hit_cost_v3": 1,
+    }
     assert clean["physical_miss_loss"] == pytest.approx(1.0)
     assert clean["recovery_cost_loss"] == 0.0
     assert summary["loss_semantics"] == "physical_hit_cost_v3"
     assert summary["physical_miss_loss"] == pytest.approx(1.0)
     assert summary["recovery_cost_loss"] == 0.0
+
+
+def test_formal_three_expert_feedback_reports_fallback_and_mixed_semantics() -> None:
+    class Metrics:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, object]]] = []
+
+        def record(self, event: str, **fields: object) -> None:
+            self.events.append((event, fields))
+
+    metrics = Metrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        regret2_loss_semantics="physical_hit_cost_v3",
+        expected_recovery_mode="online",
+        metrics=metrics,
+    )
+    engine = coordinator.regret2_engine
+    assert engine is not None
+    base_plans = (
+        _plan("lru", (b"base", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"base-other", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, base_plans, request_id="base-action")
+
+    triple_plans = (
+        _plan("lru", (b"triple-lru", 1, 3, "cpu_primary", 0.2)),
+        _plan(
+            "reuse_prefix",
+            (b"triple-reuse", 1, 4, "recompute", 1.0),
+        ),
+        _plan(
+            "expected_recovery_cost",
+            (b"triple-erc", 1, 5, "cpu_primary", 0.1),
+        ),
+    )
+    triple = engine.select("gpu", "triple-action", triple_plans)
+    assert triple is not None
+    assert engine.close_applied(
+        triple.token,
+        triple.plan.logical_content_ids,
+        triple.plan.release_units,
+    )
+    engine.finish_request("triple-action", commit_allowed=True)
+
+    coordinator.stage_hits("feedback", ())
+    assert engine.observe_access(
+        "feedback", b"base", source="cpu_primary", cost=0.4, epoch=1
+    ) == 1
+    triple_content = triple.plan.logical_content_ids[0]
+    triple_epoch = triple.plan.residency_epochs[0]
+    assert engine.observe_access(
+        "feedback",
+        triple_content,
+        source="cpu_primary",
+        cost=0.4,
+        epoch=triple_epoch,
+    ) == 1
+    coordinator.finish_request("feedback")
+
+    clean = next(
+        fields
+        for name, fields in metrics.events
+        if name == "regret2_clean_feedback"
+        and fields["request_id"] == "feedback"
+    )
+    assert clean["loss_semantics"] == "mixed"
+    assert clean["configured_loss_semantics"] == "physical_hit_cost_v3"
+    assert clean["applied_loss_semantic_counts"] == {
+        "recovery_cost_v2": 1,
+        "physical_hit_cost_v3": 1,
+    }

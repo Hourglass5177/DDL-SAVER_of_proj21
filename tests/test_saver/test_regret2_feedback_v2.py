@@ -600,7 +600,7 @@ def test_plan_tuple_order_is_not_used_as_the_global_expert_index() -> None:
     ).published_decisions == 1
 
 
-def test_each_participating_expert_set_has_independent_smooth_currents() -> None:
+def test_baseline_currents_survive_optional_third_expert_exposure() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     by_expert = {
         "lru": _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
@@ -625,10 +625,8 @@ def test_each_participating_expert_set_has_independent_smooth_currents() -> None
     assert choose(
         "pair-lru-recovery", ("expected_recovery_cost", "lru")
     ) == "lru"
-    assert choose("all", tuple(reversed(_THREE_EXPERTS))) == "lru"
-    assert choose("pair-lru-reuse-2", ("lru", "reuse_prefix")) == (
-        "reuse_prefix"
-    )
+    assert choose("all", tuple(reversed(_THREE_EXPERTS))) == "reuse_prefix"
+    assert choose("pair-lru-reuse-2", ("lru", "reuse_prefix")) == "lru"
 
     tier = engine.state_summary()["tiers"]["gpu"]
     assert tier["selections"] == (3, 1, 0)
@@ -645,6 +643,93 @@ def test_each_participating_expert_set_has_independent_smooth_currents() -> None
         ("lru", "reuse_prefix"),
         ("lru", "expected_recovery_cost"),
     }
+
+
+def test_optional_third_expert_preserves_baseline_arbitration_sequence() -> None:
+    two = Regret2Engine()
+    three = Regret2Engine(
+        experts=_THREE_EXPERTS, third_expert_prior=4.5
+    )
+    baseline = (
+        _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 2, "recompute", 0.8)),
+    )
+    recovery = _plan(
+        "expected_recovery_cost",
+        (b"recovery", 3, "cpu_primary", 0.1),
+    )
+    selected_third = 0
+    baseline_index = 0
+
+    for index in range(64):
+        three_decision = three.select(
+            "gpu", f"three-{index}", (*baseline, recovery)
+        )
+        assert three_decision is not None
+        if three_decision.expert == "expected_recovery_cost":
+            selected_third += 1
+        else:
+            two_decision = two.select(
+                "gpu", f"two-{baseline_index}", baseline
+            )
+            assert two_decision is not None
+            assert three_decision.expert == two_decision.expert
+            assert two.discard(two_decision.token)
+            baseline_index += 1
+        assert three.discard(three_decision.token)
+
+    assert selected_third > 0
+
+
+def test_third_gate_preserves_global_weight_mass() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    engine._tiers["gpu"].scores[:] = [
+        -2.0 * math.log(2.0),
+        -2.0 * math.log(2.0),
+        0.0,
+    ]
+    plans = (
+        _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 2, "recompute", 0.8)),
+        _plan(
+            "expected_recovery_cost",
+            (b"recovery", 3, "cpu_primary", 0.1),
+        ),
+    )
+
+    for index in range(512):
+        decision = engine.select("gpu", f"weighted-{index}", plans)
+        assert decision is not None
+        assert engine.discard(decision.token)
+
+    selections = engine.state_summary()["tiers"]["gpu"][
+        "selections_by_expert"
+    ]
+    assert selections["expected_recovery_cost"] / 512 == pytest.approx(
+        0.5, abs=0.01
+    )
+    assert selections["lru"] / 512 == pytest.approx(0.25, abs=0.01)
+    assert selections["reuse_prefix"] / 512 == pytest.approx(0.25, abs=0.01)
+
+
+def test_reordered_optional_roster_keeps_baseline_currents() -> None:
+    engine = Regret2Engine(
+        experts=("expected_recovery_cost", "reuse_prefix", "lru"),
+        third_expert_prior=4.5,
+    )
+    lru = _plan("lru", (b"lru", 1, "cpu_primary", 0.2))
+    reuse = _plan("reuse_prefix", (b"reuse", 2, "recompute", 0.8))
+    recovery = _plan(
+        "expected_recovery_cost",
+        (b"recovery", 3, "cpu_primary", 0.1),
+    )
+
+    first = engine.select("gpu", "first", (lru, reuse))
+    exposed = engine.select("gpu", "exposed", (recovery, lru, reuse))
+    second = engine.select("gpu", "second", (reuse, lru))
+    assert first is not None and first.expert == "lru"
+    assert exposed is not None and exposed.expert == "reuse_prefix"
+    assert second is not None and second.expert == "lru"
 
 
 def test_third_expert_prior_penalizes_only_effective_weight() -> None:

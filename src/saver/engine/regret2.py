@@ -111,6 +111,9 @@ class _TierState:
     subset_currents: dict[tuple[int, ...], list[float]] = field(
         default_factory=dict
     )
+    third_gate_currents: list[float] = field(
+        default_factory=lambda: [1.0, 0.0]
+    )
 
 
 @dataclass(frozen=True)
@@ -138,6 +141,7 @@ class _AppliedDecision:
     plans: tuple[Regret2Plan, ...]
     participants: tuple[int, ...]
     selected_expert: int
+    loss_semantics: str
     candidates: dict[bytes, _ActionCandidate]
     remaining: set[bytes]
     applied_seq: int
@@ -334,6 +338,10 @@ class Regret2Engine:
         self._cost_emas: dict[str, float] = {}
         self._physical_miss_loss = 0.0
         self._recovery_cost_loss = 0.0
+        self._applied_loss_semantic_counts = {
+            "recovery_cost_v2": 0,
+            "physical_hit_cost_v3": 0,
+        }
 
     @property
     def cost_feedback_enabled(self) -> bool:
@@ -346,6 +354,16 @@ class Regret2Engine:
     @property
     def loss_components(self) -> tuple[float, float]:
         return self._physical_miss_loss, self._recovery_cost_loss
+
+    @property
+    def applied_loss_semantic_counts(self) -> dict[str, int]:
+        return dict(self._applied_loss_semantic_counts)
+
+    def _uses_optional_recovery_expert(self) -> bool:
+        return len(self._experts) == 3 and frozenset(self._experts) == {
+            *REGRET2_EXPERTS,
+            REGRET2_THIRD_EXPERT,
+        }
 
     def _normalized_plans(
         self, plans: tuple[Regret2Plan, ...]
@@ -408,29 +426,98 @@ class Regret2Engine:
             state.clean_feedback_counts[expert]
         )
 
-    def _smooth_weighted_choice(
-        self, tier: str, participants: tuple[int, ...]
+    @staticmethod
+    def _advance_smooth_currents(
+        currents: list[float],
+        weights: tuple[float, ...],
+        tie_breakers: tuple[int, ...],
     ) -> int:
-        state = self._selection_tiers[tier]
-        weights = self._weights(tier, participants=participants)
-        currents = (
-            state.currents
-            if participants == self._all_experts
-            else state.subset_currents.setdefault(
-                participants, [0.0] * len(participants)
-            )
-        )
         for position, weight in enumerate(weights):
             currents[position] += weight
         selected_position = max(
             range(len(weights)),
             key=lambda position: (
                 currents[position],
-                -participants[position],
+                -tie_breakers[position],
             ),
         )
         currents[selected_position] -= sum(weights)
-        selected = participants[selected_position]
+        return selected_position
+
+    def _smooth_weighted_choice(
+        self, tier: str, participants: tuple[int, ...]
+    ) -> int:
+        state = self._selection_tiers[tier]
+        weights = self._weights(tier, participants=participants)
+        hierarchical_roster = (
+            self._selection_semantics == "v2"
+            and self._uses_optional_recovery_expert()
+        )
+        baseline = (
+            (
+                self._expert_indices[REGRET2_EXPERTS[0]],
+                self._expert_indices[REGRET2_EXPERTS[1]],
+            )
+            if hierarchical_roster
+            else ()
+        )
+        baseline_only = (
+            hierarchical_roster
+            and len(participants) == len(baseline)
+            and frozenset(participants) == frozenset(baseline)
+        )
+        if hierarchical_roster and (
+            baseline_only or participants == self._all_experts
+        ):
+            if participants == self._all_experts:
+                third = self._expert_indices[REGRET2_THIRD_EXPERT]
+                gate_position = self._advance_smooth_currents(
+                    state.third_gate_currents,
+                    (
+                        sum(
+                            weights[participants.index(expert)]
+                            for expert in baseline
+                        ),
+                        weights[participants.index(third)],
+                    ),
+                    (0, 1),
+                )
+                if gate_position == 1:
+                    selected = third
+                else:
+                    base_weights = tuple(
+                        self._weights(tier, participants=baseline)
+                    )
+                    base_currents = state.subset_currents.setdefault(
+                        baseline, [0.0] * len(baseline)
+                    )
+                    base_position = self._advance_smooth_currents(
+                        base_currents, base_weights, (0, 1)
+                    )
+                    selected = baseline[base_position]
+            else:
+                base_weights = tuple(
+                    self._weights(tier, participants=baseline)
+                )
+                base_currents = state.subset_currents.setdefault(
+                    baseline, [0.0] * len(baseline)
+                )
+                base_position = self._advance_smooth_currents(
+                    base_currents, base_weights, (0, 1)
+                )
+                selected = baseline[base_position]
+        else:
+            currents = (
+                state.currents
+                if participants == self._all_experts
+                else state.subset_currents.setdefault(
+                    participants, [0.0] * len(participants)
+                )
+            )
+            selected_position = self._advance_smooth_currents(
+                currents, weights, participants
+            )
+            selected = participants[selected_position]
         state.selections[selected] += 1
         return selected
 
@@ -635,6 +722,17 @@ class Regret2Engine:
             selected.plans,
             selected.participants,
             selected.selected_expert,
+            (
+                "recovery_cost_v2"
+                if self._loss_semantics == "physical_hit_cost_v3"
+                and self._uses_optional_recovery_expert()
+                and frozenset(selected.participants)
+                == frozenset(
+                    self._expert_indices[expert]
+                    for expert in REGRET2_EXPERTS
+                )
+                else self._loss_semantics
+            ),
             candidates,
             set(candidates),
             self._sequence,
@@ -920,7 +1018,7 @@ class Regret2Engine:
     ) -> _LossAttribution | str | None:
         loss_function = (
             self._physical_hit_cost_v3_losses
-            if self._loss_semantics == "physical_hit_cost_v3"
+            if action.loss_semantics == "physical_hit_cost_v3"
             else self._recovery_cost_v2_losses
         )
         return loss_function(
@@ -1228,6 +1326,7 @@ class Regret2Engine:
 
         for event, action in committed:
             self._attribution_events += 1
+            self._applied_loss_semantic_counts[action.loss_semantics] += 1
             self._attribution_modes[event.mode] += 1
             self._attribution_sources[event.source] = (
                 self._attribution_sources.get(event.source, 0) + 1
@@ -1498,6 +1597,7 @@ class Regret2Engine:
                 "third_expert_effective_penalty": (
                     effective_third_expert_penalty
                 ),
+                "third_gate_currents": tuple(state.third_gate_currents),
                 "smooth_currents_by_participants": tuple(
                     {
                         "experts": tuple(
@@ -1540,6 +1640,18 @@ class Regret2Engine:
         delay_count = len(self._feedback_delays)
         selection_tiers = self._tier_summary(self._selection_tiers)
         shadow_v2_tiers = self._tier_summary(self._tiers)
+        applied_semantics = tuple(
+            semantics
+            for semantics, count in self._applied_loss_semantic_counts.items()
+            if count
+        )
+        effective_loss_semantics = (
+            self._loss_semantics
+            if not applied_semantics
+            else applied_semantics[0]
+            if len(applied_semantics) == 1
+            else "mixed"
+        )
         return {
             "policy_id": self.policy_id,
             "eta": self.eta,
@@ -1548,12 +1660,19 @@ class Regret2Engine:
             "experts": self._experts,
             "online_roster": self._experts,
             "feedback_semantics": (
+                "transactional-mixed"
+                if effective_loss_semantics == "mixed"
+                else
                 "transactional-physical-hit-cost-v3"
-                if self._loss_semantics == "physical_hit_cost_v3"
+                if effective_loss_semantics == "physical_hit_cost_v3"
                 else "transactional-cost-aware-v2"
             ),
             "selection_semantics": self._selection_semantics,
-            "loss_semantics": self._loss_semantics,
+            "loss_semantics": effective_loss_semantics,
+            "configured_loss_semantics": self._loss_semantics,
+            "applied_loss_semantic_counts": dict(
+                self._applied_loss_semantic_counts
+            ),
             "physical_miss_loss": self._physical_miss_loss,
             "recovery_cost_loss": self._recovery_cost_loss,
             "experts_by_tier": {
