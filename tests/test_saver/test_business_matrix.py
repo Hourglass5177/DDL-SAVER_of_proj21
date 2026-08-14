@@ -86,6 +86,34 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
     assert len(plan["runs"]) == 20
 
 
+def test_single_working_set_point_keeps_three_arms_but_is_not_a_scorecard():
+    plan = build_business_matrix_plan(
+        tier_profile_id="tier-b16-g160-c192-s224",
+        context_limit=8192,
+        trace_request_count=800,
+        pressure_intensity=1.0,
+        runtime_contract=_RUNTIME_CONTRACT,
+        working_set_blocks=(160,),
+    )
+
+    assert plan["working_set_sweep"] == [160]
+    assert plan["arm_order"] == list(MATRIX_ARMS)
+    assert plan["complete_scorecard_matrix"] is False
+    assert len(plan["runs"]) == len(MATRIX_SCENARIOS) * 3
+
+
+def test_working_set_point_must_be_registered_for_the_tier():
+    with pytest.raises(ValueError, match="registered ten-point sweep"):
+        build_business_matrix_plan(
+            tier_profile_id="tier-b16-g160-c192-s224",
+            context_limit=8192,
+            trace_request_count=160,
+            pressure_intensity=1.0,
+            runtime_contract=_RUNTIME_CONTRACT,
+            working_set_blocks=(999,),
+        )
+
+
 def test_matrix_plan_is_immutable_on_resume(tmp_path: Path):
     plan = build_business_matrix_plan(
         tier_profile_id="tier-b16-g160-c192-s224",
@@ -100,6 +128,7 @@ def test_matrix_plan_is_immutable_on_resume(tmp_path: Path):
     write_or_validate_matrix_plan(path, plan)
     write_or_validate_matrix_plan(path, plan)
     changed = json.loads(json.dumps(plan))
+    changed["working_set_sweep"] = [352]
     changed["runtime_contract"]["logical_block_bytes"] = 512
     with pytest.raises(ValueError, match="differs"):
         write_or_validate_matrix_plan(path, changed)
@@ -127,11 +156,16 @@ def test_plan_only_cli_writes_no_execution_artifacts(tmp_path: Path, capsys):
             "1.0",
             "--logical-block-bytes",
             "256",
+            "--working-set-blocks",
+            "160",
+            "--working-set-blocks",
+            "352",
             "--plan-only",
         ]
     ) == 0
     emitted = json.loads(capsys.readouterr().out)
     assert emitted["complete_scorecard_matrix"] is False
+    assert emitted["working_set_sweep"] == [160, 352]
     assert (output / "matrix-plan.json").is_file()
     assert not (output / "results").exists()
     assert not (output / ".scratch").exists()

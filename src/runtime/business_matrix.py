@@ -50,6 +50,25 @@ def _working_set_sweep(tier_profile_id: str) -> tuple[int, ...]:
     return values
 
 
+def _select_working_set_sweep(
+    registered_sweep: tuple[int, ...],
+    working_set_blocks: Sequence[int] | None,
+) -> tuple[int, ...]:
+    if working_set_blocks is None:
+        return registered_sweep
+    requested = tuple(working_set_blocks)
+    if (
+        not requested
+        or len(requested) != len(set(requested))
+        or any(value not in registered_sweep for value in requested)
+    ):
+        raise ValueError(
+            "working-set blocks must be a unique non-empty subset of the "
+            "registered ten-point sweep"
+        )
+    return tuple(value for value in registered_sweep if value in requested)
+
+
 def build_business_matrix_plan(
     *,
     tier_profile_id: str,
@@ -59,6 +78,7 @@ def build_business_matrix_plan(
     runtime_contract: Mapping[str, Any],
     scenario_ids: Sequence[str] = MATRIX_SCENARIOS,
     arm_ids: Sequence[str] = MATRIX_ARMS,
+    working_set_blocks: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     scenarios = tuple(scenario_ids)
     arms = tuple(arm_ids)
@@ -80,14 +100,15 @@ def build_business_matrix_plan(
     runtime = dict(runtime_contract)
     if not runtime:
         raise ValueError("matrix runtime contract is required")
-    sweep = _working_set_sweep(tier_profile_id)
+    registered_sweep = _working_set_sweep(tier_profile_id)
+    sweep = _select_working_set_sweep(registered_sweep, working_set_blocks)
     runs: list[dict[str, Any]] = []
     for scenario_id in scenarios:
-        for working_set_blocks in sweep:
+        for selected_blocks in sweep:
             point = build_business_workload(
                 scenario_id,
                 tier_profile_id=tier_profile_id,
-                working_set_blocks=working_set_blocks,
+                working_set_blocks=selected_blocks,
                 context_limit=context_limit,
                 trace_request_count=trace_request_count,
                 pressure_intensity=pressure_intensity,
@@ -129,6 +150,7 @@ def build_business_matrix_plan(
         "complete_scorecard_matrix": (
             scenarios == MATRIX_SCENARIOS
             and arms == MATRIX_ARMS
+            and sweep == registered_sweep
             and trace_request_count >= 800
         ),
         "runs": runs,

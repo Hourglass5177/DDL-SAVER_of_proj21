@@ -404,6 +404,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--tier-profile", choices=tuple(TIER_PROFILE_REGISTRY), required=True
     )
+    parser.add_argument(
+        "--working-set-blocks",
+        action="append",
+        type=int,
+        help="repeat for a registered smoke capacity subset; default selects all ten points",
+    )
     parser.add_argument("--context-limit", type=int, required=True)
     parser.add_argument("--trace-request-count", type=int, required=True)
     parser.add_argument("--pressure-intensity", type=float, required=True)
@@ -446,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
         runtime_contract=runtime_contract,
         scenario_ids=args.catalogs,
         arm_ids=args.arms,
+        working_set_blocks=args.working_set_blocks,
     )
     write_or_validate_matrix_plan(root / "matrix-plan.json", plan)
     if args.plan_only:
