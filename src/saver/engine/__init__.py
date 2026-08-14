@@ -42,3 +42,29 @@ __all__ = [
     "ResidentCandidatePlan",
     "ResidentValue",
 ]
+
+from .prefix_closure import (
+    PREFIX_CLOSURE_CHAIN_CAPACITY,
+    PREFIX_CLOSURE_CONTENT_MEMBERSHIP_CAPACITY,
+    PREFIX_CLOSURE_MEMBERSHIP_CAPACITY,
+    PREFIX_CLOSURE_TIERS,
+    CommittedPrefixIndex,
+    PrefixChainDiagnostic,
+    PrefixClosureExternality,
+    PrefixCommitResult,
+    PrefixGroup,
+    PrefixReadyUpdate,
+)
+
+__all__ += [
+    "PREFIX_CLOSURE_CHAIN_CAPACITY",
+    "PREFIX_CLOSURE_CONTENT_MEMBERSHIP_CAPACITY",
+    "PREFIX_CLOSURE_MEMBERSHIP_CAPACITY",
+    "PREFIX_CLOSURE_TIERS",
+    "CommittedPrefixIndex",
+    "PrefixChainDiagnostic",
+    "PrefixClosureExternality",
+    "PrefixCommitResult",
+    "PrefixGroup",
+    "PrefixReadyUpdate",
+]
