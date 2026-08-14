@@ -917,6 +917,11 @@ def build_competition_scorecard(
             return None
         return candidate_result.max_passing / baseline_result.max_passing
 
+    capacity_factors = {
+        mode: confirmed_factor(result, lru_capacity)
+        for mode, result in capacity.items()
+        if mode != "lru"
+    }
     return {
         "schema_version": "saver.competition-scorecard.v2",
         "fixed_point": fixed_point,
@@ -925,6 +930,7 @@ def build_competition_scorecard(
         "effective_context_extension_factor": confirmed_factor(
             chain_capacity, lru_capacity
         ),
+        "effective_context_extension_factors": capacity_factors,
         "sustainable_rps_factor": confirmed_factor(chain_rate, lru_rate),
     }
 

@@ -494,7 +494,33 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
         int, tuple[Path, dict[str, Any], list[dict[str, Any]]]
     ] = {}
     boundaries: dict[str, BoundaryResult[int]] = {}
-    evidence: dict[str, list[dict[str, Any]]] = {"lru": [], "pairwise": []}
+    comparison = getattr(args, "capacity_comparison", "legacy_pairwise")
+    if comparison == "regret2_experts":
+        arms = {
+            "lru": ("lru", ("--ssd-last-copy-admission",)),
+            "two_expert": (
+                "regret2",
+                ("--ssd-last-copy-admission",),
+            ),
+            "three_expert": (
+                "regret2",
+                (
+                    "--ssd-last-copy-admission",
+                    "--expected-recovery-mode=online",
+                    "--expected-recovery-online-risk-budget=0.25",
+                    "--expected-recovery-online-planner=greedy",
+                    "--regret2-third-expert-prior=4.5",
+                ),
+            ),
+        }
+    else:
+        arms = {
+            "lru": ("lru", ()),
+            "pairwise": ("lru", ("--ssd-last-copy-admission",)),
+        }
+    evidence: dict[str, list[dict[str, Any]]] = {
+        role: [] for role in arms
+    }
     inherited: dict[tuple[str, int, int], Path] = {}
     for item in getattr(args, "inherit_capacity", ()):
         role_value, directory = item.split("=", 1)
@@ -518,7 +544,11 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             getattr(args, "pairwise_max_capacity", None) or args.max_capacity,
         ),
     }
-    for role in ("lru", "pairwise"):
+    if comparison == "regret2_experts":
+        ranges = {
+            role: (args.start_capacity, args.max_capacity) for role in arms
+        }
+    for role, (native_policy, native_extra_args) in arms.items():
 
         def probe(value: int, attempt: int) -> tuple[bool, str]:
             nonlocal capacity_invariant_id
@@ -555,7 +585,7 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             point_inherited = point is not None
             if point is None:
                 point = root / role / str(value) / f"attempt-{attempt}"
-            if role == "pairwise" and value not in reference_by_value:
+            if role != "lru" and value not in reference_by_value:
                 inherited_reference = inherited.get(("lru", value, 1))
                 if inherited_reference is not None:
                     reference_by_value[value] = (
@@ -563,15 +593,16 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                         _read_json(inherited_reference / "result.json"),
                         _read_jsonl(inherited_reference / "requests.jsonl"),
                     )
-            if role == "pairwise" and value not in reference_by_value:
+            if role != "lru" and value not in reference_by_value:
                 reference_point = root / "lru-reference" / str(value)
                 reference_result, reference_rows = run_native(
                     args,
-                    policy="lru",
+                    policy=arms["lru"][0],
                     trace=trace,
                     output_dir=reference_point,
                     request_rate=args.request_rate,
                     accept_failed_point=True,
+                    extra_native_args=arms["lru"][1],
                 )
                 reference_by_value[value] = (
                     reference_point,
@@ -585,21 +616,17 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 result, rows = run_native(
                     args,
-                    policy="lru",
+                    policy=native_policy,
                     trace=trace,
                     output_dir=point,
                     request_rate=args.request_rate,
                     reference_result=(
                         reference[0]
-                        if role == "pairwise" and reference is not None
+                        if role != "lru" and reference is not None
                         else None
                     ),
                     accept_failed_point=True,
-                    extra_native_args=(
-                        ("--ssd-last-copy-admission",)
-                        if role == "pairwise"
-                        else ()
-                    ),
+                    extra_native_args=native_extra_args,
                 )
             if role == "lru" and value not in reference_by_value:
                 reference_by_value[value] = (point, result, rows)
@@ -610,7 +637,7 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             assessment = evaluate_capacity_point(
                 result,
                 rows,
-                policy="chain" if role == "pairwise" else "lru",
+                policy="chain" if role != "lru" else "lru",
                 offered_rps=offered_rps,
                 lru_reference=reference[1] if reference is not None else None,
                 minimum_reuse_rate=args.minimum_reuse_rate,
@@ -622,10 +649,10 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             throughput_check = assessment.get("checks", {}).pop(
                 "chain_token_throughput", None
             )
-            if role == "pairwise" and throughput_check is not None:
-                assessment["checks"]["pairwise_token_throughput"] = throughput_check
+            if role != "lru" and throughput_check is not None:
+                assessment["checks"][f"{role}_token_throughput"] = throughput_check
             assessment["failures"] = [
-                "pairwise_token_throughput"
+                f"{role}_token_throughput"
                 if failure == "chain_token_throughput"
                 else failure
                 for failure in assessment["failures"]
@@ -635,9 +662,15 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             evidence[role].append(
                 {
                     "role": role,
-                    "native_policy": "lru",
+                    "native_policy": native_policy,
                     "placement": (
-                        "pairwise_last_copy" if role == "pairwise" else "vanilla_lru"
+                        "common_last_copy"
+                        if comparison == "regret2_experts"
+                        else (
+                            "pairwise_last_copy"
+                            if role == "pairwise"
+                            else "vanilla_lru"
+                        )
                     ),
                     "working_set": value,
                     "attempt": attempt,
@@ -656,11 +689,20 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             resolution=args.capacity_resolution,
             confirmations=args.confirmations,
         )
-    report = build_competition_scorecard(
-        capacity={"lru": boundaries["lru"], "chain": boundaries["pairwise"]}
-    )
-    report["capacity"]["pairwise"] = report["capacity"].pop("chain")
-    report["capacity_comparison"] = "pairwise-last-copy-vs-vanilla-lru"
+    if comparison == "regret2_experts":
+        report = build_competition_scorecard(capacity=boundaries)
+        report["capacity_comparison"] = (
+            "regret2-two-and-three-expert-vs-lru-common-last-copy-dataplane"
+        )
+    else:
+        report = build_competition_scorecard(
+            capacity={"lru": boundaries["lru"], "chain": boundaries["pairwise"]}
+        )
+        report["capacity"]["pairwise"] = report["capacity"].pop("chain")
+        report["effective_context_extension_factors"]["pairwise"] = (
+            report["effective_context_extension_factors"].pop("chain")
+        )
+        report["capacity_comparison"] = "pairwise-last-copy-vs-vanilla-lru"
     report["capacity_contract"] = {
         "qualified": True,
         "schema_version": "saver.capacity-single-variable.v1",
@@ -882,6 +924,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
     )
     capacity.add_argument("--confirmations", type=int, default=2)
+    capacity.add_argument(
+        "--capacity-comparison",
+        choices=("legacy_pairwise", "regret2_experts"),
+        default="legacy_pairwise",
+        help=(
+            "legacy whole-dataplane comparison, or LRU/two/three experts "
+            "under one last-copy dataplane"
+        ),
+    )
     capacity.add_argument(
         "--inherit-capacity",
         action="append",

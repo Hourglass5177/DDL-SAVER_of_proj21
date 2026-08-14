@@ -261,6 +261,7 @@ def test_scorecard_reports_native_ab_and_boundary_factors() -> None:
     assert fixed["continuous_reused_tokens"]["delta"] == 40
     assert fixed["passed"]
     assert scorecard["effective_context_extension_factor"] == 1.5
+    assert scorecard["effective_context_extension_factors"] == {"chain": 1.5}
     assert scorecard["sustainable_rps_factor"] == 1.25
 
 
@@ -810,6 +811,76 @@ def test_capacity_runner_uses_role_ranges_and_pairwise_only_native_arg(
         "pairwise-last-copy-vs-vanilla-lru"
     )
     assert "chain" not in json.dumps(report)
+
+
+def test_capacity_runner_compares_regret2_experts_on_common_dataplane(
+    tmp_path, monkeypatch
+) -> None:
+    for value in (6, 12):
+        _write_capacity_contract(tmp_path / str(value), value)
+    calls = []
+
+    def fake_run_native(_args, **kwargs):
+        calls.append(kwargs)
+        return {"requests": {"request_rate": 3.0}}, []
+
+    def fake_evaluate(*_args, policy, **_kwargs):
+        call = calls[-1]
+        value = int(call["trace"].parent.name)
+        passed = value == 6
+        return {
+            "passed": passed,
+            "failures": [] if passed else ["physical_reuse"],
+            "checks": {"chain_token_throughput": True},
+        }
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.run_native", fake_run_native
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.evaluate_capacity_point",
+        fake_evaluate,
+    )
+    report = _run_capacity(
+        Namespace(
+            output_dir=tmp_path / "out",
+            trace=tmp_path / "{value}" / "requests.jsonl",
+            request_rate=3.0,
+            start_capacity=6,
+            max_capacity=12,
+            lru_start_capacity=None,
+            lru_max_capacity=None,
+            pairwise_start_capacity=None,
+            pairwise_max_capacity=None,
+            capacity_resolution=6,
+            confirmations=1,
+            minimum_reuse_rate=0.60,
+            inherit_capacity=[],
+            capacity_comparison="regret2_experts",
+        )
+    )
+
+    assert set(report["capacity"]) == {"lru", "two_expert", "three_expert"}
+    assert report["effective_context_extension_factors"] == {
+        "two_expert": 1.0,
+        "three_expert": 1.0,
+    }
+    candidate_calls = [call for call in calls if call["policy"] == "regret2"]
+    assert candidate_calls
+    assert all(
+        "--ssd-last-copy-admission" in call["extra_native_args"]
+        for call in calls
+    )
+    three_calls = [
+        call
+        for call in candidate_calls
+        if "--expected-recovery-mode=online" in call["extra_native_args"]
+    ]
+    assert three_calls
+    assert all(
+        "--expected-recovery-online-planner=greedy" in call["extra_native_args"]
+        for call in three_calls
+    )
 
 
 def test_capacity_runner_inherits_closed_pairwise_points_without_native(
