@@ -5,9 +5,38 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from src.runtime import system_metrics
-from src.runtime.competition_metrics import fixed_point_summary
+
+
+def test_gpu_resource_snapshot_requires_a_matching_valid_process(monkeypatch) -> None:
+    monkeypatch.setattr(system_metrics.shutil, "which", lambda _name: "/nvidia-smi")
+
+    def response(stdout: str):
+        monkeypatch.setattr(
+            system_metrics.subprocess,
+            "run",
+            lambda *_args, **_kwargs: SimpleNamespace(
+                returncode=0, stdout=stdout
+            ),
+        )
+        return system_metrics._gpu_memory_snapshot({17})
+
+    assert response("") == {
+        "available": False,
+        "source": "no-matching-gpu-process",
+        "memory_bytes": None,
+        "process_count": 0,
+    }
+    assert response("99, 4096\n")["available"] is False
+    assert response("17, malformed\n")["available"] is False
+    assert response("17, 512\n") == {
+        "available": True,
+        "source": "nvidia-smi-process-tree",
+        "memory_bytes": 512 * 1024 * 1024,
+        "process_count": 1,
+    }
 
 
 def test_sampler_measures_live_process_tree_without_model(monkeypatch) -> None:
@@ -96,35 +125,3 @@ def test_sampler_reports_real_storage_footprint_without_following_links(
     assert footprint["file_count_peak"] == 2
     assert footprint["symlink_count_peak"] == 1
     assert footprint["mount_point"]
-
-
-def test_fixed_point_summary_reports_resource_deltas() -> None:
-    def result(cpu: float, rss: int, gpu: int) -> dict:
-        return {
-            "requests": {
-                "failed": 0,
-                "request_throughput": 3.0,
-                "total_token_throughput": 100.0,
-            },
-            "physical_prefix_reuse": {
-                "valid": True,
-                "continuous_reused_tokens": 100,
-                "continuous_reuse_rate": 0.5,
-            },
-            "output_comparison": {"all_match": True},
-            "resources": {
-                "process_tree": {
-                    "cpu_time_s": cpu,
-                    "cpu_cores_mean": cpu / 2,
-                    "rss_peak_bytes": rss,
-                    "read_bytes": 10,
-                    "write_bytes": 20,
-                },
-                "gpu_process_memory": {"memory_peak_bytes": gpu},
-            },
-        }
-
-    summary = fixed_point_summary(result(4.0, 100, 200), result(3.0, 110, 190))
-    assert summary["resources"]["cpu_time_s"]["delta"] == -1.0
-    assert summary["resources"]["rss_peak_bytes"]["delta"] == 10
-    assert summary["resources"]["gpu_memory_peak_bytes"]["delta"] == -10

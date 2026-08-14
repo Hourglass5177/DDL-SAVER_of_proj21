@@ -3,22 +3,45 @@
 from __future__ import annotations
 
 import atexit
+import importlib.util
 import json
 import math
 import os
+import sys
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
-from typing import Any
+from typing import Any, ClassVar
 
+
+def _module_origin(name: str) -> str:
+    spec = importlib.util.find_spec(name)
+    return str(Path(spec.origin).resolve()) if spec is not None and spec.origin else ""
+
+
+_SAVER_METRICS_MODULE_PATH = str(Path(__file__).resolve())
+_SAVER_REPO_PATH = str(Path(__file__).resolve().parents[4])
+_SAVER_SPEC_MODULE_PATH = str(Path(__file__).with_name("spec.py").resolve())
+_SAVER_MANAGER_MODULE_PATH = str(Path(__file__).with_name("manager.py").resolve())
+_SAVER_POLICY_MODULE_PATH = str(Path(__file__).with_name("policy.py").resolve())
+_VLLM_MODULE_PATH = _module_origin("vllm")
+_VLLM_OFFLOADING_SCHEDULER_MODULE_PATH = _module_origin(
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler"
+)
+_VLLM_OFFLOADING_WORKER_MODULE_PATH = _module_origin(
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker"
+)
+_PYTHON_EXECUTABLE = str(Path(sys.executable).resolve())
 _FLUSH_INTERVAL_S = 0.1
 _IMMEDIATE_FLUSH_EVENTS = {
     "active_kv_streaming_completed",
     "cache_geometry",
     "external_gpu_load_completed",
+    "native_run_quiescent",
     "promotion_flight_completed",
+    "native_request_terminal",
     "ssd_load_complete",
     "ssd_store_complete",
 }
@@ -120,14 +143,18 @@ class _MetricsSink:
 class OffloadMetrics:
     """Run-scoped, process-sharded event writer used by the offload path."""
 
-    _guard = threading.Lock()
-    _sinks: dict[Path, _MetricsSink] = {}
+    _guard: ClassVar[threading.Lock] = threading.Lock()
+    _sinks: ClassVar[dict[Path, _MetricsSink]] = {}
 
     def __init__(
         self,
         root: str,
         run_id: str,
         role: str,
+        *,
+        process_role: str = "scheduler",
+        process_rank: int | None = None,
+        process_world_size: int | None = None,
     ) -> None:
         self.run_id = run_id or "unscoped"
         self.role = role
@@ -145,6 +172,20 @@ class OffloadMetrics:
             git_dirty=os.environ.get("SAVER_GIT_DIRTY", "1") == "1",
             model_id=os.environ.get("SAVER_MODEL_ID", ""),
             server_port=int(os.environ.get("SAVER_SERVER_PORT", "0") or 0),
+            python_executable=_PYTHON_EXECUTABLE,
+            saver_metrics_module_path=_SAVER_METRICS_MODULE_PATH,
+            saver_spec_module_path=_SAVER_SPEC_MODULE_PATH,
+            saver_manager_module_path=_SAVER_MANAGER_MODULE_PATH,
+            saver_policy_module_path=_SAVER_POLICY_MODULE_PATH,
+            saver_repo_path=_SAVER_REPO_PATH,
+            vllm_module_path=_VLLM_MODULE_PATH,
+            vllm_offloading_scheduler_module_path=(
+                _VLLM_OFFLOADING_SCHEDULER_MODULE_PATH
+            ),
+            vllm_offloading_worker_module_path=_VLLM_OFFLOADING_WORKER_MODULE_PATH,
+            process_role=process_role,
+            process_rank=process_rank,
+            process_world_size=process_world_size,
         )
 
     def record(self, event: str, **fields: Any) -> None:
@@ -198,6 +239,11 @@ def _distribution(values: list[float]) -> dict[str, float | int | None]:
         "p99": percentile(0.99),
         "max": ordered[-1],
     }
+
+
+def _has_exact_zero(event: dict[str, Any], field: str) -> bool:
+    value = event.get(field)
+    return type(value) is int and value == 0
 
 
 def _load_events(root: Path, run_id: str) -> tuple[list[dict[str, Any]], list[str]]:
@@ -830,8 +876,14 @@ def aggregate_metrics(
     expected_run_id: str,
     *,
     expected_recovery_scored_request_ids: set[str] | None = None,
+    expected_worker_world_size: int | None = None,
 ) -> dict[str, Any]:
     """Reduce raw events into counters, latency distributions and GPU loads."""
+    if expected_worker_world_size is not None and (
+        type(expected_worker_world_size) is not int
+        or expected_worker_world_size <= 0
+    ):
+        raise ValueError("expected worker world size must be a positive integer")
     _flush_all()
     directory = Path(root)
     if not directory.is_dir():
@@ -850,6 +902,8 @@ def aggregate_metrics(
     gpu_apc_reasons: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     processes: set[tuple[str, int]] = set()
     identity: dict[str, Any] = {}
+    process_identities: list[dict[str, Any]] = []
+    process_records: list[dict[str, Any]] = []
     cache_geometry: dict[str, Any] | None = None
     cpu_completed_keys: set[str] = set()
     ssd_completed_keys: set[str] = set()
@@ -878,13 +932,45 @@ def aggregate_metrics(
         if name in _GPU_APC_FUNNEL_FIELDS and event.get("reason"):
             gpu_apc_reasons[name][str(event["reason"])] += count
         processes.add((str(event.get("role") or "unknown"), int(event.get("pid", 0) or 0)))
-        if name == "process_start" and not identity:
-            identity = {
+        if name == "process_start":
+            process_identity = {
                 "commit": str(event.get("git_commit") or ""),
                 "dirty": bool(event.get("git_dirty", True)),
                 "model_id": str(event.get("model_id") or ""),
                 "server_port": int(event.get("server_port", 0) or 0),
+                "python_executable": str(event.get("python_executable") or ""),
+                "saver_metrics_module_path": str(
+                    event.get("saver_metrics_module_path") or ""
+                ),
+                "saver_spec_module_path": str(
+                    event.get("saver_spec_module_path") or ""
+                ),
+                "saver_manager_module_path": str(
+                    event.get("saver_manager_module_path") or ""
+                ),
+                "saver_policy_module_path": str(
+                    event.get("saver_policy_module_path") or ""
+                ),
+                "saver_repo_path": str(event.get("saver_repo_path") or ""),
+                "vllm_module_path": str(event.get("vllm_module_path") or ""),
+                "vllm_offloading_scheduler_module_path": str(
+                    event.get("vllm_offloading_scheduler_module_path") or ""
+                ),
+                "vllm_offloading_worker_module_path": str(
+                    event.get("vllm_offloading_worker_module_path") or ""
+                ),
             }
+            process_identities.append(process_identity)
+            process_records.append(
+                {
+                    "role": str(event.get("process_role") or ""),
+                    "rank": event.get("process_rank"),
+                    "world_size": event.get("process_world_size"),
+                    "pid": int(event.get("pid", 0) or 0),
+                }
+            )
+            if not identity:
+                identity = dict(process_identity)
         if name == "cache_geometry" and event.get("success") is True:
             cache_geometry = {
                 field: int(event.get(field, 0) or 0)
@@ -911,6 +997,91 @@ def aggregate_metrics(
                 str(key_id) for key_id in event.get("completed_key_ids", ())
             )
 
+    identity_variants: list[dict[str, Any]] = []
+    for value in process_identities:
+        if value not in identity_variants:
+            identity_variants.append(value)
+    if identity:
+        required_identity_strings = (
+            "commit",
+            "model_id",
+            "python_executable",
+            "saver_metrics_module_path",
+            "saver_spec_module_path",
+            "saver_manager_module_path",
+            "saver_policy_module_path",
+            "saver_repo_path",
+            "vllm_module_path",
+            "vllm_offloading_scheduler_module_path",
+            "vllm_offloading_worker_module_path",
+        )
+        reported_worker_world_sizes = {
+            item["world_size"]
+            for item in process_records
+            if item["role"] == "worker"
+            and type(item["world_size"]) is int
+            and item["world_size"] > 0
+        }
+        expected_worker_world_size = (
+            next(iter(reported_worker_world_sizes))
+            if expected_worker_world_size is None
+            and len(reported_worker_world_sizes) == 1
+            else 1 if expected_worker_world_size is None else expected_worker_world_size
+        )
+        scheduler_pids = {
+            item["pid"]
+            for item in process_records
+            if item["role"] == "scheduler" and item["pid"] > 0
+        }
+        worker_pids_by_rank: dict[int, set[int]] = defaultdict(set)
+        worker_world_sizes: set[int] = set()
+        for item in process_records:
+            if item["role"] != "worker":
+                continue
+            rank = item["rank"]
+            world_size = item["world_size"]
+            if isinstance(rank, int) and not isinstance(rank, bool):
+                worker_pids_by_rank[rank].add(item["pid"])
+            if isinstance(world_size, int) and not isinstance(world_size, bool):
+                worker_world_sizes.add(world_size)
+        expected_worker_ranks = set(range(expected_worker_world_size))
+        process_coverage_valid = (
+            len(scheduler_pids) == 1
+            and set(worker_pids_by_rank) == expected_worker_ranks
+            and all(
+                len(pids) == 1 and next(iter(pids)) > 0
+                for pids in worker_pids_by_rank.values()
+            )
+            and len(
+                {
+                    pid
+                    for pids in worker_pids_by_rank.values()
+                    for pid in pids
+                }
+            )
+            == expected_worker_world_size
+            and worker_world_sizes == {expected_worker_world_size}
+        )
+        identity.update(
+            {
+                "valid": len(identity_variants) == 1
+                and all(identity.get(field) for field in required_identity_strings)
+                and int(identity.get("server_port", 0) or 0) > 0
+                and process_coverage_valid,
+                "process_start_event_count": len(process_identities),
+                "variant_count": len(identity_variants),
+                "process_coverage": {
+                    "valid": process_coverage_valid,
+                    "expected_worker_world_size": expected_worker_world_size,
+                    "scheduler_pids": sorted(scheduler_pids),
+                    "worker_pids_by_rank": {
+                        str(rank): sorted(pids)
+                        for rank, pids in sorted(worker_pids_by_rank.items())
+                    },
+                    "worker_world_sizes": sorted(worker_world_sizes),
+                },
+            }
+        )
     external = _completed_external_loads(events)
     active_kv_streaming = _completed_active_kv_streaming(events)
     erc_decision_funnel = _erc_decision_funnel(events)
@@ -955,6 +1126,23 @@ def aggregate_metrics(
         name: {field: _distribution(samples) for field, samples in fields.items()}
         for name, fields in phase_samples.items()
     }
+    terminal_events = [
+        event
+        for event in events
+        if event.get("event") == "native_request_terminal"
+        and event.get("success") is True
+    ]
+    terminal_ids = [
+        str(event.get("request_id") or "")
+        for event in terminal_events
+    ]
+    terminal_counts = Counter(terminal_ids)
+    quiescence_events = [
+        event
+        for event in events
+        if event.get("event") == "native_run_quiescent"
+        and event.get("success") is True
+    ]
     summary = {
         "metrics_run_id": expected_run_id,
         "identity": identity,
@@ -982,6 +1170,47 @@ def aggregate_metrics(
         ],
         "active_kv_streaming": active_kv_streaming,
         "erc_decision_funnel": erc_decision_funnel,
+        "native_request_terminals": {
+            "available": bool(terminal_ids),
+            "valid": bool(terminal_ids)
+            and "" not in terminal_counts
+            and all(count == 1 for count in terminal_counts.values()),
+            "request_ids": sorted(terminal_counts),
+            "duplicate_request_ids": sorted(
+                request_id
+                for request_id, count in terminal_counts.items()
+                if count != 1
+            ),
+            "last_timestamp_ns": max(
+                (int(event.get("timestamp_ns", 0) or 0) for event in terminal_events),
+                default=None,
+            ),
+        },
+        "native_run_quiescence": {
+            "available": bool(quiescence_events),
+            "valid": bool(quiescence_events)
+            and all(
+                all(
+                    _has_exact_zero(event, field)
+                    for field in (
+                        "active_requests",
+                        "transfer_jobs",
+                        "tier_pending_jobs",
+                        "primary_inflight_blocks",
+                        "promotion_work",
+                    )
+                )
+                for event in quiescence_events
+            ),
+            "event_count": len(quiescence_events),
+            "last_timestamp_ns": max(
+                (
+                    int(event.get("timestamp_ns", 0) or 0)
+                    for event in quiescence_events
+                ),
+                default=None,
+            ),
+        },
         "cache_geometry": {
             "available": cache_geometry is not None,
             "valid": cache_geometry is not None,

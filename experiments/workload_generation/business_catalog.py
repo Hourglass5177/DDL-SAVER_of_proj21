@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass
 from types import MappingProxyType
 
 from .business_ir import (
@@ -16,7 +14,6 @@ from .business_ir import (
     ExperimentAxesSpec,
     PressureInjectionSpec,
     PromptSegmentSpec,
-    RegistryBindingSpec,
     TenantIdentitySpec,
     TierProfileSpec,
     WindowContractSpec,
@@ -31,28 +28,8 @@ BUSINESS_WORKLOAD_SEED = 20260814
 BASE_TRACE_REQUEST_COUNT = 800
 
 
-def registry_digest(payload: object) -> str:
-    def normalize(value: object) -> object:
-        if is_dataclass(value):
-            return normalize(asdict(value))
-        if isinstance(value, dict):
-            return {str(key): normalize(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [normalize(item) for item in value]
-        return value
-
-    encoded = json.dumps(
-        normalize(payload), ensure_ascii=True, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _opaque(prefix: str, *parts: object) -> str:
-    material = "\0".join(str(part) for part in parts)
-    digest = hashlib.sha256(
-        f"{BUSINESS_WORKLOAD_SEED}\0{prefix}\0{material}".encode()
-    ).hexdigest()[:16]
-    return f"{prefix}_{digest}"
+def _workload_id(prefix: str, *parts: object) -> str:
+    return "-".join((prefix, *(str(part) for part in parts)))
 
 
 def _reference(
@@ -63,10 +40,6 @@ def _reference(
         revision=revision,
         url=url,
         semantic_use=semantic_use,
-        registry_digest=registry_digest(
-            (reference_id, revision, url, semantic_use, "design-reference-only")
-        ),
-        artifact_sha256=None,
     )
     reference.validate()
     return reference
@@ -375,12 +348,12 @@ def scale_windows(trace_request_count: int) -> WindowContractSpec:
 
 
 def _identities(template_id: str) -> tuple[TenantIdentitySpec, ...]:
-    shared = _opaque("sh", template_id, "shared")
+    shared = _workload_id("sh", template_id, "shared")
     return tuple(
         TenantIdentitySpec(
-            _opaque("tn", template_id, index),
-            _opaque("ss", template_id, index),
-            _opaque("pi", template_id, index),
+            _workload_id("tn", template_id, index),
+            _workload_id("ss", template_id, index),
+            _workload_id("pi", template_id, index),
             shared,
         )
         for index in range(8)
@@ -555,7 +528,7 @@ class BusinessCatalogEntrySpec:
     role: str
     axes: ExperimentAxesSpec
     base_windows: WindowContractSpec
-    registry_binding: RegistryBindingSpec
+    catalog_revision: str
 
     @property
     def point_id(self) -> str:
@@ -571,7 +544,8 @@ class BusinessCatalogEntrySpec:
             raise ValueError("catalog entry identity is invalid")
         self.axes.validate()
         self.base_windows.validate()
-        self.registry_binding.validate()
+        if not self.catalog_revision:
+            raise ValueError("catalog revision is missing")
         pressure = PRESSURE_INJECTION_REGISTRY[self.pressure_injection_id]
         if pressure.guardrail != (self.role == "guardrail"):
             raise ValueError("catalog role and guardrail pressure disagree")
@@ -579,31 +553,12 @@ class BusinessCatalogEntrySpec:
 
 def _entry(row: tuple[str, str, str, str, str]) -> BusinessCatalogEntrySpec:
     catalog_id, template_id, topology_id, pressure_id, role = row
-    template = BUSINESS_TEMPLATE_REGISTRY[template_id]
     axes = ExperimentAxesSpec(
         feasible_selections=_feasible_axis_selections(topology_id),
         default_selection=DEFAULT_AXIS_SELECTION,
         minimum_reportable_trace_request_count=800,
     )
     axes.validate()
-    design_digest = registry_digest(
-        {
-            "template": template,
-            "references": [
-                DESIGN_REFERENCE_REGISTRY[item] for item in template.design_reference_ids
-            ],
-            "pressure": PRESSURE_INJECTION_REGISTRY[pressure_id],
-        }
-    )
-    shape_digest = registry_digest(
-        {
-            "catalog_id": catalog_id,
-            "topology_id": topology_id,
-            "compiler_contract": "scenario-graph-token-chain-v3",
-            "axes": axes,
-            "windows": BASE_WINDOW_CONTRACT,
-        }
-    )
     entry = BusinessCatalogEntrySpec(
         catalog_id,
         template_id,
@@ -612,7 +567,7 @@ def _entry(row: tuple[str, str, str, str, str]) -> BusinessCatalogEntrySpec:
         role,
         axes,
         BASE_WINDOW_CONTRACT,
-        RegistryBindingSpec(BUSINESS_CATALOG_REVISION, design_digest, shape_digest),
+        BUSINESS_CATALOG_REVISION,
     )
     entry.validate()
     return entry
@@ -651,6 +606,5 @@ __all__ = [
     "WORKING_SET_ANCHOR_REGISTRY",
     "WORKING_SET_SWEEP_REGISTRY",
     "BusinessCatalogEntrySpec",
-    "registry_digest",
     "scale_windows",
 ]

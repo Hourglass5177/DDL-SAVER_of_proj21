@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections import Counter
 from dataclasses import replace
@@ -11,7 +10,6 @@ from .business_catalog import (
     BUSINESS_TEMPLATE_REGISTRY,
     BUSINESS_WORKLOAD_CATALOG,
     BUSINESS_WORKLOAD_FAMILY,
-    BUSINESS_WORKLOAD_SEED,
     PRESSURE_INJECTION_REGISTRY,
     TIER_PROFILE_REGISTRY,
     WORKING_SET_SWEEP_REGISTRY,
@@ -20,7 +18,6 @@ from .business_catalog import (
 )
 from .business_graph import ScenarioGraph, inject_pressure
 from .business_ir import (
-    ArmIdentitySpec,
     AxisSelectionSpec,
     BusinessTemplateSpec,
     BusinessWorkloadContractSpec,
@@ -38,16 +35,13 @@ from .model import (
     WorkloadPointSpec,
 )
 
-_OPAQUE_REQUEST = re.compile(r"rq_[0-9a-f]{24}\Z")
-_OPAQUE_CONTENT = re.compile(r"cn_[0-9a-f]{24}\Z")
+_WORKLOAD_REQUEST = re.compile(r"rq-[a-z0-9._-]+\Z")
+_WORKLOAD_CONTENT = re.compile(r"cn-[a-z0-9._-]+\Z")
 
 
-def _opaque(prefix: str, *parts: object) -> str:
-    material = "\0".join(str(part) for part in parts)
-    digest = hashlib.sha256(
-        f"{BUSINESS_WORKLOAD_SEED}\0{prefix}\0{material}".encode()
-    ).hexdigest()[:24]
-    return f"{prefix}_{digest}"
+def _workload_id(prefix: str, *parts: object) -> str:
+    values = (str(part).replace(":", "-") for part in parts)
+    return "-".join((prefix, *values))
 
 
 def _weighted_partition(total: int, weights: tuple[int, ...]) -> tuple[int, ...]:
@@ -123,7 +117,7 @@ def _compile_graph(
         f"n{selection.trace_request_count}"
     )
     identity_by_key = {
-        node.key: _opaque("cn", point_seed, node.key)
+        node.key: _workload_id("cn", point_seed, node.key)
         for node in graph.nodes
     }
     content_nodes: list[ContentNode] = []
@@ -192,7 +186,7 @@ def _compile_graph(
     for ordinal, (access, identity, offset) in enumerate(
         zip(graph.requests, effective_identities, offsets, strict=True)
     ):
-        request_id = _opaque("rq", point_seed, ordinal)
+        request_id = _workload_id("rq", point_seed, ordinal)
         request_segment = PromptSegmentSpec(
             f"request-segment-{ordinal:04d}",
             access.semantic_role,
@@ -216,11 +210,11 @@ def _compile_graph(
                 session_id=identity.session_id,
                 shared_identity_id=identity.shared_identity_id,
                 parent_request_id=(
-                    _opaque("rq", point_seed, access.parent_index)
+                    _workload_id("rq", point_seed, access.parent_index)
                     if access.parent_index is not None else None
                 ),
                 depends_on_request_id=(
-                    _opaque("rq", point_seed, access.dependency_index)
+                    _workload_id("rq", point_seed, access.dependency_index)
                     if access.dependency_index is not None else None
                 ),
                 epoch=access.window_index,
@@ -245,18 +239,6 @@ def _compile_graph(
     return tuple(content_nodes), tuple(requests), tuple(analysis), arrival
 
 
-_ARMS = (
-    ArmIdentitySpec("lru", "baseline", "lru", "none", ()),
-    ArmIdentitySpec(
-        "regret2-two-expert", "baseline", "regret2", "recovery_cost_v2",
-        ("lru", "reuse_prefix"), (("expected_recovery_mode", "off"),),
-    ),
-    ArmIdentitySpec(
-        "regret2-three-expert", "candidate", "regret2", "physical_hit_cost_v3",
-        ("lru", "reuse_prefix", "expected_recovery_cost"),
-        (("expected_recovery_mode", "online"),),
-    ),
-)
 def _selection(
     entry: BusinessCatalogEntrySpec,
     tier_profile_id: str | None,
@@ -343,7 +325,7 @@ def validate_business_workload_point(point: WorkloadPointSpec) -> None:
         or contract.topology_id != entry.topology_id
         or contract.pressure_injection_id != entry.pressure_injection_id
         or contract.design_reference_ids != template.design_reference_ids
-        or contract.registry_binding != entry.registry_binding
+        or contract.catalog_revision != entry.catalog_revision
         or point.point_id != _point_id(entry, selection)
         or point.role != entry.role
         or selection.pressure_intensity not in pressure.intensity_levels
@@ -373,7 +355,7 @@ def validate_business_workload_point(point: WorkloadPointSpec) -> None:
         )
         if (
             expected_parent != actual_parent
-            or actual.content_id != _opaque("cn", point_seed, expected.key)
+            or actual.content_id != _workload_id("cn", point_seed, expected.key)
         ):
             raise ValueError("content graph differs from registered topology")
     for expected, actual in zip(graph.requests, point.requests, strict=True):
@@ -383,10 +365,10 @@ def validate_business_workload_point(point: WorkloadPointSpec) -> None:
             or (None if actual.depends_on_request_id is None else request_indices[actual.depends_on_request_id]) != expected.dependency_index
         ):
             raise ValueError("request graph differs from registered topology")
-    if any(not _OPAQUE_CONTENT.fullmatch(node.content_id) for node in point.nodes) or any(
-        not _OPAQUE_REQUEST.fullmatch(request.request_id) for request in point.requests
+    if any(not _WORKLOAD_CONTENT.fullmatch(node.content_id) for node in point.nodes) or any(
+        not _WORKLOAD_REQUEST.fullmatch(request.request_id) for request in point.requests
     ):
-        raise ValueError("v3 request/content IDs must be opaque")
+        raise ValueError("v3 request/content IDs are invalid")
     stable_blocks = sum(
         actual.block_count for expected, actual in zip(graph.nodes, point.nodes, strict=True)
         if expected.stable
@@ -480,8 +462,7 @@ def build_business_workload(
             windows=bound_windows,
             arrival=arrival,
             analysis_mapping=analysis,
-            registry_binding=entry.registry_binding,
-            arm_identities=_ARMS,
+            catalog_revision=entry.catalog_revision,
             expected_repeated_working_set_blocks=stable_expected,
             reportable=(
                 selection.trace_request_count >= entry.axes.minimum_reportable_trace_request_count

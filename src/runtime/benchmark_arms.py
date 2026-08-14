@@ -7,7 +7,6 @@ overridden loss or recovery mode is not the original Regret2 baseline.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -142,46 +141,12 @@ class BenchmarkArm:
 
     def contract(self) -> dict[str, Any]:
         self.validate()
-        return asdict(self)
-
-    @property
-    def digest(self) -> str:
-        encoded = json.dumps(
-            self.contract(),
-            ensure_ascii=True,
-            allow_nan=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-
-    def native_arguments(self) -> tuple[str, ...]:
-        """Return the complete policy argument vector for the native runner."""
-
-        result = [
-            "--policy",
-            self.policy,
-            "--regret2-selection-semantics",
-            self.regret2_selection_semantics,
-            "--regret2-loss-semantics",
-            self.regret2_loss_semantics,
-            "--regret2-third-expert-prior",
-            str(self.regret2_third_expert_prior),
-            "--expected-recovery-mode",
-            self.expected_recovery_mode,
-            "--expected-recovery-online-risk-budget",
-            str(self.expected_recovery_online_risk_budget),
-            "--expected-recovery-online-planner",
-            self.expected_recovery_online_planner,
-            "--prefix-closure-mode",
-            self.prefix_closure_mode,
-        ]
-        for tier in self.expected_recovery_direct_tiers:
-            result.extend(("--expected-recovery-direct-tier", tier))
-        if self.expected_recovery_direct_pareto:
-            result.append("--expected-recovery-direct-pareto")
-        return tuple(result)
-
+        payload = asdict(self)
+        payload["expected_recovery_direct_tiers"] = list(
+            self.expected_recovery_direct_tiers
+        )
+        payload["expert_roster"] = list(self.expert_roster)
+        return payload
 
 _ARMS = {
     "lru": BenchmarkArm(
@@ -268,8 +233,8 @@ def validate_bound_arm(
     expected = arm.contract()
     if run_contract.get("benchmark_arm_id") != arm.arm_id:
         raise ValueError("native run benchmark arm ID mismatch")
-    if run_contract.get("benchmark_arm_digest") != arm.digest:
-        raise ValueError("native run benchmark arm digest mismatch")
+    if run_contract.get("benchmark_arm_contract") != arm.contract():
+        raise ValueError("native run benchmark arm contract mismatch")
     for field in ARM_RUN_FIELDS:
         actual = run_contract.get(field)
         wanted = expected[field]
@@ -279,14 +244,21 @@ def validate_bound_arm(
             raise ValueError(f"native run arm field mismatch: {field}")
 
 
-def reject_free_form_server_args(values: Sequence[str]) -> None:
-    """Business benchmark profiles own every vLLM server argument."""
+def benchmark_arm_registry_payload() -> list[dict[str, Any]]:
+    """Return one JSON-native arm registry shared by workloads and runtime."""
 
-    if values:
-        raise ValueError(
-            "business benchmark forbids free-form --server-arg; "
-            "register the option in the shared run profile"
-        )
+    return [
+        {
+            "arm_id": arm.arm_id,
+            "contract": json.loads(json.dumps(arm.contract(), sort_keys=True)),
+        }
+        for arm in BENCHMARK_ARMS.values()
+    ]
+
+
+def validate_benchmark_arm_registry(payload: Any) -> None:
+    if payload != benchmark_arm_registry_payload():
+        raise ValueError("workload benchmark-arm registry differs from runtime")
 
 
 __all__ = [
@@ -295,6 +267,7 @@ __all__ = [
     "BENCHMARK_ARMS",
     "BenchmarkArm",
     "arm_by_id",
-    "reject_free_form_server_args",
+    "benchmark_arm_registry_payload",
+    "validate_benchmark_arm_registry",
     "validate_bound_arm",
 ]

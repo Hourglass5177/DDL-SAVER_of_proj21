@@ -27,10 +27,8 @@ def _integer(value: Any, name: str, *, minimum: int | None = None) -> int:
 
 
 def _content_id(value: Any) -> Hashable:
-    try:
-        hash(value)
-    except TypeError as exc:
-        raise TypeError("content_id must be hashable") from exc
+    if value is None:
+        raise TypeError("content_id must not be None")
     return value
 
 
@@ -2319,9 +2317,11 @@ def _evaluate_expected_recovery_events(
         role = row.get("role")
         pid = row.get("pid")
         segment_id = row.get("segment_id")
-        try:
-            hash(segment_id)
-        except TypeError:
+        if not (
+            _is_int(segment_id, minimum=0)
+            or isinstance(segment_id, str)
+            and bool(segment_id)
+        ):
             segment_id = None
         if (
             not isinstance(role, str)
@@ -2483,12 +2483,12 @@ def _evaluate_expected_recovery_events(
         backing_support_strict_new_request_count += result[
             "selected_delta_support_cohort"
         ]["strict_new_request_count"]
-        for name in demand_totals:
+        for name, total in demand_totals.items():
             value = result["demand_shadow"][name]
             if name == "max_added_non_cpu_groups":
-                demand_totals[name] = max(demand_totals[name], value)
+                demand_totals[name] = max(total, value)
             else:
-                demand_totals[name] += value
+                demand_totals[name] = total + value
         for name in sidecar_totals:
             sidecar_totals[name] += metadata[name]
         for name, count in metadata["extraction_errors"].items():

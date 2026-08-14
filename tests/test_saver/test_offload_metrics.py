@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+import src.integration.vllm.offloading.metrics as metrics_module
 from src.integration.vllm.offloading.metrics import (
     OffloadMetrics,
     _MetricsSink,
@@ -47,6 +48,212 @@ def test_nonterminal_event_flushes_on_periodic_cycle(tmp_path):
         time.sleep(0.02)
 
     assert "external_lookup" in metrics.path.read_text()
+
+
+def test_native_request_terminals_are_immediate_and_duplicate_safe(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "terminal", "scheduler")
+    metrics.record("native_request_terminal", success=True, request_id="one")
+
+    assert "native_request_terminal" in metrics.path.read_text()
+    terminal = aggregate_metrics(tmp_path, "terminal")[
+        "native_request_terminals"
+    ]
+    assert terminal["available"] is True
+    assert terminal["valid"] is True
+    assert terminal["request_ids"] == ["one"]
+    assert terminal["duplicate_request_ids"] == []
+    assert isinstance(terminal["last_timestamp_ns"], int)
+
+    metrics.record("native_request_terminal", success=True, request_id="one")
+    duplicated = aggregate_metrics(tmp_path, "terminal")[
+        "native_request_terminals"
+    ]
+    assert duplicated["valid"] is False
+    assert duplicated["duplicate_request_ids"] == ["one"]
+
+
+def test_native_run_quiescence_is_immediate_and_reduced(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "quiescent", "scheduler")
+    metrics.record(
+        "native_run_quiescent",
+        success=True,
+        active_requests=0,
+        transfer_jobs=0,
+        tier_pending_jobs=0,
+        primary_inflight_blocks=0,
+        promotion_work=0,
+    )
+
+    assert "native_run_quiescent" in metrics.path.read_text()
+    quiescence = aggregate_metrics(tmp_path, "quiescent")[
+        "native_run_quiescence"
+    ]
+    assert quiescence["available"] is True
+    assert quiescence["valid"] is True
+    assert quiescence["event_count"] == 1
+    assert isinstance(quiescence["last_timestamp_ns"], int)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("active_requests", False),
+        ("transfer_jobs", False),
+        ("tier_pending_jobs", False),
+        ("primary_inflight_blocks", False),
+        ("promotion_work", False),
+        ("promotion_work", "0"),
+        ("promotion_work", 0.5),
+        ("promotion_work", -0.5),
+        ("promotion_work", -1),
+        ("promotion_work", 1),
+        ("promotion_work", None),
+    ),
+)
+def test_native_run_quiescence_reducer_fails_closed(
+    field, value, tmp_path
+):
+    metrics = OffloadMetrics(str(tmp_path), "quiescence-invalid", "scheduler")
+    fields = {
+        "active_requests": 0,
+        "transfer_jobs": 0,
+        "tier_pending_jobs": 0,
+        "primary_inflight_blocks": 0,
+        "promotion_work": 0,
+    }
+    if value is None:
+        fields.pop(field)
+    else:
+        fields[field] = value
+    metrics.record("native_run_quiescent", success=True, **fields)
+
+    quiescence = aggregate_metrics(tmp_path, "quiescence-invalid")[
+        "native_run_quiescence"
+    ]
+    assert quiescence["available"] is True
+    assert quiescence["event_count"] == 1
+    assert quiescence["valid"] is False
+
+
+def test_process_attestation_requires_every_worker_rank(
+    tmp_path, monkeypatch
+) -> None:
+    pid = {"value": 100}
+    monkeypatch.setattr(metrics_module.os, "getpid", lambda: pid["value"])
+    OffloadMetrics(str(tmp_path), "missing-rank", "scheduler")
+    pid["value"] = 101
+    OffloadMetrics(
+        str(tmp_path),
+        "missing-rank",
+        "worker-r0",
+        process_role="worker",
+        process_rank=0,
+        process_world_size=2,
+    )
+
+    identity = aggregate_metrics(
+        tmp_path, "missing-rank", expected_worker_world_size=2
+    )["identity"]
+    assert identity["valid"] is False
+    assert identity["process_coverage"]["valid"] is False
+    assert identity["process_coverage"]["worker_pids_by_rank"] == {
+        "0": [101]
+    }
+
+
+def test_process_attestation_accepts_complete_worker_rank_set(
+    tmp_path, monkeypatch
+) -> None:
+    pid = {"value": 150}
+    monkeypatch.setattr(metrics_module.os, "getpid", lambda: pid["value"])
+    OffloadMetrics(str(tmp_path), "complete-ranks", "scheduler")
+    for rank in range(2):
+        pid["value"] = 151 + rank
+        OffloadMetrics(
+            str(tmp_path),
+            "complete-ranks",
+            f"worker-r{rank}",
+            process_role="worker",
+            process_rank=rank,
+            process_world_size=2,
+        )
+
+    identity = aggregate_metrics(
+        tmp_path, "complete-ranks", expected_worker_world_size=2
+    )["identity"]
+    assert identity["process_coverage"]["valid"] is True
+    monkeypatch.setenv("SAVER_EXPECTED_WORKER_WORLD_SIZE", "999")
+    repeated = aggregate_metrics(
+        tmp_path, "complete-ranks", expected_worker_world_size=2
+    )["identity"]
+    assert repeated == identity
+
+
+def test_process_attestation_rejects_worker_module_path_mismatch(
+    tmp_path, monkeypatch
+) -> None:
+    pid = {"value": 200}
+    monkeypatch.setattr(metrics_module.os, "getpid", lambda: pid["value"])
+    OffloadMetrics(str(tmp_path), "path-mismatch", "scheduler")
+    pid["value"] = 201
+    OffloadMetrics(
+        str(tmp_path),
+        "path-mismatch",
+        "worker-r0",
+        process_role="worker",
+        process_rank=0,
+        process_world_size=2,
+    )
+    monkeypatch.setattr(
+        metrics_module, "_SAVER_POLICY_MODULE_PATH", "/different/policy.py"
+    )
+    pid["value"] = 202
+    OffloadMetrics(
+        str(tmp_path),
+        "path-mismatch",
+        "worker-r1",
+        process_role="worker",
+        process_rank=1,
+        process_world_size=2,
+    )
+
+    identity = aggregate_metrics(
+        tmp_path, "path-mismatch", expected_worker_world_size=2
+    )["identity"]
+    assert identity["valid"] is False
+    assert identity["variant_count"] == 2
+    assert identity["process_coverage"]["valid"] is True
+
+
+def test_process_attestation_uses_real_worker_process(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SAVER_GIT_COMMIT", "abc")
+    monkeypatch.setenv("SAVER_GIT_DIRTY", "0")
+    monkeypatch.setenv("SAVER_MODEL_ID", "/model")
+    monkeypatch.setenv("SAVER_SERVER_PORT", "8000")
+    run_id = "real-worker"
+    OffloadMetrics(str(tmp_path), run_id, "scheduler")
+    code = """
+import sys
+from src.integration.vllm.offloading.metrics import OffloadMetrics
+OffloadMetrics(
+    sys.argv[1], sys.argv[2], "worker-r0",
+    process_role="worker", process_rank=0, process_world_size=1,
+).flush()
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path), run_id],
+        cwd=os.getcwd(),
+        env={**os.environ, "PYTHONPATH": os.getcwd()},
+        check=True,
+    )
+
+    identity = aggregate_metrics(
+        tmp_path, run_id, expected_worker_world_size=1
+    )["identity"]
+    assert identity["valid"] is True
+    coverage = identity["process_coverage"]
+    assert coverage["valid"] is True
+    assert coverage["scheduler_pids"] != coverage["worker_pids_by_rank"]["0"]
 
 
 def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):

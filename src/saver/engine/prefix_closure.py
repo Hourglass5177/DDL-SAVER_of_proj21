@@ -14,7 +14,6 @@ from collections.abc import Hashable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-
 PREFIX_CLOSURE_CHAIN_CAPACITY = 256
 PREFIX_CLOSURE_MEMBERSHIP_CAPACITY = 4096
 PREFIX_CLOSURE_CONTENT_MEMBERSHIP_CAPACITY = 8
@@ -329,11 +328,6 @@ class CommittedPrefixIndex:
                 break
             if not group.complete:
                 terminal_reason = "incomplete_group"
-                break
-            try:
-                hash(group.content_id)
-            except (TypeError, ValueError):
-                terminal_reason = "invalid_content_id"
                 break
             if len(content_ids) >= self.membership_capacity:
                 return (

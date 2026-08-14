@@ -1,60 +1,105 @@
-# 业务 workload v3
+# 业务 workload v3 与 business matrix
 
-正式跨请求 benchmark 固定为 8 个业务场景与 2 个退化护栏；active-KV 是独立的单请求轨道，不进入
-该 suite，也不与跨请求扩展倍数相乘。
+正式套件是 8 个业务场景 + 2 个退化护栏。active-KV 是独立的 **+1 赛道**，不计入
+8+2 scorecard，也不与跨请求容量或策略收益相乘。
 
-| 类别 | 注册 ID | 主要复用形态 |
+## 场景注册
+
+| 类别 | 注册 ID | 语义重点 |
 |---|---|---|
-| 业务 | `longdoc` | 热/冷长文档的重复问答、摘要与抽取 |
-| 业务 | `multi-doc-rag` | 稳定顺序、重排与冷热检索文档竞争 |
-| 业务 | `multi-turn-rag` | 完整历史增长、检索替换与暂停返回 |
-| 业务 | `long-chat` | 热会话、间歇会话、休眠与唤醒 |
-| 业务 | `tool-agent` | 规划、等待、长工具输出、失败、重试与回滚 |
-| 业务 | `coding-repository-agent` | 仓库读取、编辑、编译失败、回退与复测 |
-| 业务 | `shared-prefix-fanout` | system/schema/few-shot 共享前缀及版本迁移 |
-| 业务 | `mixed-production` | RAG、Agent、Coding 等并发混合与比例迁移 |
-| 护栏 | `guardrail-symmetric` | 信息差很小、对 LRU 友好的对称复用 |
-| 护栏 | `guardrail-seeded-no-reuse` | 无跨请求复用时的纯管理开销 |
+| 业务 | `longdoc` | 长文档审阅、扫描与稳定回访 |
+| 业务 | `multi-doc-rag` | 有序多文档检索与重排 |
+| 业务 | `multi-turn-rag` | 会话历史增长、检索替换与暂停返回 |
+| 业务 | `long-chat` | 多租户长对话、休眠与唤醒 |
+| 业务 | `tool-agent` | 工具等待、失败、重试与回滚分支 |
+| 业务 | `coding-repository-agent` | 仓库读取、编辑、编译失败与复测 |
+| 业务 | `shared-prefix-fanout` | system/schema/few-shot 共享前缀迁移 |
+| 业务 | `mixed-production` | RAG、Agent、Coding 的混合生产流量 |
+| 护栏 | `guardrail-symmetric` | 对称拓扑与对 LRU 友好的复用 |
+| 护栏 | `guardrail-seeded-no-reuse` | 无跨请求复用时的管理开销 |
 
-旧 `scan-drift-return`、`reuse-probability-cost` 和 `tenant-burst-delayed-branch` 不再作为 headline
-业务名称；其冷扫描、热点漂移、成本解耦、burst、等待与分支压力被注入上述多个业务拓扑。
+场景、拓扑、压力注入、窗口、租户身份和 token 物化均来自
+`experiments/workload_generation/business_*.py` 的注册表。旧机制压力只作为注册场景的注入维度，
+不单独形成 headline 场景。
 
-## 实验轴
+## 正式矩阵
 
-硬件 tier profile 与 workload working set 是两个独立轴。每个 tier profile 固定 GPU/CPU/SSD block
-几何；working-set sweep 在 GPU、GPU+CPU、GPU+CPU+SSD 三个边界各包含 before/at/after，再包含一个
-overflow 点，共 10 点。4 个 anchor 只是固定几何标签，是 sweep 的子集，不是容量结果。
+每个场景在同一组固定轴上都运行三臂：
+
+| arm ID | 注册合同 |
+|---|---|
+| `lru` | Common last-copy LRU |
+| `regret2_two` | 原始二专家 Regret2：`lru` + `reuse_prefix`，selection v2、loss `recovery_cost_v2` |
+| `regret2_three` | 三专家 SAVER candidate：增加 `expected_recovery_cost`，selection v2、loss `physical_hit_cost_v3`、online risk contract |
+
+每个场景、每个容量点都记录同一组五个 headline 指标，不跨场景平均：
+
+1. `cross_request_effective_context`：从最小容量点起连续通过的最大 `working_set_blocks`，并给出同组 LRU 倍率。
+2. `cache_hit_rate`：score windows 内的连续物理 prefix reuse fraction；首个物理缺口即停止。
+3. `total_token_throughput`：成功请求的 input+output token / 实测运行时长。
+4. `external_kv_access_latency`：按物理 key block 加权的外部 KV 访问延迟；没有外部物理负载时为合法 N/A。
+5. `resource_usage`：CPU cores、RSS、进程读写字节、GPU memory 和 SSD footprint。
+
+`runtime_qualification`（请求成功、输出资格、tier 资格、event barrier、runtime identity 等）是准入门槛，
+不是可以替代上述五指标的平均分。比较只允许在同一
+`scenario × tier_profile × context_limit × trace_request_count × pressure_intensity` 组内进行；
+不同场景、不同 tier 或不同轴组合不得汇总成一个平均数。
+
+## 容量与请求轴
+
+每个 tier profile 都使用有序的 10 点 `working_set_blocks` 容量轴，覆盖 GPU、GPU+CPU、GPU+CPU+SSD
+三个边界的 before/at/after，并附一个 overflow 点：
+
+| tier profile | 10 点容量轴 |
+|---|---|
+| `tier-b16-g160-c192-s224` | `144, 160, 176, 336, 352, 368, 560, 576, 592, 704` |
+| `tier-b16-g512-c1024-s2048` | `480, 512, 544, 1472, 1536, 1600, 3456, 3584, 3712, 3840` |
+
+`at` 点是注册 anchor；anchor 是几何标签，不是结果。容量边界只能由每臂在这 10 点上的连续运行资格得到。
 
 其他注册轴为：
 
-- `context_limit`；
-- `trace_request_count = 160/800/1600/2400/3000`；
-- `pressure_intensity = 0.5/1.0/2.0`。
+- `context_limit`：由 tier profile 的可行性表约束；
+- `trace_request_count`：`160 / 800 / 1600 / 2400 / 3000`；
+- `pressure_intensity`：`0.5 / 1.0 / 2.0`。
 
-160 请求只用于 smoke/退化诊断；正式可报告场景从 800 请求开始。生成器只接受显式可行组合，不能通过
-缩短上下文或修改容量边界偷偷适配机器。
+`160` 只用于 smoke 和退化诊断，不能进入正式 scorecard；`>=800` 才是 `reportable`。矩阵 driver 在一个
+固定轴组合内跑完所有场景、10 个容量点和三臂；默认顺序为 LRU、二专家、三专家，候选臂必须先有同点 LRU
+结果；完整矩阵在一个固定 tier/轴组合为 10 × 10 × 3 = 300 个 native run。
 
-## 执行与计分
+全局 arrival offset、warmup/score/cooldown 窗口和 phase barrier 都属于 canonical manifest；窗口不能重置
+trace 时钟。只有 manifest 绑定的 score request IDs 进入 headline 物理指标。
 
-每行 `arrival_offset_ms` 是唯一权威的 trace-global 时间。window 可以设置 barrier，但 runner 固定一个
-trace start，窗口开始时不能把 offset 重新归零。warmup、score、cooldown 都执行；只有 manifest 绑定的
-score request IDs 进入命中率和外部 KV 访问延迟 headline。
+## 生成与运行
 
-每个场景的跨请求有效上下文边界由同一有序 sweep 上“从最小点起连续通过”的最大
-`working_set_blocks` 得到。扩展倍数只在相同 catalog/tier/context/trace/pressure 内除以 LRU 边界；
-不得跨场景平均，也不得由 manifest 的 static eligibility 自报通过。
-
-生成完整 8+2 suite：
+生成一个可审计的 8+2 canonical bundle：
 
 ```bash
 python -m experiments.workload_generation \
   --catalog all \
   --model-path /path/to/model \
-  --working-set-blocks 576 \
+  --tier-profile tier-b16-g160-c192-s224 \
   --context-limit 8192 \
   --trace-request-count 800 \
   --pressure-intensity 1 \
-  --output-dir /path/to/bundle
+  --format canonical \
+  --output-dir /path/to/workloads
 ```
 
-公开入口只生成 v3；旧 point、request-rate、capacity flags 和 v1/v2 schema 已删除。
+正式矩阵由唯一 driver 编排；以下命令的参数与当前 `--help` 一致：
+
+```bash
+python -m experiments.run_business_benchmark \
+  --model-path /path/to/model \
+  --output-root /path/to/business-matrix \
+  --tier-profile tier-b16-g160-c192-s224 \
+  --context-limit 8192 \
+  --trace-request-count 800 \
+  --pressure-intensity 1 \
+  --logical-block-bytes 123456
+```
+
+`--catalog` 和 `--arm` 可重复以运行注册子集；省略时分别选择完整 8+2 与
+`lru/regret2_two/regret2_three`。输出根目录必须在仓库外。矩阵完成后才生成 `scorecard.json`；中断恢复必须
+保留完整结果目录；恢复时直接核对场景、容量点、arm、profile 和完成状态。`--logical-block-bytes` 应替换为
+实际校准的单个完整逻辑 KV block 字节数。

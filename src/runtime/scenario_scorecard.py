@@ -1,908 +1,916 @@
-"""Fail-closed aggregation for per-scenario native scorecards.
-
-The scorecard consumes already-produced capacity and native-run evidence.  It
-does not infer a sweep contract, choose an anchor, or average scenarios.
-"""
+"""8+2 scorecards recomputed from native result artifacts."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import json
 import math
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from experiments.workload_generation import (
+    BUSINESS_GUARDRAIL_IDS,
+    BUSINESS_SCENARIO_IDS,
+    WORKING_SET_SWEEP_REGISTRY,
+)
 
+from .adaptive_metrics import (
+    build_native_external_kv_access_latency,
+    build_native_physical_prefix_reuse,
+    resolve_canonical_request_id,
+    select_physical_prefix_reuse,
+)
+from .benchmark_arms import (
+    BENCHMARK_ARMS,
+    validate_benchmark_arm_registry,
+    validate_bound_arm,
+)
+from .system_metrics import summarize_resource_samples
+
+SCORECARD_SCHEMA_VERSION = "saver.business-scenario-scorecard.v3"
 STRATEGIES = ("lru", "regret2_two", "regret2_three")
+EXPECTED_SCENARIOS = (*BUSINESS_SCENARIO_IDS, *BUSINESS_GUARDRAIL_IDS)
 
-_CAPACITY_KEYS = {
-    "lru": ("lru",),
-    "regret2_two": ("regret2_two", "two_expert"),
-    "regret2_three": ("regret2_three", "three_expert"),
-}
-_BOUNDARY_VALUE_KEYS = ("max_passing", "boundary", "value", "absolute")
-_RESOURCE_FIELDS = {
-    "process_tree": (
-        "cpu_time_s",
-        "cpu_cores_mean",
-        "rss_peak_bytes",
-        "rss_delta_bytes",
-        "read_bytes",
-        "write_bytes",
+# Pre-registered capacity qualification.  The primary objective is continuous
+# physical prefix survival.  Throughput and external access latency are lower
+# priority guardrails, not alternate objectives.
+MIN_CONTINUOUS_PREFIX_REUSE_RATE = 0.80
+MIN_THROUGHPUT_VS_LRU = 0.85
+MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU = 1.50
+SYMMETRIC_MAX_HIT_RATE_DROP = 0.05
+SYMMETRIC_MIN_THROUGHPUT_VS_LRU = 0.90
+SYMMETRIC_MAX_LATENCY_VS_LRU = 1.25
+NO_REUSE_MIN_THROUGHPUT_VS_LRU = 0.90
+
+_GROUP_FIELDS = (
+    "tier_profile_id",
+    "context_limit",
+    "trace_request_count",
+    "pressure_intensity",
+)
+_RESOURCE_PATHS = {
+    "cpu_cores_mean": ("process_tree", "cpu_cores_mean"),
+    "rss_peak_bytes": ("process_tree", "rss_peak_bytes"),
+    "process_read_bytes": ("process_tree", "read_bytes"),
+    "process_write_bytes": ("process_tree", "write_bytes"),
+    "gpu_memory_peak_bytes": ("gpu_process_memory", "memory_peak_bytes"),
+    "ssd_allocated_peak_bytes": (
+        "storage_footprint",
+        "allocated_peak_bytes",
     ),
-    "gpu_process_memory": ("memory_peak_bytes", "memory_delta_bytes"),
+    "ssd_allocated_delta_bytes": (
+        "storage_footprint",
+        "allocated_delta_bytes",
+    ),
 }
-_COMMON_RUN_CONTRACT_FIELDS = (
-    "trace_path",
-    "manifest_path",
-    "manifest_point_id",
-    "model_path",
-    "request_rate",
-    "gpu_blocks",
-    "cpu_gb",
-    "ssd_gb",
-    "block_size",
-    "max_model_len",
-    "max_concurrency",
-    "gpu_memory_utilization",
-    "served_model_name",
-    "model_route",
-    "server_arg",
-    "store_admission_mode",
-    "regret2_selection_semantics",
-    "regret2_loss_semantics",
-    "ssd_last_copy_admission",
-    "promotion_destructive_threshold_blocks",
-)
-_IDENTITY_FIELDS = (
-    "family",
-    "situation",
-    "anchor",
-    "grid",
-    "trace_fingerprint",
-    "data_plane_fingerprint",
-    "score_windows",
-)
-_MISSING = object()
 
 
-def _is_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except (OverflowError, TypeError, ValueError):
-        return False
+@dataclass(frozen=True)
+class NativeResult:
+    result_path: Path
+
+    def validate(self) -> None:
+        if self.result_path.name != "result.json":
+            raise ValueError("native result path must name result.json")
 
 
-def _is_present(value: Any) -> bool:
-    if value is _MISSING:
-        return False
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, Mapping):
-        return bool(value)
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return bool(value)
-    return True
+@dataclass(frozen=True)
+class _Run:
+    spec: NativeResult
+    result: dict[str, Any]
+    scenario_id: str
+    point_id: str
+    arm_id: str
+    selection: dict[str, Any]
+    workload_contract: dict[str, Any]
+
+    @property
+    def group_key(self) -> tuple[Any, ...]:
+        return (self.scenario_id, *(self.selection[field] for field in _GROUP_FIELDS))
+
+    @property
+    def working_set_blocks(self) -> int:
+        return int(self.selection["working_set_blocks"])
 
 
-def _same(left: Any, right: Any) -> bool:
-    try:
-        return bool(left == right)
-    except (TypeError, ValueError):
-        return False
+def _finite_number(value: Any, *, nonnegative: bool = True) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+        and (not nonnegative or float(value) >= 0.0)
+    )
 
 
-def _append_reason(reasons: list[str], reason: str) -> None:
-    if reason not in reasons:
-        reasons.append(reason)
-
-
-def _valid_scenario_id(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _details(value: Any) -> tuple[str, ...]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        return ()
-    return tuple(item for item in value if isinstance(item, str) and item)
-
-
-def _nested(source: Any, *path: str) -> Any:
-    value = source
+def _nested(value: Mapping[str, Any], path: Sequence[str]) -> Any:
+    current: Any = value
     for key in path:
-        if not isinstance(value, Mapping) or key not in value:
-            return _MISSING
-        value = value[key]
-    return value
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(key)
+    return current
 
 
-def _relative(value: Any, denominator: Any) -> float | None:
-    if not _is_number(value) or not _is_number(denominator) or float(denominator) == 0:
-        return None
-    return float(value) / float(denominator) - 1.0
+def _read_jsonl_artifact(path: Path, *, label: str) -> list[dict[str, Any]]:
+    try:
+        rows = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} artifact is not valid JSONL") from exc
+    if not rows or any(not isinstance(row, dict) for row in rows):
+        raise ValueError(f"{label} artifact is invalid")
+    return rows
 
 
-def _factor(value: Any, denominator: Any) -> float | None:
-    if not _is_number(value) or not _is_number(denominator) or float(denominator) == 0:
-        return None
-    return float(value) / float(denominator)
-
-
-def _comparison_metric(values: Mapping[str, Any]) -> dict[str, Any]:
-    lru = values.get("lru")
-    two = values.get("regret2_two")
-    return {
-        "absolute": {strategy: values.get(strategy) for strategy in STRATEGIES},
-        "vs_lru_relative": {
-            strategy: _relative(values.get(strategy), lru)
-            for strategy in STRATEGIES
-        },
-        "vs_regret2_two_relative": {
-            strategy: _relative(values.get(strategy), two)
-            for strategy in STRATEGIES
-        },
-    }
-
-
-def _effective_context(boundaries: Mapping[str, Any]) -> dict[str, Any]:
-    lru = boundaries.get("lru")
-    two = boundaries.get("regret2_two")
-    return {
-        "absolute": {strategy: boundaries.get(strategy) for strategy in STRATEGIES},
-        "vs_lru_factor": {
-            strategy: _factor(boundaries.get(strategy), lru)
-            for strategy in STRATEGIES
-        },
-        "vs_regret2_two_factor": {
-            strategy: _factor(boundaries.get(strategy), two)
-            for strategy in STRATEGIES
-        },
-    }
-
-
-def _capacity_value(contract: Mapping[str, Any], key: str) -> Any:
-    if key in contract:
-        return contract[key]
-    if key == "grid":
-        return _nested(contract, "axis_definition", "grid")
-    if key in {"trace_fingerprint", "data_plane_fingerprint"}:
-        return _nested(contract, "arm_contract", key)
-    return _MISSING
-
-
-def _capacity_identity(
-    capacity_sweep: Any, scenario_id: Any, reasons: list[str]
-) -> dict[str, Any] | None:
-    if not isinstance(capacity_sweep, Mapping):
-        _append_reason(reasons, "capacity_sweep_missing")
-        return None
-
-    valid = True
-    schema = capacity_sweep.get("schema_version", _MISSING)
-    if not _is_present(schema):
-        _append_reason(reasons, "capacity_sweep_schema_missing")
-        valid = False
-    elif not (
-        isinstance(schema, str)
-        and schema.startswith("saver.")
-        and "capacity" in schema
-    ):
-        _append_reason(reasons, "capacity_sweep_schema_invalid")
-        valid = False
-    qualification = capacity_sweep.get("qualification", _MISSING)
-    qualified = capacity_sweep.get("qualified", _MISSING)
-    schema_qualified = qualified is True or (
-        isinstance(qualification, Mapping)
-        and qualification.get("valid") is True
-        and qualification.get("qualified", True) is True
+def _read_request_artifact(result_path: Path) -> list[dict[str, Any]]:
+    return _read_jsonl_artifact(
+        result_path.parent / "requests.jsonl", label="native request"
     )
-    if not schema_qualified:
-        _append_reason(reasons, "capacity_sweep_unqualified")
-        valid = False
-
-    identity: dict[str, Any] = {}
-    for field in _IDENTITY_FIELDS:
-        value = _capacity_value(capacity_sweep, field)
-        if not _is_present(value):
-            _append_reason(reasons, f"capacity_sweep_{field}_missing")
-            valid = False
-        else:
-            identity[field] = value
-
-    situation = identity.get("situation", _MISSING)
-    for field in (
-        "family",
-        "situation",
-        "trace_fingerprint",
-        "data_plane_fingerprint",
-    ):
-        value = identity.get(field, _MISSING)
-        if value is not _MISSING and not (
-            isinstance(value, str) and bool(value.strip())
-        ):
-            _append_reason(reasons, f"capacity_sweep_{field}_invalid")
-            valid = False
-    if situation is not _MISSING and not _same(situation, scenario_id):
-        _append_reason(reasons, "capacity_sweep_situation_mismatch")
-        valid = False
-    anchor = identity.get("anchor", _MISSING)
-    grid = identity.get("grid", _MISSING)
-    if anchor is not _MISSING and (
-        not _is_number(anchor) or float(anchor) <= 0
-    ):
-        _append_reason(reasons, "capacity_sweep_anchor_invalid")
-        valid = False
-    if grid is not _MISSING and (
-        not isinstance(grid, Sequence) or isinstance(grid, (str, bytes))
-    ):
-        _append_reason(reasons, "capacity_sweep_grid_invalid")
-        valid = False
-    elif grid is not _MISSING and (
-        not grid
-        or any(not _is_number(point) or float(point) <= 0 for point in grid)
-        or len({float(point) for point in grid}) != len(grid)
-    ):
-        _append_reason(reasons, "capacity_sweep_grid_invalid")
-        valid = False
-    elif anchor is not _MISSING and grid is not _MISSING and not any(
-        _same(anchor, point) for point in grid
-    ):
-        _append_reason(reasons, "capacity_sweep_anchor_not_in_grid")
-        valid = False
-    windows = identity.get("score_windows", _MISSING)
-    if windows is not _MISSING and (
-        not isinstance(windows, Sequence)
-        or isinstance(windows, (str, bytes))
-        or not windows
-        or not all(
-            isinstance(window, str) and bool(window.strip()) for window in windows
-        )
-        or len(set(windows)) != len(windows)
-    ):
-        _append_reason(reasons, "capacity_sweep_score_windows_invalid")
-        valid = False
-    return identity if valid and len(identity) == len(_IDENTITY_FIELDS) else None
 
 
-def _adapt_strategy_mapping(
-    source: Any, kind: str, reasons: list[str]
-) -> dict[str, Any]:
-    if not isinstance(source, Mapping):
-        for strategy in STRATEGIES:
-            _append_reason(reasons, f"missing_strategy:{strategy}")
-            _append_reason(reasons, f"missing_{kind}:{strategy}")
-        return {}
-    adapted: dict[str, Any] = {}
-    for strategy, aliases in _CAPACITY_KEYS.items():
-        present = [alias for alias in aliases if alias in source]
-        if not present:
-            _append_reason(reasons, f"missing_strategy:{strategy}")
-            _append_reason(reasons, f"missing_{kind}:{strategy}")
-        elif len(present) > 1:
-            _append_reason(reasons, f"duplicate_{kind}:{strategy}")
-        else:
-            adapted[strategy] = source[present[0]]
-    return adapted
-
-
-def _evidence_contract(wrapper: Mapping[str, Any], payload: Mapping[str, Any]) -> Any:
-    for source in (wrapper, payload):
-        evidence = source.get("scenario_evidence")
-        if isinstance(evidence, Mapping):
-            return evidence
-        metadata = source.get("metadata")
-        if isinstance(metadata, Mapping) and isinstance(
-            metadata.get("scenario_evidence"), Mapping
-        ):
-            return metadata["scenario_evidence"]
-
-    for source in (wrapper, payload):
-        manifest = source.get("manifest")
-        if not isinstance(manifest, Mapping):
-            continue
-        contract = manifest.get("capacity_experiment")
-        run_contract = payload.get("run_contract")
-        point_id = manifest.get("point_id", _MISSING)
-        expected_point = (
-            run_contract.get("manifest_point_id", _MISSING)
-            if isinstance(run_contract, Mapping)
-            else _MISSING
-        )
-        if (
-            isinstance(contract, Mapping)
-            and _is_present(point_id)
-            and _is_present(expected_point)
-            and _same(point_id, expected_point)
-            and _same(contract.get("value", _MISSING), contract.get("anchor", _MISSING))
-        ):
-            return contract
-    return _MISSING
-
-
-def _validate_evidence(
-    evidence: Any,
-    expected: Mapping[str, Any] | None,
-    label: str,
-    reasons: list[str],
-) -> bool:
-    if not isinstance(evidence, Mapping):
-        _append_reason(reasons, f"scenario_evidence_missing:{label}")
-        return False
-    if expected is None:
-        return False
-    valid = True
-    for field in _IDENTITY_FIELDS:
-        observed = _capacity_value(evidence, field)
-        if not _is_present(observed):
-            _append_reason(reasons, f"scenario_evidence_{field}_missing:{label}")
-            valid = False
-        elif not _same(observed, expected[field]):
-            _append_reason(reasons, f"scenario_evidence_{field}_mismatch:{label}")
-            valid = False
-    return valid
-
-
-def _extract_boundaries(
-    capacity_boundaries: Any,
-    identity: Mapping[str, Any] | None,
-    reasons: list[str],
-) -> dict[str, Any]:
-    adapted = _adapt_strategy_mapping(
-        capacity_boundaries, "capacity_boundary", reasons
-    )
-    values = {strategy: None for strategy in STRATEGIES}
-    grid = identity.get("grid", ()) if identity is not None else ()
-    for strategy in STRATEGIES:
-        boundary = adapted.get(strategy)
-        if not isinstance(boundary, Mapping):
-            if boundary is not None:
-                _append_reason(reasons, f"capacity_boundary_invalid:{strategy}")
-            continue
-        evidence_valid = _validate_evidence(
-            boundary.get("scenario_evidence", _MISSING),
-            identity,
-            f"boundary:{strategy}",
-            reasons,
-        )
-        confirmed = boundary.get("confirmed", _MISSING)
-        if confirmed is _MISSING:
-            _append_reason(reasons, f"capacity_boundary_confirmation_missing:{strategy}")
-        elif confirmed is not True:
-            _append_reason(reasons, f"capacity_boundary_unconfirmed:{strategy}")
-        value = next(
-            (boundary[key] for key in _BOUNDARY_VALUE_KEYS if key in boundary),
-            _MISSING,
-        )
-        if value is _MISSING:
-            _append_reason(reasons, f"capacity_boundary_value_missing:{strategy}")
-        elif not _is_number(value) or float(value) <= 0:
-            _append_reason(reasons, f"capacity_boundary_value_invalid:{strategy}")
-        elif identity is not None and not any(_same(value, point) for point in grid):
-            _append_reason(reasons, f"capacity_boundary_not_in_grid:{strategy}")
-        elif confirmed is True and identity is not None and evidence_valid:
-            values[strategy] = value
-    return values
-
-
-def _unwrap_native_result(value: Any) -> tuple[Any, Any]:
-    if not isinstance(value, Mapping):
-        return value, value
-    payload = value.get("result")
-    if isinstance(payload, Mapping):
-        return value, payload
-    return value, value
-
-
-def _validate_strategy_contract(
-    strategy: str,
+def _verify_derived_metrics(
     payload: Mapping[str, Any],
-    run_contract: Any,
-    reasons: list[str],
-) -> None:
-    expected_policy = "lru" if strategy == "lru" else "regret2"
-    if payload.get("policy") != expected_policy:
-        _append_reason(reasons, f"native_policy_mismatch:{strategy}")
-    if not isinstance(run_contract, Mapping):
-        return
-    mode = run_contract.get("expected_recovery_mode", _MISSING)
-    risk = run_contract.get("expected_recovery_online_risk_budget", _MISSING)
-    prior = run_contract.get("regret2_third_expert_prior", _MISSING)
-    if strategy == "regret2_two":
-        if mode not in {"off", "disabled"}:
-            _append_reason(reasons, "two_expert_recovery_mode_invalid")
-        if not _is_number(risk) or float(risk) != 0:
-            _append_reason(reasons, "two_expert_risk_budget_invalid")
-        if not _is_number(prior) or float(prior) != 0:
-            _append_reason(reasons, "two_expert_third_prior_invalid")
-    elif strategy == "regret2_three":
-        if mode != "online":
-            _append_reason(reasons, "three_expert_recovery_mode_invalid")
-        if not _is_number(risk) or not 0 < float(risk) <= 0.25:
-            _append_reason(reasons, "three_expert_risk_budget_invalid")
-        if prior is _MISSING:
-            _append_reason(reasons, "three_expert_third_prior_missing")
-        elif not _is_number(prior) or not 0 <= float(prior) <= 8:
-            _append_reason(reasons, "three_expert_third_prior_invalid")
-
-
-def _validate_native_results(
-    native_results: Any,
-    identity: Mapping[str, Any] | None,
-    reasons: list[str],
-) -> dict[str, Mapping[str, Any]]:
-    adapted = _adapt_strategy_mapping(native_results, "native_result", reasons)
-    payloads: dict[str, Mapping[str, Any]] = {}
-    artifact_results: dict[str, str] = {}
-    common_contract: dict[str, Any] | None = None
-
-    for strategy in STRATEGIES:
-        wrapper, payload = _unwrap_native_result(adapted.get(strategy))
-        if not isinstance(payload, Mapping):
-            if strategy in adapted:
-                _append_reason(reasons, f"native_result_invalid:{strategy}")
-            continue
-        payloads[strategy] = payload
-        if payload.get("schema_version") != "saver.native-run.v1":
-            _append_reason(reasons, f"native_schema_invalid:{strategy}")
-
-        evidence = _evidence_contract(
-            wrapper if isinstance(wrapper, Mapping) else {}, payload
-        )
-        _validate_evidence(evidence, identity, strategy, reasons)
-
-        run_contract = payload.get("run_contract")
-        if not isinstance(run_contract, Mapping):
-            _append_reason(reasons, f"run_contract_missing:{strategy}")
-        else:
-            for field in _COMMON_RUN_CONTRACT_FIELDS:
-                if field not in run_contract or (
-                    field
-                    in {
-                        "trace_path",
-                        "manifest_path",
-                        "manifest_point_id",
-                        "model_path",
-                        "served_model_name",
-                    }
-                    and not _is_present(run_contract.get(field))
-                ):
-                    _append_reason(reasons, f"run_contract_field_missing:{strategy}:{field}")
-            if common_contract is None:
-                common_contract = dict(run_contract)
-            else:
-                for field in _COMMON_RUN_CONTRACT_FIELDS:
-                    if field in common_contract and field in run_contract and not _same(
-                        common_contract[field], run_contract[field]
-                    ):
-                        _append_reason(reasons, f"run_contract_mismatch:{strategy}:{field}")
-        _validate_strategy_contract(strategy, payload, run_contract, reasons)
-
-        artifacts = payload.get("artifacts")
-        artifact_result = (
-            artifacts.get("result", _MISSING)
-            if isinstance(artifacts, Mapping)
-            else _MISSING
-        )
-        if not _is_present(artifact_result):
-            _append_reason(reasons, f"artifact_result_missing:{strategy}")
-        elif not isinstance(artifact_result, str):
-            _append_reason(reasons, f"artifact_result_invalid:{strategy}")
-        else:
-            artifact_results[strategy] = artifact_result
-        if isinstance(artifacts, Mapping) and isinstance(run_contract, Mapping):
-            for artifact_field, contract_field in (
-                ("trace", "trace_path"),
-                ("manifest", "manifest_path"),
-            ):
-                observed = artifacts.get(artifact_field, _MISSING)
-                expected = run_contract.get(contract_field, _MISSING)
-                if not _is_present(observed):
-                    _append_reason(reasons, f"artifact_{artifact_field}_missing:{strategy}")
-                elif not _same(observed, expected):
-                    _append_reason(reasons, f"artifact_{artifact_field}_mismatch:{strategy}")
-
-    seen: dict[str, str] = {}
-    for strategy, artifact in artifact_results.items():
-        if artifact in seen:
-            _append_reason(
-                reasons,
-                f"artifact_result_duplicate:{seen[artifact]}:{strategy}",
-            )
-        else:
-            seen[artifact] = strategy
-    return payloads
-
-
-def _validate_run_qualification(
-    native_results: Mapping[str, Any], reasons: list[str]
-) -> None:
-    for strategy in STRATEGIES:
-        result = native_results.get(strategy)
-        if not isinstance(result, Mapping):
-            continue
-        failed = _nested(result, "requests", "failed")
-        if failed is _MISSING:
-            _append_reason(reasons, f"requests_failed_missing:{strategy}")
-        elif not _is_number(failed):
-            _append_reason(reasons, f"requests_failed_invalid:{strategy}")
-        elif float(failed) != 0:
-            _append_reason(reasons, f"run_failed:{strategy}")
-
-        physical = result.get("physical_prefix_reuse")
-        if not isinstance(physical, Mapping):
-            _append_reason(reasons, f"physical_prefix_reuse_missing:{strategy}")
-        elif physical.get("valid") is not True:
-            _append_reason(reasons, f"physical_prefix_reuse_invalid:{strategy}")
-            for detail in _details(physical.get("invalid_reasons")):
-                _append_reason(reasons, f"physical_prefix_reuse_detail:{strategy}:{detail}")
-
-        output = result.get("output_qualification", _MISSING)
-        if isinstance(output, Mapping):
-            if output.get("required") is True and output.get("valid") is not True:
-                _append_reason(reasons, f"output_qualification_invalid:{strategy}")
-                for detail in _details(output.get("invalid_reasons")):
-                    _append_reason(reasons, f"output_qualification_detail:{strategy}:{detail}")
-        elif output is not _MISSING:
-            _append_reason(reasons, f"output_qualification_malformed:{strategy}")
-
-        tier = result.get("tier_pressure_qualification", _MISSING)
-        if tier is not _MISSING:
-            if not isinstance(tier, Mapping):
-                _append_reason(reasons, f"tier_qualification_malformed:{strategy}")
-            elif tier.get("valid") is not True:
-                _append_reason(reasons, f"tier_qualification_invalid:{strategy}")
-                for detail in _details(tier.get("invalid_reasons")):
-                    _append_reason(reasons, f"tier_qualification_detail:{strategy}:{detail}")
-
-
-def _metric_values(
-    native_results: Mapping[str, Any],
-    path: tuple[str, ...],
-    reasons: list[str],
-    reason_name: str,
+    request_rows: list[dict[str, Any]],
     *,
-    minimum: float | None = None,
-    maximum: float | None = None,
-    valid_path: tuple[str, ...] | None = None,
-) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    for strategy in STRATEGIES:
-        result = native_results.get(strategy)
-        if valid_path is not None and _nested(result, *valid_path) is not True:
-            values[strategy] = None
-            continue
-        value = _nested(result, *path)
-        invalid = not _is_number(value)
-        if not invalid and minimum is not None:
-            invalid = float(value) < minimum
-        if not invalid and maximum is not None:
-            invalid = float(value) > maximum
-        if invalid:
-            values[strategy] = None
-            _append_reason(reasons, f"{reason_name}:{strategy}")
+    result_path: Path,
+) -> None:
+    request_summary = payload.get("requests")
+    if not isinstance(request_summary, Mapping):
+        raise TypeError("native request summary is missing")
+    request_ids = [row.get("request_id") for row in request_rows]
+    if (
+        any(not isinstance(request_id, str) or not request_id for request_id in request_ids)
+        or len(request_ids) != len(set(request_ids))
+    ):
+        raise ValueError("native request IDs are invalid")
+    if any(
+        not _finite_number(row.get(field))
+        for row in request_rows
+        for field in ("started", "finished")
+    ) or any(float(row["finished"]) < float(row["started"]) for row in request_rows):
+        raise ValueError("native request timing is invalid")
+    if any(
+        isinstance(row.get(field), bool)
+        or not isinstance(row.get(field), int)
+        or int(row[field]) < 0
+        for row in request_rows
+        for field in ("prompt_tokens", "output_tokens")
+    ):
+        raise ValueError("native request token counts are invalid")
+    successful = [row for row in request_rows if row.get("success") is True]
+    first = min(float(row["started"]) for row in request_rows)
+    last = max(float(row["finished"]) for row in request_rows)
+    duration = max(last - first, 1e-9)
+    input_tokens = sum(int(row.get("prompt_tokens", 0) or 0) for row in successful)
+    output_tokens = sum(int(row.get("output_tokens", 0) or 0) for row in successful)
+    total_tokens = input_tokens + output_tokens
+    expected = {
+        "total": len(request_rows),
+        "successful": len(successful),
+        "failed": len(request_rows) - len(successful),
+        "duration_s": duration,
+        "request_throughput": len(successful) / duration,
+        "input_token_throughput": input_tokens / duration,
+        "output_token_throughput": output_tokens / duration,
+        "successful_input_tokens": input_tokens,
+        "successful_output_tokens": output_tokens,
+        "successful_total_tokens": total_tokens,
+        "total_token_throughput": total_tokens / duration,
+    }
+    for field, value in expected.items():
+        observed = request_summary.get(field)
+        if isinstance(value, float):
+            matches = _finite_number(observed) and math.isclose(
+                float(observed), value, rel_tol=1e-12, abs_tol=1e-12
+            )
         else:
-            values[strategy] = value
-    return values
+            matches = observed == value
+        if not matches:
+            raise ValueError(f"native request summary is not reproducible: {field}")
 
-
-def _validate_resources(
-    native_results: Mapping[str, Any], reasons: list[str]
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, bool | None]]]:
-    values = {
-        section: {
-            field: {strategy: None for strategy in STRATEGIES}
-            for field in fields
-        }
-        for section, fields in _RESOURCE_FIELDS.items()
-    }
-    availability = {
-        section: {strategy: None for strategy in STRATEGIES}
-        for section in _RESOURCE_FIELDS
-    }
-    for strategy in STRATEGIES:
-        resources = _nested(native_results.get(strategy), "resources")
-        for section, fields in _RESOURCE_FIELDS.items():
-            section_values = (
-                resources.get(section) if isinstance(resources, Mapping) else None
+    scored = payload.get("scored_physical_prefix_reuse")
+    physical = payload.get("physical_prefix_reuse")
+    if not isinstance(scored, Mapping) or not isinstance(physical, dict):
+        raise TypeError("native scored physical metric is missing")
+    scored_ids = scored.get("request_ids")
+    if not isinstance(scored_ids, list):
+        raise TypeError("native scored request IDs are missing")
+    registered = payload.get("registered_workload")
+    if not isinstance(registered, Mapping):
+        raise TypeError("native registered trace is missing")
+    ids_by_window = registered.get("request_ids_by_window")
+    roles = registered.get("window_roles")
+    if not isinstance(ids_by_window, Mapping) or not isinstance(roles, Mapping):
+        raise TypeError("native registered score windows are missing")
+    registered_request_ids: list[str] = []
+    for window_id, window_request_ids in ids_by_window.items():
+        if (
+            not isinstance(window_id, str)
+            or not window_id
+            or not isinstance(window_request_ids, list)
+            or any(
+                not isinstance(request_id, str) or not request_id
+                for request_id in window_request_ids
             )
-            if not isinstance(section_values, Mapping):
-                _append_reason(reasons, f"resource_section_missing:{strategy}:{section}")
-                continue
-            available = section_values.get("available", _MISSING)
-            availability[section][strategy] = available if isinstance(available, bool) else None
-            if available is not True:
-                _append_reason(reasons, f"resource_unavailable:{strategy}:{section}")
-                continue
-            for field in fields:
-                value = section_values.get(field, _MISSING)
-                if not _is_number(value) or float(value) < 0:
-                    _append_reason(reasons, f"resource_value_invalid:{strategy}:{section}.{field}")
-                else:
-                    values[section][field][strategy] = value
-    return values, availability
-
-
-def _physical_diagnostics(
-    native_results: Mapping[str, Any],
-    expected_windows: Sequence[Any],
-    reasons: list[str],
-) -> dict[str, Any]:
-    scalar_fields = (
-        "eligible_tokens",
-        "continuous_reused_tokens",
-        "ordinary_reused_tokens",
+        ):
+            raise TypeError("native registered request windows are invalid")
+        registered_request_ids.extend(window_request_ids)
+    input_rows = _read_jsonl_artifact(
+        result_path.parent / "inputs" / "requests.jsonl",
+        label="native input request",
     )
-    scalars = {
-        field: {
-            strategy: (
-                None
-                if _nested(native_results.get(strategy), "physical_prefix_reuse", field)
-                is _MISSING
-                else _nested(native_results.get(strategy), "physical_prefix_reuse", field)
-            )
-            for strategy in STRATEGIES
-        }
-        for field in scalar_fields
+    input_request_ids = [row.get("request_id") for row in input_rows]
+    if input_request_ids != request_ids:
+        raise ValueError("native output request order differs from the input trace")
+    if any(
+        isinstance(row.get(field), bool)
+        or not isinstance(row.get(field), int)
+        or int(row[field]) < minimum
+        for row in input_rows
+        for field, minimum in (
+            ("block_tokens", 1),
+            ("prompt_tokens", 0),
+            ("output_tokens", 0),
+            ("eligible_reuse_tokens", 0),
+        )
+    ):
+        raise ValueError("native input metric geometry is invalid")
+    if (
+        len(registered_request_ids) != len(set(registered_request_ids))
+        or set(registered_request_ids) != set(request_ids)
+    ):
+        raise ValueError("native request artifact differs from registered trace")
+    selection = _nested(payload, ("workload_contract", "axis_selection"))
+    if (
+        not isinstance(selection, Mapping)
+        or selection.get("trace_request_count") != len(request_rows)
+    ):
+        raise ValueError("native request count differs from registered workload axis")
+    registered_scored_ids = [
+        str(request_id)
+        for window_id, request_ids in ids_by_window.items()
+        if roles.get(window_id) == "score" and isinstance(request_ids, list)
+        for request_id in request_ids
+    ]
+    if list(map(str, scored_ids)) != registered_scored_ids:
+        raise ValueError("native scored request IDs differ from registered windows")
+    saver = payload.get("saver")
+    run_id = saver.get("metrics_run_id") if isinstance(saver, Mapping) else None
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("native formal metric namespace is missing")
+    from src.integration.vllm.offloading.metrics import aggregate_metrics
+
+    run_profile = payload.get("run_profile")
+    worker_world_size = (
+        run_profile.get("worker_world_size")
+        if isinstance(run_profile, Mapping)
+        else None
+    )
+    if type(worker_world_size) is not int or worker_world_size <= 0:
+        raise ValueError("native run profile has invalid worker topology")
+    recomputed_saver = aggregate_metrics(
+        result_path.parent / "events",
+        run_id,
+        expected_recovery_scored_request_ids=set(map(str, scored_ids)),
+        expected_worker_world_size=worker_world_size,
+    )
+    if recomputed_saver != saver:
+        raise ValueError("native SAVER metrics are not reproducible from formal events")
+    server_process_identity = payload.get("server_process_identity")
+    profile_evidence = payload.get("profile_evidence")
+    environment = (
+        profile_evidence.get("environment")
+        if isinstance(profile_evidence, Mapping)
+        else None
+    )
+    runtime_module_paths = (
+        environment.get("runtime_module_paths")
+        if isinstance(environment, Mapping)
+        else None
+    )
+    server_contract = (
+        profile_evidence.get("server_contract")
+        if isinstance(profile_evidence, Mapping)
+        else None
+    )
+    profile_evidence_valid = isinstance(profile_evidence, Mapping) and all(
+        isinstance(profile_evidence.get(section), Mapping)
+        for section in (
+            "environment",
+            "server_contract",
+            "kv_cache_contract",
+            "ssd_filesystem",
+            "client_contract",
+        )
+    )
+    expected_process_identity = (
+        server_process_identity.get("expected")
+        if isinstance(server_process_identity, Mapping)
+        else None
+    )
+    observed_process_identity = recomputed_saver.get("identity")
+    git_identity = payload.get("git")
+    base_identity_fields = {"commit", "dirty", "model_id", "server_port"}
+    if (
+        not isinstance(server_process_identity, Mapping)
+        or server_process_identity.get("schema_version")
+        != "saver.native-server-process-identity.v2"
+        or server_process_identity.get("valid") is not True
+        or server_process_identity.get("observed") != observed_process_identity
+        or not profile_evidence_valid
+        or not isinstance(environment, Mapping)
+        or not isinstance(runtime_module_paths, Mapping)
+        or not isinstance(expected_process_identity, Mapping)
+        or set(expected_process_identity)
+        != base_identity_fields | set(runtime_module_paths)
+        or any(
+            expected_process_identity.get(field) != value
+            for field, value in runtime_module_paths.items()
+        )
+        or not isinstance(observed_process_identity, Mapping)
+        or any(
+            observed_process_identity.get(field) != value
+            for field, value in expected_process_identity.items()
+        )
+        or not isinstance(git_identity, Mapping)
+        or expected_process_identity.get("commit") != run_profile.get("git_commit")
+        or expected_process_identity.get("dirty") != run_profile.get("git_dirty")
+        or git_identity.get("commit") != run_profile.get("git_commit")
+        or git_identity.get("dirty") != run_profile.get("git_dirty")
+        or not isinstance(server_contract, Mapping)
+        or server_contract.get("model_path") != run_profile.get("model_path")
+        or server_contract.get("served_model_name")
+        != run_profile.get("served_model_name")
+        or expected_process_identity.get("server_port")
+        != server_contract.get("port")
+        or expected_process_identity.get("server_port")
+        != run_profile.get("server_port")
+    ):
+        raise ValueError("native server process identity is not reproducible")
+
+    raw = {
+        "cached_tokens": [row.get("cached_tokens") for row in request_rows],
+        "errors": [row.get("error") for row in request_rows],
+        "input_lens": [row["prompt_tokens"] for row in request_rows],
+        "output_lens": [row["output_tokens"] for row in request_rows],
     }
-    windows: set[str] = set()
-    windows.update(str(window) for window in expected_windows)
-    for result in native_results.values():
-        by_phase = _nested(result, "physical_prefix_reuse", "by_phase")
-        if isinstance(by_phase, Mapping):
-            windows.update(str(name) for name in by_phase)
-    by_window: dict[str, Any] = {}
-    for window in sorted(windows):
-        rates: dict[str, Any] = {}
-        tokens: dict[str, Any] = {}
-        for strategy in STRATEGIES:
-            phase = _nested(
-                native_results.get(strategy),
-                "physical_prefix_reuse",
-                "by_phase",
-                window,
-            )
-            if not isinstance(phase, Mapping):
-                _append_reason(
-                    reasons,
-                    f"physical_prefix_reuse_window_missing:{strategy}:{window}",
-                )
-                rates[strategy] = None
-                tokens[strategy] = None
-                continue
-            rate = phase.get("continuous_reuse_rate", _MISSING)
-            token_count = phase.get("continuous_reused_tokens", _MISSING)
-            if not _is_number(rate) or not 0 <= float(rate) <= 1:
-                _append_reason(
-                    reasons,
-                    f"window_cache_hit_rate_invalid:{strategy}:{window}",
-                )
-                rates[strategy] = None
-            else:
-                rates[strategy] = rate
-            if not _is_number(token_count) or float(token_count) < 0:
-                _append_reason(
-                    reasons,
-                    f"window_reused_tokens_invalid:{strategy}:{window}",
-                )
-                tokens[strategy] = None
-            else:
-                tokens[strategy] = token_count
-        by_window[window] = {
-            "continuous_reuse_rate": _comparison_metric(rates),
-            "continuous_reused_tokens": _comparison_metric(tokens),
-        }
-    return {**scalars, "by_window": by_window}
+    recomputed_full_physical = build_native_physical_prefix_reuse(
+        raw,
+        input_rows,
+        recomputed_saver,
+        active_kv_streaming=False,
+    )
+    if recomputed_full_physical != physical:
+        raise ValueError("native physical metric is not reproducible from raw events")
+    recomputed_physical = select_physical_prefix_reuse(
+        recomputed_full_physical,
+        tuple(map(str, scored_ids)),
+        window_id="all-scored-windows",
+    )
+    if recomputed_physical != scored:
+        raise ValueError("native scored physical metric is not reproducible")
+    recomputed_latency = build_native_external_kv_access_latency(
+        input_rows,
+        recomputed_saver,
+        request_ids=tuple(map(str, scored_ids)),
+    )
+    if recomputed_latency != payload.get("scored_external_kv_access_latency_us"):
+        raise ValueError("native scored external latency is not reproducible")
+
+    resource_interval = _nested(payload, ("run_profile", "resource_sample_interval_s"))
+    if not _finite_number(resource_interval) or float(resource_interval) <= 0.0:
+        raise ValueError("native resource sample interval is invalid")
+    resource_samples = _read_jsonl_artifact(
+        result_path.parent / "resource-samples.jsonl",
+        label="native resource sample",
+    )
+    recomputed_resources = summarize_resource_samples(
+        resource_samples,
+        interval_s=float(resource_interval),
+    )
+    if recomputed_resources != payload.get("resources"):
+        raise ValueError("native resources are not reproducible from raw samples")
+
+    barrier = payload.get("event_barrier")
+    terminals = recomputed_saver.get("native_request_terminals")
+    quiescence = recomputed_saver.get("native_run_quiescence")
+    raw_terminal_ids = (
+        terminals.get("request_ids") if isinstance(terminals, Mapping) else None
+    )
+    canonical_terminal_ids = []
+    for raw_request_id in (
+        raw_terminal_ids if isinstance(raw_terminal_ids, list) else []
+    ):
+        resolved = resolve_canonical_request_id(
+            str(raw_request_id), set(registered_request_ids)
+        )
+        if resolved is not None:
+            canonical_terminal_ids.append(resolved)
+    if (
+        not isinstance(barrier, Mapping)
+        or barrier.get("schema_version") != "saver.native-event-barrier.v1"
+        or barrier.get("valid") is not True
+        or barrier.get("event_namespace") != "events"
+        or barrier.get("probe_namespace") != "runtime-events-after-formal-cut"
+        or barrier.get("request_count") != len(registered_request_ids)
+        or not isinstance(terminals, Mapping)
+        or terminals.get("valid") is not True
+        or len(canonical_terminal_ids) != len(registered_request_ids)
+        or len(canonical_terminal_ids) != len(set(canonical_terminal_ids))
+        or set(canonical_terminal_ids) != set(registered_request_ids)
+        or barrier.get("terminal_request_ids") != sorted(canonical_terminal_ids)
+        or barrier.get("raw_terminal_request_ids") != raw_terminal_ids
+        or not isinstance(quiescence, Mapping)
+        or quiescence.get("valid") is not True
+        or barrier.get("quiescence") != quiescence
+        or not isinstance(terminals.get("last_timestamp_ns"), int)
+        or not isinstance(quiescence.get("last_timestamp_ns"), int)
+        or quiescence["last_timestamp_ns"] < terminals["last_timestamp_ns"]
+    ):
+        raise ValueError("native event barrier is not reproducible")
 
 
-def build_scenario_scorecard(
-    scenario_id: Any,
-    trace_identity: Any = None,
-    capacity_sweep: Mapping[str, Any] | None = None,
-    anchor_id: Any = None,
-    anchor_value: Any = None,
-    capacity_boundaries: Mapping[str, Any] | None = None,
-    native_results: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Build one scorecard; malformed or unbound evidence is returned invalid.
+def _load_result(spec: NativeResult) -> _Run:
+    spec.validate()
+    payload = json.loads(spec.result_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise TypeError("native result must contain one JSON object")
+    request_rows = _read_request_artifact(spec.result_path)
+    _verify_derived_metrics(payload, request_rows, result_path=spec.result_path)
+    if payload.get("schema_version") != "saver.native-run.v3":
+        raise ValueError("scorecard accepts only native-run v3 results")
+    registered_payload = payload.get("registered_workload")
+    if not isinstance(registered_payload, Mapping):
+        raise TypeError("native registered workload is missing")
+    profile_payload = payload.get("run_profile")
+    run_contract = payload.get("run_contract")
+    measurement = payload.get("tokenized_trace_measurement")
+    if (
+        not isinstance(profile_payload, Mapping)
+        or not isinstance(run_contract, Mapping)
+        or run_contract.get("run_profile") != profile_payload
+        or not isinstance(measurement, Mapping)
+    ):
+        raise ValueError("native run fields disagree")
+    arm_id = str(payload.get("arm_id") or "")
+    if arm_id not in BENCHMARK_ARMS:
+        raise ValueError("native result benchmark arm is not registered")
+    validate_bound_arm(arm_id, run_contract)
+    workload = payload.get("workload_contract")
+    if not isinstance(workload, dict):
+        raise TypeError("native result has no workload contract")
+    validate_benchmark_arm_registry(workload.get("benchmark_arms"))
+    selection = workload.get("axis_selection")
+    if not isinstance(selection, dict) or set(selection) != {
+        *_GROUP_FIELDS,
+        "working_set_blocks",
+    }:
+        raise ValueError("native result axis selection is not canonical")
+    if (
+        workload.get("catalog_id") != registered_payload.get("scenario_id")
+        or run_contract.get("point_id") != registered_payload.get("point_id")
+        or run_contract.get("scenario_id") != registered_payload.get("scenario_id")
+    ):
+        raise ValueError("native result workload fields disagree")
+    scenario_id = str(registered_payload.get("scenario_id") or "")
+    point_id = str(registered_payload.get("point_id") or "")
+    if scenario_id not in EXPECTED_SCENARIOS:
+        raise ValueError("active-KV or unregistered scenario entered business scorecard")
+    if workload.get("reportable") is not True:
+        raise ValueError("smoke-only workload cannot enter a formal scorecard")
+    return _Run(
+        spec=spec,
+        result=payload,
+        scenario_id=scenario_id,
+        point_id=point_id,
+        arm_id=arm_id,
+        selection=dict(selection),
+        workload_contract=workload,
+    )
 
-    ``trace_identity``, ``anchor_id`` and ``anchor_value`` remain accepted for
-    call compatibility, but qualification is derived only from the real
-    capacity-sweep contract and bound native/manifest evidence.
-    """
-    del trace_identity, anchor_id, anchor_value
+
+def _run_base_qualification(run: _Run) -> list[str]:
+    result = run.result
     reasons: list[str] = []
-    if not _valid_scenario_id(scenario_id):
-        _append_reason(reasons, "scenario_id_missing")
-    identity = _capacity_identity(capacity_sweep, scenario_id, reasons)
-    boundary_values = _extract_boundaries(capacity_boundaries, identity, reasons)
-    payloads = _validate_native_results(native_results, identity, reasons)
-    _validate_run_qualification(payloads, reasons)
+    requests = result.get("requests")
+    if (
+        not isinstance(requests, Mapping)
+        or requests.get("failed") != 0
+        or not _finite_number(requests.get("total_token_throughput"))
+        or float(requests["total_token_throughput"]) <= 0.0
+    ):
+        reasons.append("request_execution_invalid")
+    physical = result.get("physical_prefix_reuse")
+    if not isinstance(physical, Mapping) or physical.get("valid") is not True:
+        reasons.append("physical_prefix_reuse_invalid")
+    scored = result.get("scored_physical_prefix_reuse")
+    if not isinstance(scored, Mapping) or scored.get("valid") is not True:
+        reasons.append("scored_physical_prefix_reuse_invalid")
+    barrier = result.get("event_barrier")
+    if not isinstance(barrier, Mapping) or barrier.get("valid") is not True:
+        reasons.append("native_event_barrier_invalid")
+    runtime_identity = result.get("server_process_identity")
+    if (
+        not isinstance(runtime_identity, Mapping)
+        or runtime_identity.get("valid") is not True
+    ):
+        reasons.append("server_process_identity_invalid")
+    output = result.get("output_qualification")
+    if not isinstance(output, Mapping) or (
+        output.get("required") is True and output.get("valid") is not True
+    ):
+        reasons.append("output_qualification_invalid")
+    tier = result.get("tier_pressure_qualification")
+    if isinstance(tier, Mapping) and tier.get("valid") is not True:
+        reasons.append("tier_pressure_qualification_invalid")
+    resources = result.get("resources")
+    if not isinstance(resources, Mapping) or resources.get("schema_version") != (
+        "saver.system-resources.v2"
+    ):
+        reasons.append("resource_measurement_invalid")
+    else:
+        process = resources.get("process_tree")
+        gpu = resources.get("gpu_process_memory")
+        storage = resources.get("storage_footprint")
+        if not isinstance(process, Mapping) or process.get("available") is not True:
+            reasons.append("process_resource_measurement_unavailable")
+        if not isinstance(gpu, Mapping) or gpu.get("available") is not True:
+            reasons.append("gpu_resource_measurement_unavailable")
+        if (
+            not isinstance(storage, Mapping)
+            or storage.get("available") is not True
+            or storage.get("measurement_complete") is not True
+        ):
+            reasons.append("ssd_resource_measurement_incomplete")
+    return reasons
 
-    hit_rates = _metric_values(
-        payloads,
-        ("physical_prefix_reuse", "continuous_reuse_rate"),
-        reasons,
-        "cache_hit_rate_invalid",
-        minimum=0,
-        maximum=1,
-        valid_path=("physical_prefix_reuse", "valid"),
+
+def _hit_rate(run: _Run) -> float | None:
+    value = _nested(run.result, ("scored_physical_prefix_reuse", "continuous_reuse_rate"))
+    return float(value) if _finite_number(value) else None
+
+
+def _throughput(run: _Run) -> float | None:
+    value = _nested(run.result, ("requests", "total_token_throughput"))
+    return float(value) if _finite_number(value) else None
+
+
+def _latency(run: _Run) -> float | None:
+    metric = run.result.get("scored_external_kv_access_latency_us")
+    if not isinstance(metric, Mapping):
+        return None
+    value = metric.get("physical_key_block_weighted_mean")
+    return (
+        float(value)
+        if metric.get("available") is True
+        and metric.get("valid") is True
+        and _finite_number(value)
+        else None
     )
-    throughputs = _metric_values(
-        payloads,
-        ("requests", "total_token_throughput"),
-        reasons,
-        "throughput_invalid",
-        minimum=0,
+
+
+def _latency_is_legitimate_na(run: _Run) -> bool:
+    metric = run.result.get("scored_external_kv_access_latency_us")
+    return (
+        isinstance(metric, Mapping)
+        and metric.get("available") is False
+        and metric.get("invalid_reasons") == ["no_external_physical_loads"]
     )
-    latencies = _metric_values(
-        payloads,
-        ("external_kv_access_latency_us", "physical_key_token_weighted_mean"),
-        reasons,
-        "kv_access_latency_value_invalid",
-        minimum=0,
-        valid_path=("external_kv_access_latency_us", "valid"),
-    )
-    for strategy in STRATEGIES:
-        latency = _nested(payloads.get(strategy), "external_kv_access_latency_us")
-        if not isinstance(latency, Mapping):
-            _append_reason(reasons, f"kv_access_latency_missing:{strategy}")
+
+
+def _resource_values(run: _Run) -> dict[str, float | int | None]:
+    resources = run.result.get("resources")
+    if not isinstance(resources, Mapping):
+        return {name: None for name in _RESOURCE_PATHS}
+    return {
+        name: value if _finite_number(value) else None
+        for name, path in _RESOURCE_PATHS.items()
+        for value in (_nested(resources, path),)
+    }
+
+
+def _point_qualification(
+    arms: Mapping[str, _Run],
+) -> dict[str, dict[str, Any]]:
+    lru = arms["lru"]
+    lru_throughput = _throughput(lru)
+    lru_hit = _hit_rate(lru)
+    lru_latency = _latency(lru)
+    result: dict[str, dict[str, Any]] = {}
+    for arm_id in STRATEGIES:
+        run = arms[arm_id]
+        reasons = _run_base_qualification(run)
+        throughput = _throughput(run)
+        hit = _hit_rate(run)
+        latency = _latency(run)
+        if run.scenario_id != "guardrail-seeded-no-reuse" and (
+            hit is None or hit < MIN_CONTINUOUS_PREFIX_REUSE_RATE
+        ):
+            reasons.append("continuous_prefix_reuse_below_threshold")
+        if lru_throughput is None or throughput is None:
+            reasons.append("throughput_guardrail_unavailable")
         else:
-            if latency.get("available") is not True:
-                _append_reason(reasons, f"kv_access_latency_unavailable:{strategy}")
-                latencies[strategy] = None
-            if latency.get("valid") is not True:
-                _append_reason(reasons, f"kv_access_latency_invalid:{strategy}")
-                for detail in _details(latency.get("invalid_reasons")):
-                    _append_reason(reasons, f"kv_access_latency_detail:{strategy}:{detail}")
-
-    resource_values, availability = _validate_resources(payloads, reasons)
-    request_throughput = _metric_values(
-        payloads,
-        ("requests", "request_throughput"),
-        reasons,
-        "request_throughput_invalid",
-        minimum=0,
-    )
-    resources = {
-        section: {
-            "available": availability[section],
-            **{
-                field: _comparison_metric(resource_values[section][field])
-                for field in fields
+            minimum = (
+                SYMMETRIC_MIN_THROUGHPUT_VS_LRU
+                if run.scenario_id == "guardrail-symmetric"
+                else NO_REUSE_MIN_THROUGHPUT_VS_LRU
+                if run.scenario_id == "guardrail-seeded-no-reuse"
+                else MIN_THROUGHPUT_VS_LRU
+            )
+            if throughput < lru_throughput * minimum:
+                reasons.append("throughput_guardrail_failed")
+        if run.scenario_id == "guardrail-symmetric" and (
+            hit is None or lru_hit is None or hit < lru_hit - SYMMETRIC_MAX_HIT_RATE_DROP
+        ):
+            reasons.append("symmetric_hit_rate_guardrail_failed")
+        if latency is None:
+            if not _latency_is_legitimate_na(run):
+                reasons.append("external_access_latency_invalid")
+        elif lru_latency is not None:
+            maximum = (
+                SYMMETRIC_MAX_LATENCY_VS_LRU
+                if run.scenario_id == "guardrail-symmetric"
+                else MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU
+            )
+            if latency > lru_latency * maximum:
+                reasons.append("external_access_latency_guardrail_failed")
+        result[arm_id] = {
+            "passed": not reasons,
+            "reasons": reasons,
+            "thresholds": {
+                "minimum_continuous_prefix_reuse_rate": (
+                    None
+                    if run.scenario_id == "guardrail-seeded-no-reuse"
+                    else MIN_CONTINUOUS_PREFIX_REUSE_RATE
+                ),
+                "minimum_throughput_vs_lru": (
+                    SYMMETRIC_MIN_THROUGHPUT_VS_LRU
+                    if run.scenario_id == "guardrail-symmetric"
+                    else NO_REUSE_MIN_THROUGHPUT_VS_LRU
+                    if run.scenario_id == "guardrail-seeded-no-reuse"
+                    else MIN_THROUGHPUT_VS_LRU
+                ),
+                "maximum_external_latency_vs_lru": (
+                    SYMMETRIC_MAX_LATENCY_VS_LRU
+                    if run.scenario_id == "guardrail-symmetric"
+                    else MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU
+                ),
             },
         }
-        for section, fields in _RESOURCE_FIELDS.items()
-    }
-    expected_windows = (
-        identity.get("score_windows", ()) if identity is not None else ()
-    )
-    physical_diagnostics = _physical_diagnostics(
-        payloads, expected_windows, reasons
-    )
-    valid = not reasons
-    return {
-        "schema_version": "saver.scenario-scorecard.v1",
-        "scenario_id": scenario_id,
-        "capacity_sweep": dict(capacity_sweep) if isinstance(capacity_sweep, Mapping) else None,
-        "anchor": identity.get("anchor") if identity is not None else None,
-        "qualification": {
-            "valid": valid,
-            "qualified": valid,
-            "reasons": reasons,
-            "invalid_reasons": reasons,
-        },
-        "effective_context": _effective_context(boundary_values),
-        "cache_hit_rate": _comparison_metric(hit_rates),
-        "throughput": _comparison_metric(throughputs),
-        "mean_kv_access_latency_us": _comparison_metric(latencies),
-        "resources": resources,
-        "diagnostics": {
-            "request_throughput": request_throughput,
-            "physical_prefix_reuse": physical_diagnostics,
-        },
-    }
+    return result
 
 
-def _is_scorecard(value: Any) -> bool:
-    return (
-        isinstance(value, Mapping)
-        and value.get("schema_version") == "saver.scenario-scorecard.v1"
-        and "scenario_id" in value
-        and "effective_context" in value
-    )
+def _relative(value: float | None, baseline: float | None) -> float | None:
+    if value is None or baseline is None or float(baseline) == 0.0:
+        return None
+    return float(value) / float(baseline) - 1.0
 
 
-def _suite_item(item: Any) -> tuple[Any, Mapping[str, Any] | None, dict[str, Any] | None]:
-    if _is_scorecard(item):
-        return item.get("scenario_id"), None, dict(item)
-    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], Mapping):
-        scenario_id, spec = item
-        return scenario_id, {**dict(spec), "scenario_id": scenario_id}, None
-    if isinstance(item, Mapping):
-        return item.get("scenario_id"), item, None
-    return None, None, None
+def _factor(value: float | None, baseline: float | None) -> float | None:
+    relative = _relative(value, baseline)
+    return None if relative is None else relative + 1.0
 
 
-def _malformed_scorecard(scenario_id: Any, reason: str) -> dict[str, Any]:
-    scorecard = build_scenario_scorecard(scenario_id=scenario_id)
-    scorecard["qualification"] = {
-        "valid": False,
-        "qualified": False,
-        "reasons": [reason],
-        "invalid_reasons": [reason],
-    }
-    return scorecard
-
-
-def build_scenario_suite_scorecard(
-    sequence: Sequence[Any] | Mapping[Any, Any],
+def _metric_comparison(
+    values: Mapping[str, float | int | None],
+    *,
+    direction: str,
+    unit: str,
+    percentage_points: bool = False,
 ) -> dict[str, Any]:
-    """Build an indexed suite with qualification and no cross-scenario average."""
-    suite_reasons: list[str] = []
-    if isinstance(sequence, Mapping):
-        items: list[Any] = []
-        for scenario_id, spec in sequence.items():
-            if _is_scorecard(spec):
-                items.append(spec)
-            elif isinstance(spec, Mapping):
-                items.append({**dict(spec), "scenario_id": scenario_id})
-            else:
-                items.append((scenario_id, {}))
-    elif isinstance(sequence, Sequence) and not isinstance(sequence, (str, bytes)):
-        items = list(sequence)
-    else:
-        items = []
-        _append_reason(suite_reasons, "scenario_suite_invalid")
+    lru = values.get("lru")
+    two = values.get("regret2_two")
+    result: dict[str, Any] = {
+        "direction": direction,
+        "unit": unit,
+        "absolute": {arm: values.get(arm) for arm in STRATEGIES},
+        "vs_lru_relative": {
+            arm: _relative(values.get(arm), lru) for arm in STRATEGIES
+        },
+        "vs_regret2_two_relative": {
+            arm: _relative(values.get(arm), two) for arm in STRATEGIES
+        },
+    }
+    if percentage_points:
+        result["vs_lru_percentage_points"] = {
+            arm: (
+                None
+                if values.get(arm) is None or lru is None
+                else 100.0 * (float(values[arm]) - float(lru))
+            )
+            for arm in STRATEGIES
+        }
+        result["vs_regret2_two_percentage_points"] = {
+            arm: (
+                None
+                if values.get(arm) is None or two is None
+                else 100.0 * (float(values[arm]) - float(two))
+            )
+            for arm in STRATEGIES
+        }
+    return result
 
-    scenarios: dict[Any, dict[str, Any]] = {}
-    for index, item in enumerate(items):
-        scenario_id, spec, scorecard = _suite_item(item)
-        if not _valid_scenario_id(scenario_id):
-            _append_reason(suite_reasons, f"scenario_id_missing:{index}")
-            continue
-        if scenario_id in scenarios:
-            _append_reason(suite_reasons, f"duplicate_scenario:{scenario_id}")
-            continue
-        if scorecard is not None:
-            built = scorecard
-        elif spec is not None:
-            allowed = {
-                key: spec.get(key)
-                for key in (
-                    "scenario_id",
-                    "trace_identity",
-                    "capacity_sweep",
-                    "anchor_id",
-                    "anchor_value",
-                    "capacity_boundaries",
-                    "native_results",
-                )
+
+def _assert_same_point(arms: Mapping[str, _Run]) -> None:
+    if set(arms) != set(STRATEGIES):
+        raise ValueError("every native point requires exactly three registered arms")
+    runs = [arms[arm] for arm in STRATEGIES]
+    reference = runs[0]
+    for run in runs[1:]:
+        if (
+            run.group_key != reference.group_key
+            or run.working_set_blocks != reference.working_set_blocks
+            or run.workload_contract != reference.workload_contract
+            or run.result.get("correctness_contract")
+            != reference.result.get("correctness_contract")
+            or run.result.get("run_profile") != reference.result.get("run_profile")
+            or run.result.get("registered_workload")
+            != reference.result.get("registered_workload")
+            or run.result.get("tokenized_trace_measurement")
+            != reference.result.get("tokenized_trace_measurement")
+        ):
+            raise ValueError("three native arms do not share one point identity")
+
+
+def _sweep_values(run: _Run) -> tuple[int, ...]:
+    grid = run.workload_contract.get("working_set_grid")
+    points = grid.get("sweep_points") if isinstance(grid, Mapping) else None
+    if not isinstance(points, list) or len(points) != 10:
+        raise ValueError("formal workload must declare the registered ten-point sweep")
+    values = tuple(
+        int(point["working_set_blocks"])
+        for point in points
+        if isinstance(point, Mapping)
+    )
+    if len(values) != 10 or values != tuple(sorted(set(values))):
+        raise ValueError("registered working-set sweep must be unique and ordered")
+    registered = tuple(
+        point.working_set_blocks
+        for point in WORKING_SET_SWEEP_REGISTRY.values()
+        if point.tier_profile_id == run.selection["tier_profile_id"]
+    )
+    if values != registered:
+        raise ValueError("workload sweep differs from the code-owned registry")
+    return values
+
+
+def _group_scorecard(
+    group_runs: Sequence[_Run],
+) -> dict[str, Any]:
+    by_point: dict[int, dict[str, _Run]] = defaultdict(dict)
+    for run in group_runs:
+        if run.arm_id in by_point[run.working_set_blocks]:
+            raise ValueError("duplicate native arm at one working-set point")
+        by_point[run.working_set_blocks][run.arm_id] = run
+    reference = group_runs[0]
+    sweep = _sweep_values(reference)
+    if set(by_point) != set(sweep):
+        raise ValueError("native results do not cover the exact registered sweep")
+
+    points: list[dict[str, Any]] = []
+    qualifications: dict[int, dict[str, dict[str, Any]]] = {}
+    for working_set in sweep:
+        arms = by_point[working_set]
+        _assert_same_point(arms)
+        qualification = _point_qualification(arms)
+        qualifications[working_set] = qualification
+        hit_values = {arm: _hit_rate(arms[arm]) for arm in STRATEGIES}
+        throughput_values = {arm: _throughput(arms[arm]) for arm in STRATEGIES}
+        latency_values = {arm: _latency(arms[arm]) for arm in STRATEGIES}
+        resource_values = {arm: _resource_values(arms[arm]) for arm in STRATEGIES}
+        points.append(
+            {
+                "working_set_blocks": working_set,
+                "runtime_qualification": qualification,
+                "cache_hit_rate": _metric_comparison(
+                    hit_values,
+                    direction="higher_is_better",
+                    unit="continuous_physical_prefix_fraction",
+                    percentage_points=True,
+                ),
+                "total_token_throughput": _metric_comparison(
+                    throughput_values,
+                    direction="higher_is_better",
+                    unit="tokens_per_second",
+                ),
+                "external_kv_access_latency": _metric_comparison(
+                    latency_values,
+                    direction="lower_is_better",
+                    unit="microseconds_per_physical_key_block",
+                ),
+                "resource_usage": {
+                    name: _metric_comparison(
+                        {arm: resource_values[arm][name] for arm in STRATEGIES},
+                        direction="lower_is_better",
+                        unit=(
+                            "cpu_cores"
+                            if name == "cpu_cores_mean"
+                            else "bytes"
+                        ),
+                    )
+                    for name in _RESOURCE_PATHS
+                },
             }
-            built = build_scenario_scorecard(**allowed)
-        else:
-            built = _malformed_scorecard(scenario_id, "scenario_spec_malformed")
-        scenarios[scenario_id] = built
-        qualification = built.get("qualification")
-        if not isinstance(qualification, Mapping) or qualification.get("valid") is not True:
-            _append_reason(suite_reasons, f"scenario_unqualified:{scenario_id}")
+        )
 
-    qualified = not suite_reasons
+    boundaries: dict[str, int | None] = {}
+    if reference.scenario_id == "guardrail-seeded-no-reuse":
+        boundaries = {arm: None for arm in STRATEGIES}
+    else:
+        for arm in STRATEGIES:
+            boundary: int | None = None
+            for working_set in sweep:
+                if qualifications[working_set][arm]["passed"] is not True:
+                    break
+                boundary = working_set
+            boundaries[arm] = boundary
+    lru_boundary = boundaries["lru"]
+    two_boundary = boundaries["regret2_two"]
+    capacity = {
+        "definition": "largest continuously runtime-passed registered sweep point",
+        "unit": "reusable_working_set_blocks",
+        "absolute": boundaries,
+        "vs_lru_factor": {
+            arm: _factor(boundaries[arm], lru_boundary) for arm in STRATEGIES
+        },
+        "vs_regret2_two_factor": {
+            arm: _factor(boundaries[arm], two_boundary) for arm in STRATEGIES
+        },
+    }
     return {
-        "schema_version": "saver.scenario-scorecard-suite.v1",
-        "qualification": {
-            "valid": qualified,
-            "qualified": qualified,
-            "reasons": suite_reasons,
-            "invalid_reasons": suite_reasons,
+        "dimensions": {
+            field: reference.selection[field] for field in _GROUP_FIELDS
+        },
+        "sweep_working_set_blocks": list(sweep),
+        "cross_request_effective_context": capacity,
+        "points": points,
+    }
+
+
+def build_business_scorecard(
+    specs: Sequence[NativeResult],
+) -> dict[str, Any]:
+    """Validate a complete 8+2 matrix and report without averaging."""
+
+    if not specs:
+        raise ValueError("business scorecard requires native results")
+    runs = [_load_result(spec) for spec in specs]
+    observed_scenarios = {run.scenario_id for run in runs}
+    if observed_scenarios != set(EXPECTED_SCENARIOS):
+        missing = sorted(set(EXPECTED_SCENARIOS) - observed_scenarios)
+        extra = sorted(observed_scenarios - set(EXPECTED_SCENARIOS))
+        raise ValueError(f"business suite scenario mismatch: missing={missing}, extra={extra}")
+    grouped: dict[tuple[Any, ...], list[_Run]] = defaultdict(list)
+    for run in runs:
+        grouped[run.group_key].append(run)
+    scenarios: dict[str, dict[str, Any]] = {}
+    for scenario_id in EXPECTED_SCENARIOS:
+        keys = sorted(
+            (key for key in grouped if key[0] == scenario_id),
+            key=lambda key: tuple(str(value) for value in key[1:]),
+        )
+        scenarios[scenario_id] = {
+            "role": (
+                "business"
+                if scenario_id in BUSINESS_SCENARIO_IDS
+                else "guardrail"
+            ),
+            "groups": [_group_scorecard(grouped[key]) for key in keys],
+        }
+    return {
+        "schema_version": SCORECARD_SCHEMA_VERSION,
+        "valid": True,
+        "suite_id": "ddl-saver-business-workloads-8-plus-2.v3",
+        "scenario_order": list(EXPECTED_SCENARIOS),
+        "strategy_order": list(STRATEGIES),
+        "active_kv_track_included": False,
+        "cross_scenario_averaging_allowed": False,
+        "capacity_qualification": {
+            "minimum_continuous_prefix_reuse_rate": (
+                MIN_CONTINUOUS_PREFIX_REUSE_RATE
+            ),
+            "minimum_throughput_vs_lru": MIN_THROUGHPUT_VS_LRU,
+            "maximum_external_access_latency_vs_lru": (
+                MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU
+            ),
+            "continuity_required_from_smallest_sweep_point": True,
         },
         "scenarios": scenarios,
     }
 
 
 __all__ = [
+    "EXPECTED_SCENARIOS",
+    "MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU",
+    "MIN_CONTINUOUS_PREFIX_REUSE_RATE",
+    "MIN_THROUGHPUT_VS_LRU",
+    "SCORECARD_SCHEMA_VERSION",
     "STRATEGIES",
-    "build_scenario_scorecard",
-    "build_scenario_suite_scorecard",
+    "NativeResult",
+    "build_business_scorecard",
 ]

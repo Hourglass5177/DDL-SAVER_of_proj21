@@ -11,7 +11,7 @@
 
 DDL-SAVER 是一个面向真实 vLLM 服务的 GPU/CPU/SSD 三级 KV Cache 管理原型。它把
 KV Cache 的物理所有权留给 vLLM，只在明确的 offloading、SSD backing、promotion 与可选 GPU
-APC hook 边界上提供数据面和策略面能力。本文以 2026-08-12 的工作树和
+APC hook 边界上提供数据面和策略面能力。本文以 2026-08-14 的工作树和
 [当前状态](docs/current-status.md)为准；初赛 README 中的旧 connector、Ghost+FTRL、八维评分、
 压缩矩阵和 packed MLT 叙事不代表当前主线。
 
@@ -57,7 +57,7 @@ native_runner -> vLLM 0.23.0 + 锁定的窄 GPU APC patch
 
 | 层级 | 当前实现 | 责任边界 |
 |---|---|---|
-| GPU | vLLM GPU APC / block pool | vLLM 拥有 allocator、ref count、free queue、物理 slot 和真实 GPU 生命周期；`lru` 与 `chain` 使用原生 GPU LRU，`regret2` 仅在允许的 hook 窗口内排序候选。 |
+| GPU | vLLM GPU APC / block pool | vLLM 拥有 allocator、ref count、free queue、物理 slot 和真实 GPU 生命周期；共同 LRU 使用原生顺序，Regret2 仅在允许的有界 hook 窗口内排序候选。 |
 | CPU | vLLM `SharedOffloadRegion` | 作为 CPU primary 保存完整 offloaded block；SAVER 通过 `SAVEROffloadingSpec`、manager 和 policy adapter 参与 replacement、lookup 与 promotion。 |
 | SSD | `SAVERSSDSecondaryTier` 的 run-scoped 固定槽 slab | 只发布完整逻辑 block/group；读入 job staging 后完成 key、group、长度和完整性校验，再一次提交 CPU，之后由 vLLM 完成 GPU load。 |
 
@@ -73,7 +73,7 @@ backpressure 都由数据面状态机管理；SAVER 不另造一套 GPU allocato
 与实际 applied victims。
 
 - 未注册 hook、一次申请超过窗口边界、候选不足以完整释放容量时，保持 vLLM 原生行为。
-- `lru` 和 `chain` 向 GPU block pool 传入 `None`；只有 `regret2` 且 `expected_kv_groups == 1`
+- `lru` 向 GPU block pool 传入 `None`；只有 `regret2` 且 `expected_kv_groups == 1`
   时注册有界 admission/victim hook。
 - hybrid 或多 KV-group 模型保持 vLLM 原生 GPU 路径；策略不能直接修改 ref count、物理 slot
   或 allocator 状态。
@@ -104,25 +104,24 @@ last-copy、source-slot 和 Regret2 必须在 A/B 两侧保持一致；否则确
 
 ### 3.2 Regret2：每层在线残差学习
 
-公开策略模式为 `lru`、`chain` 和 `regret2`：
+正式业务矩阵只接受代码注册的三个 arm，不能用自由参数拼出同名策略：
 
-- `lru` 是同一数据面的公平基线；
-- `chain` 是冻结的历史学习对照，不是当前新的性能候选；
-- `regret2` 在 GPU、CPU、SSD 三个 tier 分别让两个专家竞争：原生 LRU 专家与 reuse-prefix
-  专家。
+- `lru`：共同 last-copy 数据面上的原生 LRU；
+- `regret2_two`：LRU 与 reuse-prefix 两专家的原 Regret2 基线；
+- `regret2_three`：在同一 Regret2 仲裁中加入 `expected_recovery_cost`，使用
+  `physical_hit_cost_v3`、有界 risk budget 与 greedy planner。
 
-Regret2 只在两个专家都能形成完整、可立即终结且释放单位相同的 group 计划时仲裁。它维护的
-resident index 只记录逻辑内容、完整 group、tier 和价值/LRU 顺序，不拥有物理 slot 或 block ID。
-策略输入只来自当前可见事实：不透明 key、完整 group、LRU 顺序、ref/protected 状态、tier
-residency、已观测的 store/load 成本和缓存压力；不读取未来访问、phase、tenant 或 allocator
-resident 全表。
+Regret2 只在专家都能形成完整、可立即终结且释放单位相同的 group 计划时仲裁。resident index
+只记录逻辑内容、完整 group、tier 和价值/LRU 顺序，不拥有物理 slot 或 block ID。策略输入只来自
+当前可见事实：不透明 key、完整 group、LRU 顺序、ref/protected 状态、tier residency、已观测的
+store/load/recompute 成本和缓存压力；不读取未来访问、phase、tenant 或 allocator resident 全表。
 
-当前代码的 `feedback-v2` 是事务性在线反馈实现：exact applied 后登记 provisional action；action
-request 和 feedback request 分别在 clean 时提交、abort 时丢弃或 rearm；chosen、counterfactual
-和 overlap 依据可观测的恢复来源计入反馈，缺失成本、缺失来源和逻辑重计算世代失配会被 censor，
-不会被写成零损失。`expected_recovery_cost` 第三专家已提供 `shadow/plan_only/online/direct` 显式模式：
-shadow 保留完整事务用于可信评估；online 只在 source maturity 与 deep-tier guard 通过后参与 GPU
-候选选择，并使用已有 physical reuse/seen/age 降低热路径成本。online 默认关闭，当前不作为正式默认策略。
+事务反馈在 applied action、clean/abort、chosen/counterfactual/overlap 和实际恢复来源之间建立闭环；
+缺失成本、缺失来源和世代失配会被 censor，不会被写成零损失。第三专家估计“未来复用概率 ×
+失去后的恢复代价”，只有 source maturity、deep-tier guard、完整 group 与 bounded risk-budget 均通过
+时才参与。GPU 路径被限制在 vLLM 给出的 victim window 内，并保留 last-copy 分区配额；它不能
+直接接管 allocator。当前 `regret2_three` 同时以 shadow 方式采集 prefix-closure 证据，尚未把
+prefix-closure 作为在线动作来源。
 
 普通 CPU promotion 会先从全局 resident index 选择完整、即时合法且 backing-safe 的组；找不到时才进入
 source-slot exchange。实验性 destructive promotion 默认关闭，即使显式启用也只能删除 cold one-shot
@@ -157,44 +156,38 @@ active-KV 默认关闭，必须通过显式 workload 和同边界 GPU oracle 验
 最长 active KV 边界，统一称为**单请求最高有效上下文扩展倍数**。两者分母、生命周期和数据路径不同，
 必须分别报告，不能相乘。
 
-`experiments/workload_generation/` 生成 canonical v2 `requests.jsonl` 和 `manifest.json`。物化时
-使用目标 tokenizer 检查增长 edge 的完整块 LCP，独立 root 的首个完整块隔离；parent/dependency
-请求等待父请求终态，phase 之间有完成 barrier，同 phase 的独立 session 保持并发。这样策略 A/B
-可以共享同一 trace、arrival 和服务参数。
+`experiments/workload_generation/` 生成注册式 business-workload v3：精确的
+`requests.jsonl`、`manifest.json` 与全局时间线 `events.jsonl`。目标 tokenizer 在执行前重新生成并
+核对 token/block 身份；parent/dependency 只约束真实依赖，不把各窗口重新归零。三个策略 arm
+共享同一份 trace、arrival、模型、三级容量和服务参数。
 
-`python -m experiments.workload_generation --list` 当前列出 22 个点：默认 `--point all` 物化 10
-个 native 场景，5 个 active-KV 点和 7 个 Regret2 点必须显式选择。
+正式跨请求测试冻结为“8+2”，旧机制 trace 只作为压力维度注入业务拓扑：
 
-默认 native suite：
-
-| workload | 设计语义 |
+| 类型 | 注册场景 |
 |---|---|
-| `tier-growing-recall` | 增长链依次跨越 GPU、CPU、SSD 压力并回访 |
-| `conversation-growing-recall` | 两个会话交错增长，暂停后从 parent 继续 |
-| `agent-branching-recall` | 共享计划分支、失败与工具噪声后的 retry |
-| `low-stable-long-prefix` | 低压固定长 prefix 的回退 guardrail |
-| `hot-cold-scan` | 增长热点与一次性冷扫描交错 |
-| `gradual-drift` | 多会话热点比例渐进迁移并回访 |
-| `high-stable-hot-cold` | 高压冷流量中保持固定长热点 |
-| `rag-long-doc` | 长文档扫描后再次复用 |
-| `multi-tenant-abrupt-recall` | A/B、C/D、A/B 的突发切换 |
-| `agent-model-switch` | 基础模型与真实兼容 LoRA 的路由切换 |
+| 8 个业务场景 | `longdoc`、`multi-doc-rag`、`multi-turn-rag`、`long-chat`、`tool-agent`、`coding-repository-agent`、`shared-prefix-fanout`、`mixed-production` |
+| 2 个退化护栏 | `guardrail-symmetric`、`guardrail-seeded-no-reuse` |
+| 独立 +1 赛道 | 单请求 active-KV 扩展；不进入跨请求 scorecard |
 
-显式 active-KV 点为 `active-kv-long`、`active-kv-boundary`、`active-kv-capacity`、
-`active-kv-shared-branch`、`active-kv-tier-growing`；显式 Regret2 点为
-`regret2-mechanism-16`、`regret2-smoke-64`、`regret2-long-480`、`regret2-scan-drift-480`、
-`regret2-branch-tier-480`、`regret2-stable-rag-480`、`regret2-extension-800`。
+每个场景使用相同的注册实验轴：10 个 working-set 点跨越 GPU、GPU+CPU、三级总容量和 overflow；
+trace 长度为 `160/800/1600/2400/3000`，其中 160 仅用于 smoke，至少 800 个请求才可进入正式报告；
+另有 context limit 与 pressure intensity 轴。`scan-drift-return`、`reuse-probability-cost` 和
+`tenant-burst-delayed-branch` 是可复用的正交压力，不是为了单个指标另造的 headline 场景。
 
-正式指标由 [native runner](src/runtime/native_runner.py) 和
-[competition metrics](src/runtime/competition_metrics.py) 生成：
+每个场景、每个容量点同时输出五类指标，并分别给出绝对值、相对 LRU、相对二专家；禁止跨场景
+求平均来掩盖退化：
 
-- 记录 request/output/total-token throughput、goodput、TTFT/E2E、资源采样和 raw tier events；
-- 物理连续 prefix 只合并 GPU-local APC 与真实完成的 CPU/SSD→GPU load，在第一个缺口停止；
-  scatter hit 单独报告；
-- 没有物理完成事件时，不从 catalog、策略事件、文件数量或 API counter 推断命中；
-- A/B 必须共用模型、trace、arrival、GPU blocks、CPU/SSD 容量、block size、输出长度和服务参数，
-  `--ssd-last-copy-admission` 也必须两侧一致；
-- active-KV、last-copy、FP8 和在线学习分别归因，不相乘、不混写。
+1. 跨请求有效上下文边界与扩展倍数；
+2. 评分窗口连续物理 prefix 命中率；
+3. 全 trace total-token throughput；
+4. 评分窗口外部 KV 恢复的平均访问延迟（每个 physical key block）；
+5. CPU/RSS/I/O、GPU 显存和 SSD allocated footprint。
+
+正式结果只接受 [business matrix](src/runtime/business_matrix.py) 编排的 native run，并由
+[scenario scorecard](src/runtime/scenario_scorecard.py) 从原始 request、event 与资源采样重新计算。
+物理 prefix 只合并 GPU-local APC 与真实完成的 CPU/SSD→GPU load，在第一个缺口停止；没有完成事件
+时绝不从目录、策略选择或 API counter 推断命中。完整定义见
+[业务 workload v3](docs/business-workloads.md)与[证据合同](docs/benchmark-evidence.md)。
 
 ## 5. 已验证结果与结果边界
 
@@ -237,8 +230,9 @@ reference 输出一致。
 | ERC scan-drift shadow | paired loss `0.08413`，比最佳现有专家 `0.10583` 低 `20.50%`；287 个 strict-new action | 第三专家反馈优势；coverage/censor 尚为 `92.06%/7.94%` |
 | 轻量 ERC online | long `+16 tokens`，scan-drift `+0 tokens`；两者吞吐/TTFT 护栏通过 | 已基本非退化但无显著 physical 晋级，保持显式实验模式 |
 
-当前状态页记录的最近 Release 复核为 `446 passed`，并通过 `git diff --check`。
-这条记录来自绑定环境的 Release，不代表缺少 vLLM/CUDA 依赖的轻量开发环境可以直接运行真实服务。
+上述冻结结果所在的历史 Release 曾记录 `446 passed`。当前 business-workload v3、三 arm 注册、
+事件屏障和 raw scorecard 使用新的测试基线，实时通过数以[当前状态](docs/current-status.md)和本次
+提交 CI 为准；单元测试通过仍不等于真实服务性能收益。
 
 ### 5.3 不能从当前结果推出的结论
 
@@ -248,7 +242,7 @@ reference 输出一致。
 - active-KV、FP8、last-copy 与 Regret2 可以合并成一个倍率；
 - 多模型、多 GPU/TP/PP、多 KV group、统一官方 benchmark 或任意最大上下文已经验证；
 - 初赛版本的 Ghost+FTRL、旧八维评分、旧压缩预设或 packed/LMCache-derived MLT 仍是当前默认路径；
-- heldout、容量搜索、四场景在线矩阵、800 请求扩展、额外 rate/seed 已经构成正式性能结论。
+- 新 8+2 矩阵代码已经实现，就能推断其云端 native 五指标已经完成或第三专家已经显著胜出。
 
 ## 6. 复现入口
 
@@ -267,94 +261,69 @@ python -m pip install -e .
 ```
 
 每个真实 run 都应保留 `result.json`、`requests.jsonl`、`events/`、`server.log`，以及使用 output
-probe 时的 `output-probe.json`。runner 会把完整 argv、run contract、环境摘要和物理连续 prefix
-写入结果。
+probe 时的 `output-probe.json`。当前 runner 还会持久化执行前读入的三份输入 bytes、正式事件切片、
+事件完成屏障、git/argv/环境记录和资源采样。`runtime-events/` 中的后续
+probe 事件不会进入正式五指标。
 
-### 6.2 复现 Regret2 固定点
+### 6.2 生成注册 workload
 
-先物化同一份长 trace：
-
-```bash
-python -m experiments.workload_generation \
-  --point regret2-long-480 \
-  --format canonical \
-  --model-path /path/to/Qwen3-4B \
-  --request-rate 3 \
-  --output-dir tmp/regret2-bundle
-```
-
-固定证据使用同一 trace、`160/192/224` geometry、`max-model-len=2048`、FP8/Triton 和
-`--ssd-last-copy-admission`。LRU 先运行：
-
-```bash
-python -m src.runtime.native_runner \
-  --model-path /path/to/Qwen3-4B \
-  --trace tmp/regret2-bundle/regret2-long-480/requests.jsonl \
-  --manifest tmp/regret2-bundle/regret2-long-480/manifest.json \
-  --output-dir tmp/regret2-runs/lru \
-  --policy lru \
-  --gpu-blocks 160 \
-  --cpu-gb 0.2109375 \
-  --ssd-gb 0.24610626697540283 \
-  --request-rate 3 \
-  --max-model-len 2048 \
-  --ssd-last-copy-admission \
-  --server-arg=--kv-cache-dtype=fp8 \
-  --server-arg=--attention-backend=TRITON_ATTN
-```
-
-历史冻结 v1 的候选只改变 policy、selection semantics、输出目录和 reference：
-
-```bash
-python -m src.runtime.native_runner \
-  --model-path /path/to/Qwen3-4B \
-  --trace tmp/regret2-bundle/regret2-long-480/requests.jsonl \
-  --manifest tmp/regret2-bundle/regret2-long-480/manifest.json \
-  --output-dir tmp/regret2-runs/regret2-v1 \
-  --policy regret2 \
-  --regret2-selection-semantics legacy_v1 \
-  --reference-result tmp/regret2-runs/lru \
-  --output-probe-source any_external \
-  --gpu-blocks 160 \
-  --cpu-gb 0.2109375 \
-  --ssd-gb 0.24610626697540283 \
-  --request-rate 3 \
-  --max-model-len 2048 \
-  --ssd-last-copy-admission \
-  --server-arg=--kv-cache-dtype=fp8 \
-  --server-arg=--attention-backend=TRITON_ATTN
-```
-
-在锁定的 vLLM 0.23.0 + Triton + CPU/SSD KV transfer 组合下，`fp8_per_token_head` 已由原生运行证实会静默破坏外部恢复输出；标准 `fp8` 已通过 544-request output qualification。该结论不外推到其他 vLLM 版本。
-
-当前默认的 `regret2` semantics 是 `v2`；第三专家仍需显式 `--expected-recovery-mode online` 才会
-接管，默认 `off`。它不能与上表历史 v1 数字直接混比。`chain` 可用同样的资源合同运行，但仅作为冻结历史对照。promotion 的真实命中必须由
-完整 payload 和物理 GPU load 证明，策略事件、目录和文件数量不足以通过资格。
-
-### 6.3 active-KV 固定点
-
-先物化 `active-kv-capacity`，在同一模型、trace、CPU/SSD 和采样条件下用 GPU 288 blocks 生成
-output oracle，再用 GPU 160 blocks 运行候选：
+以下命令生成一个 160-request 的 LongDoc smoke 点；正式报告把 `--trace-request-count` 提高到至少
+800，并使用矩阵固定的全部 10 个 working-set 点：
 
 ```bash
 python -m experiments.workload_generation \
-  --point active-kv-capacity \
-  --format canonical \
-  --model-path /path/to/Qwen3-4B \
-  --request-rate 3 \
-  --output-dir tmp/active-kv-bundle
-
-# 候选增加以下参数；其余 run contract 与 oracle 保持一致
---active-kv-streaming --active-kv-scratch-blocks 64
+  --catalog longdoc \
+  --tier-profile tier-b16-g160-c192-s224 \
+  --working-set-blocks 576 \
+  --context-limit 8192 \
+  --trace-request-count 160 \
+  --pressure-intensity 1.0 \
+  --model-path /path/to/model \
+  --output-dir /path/outside/repo/bundles
 ```
 
-active-KV 的 GPU oracle 只负责同边界输出正确性，额外 GPU 页不计入候选资源；单请求最高有效上下文倍率
-也不能与 Regret2 或 last-copy 的结果相乘。完整场景和模型切换命令见
-[实验指南](experiments/EXPERIMENT_GUIDE.md)。
+### 6.3 执行可续跑矩阵
 
-### 6.4 测试与 replay
+先生成并核对不可变计划，不启动 vLLM：
 
-不启动真实 vLLM 时，可先检查 workload 和策略指标：
+```bash
+export SAVER_LOGICAL_BLOCK_BYTES=...  # 完整 logical KV block 的实测字节数
+python -m experiments.run_business_benchmark \
+  --model-path /path/to/model \
+  --output-root /path/outside/repo/business-matrix \
+  --tier-profile tier-b16-g160-c192-s224 \
+  --context-limit 8192 \
+  --trace-request-count 800 \
+  --pressure-intensity 1.0 \
+  --logical-block-bytes "${SAVER_LOGICAL_BLOCK_BYTES}" \
+  --plan-only
+```
+
+移除 `--plan-only` 后按 `LRU -> regret2_two -> regret2_three` 执行。运行要求源码工作树干净、结果根
+位于仓库之外并保留至少 8 GiB 安全余量。中断后重复同一命令会根据明确的场景、容量点、arm 与
+结果状态续跑；缺失工件、失败结果或直接字段不一致会立即失败，
+不会被当成“尚未完成”。调试时可加 `--catalog longdoc --arm lru --max-runs 1`，但子集和 160-request
+结果不能进入完整 scorecard。
+
+单独调试 native runner 时也只能选择注册 arm，例如：
+
+```bash
+python -m src.runtime.native_runner \
+  --model-path /path/to/model \
+  --trace /path/to/bundle/requests.jsonl \
+  --manifest /path/to/bundle/manifest.json \
+  --events /path/to/bundle/events.jsonl \
+  --output-dir /path/outside/repo/native-lru \
+  --arm lru \
+  --logical-block-bytes "${SAVER_LOGICAL_BLOCK_BYTES}"
+```
+
+候选 arm 另加指向同一点 LRU `result.json` 的 `--reference-result`。旧 `--policy`、容量、request-rate
+和任意 `--server-arg` 已从正式入口移除，避免同名 arm 实际使用不同合同。
+
+### 6.4 测试
+
+不启动真实 vLLM 时，可检查 workload、证据合同和策略状态机：
 
 ```bash
 python -m experiments.workload_generation --list
@@ -363,9 +332,7 @@ python -m pytest tests/test_saver -q
 python -m compileall -q src experiments tests/test_saver
 ```
 
-`experiments.run_competition_metrics` 的 `ab`、`throughput` 和 `capacity` 当前只编排 LRU/chain；
-原生 Regret2 必须直接使用 `native_runner --policy regret2`。容量、持续 RPS、heldout 和扩展场景
-应以 [当前状态](docs/current-status.md) 的书面结论为准。
+active-KV 仍是独立的单请求 +1 赛道，不由上述跨请求矩阵编排；其 oracle、资源分母和倍率必须单列。
 
 ## 7. 仓库入口
 
@@ -375,10 +342,12 @@ python -m compileall -q src experiments tests/test_saver
 | [`src/integration/vllm/offloading/connector.py`](src/integration/vllm/offloading/connector.py) | 将 SAVER manager 绑定到 vLLM block pool 和 active-KV 生命周期 |
 | [`src/integration/vllm/offloading/ssd_tier.py`](src/integration/vllm/offloading/ssd_tier.py) | SSD 固定槽、完整 group 发布、promotion、last-copy/source-slot 事务 |
 | [`src/saver/engine/`](src/saver/engine/) | chain survival、Regret2 在线专家、逻辑 resident index 与 tier exchange |
-| [`src/runtime/native_runner.py`](src/runtime/native_runner.py) | 唯一原生服务 runner、arrival replay、结果和资格输出 |
+| [`src/runtime/native_runner.py`](src/runtime/native_runner.py) | 注册式原生服务 runner、全局 arrival replay、事件屏障与资格输出 |
 | [`src/runtime/prefix_reuse_metrics.py`](src/runtime/prefix_reuse_metrics.py) | GPU/CPU/SSD 物理来源合并与 continuous prefix reducer |
-| [`src/runtime/competition_metrics.py`](src/runtime/competition_metrics.py) | goodput、容量/RPS 边界和比赛 scorecard |
-| [`experiments/workload_generation/`](experiments/workload_generation/) | canonical parent-chain IR、tokenizer 物化与 22 个 workload 点 |
+| [`src/runtime/business_matrix.py`](src/runtime/business_matrix.py) | 8+2 × 10 容量点 × 3 arm 的注册计划与直接字段 resume |
+| [`src/runtime/scenario_scorecard.py`](src/runtime/scenario_scorecard.py) | 从 raw artifacts 重算分场景五指标和连续容量边界 |
+| [`experiments/run_business_benchmark.py`](experiments/run_business_benchmark.py) | 正式矩阵的磁盘预检、顺序执行、清理、续跑与最终汇总 |
+| [`experiments/workload_generation/`](experiments/workload_generation/) | business-workload v3 IR、8+2 拓扑、压力注入、全局时间线与 tokenizer 物化 |
 | [`patches/vllm/`](patches/vllm/) | 锁定 vLLM 版本的最窄 GPU APC/active-KV patch 边界 |
 | [`tests/test_saver/`](tests/test_saver/) | 当前状态机、策略、物理指标和 workload 的聚焦测试 |
 | [`docs/contest/`](docs/contest/) | 比赛题目、评分标准和提交要求资料 |
@@ -386,7 +355,7 @@ python -m compileall -q src experiments tests/test_saver
 ## 8. 文档与边界说明
 
 - [设计](docs/design.md)：所有权、三级数据路径、策略和 GPU hook 合同；
-- [策略合同](docs/policy-contract.md)：公开模式、可见输入、完整 group 动作与事务反馈；
+- [策略合同](docs/policy-contract.md)：正式 arm、可见输入、完整 group 动作与事务反馈；
 - [复现说明](docs/reproduction.md)：锁定 patch、固定 trace、run contract 和 Release 检查；
 - [当前状态](docs/current-status.md)：冻结证据、当前未晋级项和可运行范围；
 - [实验指南](experiments/EXPERIMENT_GUIDE.md)：workload 覆盖、A/B 参数和指标判读；

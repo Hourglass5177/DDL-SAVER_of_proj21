@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from string import hexdigits
 from urllib.parse import urlparse
 
 from .model import RequestAnalysisSpec
@@ -20,11 +19,7 @@ _PLACEHOLDER = re.compile(
     r"(?:\b(?:lorem ipsum|placeholder|todo|tbd)\b|<placeholder>)",
     re.IGNORECASE,
 )
-_OPAQUE_ID = re.compile(r"(?:tn|ss|pi|sh)_[0-9a-f]{16,24}\Z")
-
-
-def _is_sha256(value: str) -> bool:
-    return len(value) == 64 and all(character in hexdigits for character in value)
+_WORKLOAD_ID = re.compile(r"(?:tn|ss|pi|sh)-[a-z0-9][a-z0-9._-]*\Z")
 
 
 @dataclass(frozen=True)
@@ -51,14 +46,12 @@ class PromptSegmentSpec:
 
 @dataclass(frozen=True)
 class DesignReferenceSpec:
-    """A pinned design reference, not a claim about downloaded artifact bytes."""
+    """A design reference used for workload semantics."""
 
     reference_id: str
     revision: str
     url: str
     semantic_use: str
-    registry_digest: str
-    artifact_sha256: str | None = None
 
     def validate(self) -> None:
         parsed = urlparse(self.url)
@@ -68,11 +61,8 @@ class DesignReferenceSpec:
             or parsed.scheme != "https"
             or not parsed.netloc
             or not self.semantic_use
-            or not _is_sha256(self.registry_digest)
         ):
             raise ValueError("design reference provenance is incomplete")
-        if self.artifact_sha256 is not None and not _is_sha256(self.artifact_sha256):
-            raise ValueError("declared artifact hash must be sha256")
 
 
 @dataclass(frozen=True)
@@ -89,8 +79,8 @@ class TenantIdentitySpec:
             self.private_identity_id,
             self.shared_identity_id,
         )
-        if any(not _OPAQUE_ID.fullmatch(identity) for identity in identities):
-            raise ValueError("tenant private/shared identities must be opaque")
+        if any(not _WORKLOAD_ID.fullmatch(identity) for identity in identities):
+            raise ValueError("tenant private/shared IDs are invalid")
         if len(set(identities[:3])) != 3:
             raise ValueError("tenant private identities must be distinct")
 
@@ -452,42 +442,6 @@ class PressureInjectionSpec:
 
 
 @dataclass(frozen=True)
-class RegistryBindingSpec:
-    catalog_revision: str
-    design_digest: str
-    shape_contract_digest: str
-
-    def validate(self) -> None:
-        if (
-            not self.catalog_revision
-            or not _is_sha256(self.design_digest)
-            or not _is_sha256(self.shape_contract_digest)
-        ):
-            raise ValueError("external registry binding is incomplete")
-
-
-@dataclass(frozen=True)
-class ArmIdentitySpec:
-    arm_id: str
-    role: str
-    policy: str
-    loss_semantics: str
-    expert_roster: tuple[str, ...]
-    frozen_options: tuple[tuple[str, str], ...] = ()
-
-    def validate(self) -> None:
-        if (
-            not self.arm_id
-            or self.role not in {"baseline", "candidate"}
-            or not self.policy
-            or not self.loss_semantics
-            or len(set(self.expert_roster)) != len(self.expert_roster)
-            or len(dict(self.frozen_options)) != len(self.frozen_options)
-        ):
-            raise ValueError("arm identity is incomplete")
-
-
-@dataclass(frozen=True)
 class BusinessWorkloadContractSpec:
     catalog_id: str
     template_id: str
@@ -499,8 +453,7 @@ class BusinessWorkloadContractSpec:
     windows: WindowContractSpec
     arrival: ArrivalProcessSpec
     analysis_mapping: tuple[RequestAnalysisSpec, ...]
-    registry_binding: RegistryBindingSpec
-    arm_identities: tuple[ArmIdentitySpec, ...]
+    catalog_revision: str
     expected_repeated_working_set_blocks: int
     reportable: bool
     schema_version: str = BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION
@@ -513,6 +466,7 @@ class BusinessWorkloadContractSpec:
             or not self.topology_id
             or not self.pressure_injection_id
             or not self.design_reference_ids
+            or not self.catalog_revision
             or self.selection.tier_profile_id != self.tier_profile.tier_profile_id
             or self.selection.context_limit > self.tier_profile.max_model_len
             or self.expected_repeated_working_set_blocks < 0
@@ -528,12 +482,6 @@ class BusinessWorkloadContractSpec:
         }
         if self.windows.request_count != len(request_ids) or bound_ids != set(request_ids):
             raise ValueError("window contract must bind every request")
-        self.registry_binding.validate()
-        arm_ids = [arm.arm_id for arm in self.arm_identities]
-        if len(arm_ids) != len(set(arm_ids)) or not arm_ids:
-            raise ValueError("arm identities must be nonempty and unique")
-        for arm in self.arm_identities:
-            arm.validate()
         analysis_by_id = {item.request_id: item for item in self.analysis_mapping}
         if len(analysis_by_id) != len(self.analysis_mapping):
             raise ValueError("analysis request IDs must be unique")
@@ -547,7 +495,6 @@ __all__ = [
     "BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION",
     "BUSINESS_WORKLOAD_SUITE_SCHEMA_VERSION",
     "BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION",
-    "ArmIdentitySpec",
     "ArrivalProcessSpec",
     "AxisSelectionSpec",
     "BusinessTemplateSpec",
@@ -556,7 +503,6 @@ __all__ = [
     "ExperimentAxesSpec",
     "PressureInjectionSpec",
     "PromptSegmentSpec",
-    "RegistryBindingSpec",
     "TenantIdentitySpec",
     "TierProfileSpec",
     "WindowContractSpec",

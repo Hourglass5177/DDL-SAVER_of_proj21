@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import stat
 import subprocess
 import threading
 import time
+from collections.abc import Mapping, Sequence
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +80,12 @@ def _mount_identity(path: Path) -> dict[str, Any]:
             "filesystem_block_size": int(filesystem.f_frsize),
         }
     )
+
+
+def storage_mount_identity(path: Path) -> dict[str, Any]:
+    """Return the stable filesystem fields used by formal run profiles."""
+
+    return _mount_identity(path)
 
 
 def _storage_snapshot(root: Path | None) -> dict[str, Any]:
@@ -264,13 +273,15 @@ def _gpu_memory_snapshot(process_pids: set[int]) -> dict[str, Any]:
             used_mib = float(fields[1])
         except ValueError:
             continue
-        if pid in process_pids:
+        if pid in process_pids and math.isfinite(used_mib) and used_mib >= 0.0:
             matched.add(pid)
             memory_mib += used_mib
     return {
-        "available": True,
-        "source": "nvidia-smi-process-tree",
-        "memory_bytes": int(memory_mib * 1024 * 1024),
+        "available": bool(matched),
+        "source": (
+            "nvidia-smi-process-tree" if matched else "no-matching-gpu-process"
+        ),
+        "memory_bytes": int(memory_mib * 1024 * 1024) if matched else None,
         "process_count": len(matched),
     }
 
@@ -289,6 +300,181 @@ def collect_resource_snapshot(
         "process_tree": process_tree,
         "gpu_process_memory": gpu,
         "storage_footprint": _storage_snapshot(storage_root),
+    }
+
+
+def _finite_nonnegative(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
+def summarize_resource_samples(
+    samples: Sequence[Mapping[str, Any]], *, interval_s: float
+) -> dict[str, Any]:
+    """Recompute the formal resource summary from raw samples."""
+
+    if not _finite_nonnegative(interval_s) or float(interval_s) <= 0.0:
+        raise ValueError("resource sample interval must be positive and finite")
+    if not samples:
+        raise ValueError("resource samples must not be empty")
+    required_sections = (
+        "process_tree",
+        "gpu_process_memory",
+        "storage_footprint",
+    )
+    for sample in samples:
+        if (
+            not isinstance(sample, Mapping)
+            or not _finite_nonnegative(sample.get("monotonic_s"))
+            or not _finite_nonnegative(sample.get("collection_s"))
+            or any(not isinstance(sample.get(name), Mapping) for name in required_sections)
+        ):
+            raise ValueError("resource sample is malformed")
+    monotonic = [float(sample["monotonic_s"]) for sample in samples]
+    if any(current < previous for previous, current in pairwise(monotonic)):
+        raise ValueError("resource sample timestamps are not monotonic")
+
+    process_samples = [sample["process_tree"] for sample in samples]
+    gpu_samples = [sample["gpu_process_memory"] for sample in samples]
+    storage_samples = [sample["storage_footprint"] for sample in samples]
+    process_fields = (
+        "process_count",
+        "cpu_time_s",
+        "rss_bytes",
+        "read_bytes",
+        "write_bytes",
+    )
+    if any(
+        not isinstance(sample.get("available"), bool)
+        or any(not _finite_nonnegative(sample.get(field)) for field in process_fields)
+        for sample in process_samples
+    ):
+        raise ValueError("process-tree resource sample is malformed")
+    if any(
+        not isinstance(sample.get("available"), bool)
+        or not isinstance(sample.get("source"), str)
+        or not _finite_nonnegative(sample.get("process_count"))
+        or (
+            sample.get("memory_bytes") is not None
+            and not _finite_nonnegative(sample.get("memory_bytes"))
+        )
+        for sample in gpu_samples
+    ):
+        raise ValueError("GPU resource sample is malformed")
+    storage_available = [sample for sample in storage_samples if sample.get("available")]
+    if any(
+        not isinstance(sample.get("available"), bool)
+        or not isinstance(sample.get("complete"), bool)
+        or not isinstance(sample.get("source"), str)
+        for sample in storage_samples
+    ) or any(
+        any(
+            not _finite_nonnegative(sample.get(field))
+            for field in (
+                "allocated_bytes",
+                "apparent_bytes",
+                "file_count",
+                "directory_count",
+                "symlink_count",
+                "error_count",
+            )
+        )
+        for sample in storage_available
+    ):
+        raise ValueError("storage resource sample is malformed")
+
+    window_s = max(monotonic[-1] - monotonic[0], 1e-9)
+    first_process = process_samples[0]
+    cpu_time_s = max(
+        0.0,
+        max(float(sample["cpu_time_s"]) for sample in process_samples)
+        - float(first_process["cpu_time_s"]),
+    )
+    rss_start = int(first_process["rss_bytes"])
+    rss_peak = max(int(sample["rss_bytes"]) for sample in process_samples)
+    read_start = int(first_process["read_bytes"])
+    write_start = int(first_process["write_bytes"])
+    gpu_available = [sample for sample in gpu_samples if sample["available"]]
+    gpu_memory = [int(sample["memory_bytes"]) for sample in gpu_available]
+    allocated = [int(sample["allocated_bytes"]) for sample in storage_available]
+    apparent = [int(sample["apparent_bytes"]) for sample in storage_available]
+    storage_last = storage_available[-1] if storage_available else {}
+    return {
+        "schema_version": "saver.system-resources.v2",
+        "sample_interval_s": float(interval_s),
+        "sample_count": len(samples),
+        "window_s": window_s,
+        "process_tree": {
+            "available": any(sample["available"] for sample in process_samples),
+            "process_count_peak": max(
+                int(sample["process_count"]) for sample in process_samples
+            ),
+            "cpu_time_s": cpu_time_s,
+            "cpu_cores_mean": cpu_time_s / window_s,
+            "rss_start_bytes": rss_start,
+            "rss_peak_bytes": rss_peak,
+            "rss_delta_bytes": max(0, rss_peak - rss_start),
+            "read_bytes": max(
+                0,
+                max(int(sample["read_bytes"]) for sample in process_samples)
+                - read_start,
+            ),
+            "write_bytes": max(
+                0,
+                max(int(sample["write_bytes"]) for sample in process_samples)
+                - write_start,
+            ),
+        },
+        "gpu_process_memory": {
+            "available": bool(gpu_available),
+            "source": gpu_available[-1]["source"] if gpu_available else "unavailable",
+            "process_count_peak": max(
+                (int(sample["process_count"]) for sample in gpu_available),
+                default=0,
+            ),
+            "memory_start_bytes": gpu_memory[0] if gpu_memory else None,
+            "memory_peak_bytes": max(gpu_memory) if gpu_memory else None,
+            "memory_delta_bytes": (
+                max(0, max(gpu_memory) - gpu_memory[0]) if gpu_memory else None
+            ),
+        },
+        "storage_footprint": {
+            "available": bool(storage_available),
+            "measurement_complete": bool(storage_available)
+            and all(bool(sample["complete"]) for sample in storage_available),
+            "source": storage_last.get("source", "unconfigured"),
+            "root": storage_last.get("root"),
+            "mount_point": storage_last.get("mount_point"),
+            "filesystem_type": storage_last.get("filesystem_type"),
+            "filesystem_source": storage_last.get("filesystem_source"),
+            "device_id": storage_last.get("device_id"),
+            "filesystem_block_size": storage_last.get("filesystem_block_size"),
+            "peak_kind": "sampled",
+            "sample_count": len(storage_available),
+            "allocated_start_bytes": allocated[0] if allocated else None,
+            "allocated_peak_bytes": max(allocated) if allocated else None,
+            "allocated_delta_bytes": max(allocated) - allocated[0] if allocated else None,
+            "apparent_start_bytes": apparent[0] if apparent else None,
+            "apparent_peak_bytes": max(apparent) if apparent else None,
+            "apparent_delta_bytes": max(apparent) - apparent[0] if apparent else None,
+            "file_count_peak": max(
+                (int(sample["file_count"]) for sample in storage_available),
+                default=0,
+            ),
+            "directory_count_peak": max(
+                (int(sample["directory_count"]) for sample in storage_available),
+                default=0,
+            ),
+            "symlink_count_peak": max(
+                (int(sample["symlink_count"]) for sample in storage_available),
+                default=0,
+            ),
+        },
+        "sampler_collection_s": sum(float(sample["collection_s"]) for sample in samples),
     }
 
 
@@ -331,113 +517,12 @@ class SystemMetricsSampler:
         self.samples.append(
             collect_resource_snapshot(self.server_pid, storage_root=self.storage_root)
         )
-        first = self.samples[0]
-        window_s = max(
-            float(self.samples[-1]["monotonic_s"]) - float(first["monotonic_s"]),
-            1e-9,
-        )
-        process_samples = [sample["process_tree"] for sample in self.samples]
-        gpu_samples = [sample["gpu_process_memory"] for sample in self.samples]
-        storage_samples = [sample["storage_footprint"] for sample in self.samples]
-        first_process = process_samples[0]
-        cpu_time_s = max(
-            0.0,
-            max(float(sample["cpu_time_s"]) for sample in process_samples)
-            - float(first_process["cpu_time_s"]),
-        )
-        rss_start = int(first_process["rss_bytes"])
-        rss_peak = max(int(sample["rss_bytes"]) for sample in process_samples)
-        read_start = int(first_process["read_bytes"])
-        write_start = int(first_process["write_bytes"])
-        gpu_available = [sample for sample in gpu_samples if sample["available"]]
-        gpu_memory = [int(sample["memory_bytes"]) for sample in gpu_available]
-        storage_available = [
-            sample for sample in storage_samples if sample["available"]
-        ]
-        allocated = [int(sample["allocated_bytes"]) for sample in storage_available]
-        apparent = [int(sample["apparent_bytes"]) for sample in storage_available]
-        storage_last = storage_available[-1] if storage_available else {}
-        return {
-            "schema_version": "saver.system-resources.v2",
-            "sample_interval_s": self.interval_s,
-            "sample_count": len(self.samples),
-            "window_s": window_s,
-            "process_tree": {
-                "available": any(sample["available"] for sample in process_samples),
-                "process_count_peak": max(
-                    int(sample["process_count"]) for sample in process_samples
-                ),
-                "cpu_time_s": cpu_time_s,
-                "cpu_cores_mean": cpu_time_s / window_s,
-                "rss_start_bytes": rss_start,
-                "rss_peak_bytes": rss_peak,
-                "rss_delta_bytes": max(0, rss_peak - rss_start),
-                "read_bytes": max(
-                    0,
-                    max(int(sample["read_bytes"]) for sample in process_samples)
-                    - read_start,
-                ),
-                "write_bytes": max(
-                    0,
-                    max(int(sample["write_bytes"]) for sample in process_samples)
-                    - write_start,
-                ),
-            },
-            "gpu_process_memory": {
-                "available": bool(gpu_available),
-                "source": (
-                    gpu_available[-1]["source"] if gpu_available else "unavailable"
-                ),
-                "process_count_peak": max(
-                    (int(sample["process_count"]) for sample in gpu_available),
-                    default=0,
-                ),
-                "memory_start_bytes": gpu_memory[0] if gpu_memory else None,
-                "memory_peak_bytes": max(gpu_memory) if gpu_memory else None,
-                "memory_delta_bytes": (
-                    max(0, max(gpu_memory) - gpu_memory[0]) if gpu_memory else None
-                ),
-            },
-            "storage_footprint": {
-                "available": bool(storage_available),
-                "measurement_complete": bool(storage_available)
-                and all(bool(sample["complete"]) for sample in storage_available),
-                "source": storage_last.get("source", "unconfigured"),
-                "root": storage_last.get("root"),
-                "mount_point": storage_last.get("mount_point"),
-                "filesystem_type": storage_last.get("filesystem_type"),
-                "filesystem_source": storage_last.get("filesystem_source"),
-                "device_id": storage_last.get("device_id"),
-                "filesystem_block_size": storage_last.get("filesystem_block_size"),
-                "peak_kind": "sampled",
-                "sample_count": len(storage_available),
-                "allocated_start_bytes": allocated[0] if allocated else None,
-                "allocated_peak_bytes": max(allocated) if allocated else None,
-                "allocated_delta_bytes": (
-                    max(allocated) - allocated[0] if allocated else None
-                ),
-                "apparent_start_bytes": apparent[0] if apparent else None,
-                "apparent_peak_bytes": max(apparent) if apparent else None,
-                "apparent_delta_bytes": max(apparent) - apparent[0]
-                if apparent
-                else None,
-                "file_count_peak": max(
-                    (int(sample["file_count"]) for sample in storage_available),
-                    default=0,
-                ),
-                "directory_count_peak": max(
-                    (int(sample["directory_count"]) for sample in storage_available),
-                    default=0,
-                ),
-                "symlink_count_peak": max(
-                    (int(sample["symlink_count"]) for sample in storage_available),
-                    default=0,
-                ),
-            },
-            "sampler_collection_s": sum(
-                float(sample["collection_s"]) for sample in self.samples
-            ),
-        }
+        return summarize_resource_samples(self.samples, interval_s=self.interval_s)
 
 
-__all__ = ["SystemMetricsSampler", "collect_resource_snapshot"]
+__all__ = [
+    "SystemMetricsSampler",
+    "collect_resource_snapshot",
+    "storage_mount_identity",
+    "summarize_resource_samples",
+]

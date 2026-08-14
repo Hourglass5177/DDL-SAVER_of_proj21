@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import Any
@@ -18,7 +17,6 @@ from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
 from src.integration.vllm.offloading.prefix_closure_adapter import (
     PrefixClosureAdapter,
 )
-from src.runtime.native_runner import build_server_command, parse_args
 
 
 def _key(seed: int, group: int = 0) -> bytes:
@@ -504,31 +502,3 @@ def test_policy_reset_has_only_adapter_owned_prefix_state() -> None:
     assert adapter.index.chain_count == 0
     assert not hasattr(coordinator, "_prefix_requests")
     assert not hasattr(coordinator, "_prefix_tier_states")
-
-
-def test_prefix_closure_configuration_is_explicit_and_default_off(
-    tmp_path,
-) -> None:
-    base = [
-        "--model-path",
-        "model",
-        "--trace",
-        "requests.jsonl",
-        "--output-dir",
-        str(tmp_path),
-        "--policy",
-        "chain",
-    ]
-    for extra, expected in (
-        ([], "off"),
-        (["--prefix-closure-mode", "shadow"], "shadow"),
-    ):
-        args = parse_args([*base, *extra])
-        args.ssd_root = tmp_path / expected
-        command = build_server_command(
-            args,
-            metrics_dir=tmp_path / "events",
-            run_id=expected,
-        )
-        config = json.loads(command[command.index("--kv-transfer-config") + 1])
-        assert config["kv_connector_extra_config"]["prefix_closure_mode"] == expected

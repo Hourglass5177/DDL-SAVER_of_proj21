@@ -112,7 +112,16 @@ index 6ee827f..aed51ac 100644
 
          full_attention_groups: list[int] = []
          sliding_window_groups: list[int] = []
-@@ -327,7 +338,22 @@ class OffloadingConnectorScheduler:
+@@ -299,6 +310,7 @@ class OffloadingConnectorScheduler:
+         # active jobs.
+         self._stale_job_threshold: int = 0
+         self._jobs: dict[int, TransferJobStatus] = {}
++        self._post_completion_drain_pending = False
+-
++
+         # block_id -> pending store job_ids. Used to track jobs that needs
+         # flushing in case a block is re-allocated by the KV cache manager.
+@@ -327,7 +339,22 @@ class OffloadingConnectorScheduler:
          or None if the backend deferred a lookup."""
          hit_count = 0
          defer_lookup = False
@@ -232,7 +241,18 @@ index 6ee827f..aed51ac 100644
          num_locally_computed_tokens = req_status.num_locally_computed_tokens
          num_cached_tokens = num_locally_computed_tokens + num_external_tokens
 
-@@ -934,6 +1027,18 @@ class OffloadingConnectorScheduler:
+@@ -897,8 +1009,8 @@ class OffloadingConnectorScheduler:
+     def build_connector_meta(
+         self, scheduler_output: SchedulerOutput
+     ) -> KVConnectorMetadata:
+         self._update_req_states(scheduler_output)
+-        self.manager.on_schedule_end()
++        self._advance_manager()
+-
++
+         # Flush jobs for preempted requests.
+         for req_id in scheduler_output.preempted_req_ids or ():
+@@ -934,6 +1028,18 @@ class OffloadingConnectorScheduler:
              load_jobs=self._current_batch_load_jobs,
              store_jobs=self._build_store_jobs(scheduler_output),
              jobs_to_flush=self._current_batch_jobs_to_flush,
@@ -251,10 +271,12 @@ index 6ee827f..aed51ac 100644
          )
          self._current_batch_load_jobs = {}
          self._current_batch_jobs_to_flush = set()
-@@ -952,6 +1057,32 @@ class OffloadingConnectorScheduler:
+@@ -952,6 +1058,34 @@ class OffloadingConnectorScheduler:
          if not isinstance(meta, OffloadingWorkerMetadata):
              assert meta is None
              meta = OffloadingWorkerMetadata()
++        if meta.completed_jobs:
++            self._post_completion_drain_pending = True
 +        for req_id, (layers, num_bytes) in meta.active_kv_telemetry.items():
 +            req_status = self._req_status.get(req_id)
 +            if req_status is None or (
@@ -353,7 +375,31 @@ index 6ee827f..aed51ac 100644
 
      def take_events(self) -> Iterable[KVCacheEvent]:
          """Take the KV cache events from the connector.
-@@ -1058,6 +1221,13 @@ class OffloadingConnectorScheduler:
+@@ -937,6 +1101,22 @@ class OffloadingConnectorScheduler:
+         self._current_batch_allocated_block_ids = set()
+         return meta
+-
++
++    def _advance_manager(self) -> None:
++        """Advance manager work, then consume one completion-drain latch."""
++
++        self.manager.on_schedule_end()
++        self._post_completion_drain_pending = False
++
++    def has_pending_transfers(self) -> bool:
++        """Keep empty scheduler steps alive while connector work drains."""
++
++        manager_pending = getattr(self.manager, "has_pending_work", None)
++        return bool(getattr(self, "_post_completion_drain_pending", False)) or bool(
++            self._jobs
++        ) or bool(
++            callable(manager_pending) and manager_pending()
++        )
++
+     def update_connector_output(self, connector_output: KVConnectorOutput):
+         """
+         Update KVConnector state from worker-side connectors output.
+@@ -1058,6 +1237,13 @@ class OffloadingConnectorScheduler:
          # Flush all in-flight jobs
          self._current_batch_jobs_to_flush.update(self._jobs.keys())
 
@@ -586,6 +632,18 @@ index 20888c7..8afd9c7 100644
 
      def wait_for_save(self):
          # Store deferral is handled in get_finished(), which always runs even
+@@ -150,6 +180,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+         assert self.connector_scheduler is not None
+         self.connector_scheduler.update_connector_output(connector_output)
+-
++
++    def has_pending_transfers(self) -> bool:
++        assert self.connector_scheduler is not None
++        return self.connector_scheduler.has_pending_transfers()
++
+     def request_finished(
+         self,
+         request: "Request",
 diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
 index 716d56e..30cf021 100644
 --- a/vllm/v1/attention/backends/triton_attn.py
@@ -2022,7 +2080,21 @@ index 889232c..5195ea9 100644
              # Free encoder inputs only after the step has actually executed.
              if request.has_encoder_inputs:
                  self._free_encoder_inputs(request)
-@@ -2177,6 +2191,10 @@ class Scheduler(SchedulerInterface):
+@@ -1926,6 +1940,12 @@ class Scheduler(SchedulerInterface):
+         )
+         return num_waiting + len(self.running)
+-
++
++    def has_unfinished_requests(self) -> bool:
++        if super().has_unfinished_requests():
++            return True
++        pending = getattr(self.connector, "has_pending_transfers", None)
++        return bool(callable(pending) and pending())
++
+     def has_finished_requests(self) -> bool:
+         if self.finished_req_ids:
+             return True
+@@ -2177,6 +2197,10 @@ class Scheduler(SchedulerInterface):
              # Now that the blocks are ready, actually cache them.
              # This will cache the blocks iff caching is enabled.
              self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)

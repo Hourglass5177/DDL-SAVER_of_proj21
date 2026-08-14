@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import json
 import math
 
 import pytest
 
 from src.integration.vllm.offloading import policy as policy_module
 from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
-from src.runtime.native_runner import build_server_command, parse_args
 from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
 
 _THREE_EXPERTS = (
@@ -54,6 +52,9 @@ class _Metrics:
 
     def record(self, event: str, **fields: object) -> None:
         self.events.append((event, fields))
+
+    def flush(self) -> None:
+        return None
 
 
 def _offload_key(content: int, group: int = 0) -> bytes:
@@ -136,6 +137,9 @@ def test_regret2_hot_path_profiling_aggregates_one_event_per_request(
         if event == "regret2_hot_path_profile"
     ]
     assert len(events) == 1
+    assert sum(
+        event == "native_request_terminal" for event, _fields in metrics.events
+    ) == 1
     profile = events[0]
     assert profile["request_id"] == request_id
     assert profile["stage_hits_calls"] == 2
@@ -163,100 +167,6 @@ def test_regret2_hot_path_profiling_aggregates_one_event_per_request(
         "prepare_native_victims_total_us",
     ):
         assert profile[field] > 0
-
-
-def test_native_cli_passes_regret2_hot_path_profiling_to_extra_config(
-    tmp_path,
-) -> None:
-    base = [
-        "--model-path",
-        "model",
-        "--trace",
-        "requests.jsonl",
-        "--output-dir",
-        str(tmp_path),
-        "--policy",
-        "regret2",
-    ]
-    disabled = parse_args(base)
-    disabled.ssd_root = tmp_path / "disabled-ssd"
-    disabled_command = build_server_command(
-        disabled,
-        metrics_dir=tmp_path / "disabled-events",
-        run_id="disabled",
-    )
-    disabled_config = json.loads(
-        disabled_command[disabled_command.index("--kv-transfer-config") + 1]
-    )
-
-    enabled = parse_args([*base, "--regret2-hot-path-profiling"])
-    enabled.ssd_root = tmp_path / "enabled-ssd"
-    enabled_command = build_server_command(
-        enabled,
-        metrics_dir=tmp_path / "enabled-events",
-        run_id="enabled",
-    )
-    enabled_config = json.loads(
-        enabled_command[enabled_command.index("--kv-transfer-config") + 1]
-    )
-
-    assert disabled.regret2_hot_path_profiling is False
-    assert disabled_config["kv_connector_extra_config"][
-        "regret2_hot_path_profiling"
-    ] is False
-    assert enabled.regret2_hot_path_profiling is True
-    assert enabled_config["kv_connector_extra_config"][
-        "regret2_hot_path_profiling"
-    ] is True
-
-
-def test_native_cli_passes_expected_recovery_shadow_to_extra_config(
-    tmp_path,
-) -> None:
-    base = [
-        "--model-path",
-        "model",
-        "--trace",
-        "requests.jsonl",
-        "--output-dir",
-        str(tmp_path),
-        "--policy",
-        "regret2",
-    ]
-    disabled = parse_args(base)
-    disabled.ssd_root = tmp_path / "disabled-ssd"
-    disabled_command = build_server_command(
-        disabled,
-        metrics_dir=tmp_path / "disabled-events",
-        run_id="disabled",
-    )
-    disabled_config = json.loads(
-        disabled_command[disabled_command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-
-    enabled = parse_args(
-        [
-            *base,
-            "--expected-recovery-shadow",
-            "--regret2-hot-path-profiling",
-        ]
-    )
-    enabled.ssd_root = tmp_path / "enabled-ssd"
-    enabled_command = build_server_command(
-        enabled,
-        metrics_dir=tmp_path / "enabled-events",
-        run_id="enabled",
-    )
-    enabled_config = json.loads(
-        enabled_command[enabled_command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-
-    assert disabled.expected_recovery_shadow is False
-    assert disabled_config["expected_recovery_shadow"] is False
-    assert disabled_config["regret2_hot_path_profiling"] is False
-    assert enabled.expected_recovery_shadow is True
-    assert enabled_config["expected_recovery_shadow"] is True
-    assert enabled_config["regret2_hot_path_profiling"] is True
 
 
 def test_chosen_only_uses_factual_source_and_cost() -> None:

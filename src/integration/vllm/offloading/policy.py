@@ -4251,6 +4251,13 @@ class SAVERPolicyCoordinator:
                     commit_allowed=commit_allowed,
                     **profile,
                 )
+        if was_active and self.metrics is not None:
+            self.metrics.record(
+                "native_request_terminal",
+                success=True,
+                request_id=req_id,
+                commit_allowed=commit_allowed,
+            )
 
     def rollback_request_start(
         self,

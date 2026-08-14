@@ -10,37 +10,25 @@ from types import SimpleNamespace
 
 import pytest
 
-from experiments.workload_generation.model import (
-    ContentNode,
-    RequestSpec,
-    ResourcePoolSpec,
-    WorkloadPointSpec,
-)
-from experiments.workload_generation.materialize import (
-    build_canonical_manifest,
-    materialize_canonical_rows,
-    write_canonical_bundle,
-)
 from src.runtime.adaptive_metrics import (
     build_native_external_kv_access_latency,
     build_native_physical_prefix_reuse,
 )
-from src.runtime.adaptive_trace import load_trace, verify_canonical_token_lcp
+from src.runtime.adaptive_trace import (
+    ExecutionSchedule,
+    ScheduledRequest,
+    ScheduledWindow,
+    verify_canonical_token_lcp,
+)
 from src.runtime.native_runner import (
     _completion,
     _ensure_server_port_free,
     _model_for_request,
-    arrival_offsets,
     build_output_qualification,
-    build_run_contract,
-    build_server_command,
     compare_outputs,
     evaluate_tier_pressure_qualification,
-    materialized_reuse_boundaries,
     native_result_succeeded,
-    parse_args,
     qualify_output_isolation,
-    override_output_probe,
     replay,
     run_output_isolation,
     run_output_probe,
@@ -69,35 +57,6 @@ class _CharacterTokenizer:
     def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
         del add_special_tokens
         return [ord(character) for character in text]
-
-
-def _point() -> WorkloadPointSpec:
-    return WorkloadPointSpec(
-        point_id="canonical-runner",
-        role="calibration",
-        block_tokens=2,
-        nodes=(ContentNode("root", None, 2), ContentNode("child", "root", 2)),
-        requests=(
-            RequestSpec("first", 0.0, "root", 1, 2, "learn", "micro"),
-            RequestSpec("second", 1.0, "child", 1, 2, "recall", "micro"),
-        ),
-        resource_pool=ResourcePoolSpec("micro-pool", 16, ("model-a",)),
-        description="canonical runner",
-    )
-
-
-def test_canonical_bundle_has_real_lcp_and_three_rps_arrival(tmp_path):
-    trace_path, manifest_path, _ = write_canonical_bundle(
-        _point(), tmp_path / "bundle", _CharacterTokenizer(), request_rate=3.0
-    )
-    requests, manifest = load_trace(trace_path, manifest_path)
-
-    assert arrival_offsets(requests, manifest, None) == [0.0, 1.0 / 3.0]
-    assert verify_canonical_token_lcp(requests, _CharacterTokenizer()) == {
-        "verified": True,
-        "request_count": 2,
-        "shared_prefix_request_count": 1,
-    }
 
 
 def test_lcp_verification_uses_complete_token_blocks():
@@ -130,256 +89,6 @@ def test_model_a_defaults_to_base_and_model_b_requires_explicit_route():
     assert _model_for_request(args, {"model_route": "model-b"}) is None
     args.model_route = ["model-b=adapter"]
     assert _model_for_request(args, {"model_route": "model-b"}) == "adapter"
-
-
-def test_model_route_separates_lcp_and_tokenized_footprint():
-    point = WorkloadPointSpec(
-        point_id="route-isolation",
-        role="adaptability",
-        block_tokens=2,
-        nodes=(ContentNode("root", None, 4),),
-        requests=(
-            RequestSpec(
-                "route-a", 0.0, "root", 1, 2, "learn", "route",
-                model_route="model-a",
-            ),
-            RequestSpec(
-                "route-b", 1.0, "root", 1, 2, "recall", "route",
-                model_route="model-b",
-            ),
-        ),
-        resource_pool=ResourcePoolSpec("route-pool", 8, ("model-a",)),
-        description="model routes have separate APC identities",
-    )
-    point.validate()
-
-    rows = materialize_canonical_rows(point, _CharacterTokenizer(), request_rate=3.0)
-    manifest = build_canonical_manifest(
-        point, rows, _CharacterTokenizer(), request_rate=3.0
-    )
-
-    assert rows[1]["eligible_reuse_tokens"] == 0
-    footprint = manifest["tokenized_footprint"][
-        "cumulative_unique_blocks_by_phase"
-    ]
-    assert footprint["recall"] == 2 * footprint["learn"]
-
-
-def test_native_cli_only_exposes_lru_and_chain(tmp_path):
-    parsed = parse_args(
-        [
-            "--model-path",
-            "model",
-            "--trace",
-            "requests.jsonl",
-            "--output-dir",
-            str(tmp_path),
-            "--policy",
-            "chain",
-        ]
-    )
-    parsed.ssd_root = tmp_path / "ssd"
-    command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-
-    assert parsed.policy == "chain"
-    assert config["kv_connector"] == "SAVEROffloadingConnector"
-    assert (
-        config["kv_connector_module_path"]
-        == "src.integration.vllm.offloading.connector"
-    )
-    assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
-    assert config["kv_connector_extra_config"][
-        "regret2_selection_semantics"
-    ] == "v2"
-    assert config["kv_connector_extra_config"][
-        "expected_recovery_direct_tiers"
-    ] == []
-    assert parsed.store_admission_mode == "adaptive"
-    assert config["kv_connector_extra_config"]["store_admission_mode"] == "adaptive"
-    assert parsed.ssd_last_copy_admission is False
-    assert (
-        config["kv_connector_extra_config"]["ssd_last_copy_admission"]
-        is False
-    )
-    assert "metrics_mode" not in config["kv_connector_extra_config"]
-
-    enabled = parse_args(
-        [
-            "--model-path",
-            "model",
-            "--trace",
-            "requests.jsonl",
-            "--output-dir",
-            str(tmp_path),
-            "--policy",
-            "lru",
-            "--ssd-last-copy-admission",
-        ]
-    )
-    enabled.ssd_root = tmp_path / "enabled-ssd"
-    enabled_command = build_server_command(
-        enabled,
-        metrics_dir=tmp_path / "enabled-events",
-        run_id="enabled-run",
-    )
-    enabled_config = json.loads(
-        enabled_command[enabled_command.index("--kv-transfer-config") + 1]
-    )
-    assert enabled_config["kv_connector_extra_config"][
-        "ssd_last_copy_admission"
-    ] is True
-    manifest = {
-        "point_id": "fixed",
-        "arrival_process": {"request_rate": 3.0},
-    }
-    contract = build_run_contract(
-        enabled,
-        Path("requests.jsonl"),
-        Path("manifest.json"),
-        manifest,
-    )
-    assert contract["ssd_last_copy_admission"] is True
-    assert contract["regret2_selection_semantics"] == "v2"
-    assert contract["expected_recovery_direct_tiers"] == []
-
-
-@pytest.mark.parametrize(
-    "dtype",
-    ("fp8_per_token_head", "int8_per_token_head"),
-)
-def test_native_runner_rejects_unqualified_per_token_head_transfer_dtype(
-    tmp_path, dtype
-):
-    with pytest.raises(SystemExit):
-        parse_args(
-            [
-                "--model-path",
-                "model",
-                "--trace",
-                "requests.jsonl",
-                "--output-dir",
-                str(tmp_path),
-                "--policy",
-                "regret2",
-                f"--server-arg=--kv-cache-dtype={dtype}",
-            ]
-        )
-
-
-def test_native_runner_allows_qualified_fp8_transfer_dtype(tmp_path):
-    args = parse_args(
-        [
-            "--model-path",
-            "model",
-            "--trace",
-            "requests.jsonl",
-            "--output-dir",
-            str(tmp_path),
-            "--policy",
-            "regret2",
-            "--server-arg=--kv-cache-dtype=fp8",
-        ]
-    )
-
-    assert args.server_arg == ["--kv-cache-dtype=fp8"]
-
-
-def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
-    args = parse_args(
-        [
-            "--model-path",
-            "model",
-            "--trace",
-            "requests.jsonl",
-            "--output-dir",
-            str(tmp_path),
-            "--policy",
-            "lru",
-            "--output-probe-request-id",
-            "recall-verified",
-            "--output-probe-source",
-            "ssd_promotion",
-        ]
-    )
-    manifest = {
-        "output_probe": {
-            "required": True,
-            "target_request_id": "old-target",
-            "expected_source": "any_reused",
-        }
-    }
-
-    override_output_probe(manifest, args)
-
-    assert manifest["output_probe"]["target_request_id"] == "recall-verified"
-    assert manifest["output_probe"]["expected_source"] == "ssd_promotion"
-
-    args.output_probe_request_id = None
-    manifest["output_probe"]["required"] = False
-    override_output_probe(manifest, args)
-    assert "target_request_id" not in manifest["output_probe"]
-    assert manifest["output_probe"]["required"] is True
-
-
-def test_gpu_blocks_reaches_vllm_override(tmp_path):
-    parsed = parse_args(
-        [
-            "--model-path", "model", "--trace", "requests.jsonl",
-            "--output-dir", str(tmp_path), "--policy", "lru",
-            "--gpu-blocks", "727",
-        ]
-    )
-    parsed.ssd_root = tmp_path / "ssd"
-    command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
-    position = command.index("--num-gpu-blocks-override")
-    assert command[position + 1] == "727"
-
-
-def test_active_kv_geometry_reaches_connector_without_reducing_gpu_tensor(tmp_path):
-    parsed = parse_args(
-        [
-            "--model-path", "model", "--trace", "requests.jsonl",
-            "--output-dir", str(tmp_path), "--policy", "lru",
-            "--workload-gpu-blocks", "160",
-            "--active-kv-streaming",
-            "--active-kv-scratch-blocks", "64",
-            "--output-oracle-dir", str(tmp_path / "oracle"),
-        ]
-    )
-    parsed.ssd_root = tmp_path / "ssd"
-    command = build_server_command(
-        parsed, metrics_dir=tmp_path / "events", run_id="run"
-    )
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-    extra = config["kv_connector_extra_config"]
-
-    assert parsed.gpu_blocks == 160
-    assert parsed.output_oracle_dir == tmp_path / "oracle"
-    position = command.index("--num-gpu-blocks-override")
-    assert command[position + 1] == "160"
-    assert extra["active_kv_streaming"] is True
-    assert extra["active_kv_scratch_blocks"] == 64
-    assert parsed.store_admission_mode == "adaptive"
-    assert extra["store_admission_mode"] == "adaptive"
-
-
-def test_store_admission_all_is_available_for_inactive_fair_ab(tmp_path):
-    parsed = parse_args(
-        [
-            "--model-path", "model", "--trace", "requests.jsonl",
-            "--output-dir", str(tmp_path), "--policy", "lru",
-            "--store-admission-mode", "all",
-        ]
-    )
-    parsed.ssd_root = tmp_path / "ssd"
-    command = build_server_command(
-        parsed, metrics_dir=tmp_path / "events", run_id="run"
-    )
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-
-    assert parsed.active_kv_streaming is False
-    assert config["kv_connector_extra_config"]["store_admission_mode"] == "all"
 
 
 def test_active_kv_mode_allows_context_larger_than_gpu_apc_geometry():
@@ -416,22 +125,20 @@ def test_explicit_lru_capacity_failure_mode_bypasses_only_gpu_static_check():
     with pytest.raises(ValueError, match="2560-token GPU cache geometry"):
         validate_native_geometry(args, requests)
 
-    allowed = parse_args(
-        [
-            "--model-path", "model", "--trace", "requests.jsonl",
-            "--output-dir", "out", "--policy", "lru",
-            "--workload-gpu-blocks", "160",
-            "--allow-gpu-capacity-failure",
-        ]
+    allowed = Namespace(
+        max_model_len=4096,
+        gpu_blocks=160,
+        block_size=16,
+        active_kv_streaming=False,
+        allow_gpu_capacity_failure=True,
     )
-    assert allowed.allow_gpu_capacity_failure is True
     validate_native_geometry(allowed, requests)
     allowed.max_model_len = 4000
     with pytest.raises(ValueError, match="below workload request length"):
         validate_native_geometry(allowed, requests)
 
 
-def test_native_geometry_rejects_model_length_larger_than_gpu_cache():
+def test_native_geometry_compares_real_request_not_configured_model_ceiling():
     args = Namespace(
         max_model_len=4096,
         gpu_blocks=160,
@@ -439,10 +146,12 @@ def test_native_geometry_rejects_model_length_larger_than_gpu_cache():
         active_kv_streaming=False,
     )
     requests = [{"prompt_tokens": 1600, "output_tokens": 32}]
-    with pytest.raises(ValueError, match="2560-token GPU cache geometry"):
-        validate_native_geometry(args, requests)
-    args.max_model_len = 2048
     validate_native_geometry(args, requests)
+    requests = [{"prompt_tokens": 2544, "output_tokens": 17}]
+    with pytest.raises(
+        ValueError, match="workload request length 2561 exceeds the 2560-token"
+    ):
+        validate_native_geometry(args, requests)
 
 
 class _Stream:
@@ -1684,21 +1393,28 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
     result = {
         "requests": {"failed": 0},
         "physical_prefix_reuse": {"valid": True},
+        "scored_physical_prefix_reuse": {"valid": True},
+        "event_barrier": {"valid": True},
+        "server_process_identity": {"valid": True},
         "output_qualification": {"required": True, "valid": True},
         "tier_pressure_qualification": {"valid": True},
     }
     assert native_result_succeeded(result) is True
     for section in (
         "physical_prefix_reuse",
+        "scored_physical_prefix_reuse",
+        "event_barrier",
+        "server_process_identity",
         "output_qualification",
         "tier_pressure_qualification",
     ):
-        failed = {key: dict(value) for key, value in result.items()}
+        failed = result.copy()
+        failed[section] = dict(result[section])
         failed[section]["valid"] = False
         assert native_result_succeeded(failed) is False
 
 
-def test_reference_contract_must_match_trace_rate_model_and_resources(tmp_path):
+def test_reference_contract_must_match_correctness_contract(tmp_path):
     reference = tmp_path / "reference"
     reference.mkdir()
     (reference / "requests.jsonl").write_text(
@@ -1706,13 +1422,22 @@ def test_reference_contract_must_match_trace_rate_model_and_resources(tmp_path):
         encoding="utf-8",
     )
     (reference / "result.json").write_text(
-        json.dumps({"run_contract": {"request_rate": 3.0}}) + "\n",
+        json.dumps(
+            {
+                "correctness_contract": {
+                    "registered_workload": {"point_id": "reference"},
+                }
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     results = [{"request_id": "one", "text": "expected", "success": True, "error": ""}]
 
     comparison = compare_outputs(
-        results, reference, {"request_rate": 4.0}
+        results,
+        reference,
+        {"registered_workload": {"point_id": "current"}},
     )
 
     assert comparison["contract_match"] is False
@@ -1765,26 +1490,71 @@ def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
     ]
     for index, request in enumerate(requests):
         request["arrival_offset_ms"] = float(index)
+    schedule = ExecutionSchedule(
+        rows=tuple(requests),
+        windows=(
+            ScheduledWindow(
+                window_id="window-learn",
+                role="warmup",
+                score=False,
+                barrier_before=False,
+                request_start_index=0,
+                request_end_index=2,
+                first_arrival_offset_ms=0.0,
+                last_arrival_offset_ms=1.0,
+            ),
+            ScheduledWindow(
+                window_id="window-shift",
+                role="score",
+                score=True,
+                barrier_before=True,
+                request_start_index=2,
+                request_end_index=3,
+                first_arrival_offset_ms=2.0,
+                last_arrival_offset_ms=2.0,
+            ),
+        ),
+        requests=(
+            ScheduledRequest(
+                request_index=0,
+                request_id="learn-0",
+                window_id="window-learn",
+                window_role="warmup",
+                score=False,
+                global_arrival_offset_ms=0.0,
+            ),
+            ScheduledRequest(
+                request_index=1,
+                request_id="learn-1",
+                window_id="window-learn",
+                window_role="warmup",
+                score=False,
+                global_arrival_offset_ms=1.0,
+            ),
+            ScheduledRequest(
+                request_index=2,
+                request_id="shift-0",
+                window_id="window-shift",
+                window_role="score",
+                score=True,
+                global_arrival_offset_ms=2.0,
+            ),
+        ),
+    )
     args = Namespace(
-        request_rate=None,
         max_concurrency=1,
         request_timeout=5.0,
         host="127.0.0.1",
         port=1,
         served_model_name="test",
     )
-    rows = asyncio.run(
-        replay(
-            args,
-            requests,
-            {"arrival_process": {"request_rate": 1000.0}},
-        )
-    )
+    rows = asyncio.run(replay(args, schedule))
     finish_learn = max(time for event, rid, time in timeline if event == "finish" and rid.startswith("learn"))
     start_shift = min(time for event, rid, time in timeline if event == "start" and rid.startswith("shift"))
     assert start_shift >= finish_learn
     assert all(row["slo_ttft_s"] >= row["ttft_s"] for row in rows)
-    assert rows[2]["phase_index"] == 1
+    assert rows[2]["window_index"] == 1
+    assert rows[2]["window_id"] == "window-shift"
 
 
 def test_replay_waits_for_parent_but_keeps_independent_session_concurrent(monkeypatch):
@@ -1817,12 +1587,61 @@ def test_replay_waits_for_parent_but_keeps_independent_session_concurrent(monkey
         {"request_id": "independent", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1, "arrival_offset_ms": 0.0},
         {"request_id": "child", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1, "arrival_offset_ms": 0.0, "depends_on_request_id": "parent"},
     ]
-    args = Namespace(request_rate=None, max_concurrency=3, request_timeout=5.0, host="127.0.0.1", port=1, served_model_name="test")
-    rows = asyncio.run(replay(args, requests, {"arrival_process": {"request_rate": 3.0}}))
+    schedule = ExecutionSchedule(
+        rows=tuple(requests),
+        windows=(
+            ScheduledWindow(
+                window_id="window-learn",
+                role="warmup",
+                score=False,
+                barrier_before=False,
+                request_start_index=0,
+                request_end_index=3,
+                first_arrival_offset_ms=0.0,
+                last_arrival_offset_ms=0.0,
+            ),
+        ),
+        requests=(
+            ScheduledRequest(
+                request_index=0,
+                request_id="parent",
+                window_id="window-learn",
+                window_role="warmup",
+                score=False,
+                global_arrival_offset_ms=0.0,
+            ),
+            ScheduledRequest(
+                request_index=1,
+                request_id="independent",
+                window_id="window-learn",
+                window_role="warmup",
+                score=False,
+                global_arrival_offset_ms=0.0,
+            ),
+            ScheduledRequest(
+                request_index=2,
+                request_id="child",
+                window_id="window-learn",
+                window_role="warmup",
+                score=False,
+                global_arrival_offset_ms=0.0,
+            ),
+        ),
+    )
+    args = Namespace(
+        max_concurrency=3,
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+    )
+    rows = asyncio.run(replay(args, schedule))
     times = {(event, request_id): when for event, request_id, when in timeline}
     assert times[("start", "independent")] < times[("finish", "parent")]
     assert times[("start", "child")] >= times[("finish", "parent")]
     assert rows[2]["dependency_wait_s"] > 0
+    assert rows[2]["window_index"] == 0
+    assert rows[2]["window_id"] == "window-learn"
 
 
 def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
@@ -1964,6 +1783,59 @@ def test_tier_pressure_requires_geometry_and_cpu_to_ssd_store_path():
 
 
 @pytest.mark.parametrize(
+    ("zone", "event_successes", "store_path", "expected_valid"),
+    (
+        ("gpu", {}, {}, True),
+        ("cpu", {"cpu_store_complete": 1}, {}, True),
+        ("cpu", {}, {}, False),
+        (
+            "ssd",
+            {"cpu_store_complete": 1, "ssd_store_complete": 1},
+            {"cpu_ssd_overlap_key_blocks": 1},
+            True,
+        ),
+    ),
+)
+def test_tier_pressure_requires_only_the_store_path_reached_by_the_point(
+    zone: str,
+    event_successes: dict[str, int],
+    store_path: dict[str, int],
+    expected_valid: bool,
+) -> None:
+    manifest = {
+        "resource_pool": {
+            "tier_pressure_contract": {
+                "capacity_blocks": {"gpu": 160, "cpu": 192, "ssd": 224},
+                "expected_zone_by_phase": {"score": zone},
+            }
+        }
+    }
+    qualification = evaluate_tier_pressure_qualification(
+        manifest,
+        [{"request_id": "score-one", "phase": "score"}],
+        {
+            "event_successes": event_successes,
+            "cache_geometry": {
+                "valid": True,
+                "gpu_logical_blocks": 160,
+                "cpu_logical_blocks": 192,
+                "ssd_logical_blocks": 224,
+            },
+            "tier_store_path": store_path,
+        },
+    )
+
+    assert qualification is not None
+    assert qualification["valid"] is expected_valid
+    assert qualification["deepest_expected_zone"] == zone
+    assert qualification["required_store_path"] == {
+        "cpu": zone != "gpu",
+        "ssd": zone in {"ssd", "overflow"},
+        "cpu_to_ssd_overlap": zone in {"ssd", "overflow"},
+    }
+
+
+@pytest.mark.parametrize(
     ("source", "expected_valid"),
     ((None, False), ("cpu_primary", True), ("ssd_promotion", True)),
 )
@@ -2057,32 +1929,6 @@ def test_tier_pressure_uses_contract_phase_names_for_external_recall() -> None:
     )
     assert qualification is not None and qualification["valid"] is True
     assert qualification["completed_external_recall_request_ids"] == ["child"]
-
-
-def test_materialized_reuse_includes_dependency_generated_continuation() -> None:
-    requests = [
-        {
-            "request_id": "parent",
-            "prompt": "A" * 16,
-            "block_tokens": 4,
-            "eligible_reuse_tokens": 0,
-        },
-        {
-            "request_id": "child",
-            "prompt": "A" * 16 + "B" * 8 + "C",
-            "block_tokens": 4,
-            "eligible_reuse_tokens": 16,
-            "parent_request_id": "parent",
-        },
-    ]
-    results = [
-        {"request_id": "parent", "text": "B" * 8},
-        {"request_id": "child", "text": ""},
-    ]
-    measured = materialized_reuse_boundaries(
-        requests, results, _CharacterTokenizer()
-    )
-    assert measured[1]["eligible_reuse_tokens"] == 24
 
 
 def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():

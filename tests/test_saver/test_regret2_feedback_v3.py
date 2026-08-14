@@ -1,17 +1,9 @@
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
-from src.runtime.native_runner import (
-    build_run_contract,
-    build_server_command,
-    parse_args,
-)
 from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
-
 
 _THREE_EXPERTS = (
     "lru",
@@ -389,64 +381,7 @@ def test_default_v2_clean_feedback_event_fields_are_unchanged() -> None:
     }
 
 
-def test_v3_cli_config_contract_and_selection_validation(tmp_path) -> None:
-    base = [
-        "--model-path",
-        "model",
-        "--trace",
-        "requests.jsonl",
-        "--output-dir",
-        str(tmp_path),
-        "--policy",
-        "regret2",
-    ]
-    default = parse_args(base)
-    enabled = parse_args(
-        [
-            *base,
-            "--regret2-loss-semantics",
-            "physical_hit_cost_v3",
-        ]
-    )
-    for args, suffix in ((default, "default"), (enabled, "enabled")):
-        args.ssd_root = tmp_path / suffix
-    command = build_server_command(
-        enabled,
-        metrics_dir=tmp_path / "events",
-        run_id="v3",
-    )
-    config = json.loads(
-        command[command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-    manifest = {"arrival_process": {"request_rate": 3.0}}
-    default_contract = build_run_contract(
-        default,
-        tmp_path / "trace.jsonl",
-        tmp_path / "manifest.json",
-        manifest,
-    )
-    enabled_contract = build_run_contract(
-        enabled,
-        tmp_path / "trace.jsonl",
-        tmp_path / "manifest.json",
-        manifest,
-    )
-
-    assert default.regret2_loss_semantics == "recovery_cost_v2"
-    assert config["regret2_loss_semantics"] == "physical_hit_cost_v3"
-    assert default_contract["regret2_loss_semantics"] == "recovery_cost_v2"
-    assert enabled_contract["regret2_loss_semantics"] == "physical_hit_cost_v3"
-    assert default_contract != enabled_contract
-    with pytest.raises(SystemExit):
-        parse_args(
-            [
-                *base,
-                "--regret2-selection-semantics",
-                "legacy_v1",
-                "--regret2-loss-semantics",
-                "physical_hit_cost_v3",
-            ]
-        )
+def test_v3_requires_v2_selection_semantics() -> None:
     with pytest.raises(ValueError, match="require v2 selection"):
         Regret2Engine(
             selection_semantics="legacy_v1",

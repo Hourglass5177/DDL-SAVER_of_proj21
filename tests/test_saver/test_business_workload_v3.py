@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -32,9 +31,8 @@ from experiments.workload_generation.business_ir import (
 from experiments.workload_generation.business_scenarios import build_scenario_graph
 from experiments.workload_generation.materialize import (
     build_canonical_manifest,
-    canonical_data_plane_fingerprint,
     materialize_canonical_rows,
-    tokenizer_block_chain_measurement,
+    tokenizer_prefix_measurement,
     write_canonical_bundle,
 )
 from experiments.workload_generation.model import RequestAnalysisSpec
@@ -43,6 +41,7 @@ from src.runtime.adaptive_trace import (
     load_execution_schedule,
     load_trace,
 )
+from src.runtime.benchmark_arms import benchmark_arm_registry_payload
 
 
 class _CharacterTokenizer:
@@ -90,15 +89,10 @@ def test_catalog_is_formal_eight_plus_two_and_active_kv_is_not_in_the_suite():
     assert all("active-kv" not in catalog_id for catalog_id in BUSINESS_WORKLOAD_CATALOG)
 
 
-def test_design_references_are_pinned_design_inputs_not_claimed_artifacts():
-    assert all(
-        reference.artifact_sha256 is None
-        for reference in DESIGN_REFERENCE_REGISTRY.values()
-    )
-    assert all(
-        re.fullmatch(r"[0-9a-f]{64}", reference.registry_digest)
-        for reference in DESIGN_REFERENCE_REGISTRY.values()
-    )
+def test_design_references_keep_explicit_revision_and_semantic_use():
+    assert all(reference.revision for reference in DESIGN_REFERENCE_REGISTRY.values())
+    assert all(reference.url.startswith("https://") for reference in DESIGN_REFERENCE_REGISTRY.values())
+    assert all(reference.semantic_use for reference in DESIGN_REFERENCE_REGISTRY.values())
     assert len(BUSINESS_TEMPLATE_REGISTRY["mixed-production"].design_reference_ids) == 4
     for template in BUSINESS_TEMPLATE_REGISTRY.values():
         assert all(len(segment.text) >= 32 for segment in template.prompt_segments)
@@ -186,75 +180,16 @@ def test_every_declared_feasible_selection_builds_for_every_catalog():
             assert len(point.requests) == selection.trace_request_count
 
 
-def test_working_set_grid_yields_per_arm_boundary_under_one_tier_geometry():
-    profile_contracts = (
-        (
-            "tier-b16-g160-c192-s224",
-            8192,
-            {
-                "lru": 160,
-                "regret2-two-expert": 352,
-                "regret2-three-expert": 576,
-            },
-        ),
-        (
-            "tier-b16-g512-c1024-s2048",
-            16384,
-            {
-                "lru": 512,
-                "regret2-two-expert": 1536,
-                "regret2-three-expert": 3584,
-            },
-        ),
+def test_manifest_uses_the_runtime_owned_arm_registry_without_fake_outcomes():
+    tokenizer = _CharacterTokenizer()
+    point = build_business_workload("longdoc", trace_request_count=160)
+    rows = materialize_canonical_rows(point, tokenizer)
+    manifest = build_canonical_manifest(point, rows, tokenizer)
+
+    assert manifest["business_workload"]["benchmark_arms"] == (
+        benchmark_arm_registry_payload()
     )
-    for catalog_id in BUSINESS_SCENARIO_IDS:
-        for tier_profile_id, context_limit, expected_maximum in profile_contracts:
-            sweep = [
-                point.working_set_blocks
-                for point in WORKING_SET_SWEEP_REGISTRY.values()
-                if point.tier_profile_id == tier_profile_id
-            ]
-            grid = [
-                build_business_workload(
-                    catalog_id,
-                    tier_profile_id=tier_profile_id,
-                    context_limit=context_limit,
-                    trace_request_count=160,
-                    pressure_intensity=1.0,
-                    working_set_blocks=blocks,
-                )
-                for blocks in sweep
-            ]
-            assert len({point.business_workload.selection.tier_profile_id for point in grid}) == 1
-            assert len({point.business_workload.selection.context_limit for point in grid}) == 1
-            rosters = {
-                tuple(arm.arm_id for arm in point.business_workload.arm_identities)
-                for point in grid
-            }
-            assert rosters == {tuple(expected_maximum)}
-            runtime_outcomes = {
-                arm_id: tuple(
-                    (
-                        point.business_workload.selection.working_set_blocks,
-                        point.business_workload.selection.working_set_blocks <= boundary,
-                    )
-                    for point in grid
-                )
-                for arm_id, boundary in expected_maximum.items()
-            }
-            measured_maximum = {
-                arm_id: max(blocks for blocks, passed in outcomes if passed)
-                for arm_id, outcomes in runtime_outcomes.items()
-            }
-            assert measured_maximum == expected_maximum
-            for arm_id, outcomes in runtime_outcomes.items():
-                assert [passed for _, passed in outcomes] == sorted(
-                    (passed for _, passed in outcomes), reverse=True
-                )
-                assert any(
-                    blocks > measured_maximum[arm_id] and not passed
-                    for blocks, passed in outcomes
-                )
+    assert "arm_identities" not in manifest["business_workload"]
 
 
 def test_variable_windows_are_even_and_symmetric_guard_is_completely_paired():
@@ -459,7 +394,7 @@ def test_manifest_fail_closed_regenerates_every_supplied_row_field():
             build_canonical_manifest(point, tampered, tokenizer)
 
 
-def test_manifest_has_no_generator_execution_or_self_digest_and_static_gate_is_honest():
+def test_manifest_has_no_generator_execution_and_static_eligibility_is_honest():
     tokenizer = _CharacterTokenizer()
     no_reuse = build_business_workload(
         "guardrail-seeded-no-reuse", trace_request_count=160
@@ -469,19 +404,11 @@ def test_manifest_has_no_generator_execution_or_self_digest_and_static_gate_is_h
     contract = manifest["business_workload"]
     assert "execution_binding" not in contract
     assert "run_binding" not in contract
-    assert all(
-        "manifest_digest" not in payload
-        for payload in (
-            manifest,
-            contract,
-            manifest["tokenizer"],
-            manifest["event_stream"],
-        )
-    )
+    assert contract["catalog_revision"]
     assert contract["static_eligibility"] == {
         "eligible": False,
         "reason": "no_scored_reusable_working_set",
-        "basis": "scored_reusable_complete_block_chains",
+        "basis": "scored_reusable_complete_token_prefixes",
         "reusable_working_set_blocks": 0,
         "gpu_capacity_blocks": 160,
     }
@@ -502,7 +429,7 @@ def test_manifest_has_no_generator_execution_or_self_digest_and_static_gate_is_h
         "trace_request_count",
         "pressure_intensity",
     ]
-    assert tokenizer_block_chain_measurement(
+    assert tokenizer_prefix_measurement(
         rows,
         tokenizer,
         block_tokens=no_reuse.block_tokens,
@@ -538,7 +465,6 @@ def test_analysis_sidecar_never_enters_rows_or_changes_data_plane():
     )
     after = materialize_canonical_rows(renamed, tokenizer)
     assert before == after
-    assert canonical_data_plane_fingerprint(before) == canonical_data_plane_fingerprint(after)
     assert all("analysis_metadata" not in row for row in before)
 
 

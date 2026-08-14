@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 import torch
 from vllm.v1.kv_offload.base import (
@@ -17,11 +18,10 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 
-from .ssd_tier import SAVERSSDSecondaryTier
-from .manager import SAVERPrimaryTierOffloadingManager
-from .manager import SAVERTieringOffloadingManager
+from .manager import SAVERPrimaryTierOffloadingManager, SAVERTieringOffloadingManager
 from .metrics import OffloadMetrics
 from .policy import SAVERPolicyCoordinator
+from .ssd_tier import SAVERSSDSecondaryTier
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self._manager: OffloadingManager | None = None
         self._scheduler_mmap: SharedOffloadRegion | None = None
         self._worker_handlers: Any | None = None
+        self._worker_metrics: OffloadMetrics | None = None
         self.active_kv_streaming = bool(
             self.extra_config.get("active_kv_streaming", False)
         )
@@ -290,7 +291,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             "store_probation_tokens"
         )
         if isinstance(raw_store_probation_tokens, bool):
-            raise ValueError("store_probation_tokens must be positive")
+            raise TypeError("store_probation_tokens must be an integer")
         self.store_probation_requested_tokens = (
             None
             if raw_store_probation_tokens is None
@@ -349,9 +350,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     and self.ssd_backing_mode == "deferred"
                 )
                 else 1
-            )
+        )
         if isinstance(raw_frontier_growth_factor, bool):
-            raise ValueError("store_frontier_growth_factor must be positive")
+            raise TypeError("store_frontier_growth_factor must be an integer")
         self.store_frontier_growth_factor = int(raw_frontier_growth_factor)
         if self.store_frontier_growth_factor <= 0:
             raise ValueError("store_frontier_growth_factor must be positive")
@@ -537,6 +538,15 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
 
     def create_handlers(self, kv_caches: CanonicalKVCaches) -> CpuGpuOffloadingHandlers:
         rank = torch.accelerator.current_device_index()
+        world_size = int(self.vllm_config.parallel_config.world_size)
+        self._worker_metrics = OffloadMetrics(
+            str(self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
+            str(self.extra_config.get("metrics_run_id", "unscoped")),
+            f"worker-r{rank}",
+            process_role="worker",
+            process_rank=rank,
+            process_world_size=world_size,
+        )
         mmap_region = SharedOffloadRegion(
             instance_id=self.vllm_config.instance_id,
             num_blocks=self.num_blocks,

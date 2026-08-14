@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import Counter
 from collections.abc import Iterable
@@ -17,6 +16,9 @@ from src.runtime.adaptive_trace import (
     iter_event_stream,
     summarize_event_stream,
 )
+from src.runtime.benchmark_arms import (
+    benchmark_arm_registry_payload as _benchmark_arm_registry_payload,
+)
 
 from .business_ir import (
     BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION,
@@ -26,18 +28,6 @@ from .business_ir import (
 from .model import (
     ContentNode,
     WorkloadPointSpec,
-)
-
-CANONICAL_DATA_PLANE_FIELDS = (
-    "request_id",
-    "arrival_offset_ms",
-    "prompt",
-    "prompt_tokens",
-    "output_tokens",
-    "namespace",
-    "model_route",
-    "parent_request_id",
-    "depends_on_request_id",
 )
 
 
@@ -63,20 +53,15 @@ def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
             stream.write("\n")
 
 
-def _identity_seed(
+def _content_seed(
     kind: str,
     namespace: str,
     identity: str,
     *,
     ordinal: int | None = None,
 ) -> str:
-    # Put a high-entropy content discriminator first.  A short readable
-    # ordinal alone made distinct roots look isolated to the LCP validator but
-    # produced false native cache identity overlap on the capacity family.
-    digest = hashlib.sha256(
-        f"{kind}\0{namespace}\0{identity}".encode()
-    ).hexdigest()
-    return f"{digest} DDL SAVER {kind} {namespace} {identity}. "
+    position = 0 if ordinal is None else ordinal
+    return f"{position:08d} {identity} {namespace} DDL SAVER {kind}. "
 
 
 def _semantic_seed(segments: tuple[Any, ...]) -> str:
@@ -127,80 +112,79 @@ class _PrefixTrieIndex:
         return best_source, lcp_tokens
 
 
-def _sha256_payload(payload: Any) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+class _CompletePrefixIndex:
+    """Intern complete token prefixes through direct tuple equality."""
+
+    def __init__(self) -> None:
+        self._roots: dict[tuple[str, str], int] = {}
+        self._children: list[dict[tuple[int, ...], int]] = []
+
+    def path(
+        self,
+        *,
+        namespace: str,
+        model_route: str,
+        token_ids: list[int],
+        block_tokens: int,
+    ) -> tuple[int, ...]:
+        root = (namespace, model_route)
+        node = self._roots.get(root)
+        if node is None:
+            node = len(self._children)
+            self._roots[root] = node
+            self._children.append({})
+        result: list[int] = []
+        complete_count = len(token_ids) // block_tokens
+        for offset in range(0, complete_count * block_tokens, block_tokens):
+            block = tuple(token_ids[offset : offset + block_tokens])
+            child = self._children[node].get(block)
+            if child is None:
+                child = len(self._children)
+                self._children[node][block] = child
+                self._children.append({})
+            node = child
+            result.append(node)
+        return tuple(result)
 
 
-def canonical_data_plane_fingerprint(rows: list[dict[str, Any]]) -> str:
-    """Fingerprint exactly the fields that schedule or reach native requests."""
-    return _sha256_payload(
-        [
-            {field: row.get(field) for field in CANONICAL_DATA_PLANE_FIELDS}
-            for row in rows
-        ]
-    )
-
-
-def tokenizer_block_chain_measurement(
+def tokenizer_prefix_measurement(
     rows: list[dict[str, Any]],
     tokenizer: TokenizerLike,
     *,
     block_tokens: int,
     score_windows: tuple[str, ...],
 ) -> dict[str, Any]:
-    """Measure v3 content identity from tokenizer blocks and their prefix chain.
-
-    A block with the same token IDs but a different predecessor is a different
-    APC identity.  No event-stream logical content identifier participates.
-    """
+    """Measure complete APC prefixes using the loaded token blocks directly."""
     if block_tokens <= 0 or not score_windows:
-        raise ValueError("token block-chain measurement needs geometry and scores")
+        raise ValueError("token prefix measurement needs geometry and scores")
     score_set = set(score_windows)
-    observations_in_score: Counter[str] = Counter()
-    unique_by_window: dict[str, set[str]] = {}
-    cold_by_window: dict[str, set[str]] = {}
-    seen_before: set[str] = set()
+    observations_in_score: Counter[int] = Counter()
+    unique_by_window: dict[str, set[int]] = {}
+    cold_by_window: dict[str, set[int]] = {}
+    seen_before: set[int] = set()
+    prefixes = _CompletePrefixIndex()
     for row in rows:
         window = str(row["score_window"])
         token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
-        complete_count = len(token_ids) // block_tokens
-        parent_digest = _sha256_payload(
-            {
-                "namespace": row["namespace"],
-                "model_route": row["model_route"],
-                "root": True,
-            }
+        path = prefixes.path(
+            namespace=str(row["namespace"]),
+            model_route=str(row["model_route"]),
+            token_ids=token_ids,
+            block_tokens=block_tokens,
         )
-        chain: list[str] = []
-        for offset in range(0, complete_count * block_tokens, block_tokens):
-            block_ids = token_ids[offset : offset + block_tokens]
-            block_digest = _sha256_payload(
-                {
-                    "parent": parent_digest,
-                    "token_ids": block_ids,
-                }
-            )
-            chain.append(block_digest)
-            parent_digest = block_digest
-        identities = set(chain)
-        unique_by_window.setdefault(window, set()).update(identities)
-        cold_by_window.setdefault(window, set()).update(identities - seen_before)
-        seen_before.update(identities)
+        prefix_nodes = set(path)
+        unique_by_window.setdefault(window, set()).update(prefix_nodes)
+        cold_by_window.setdefault(window, set()).update(prefix_nodes - seen_before)
+        seen_before.update(prefix_nodes)
         if window in score_set:
-            observations_in_score.update(chain)
+            observations_in_score.update(path)
     repeated = {
         identity
         for identity, count in observations_in_score.items()
         if count >= 2
     }
     return {
-        "identity_basis": "tokenizer_complete_token_block_prefix_chain_sha256",
+        "basis": "tokenizer_complete_token_prefixes",
         "event_logical_content_id_used": False,
         "score_reuse_threshold": 2,
         "repeated_unique_complete_blocks": len(repeated),
@@ -218,29 +202,23 @@ def _tokenized_footprint(
     tokenizer: TokenizerLike,
     block_tokens: int,
 ) -> dict[str, Any]:
-    """Count complete APC paths without persisting content identities."""
-    seen_paths: set[str] = set()
+    """Count complete APC prefixes through direct token-block equality."""
+    seen_paths: set[int] = set()
+    prefixes = _CompletePrefixIndex()
     complete_blocks_by_request: dict[str, int] = {}
     cumulative_by_phase: dict[str, int] = {}
     for row in rows:
         token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
         block_count = len(token_ids) // block_tokens
         complete_blocks_by_request[str(row["request_id"])] = block_count
-        parent_digest = _sha256_payload(
-            {
-                "namespace": row["namespace"],
-                "model_route": row["model_route"],
-                "root": True,
-            }
-        )
-        for offset in range(0, block_count * block_tokens, block_tokens):
-            parent_digest = _sha256_payload(
-                {
-                    "parent": parent_digest,
-                    "token_ids": token_ids[offset : offset + block_tokens],
-                }
+        seen_paths.update(
+            prefixes.path(
+                namespace=str(row["namespace"]),
+                model_route=str(row["model_route"]),
+                token_ids=token_ids,
+                block_tokens=block_tokens,
             )
-            seen_paths.add(parent_digest)
+        )
         cumulative_by_phase[str(row["phase"])] = len(seen_paths)
     return {
         "basis": "complete_token_blocks",
@@ -275,11 +253,11 @@ def materialize_canonical_rows(
             index for index, item in enumerate(nodes.values(), start=1)
             if item.content_id == node.content_id
         )
-        seed = _identity_seed(
+        seed = _content_seed(
             "root", node.namespace, root_id, ordinal=root_ordinal
         )
         if node.parent_id is not None:
-            seed = _identity_seed(
+            seed = _content_seed(
                 "extension", node.namespace, node.content_id, ordinal=node_ordinal
             )
         semantic_text = _semantic_seed(node.prompt_segments)
@@ -317,7 +295,7 @@ def materialize_canonical_rows(
                 sum(item.block_count for item in point.content_path(request.leaf_id))
                 * point.block_tokens
             )
-            extension_seed = _identity_seed(
+            extension_seed = _content_seed(
                 "frozen-assistant-turn",
                 request.namespace,
                 request.leaf_id,
@@ -502,7 +480,7 @@ def _build_business_workload_contract(
     template = BUSINESS_TEMPLATE_REGISTRY[entry.template_id]
     pressure = PRESSURE_INJECTION_REGISTRY[entry.pressure_injection_id]
     profile = TIER_PROFILE_REGISTRY[contract.selection.tier_profile_id]
-    block_measurement = tokenizer_block_chain_measurement(
+    block_measurement = tokenizer_prefix_measurement(
         rows,
         tokenizer,
         block_tokens=point.block_tokens,
@@ -534,7 +512,7 @@ def _build_business_workload_contract(
         static_eligibility = {
             "eligible": False,
             "reason": "no_scored_reusable_working_set",
-            "basis": "scored_reusable_complete_block_chains",
+            "basis": "scored_reusable_complete_token_prefixes",
             "reusable_working_set_blocks": 0,
             "gpu_capacity_blocks": profile.tier_blocks[0],
         }
@@ -546,7 +524,7 @@ def _build_business_workload_contract(
                 if reusable_blocks > profile.tier_blocks[0]
                 else "reusable_working_set_fits_gpu_capacity"
             ),
-            "basis": "scored_reusable_complete_block_chains",
+            "basis": "scored_reusable_complete_token_prefixes",
             "reusable_working_set_blocks": reusable_blocks,
             "gpu_capacity_blocks": profile.tier_blocks[0],
         }
@@ -568,8 +546,6 @@ def _build_business_workload_contract(
                 "revision": reference.revision,
                 "url": reference.url,
                 "semantic_use": reference.semantic_use,
-                "registry_digest": reference.registry_digest,
-                "artifact_sha256": reference.artifact_sha256,
             }
             for reference in (
                 DESIGN_REFERENCE_REGISTRY[reference_id]
@@ -619,7 +595,7 @@ def _build_business_workload_contract(
             "cross_tier_profile_ratio_allowed": False,
         },
         "windows": windows,
-        "registry_binding": asdict(entry.registry_binding),
+        "catalog_revision": entry.catalog_revision,
         "working_set": block_measurement,
         "static_eligibility": static_eligibility,
         "analysis_contract": {
@@ -635,7 +611,7 @@ def _build_business_workload_contract(
             "request_and_content_ids_opaque": True,
             "tenant_private_and_shared_planes_explicit": True,
         },
-        "arm_identities": [asdict(arm) for arm in contract.arm_identities],
+        "benchmark_arms": _benchmark_arm_registry_payload(),
         "actual_geometry": {
             "request_count": len(rows),
             "max_prompt_tokens": max_prompt_tokens,
@@ -840,7 +816,7 @@ def build_canonical_manifest(
         tokenizer,
     )
     manifest["business_workload"] = business_contract
-    return manifest
+    return json.loads(json.dumps(manifest, ensure_ascii=False))
 
 
 def write_canonical_bundle(
@@ -867,11 +843,9 @@ def write_canonical_bundle(
 
 
 __all__ = [
-    "CANONICAL_DATA_PLANE_FIELDS",
     "build_canonical_manifest",
-    "canonical_data_plane_fingerprint",
     "materialize_canonical_rows",
-    "tokenizer_block_chain_measurement",
+    "tokenizer_prefix_measurement",
     "write_canonical_bundle",
     "write_json",
 ]

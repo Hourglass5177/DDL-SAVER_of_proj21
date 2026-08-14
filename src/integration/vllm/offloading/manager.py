@@ -649,6 +649,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
         self._active_kv_scratch_block_ids: tuple[int, ...] = ()
+        self._native_run_quiescent = False
 
     @property
     def ssd_last_copy_admission_enabled(self) -> bool:
@@ -1868,7 +1869,54 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             else:
                 retained_scans += 1
 
+    def _native_run_work_state(self) -> dict[str, int]:
+        """Return the complete scheduler-owned asynchronous work state."""
+        tier_pending_jobs = sum(
+            int(tier.stats().get("pending_jobs", 0) or 0)
+            for tier in self.secondary_tiers
+        )
+        active_requests = self._coordinator.active_request_count()
+        transfer_jobs = len(self._transfer_jobs)
+        primary_inflight_blocks = int(self.primary_tier.has_inflight_blocks())
+        promotion_work = sum(
+            len(value)
+            for value in (
+                self._promotion_plans,
+                self._promotion_scans,
+                self._promotion_job_tokens,
+                getattr(self, "_promotion_key_jobs", {}),
+                getattr(self, "_promotion_reserved_refs", {}),
+            )
+        )
+        return {
+            "active_requests": active_requests,
+            "transfer_jobs": transfer_jobs,
+            "tier_pending_jobs": tier_pending_jobs,
+            "primary_inflight_blocks": primary_inflight_blocks,
+            "promotion_work": promotion_work,
+        }
 
+    def has_pending_work(self) -> bool:
+        """Keep vLLM stepping until the final connector work is drained."""
+
+        return any(self._native_run_work_state().values())
+
+    def _maybe_record_native_run_quiescence(self) -> None:
+        """Publish one barrier after all request-scoped async work is quiet."""
+
+        work = self._native_run_work_state()
+        quiet = not any(work.values())
+        if not quiet:
+            self._native_run_quiescent = False
+            return
+        if self._native_run_quiescent:
+            return
+        self._saver_metrics.record(
+            "native_run_quiescent",
+            success=True,
+            **work,
+        )
+        self._native_run_quiescent = True
 
     def on_schedule_end(self) -> None:
         self._maybe_process_finished_jobs()
@@ -1880,8 +1928,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._submit_deferred_backing()
         self._flush_external_lookup_summary()
         self._coordinator.advance_step()
+        self._maybe_record_native_run_quiescence()
 
     def on_new_request(self, req_context: ReqContext):
+        self._native_run_quiescent = False
         created = self._coordinator.begin_request(req_context.req_id)
         profile_existed = self._coordinator.has_recompute_profile(
             req_context.req_id

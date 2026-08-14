@@ -1,146 +1,121 @@
 # 复现
 
-## 环境与锁定补丁
+正式链路固定为：注册 workload → business matrix driver → registry arm → common native profile →
+vLLM/SAVER → raw scorecard。运行前准备 Linux/CUDA、锁定的 vLLM 0.23.0、本地模型快照和仓库补丁。
+正式 arm 只有 `lru`、`regret2_two`、`regret2_three`；旧 `chain`、offline replay、competition runner 已废弃并
+从活跃实现删除，历史只查 Git。`regret2_three` 的第三专家已注册到有界 GPU victim window，但正式云端 8+2
+性能矩阵尚未运行，不能把注册或本地检查写成收益。
 
-原生性能只在 Linux/CUDA 环境运行。安装仓库依赖、vLLM 0.23.0 和本地模型快照：
+## 物化 workload
 
-```bash
-python -m pip install -r requirements.txt
-python -m pip install -r requirements-inference.txt
-```
-
-从 vLLM 0.23.0 源码根目录应用仓库内的窄补丁后安装该源码：
-
-```bash
-git apply /path/to/proj21/patches/vllm/v0.23.0-gpu-apc-hook.patch
-python -m pip install -e .
-```
-
-`native_runner` 加载 `SAVEROffloadingConnector`。默认 `--prefix-closure-mode off` 时，`lru` 与
-`chain` 不注册 GPU hook；`regret2` 仅在 `expected_kv_groups == 1` 时注册有界 admission/victim hook。
-显式 `--prefix-closure-mode shadow` 会为三种策略增加 adapter-only 生命周期观测，但不得启用 live
-feedback 或改变动作；hybrid 模型的 victim 选择仍保持原生路径。三种模式都由 vLLM 拥有 allocator、
-ref count 和物理 load/store。
-
-首次进入环境记录 GPU/driver/CUDA、CPU/cgroup、RAM、SSD、依赖和模型身份。每个结果由 runner 记录
-commit/dirty、核心环境、完整 argv、run contract 和工件路径。
-
-## 冻结 Regret2 长 trace
-
-物化 480 请求显式点；它不属于默认 `--point all`：
+生成器的参数来自注册轴，`160` 只作 smoke，`800` 及以上才可报告：
 
 ```bash
 python -m experiments.workload_generation \
-  --point regret2-long-480 \
+  --catalog all \
+  --model-path /path/to/model \
+  --tier-profile tier-b16-g160-c192-s224 \
+  --context-limit 8192 \
+  --trace-request-count 800 \
+  --pressure-intensity 1 \
   --format canonical \
-  --model-path /path/to/Qwen3-4B \
-  --request-rate 3 \
-  --output-dir /path/to/bundle
+  --output-dir /path/to/workloads
 ```
 
-先运行 LRU：
+物化结果包含 `requests.jsonl`、`manifest.json`、`events.jsonl`；事件由注册 compiler 的 iterator 生成，
+不以分析标签替换 data plane。正式矩阵 driver 会在 scratch 中按每个容量点重新生成 bundle，不依赖调用方
+手工修改的 trace。
+
+## 正式 8+2 business matrix
+
+先确认源码树干净，结果根目录放在仓库外；driver 会拒绝脏树、仓库内 output root 和不完整的恢复状态。
+先规划而不启动 server：
+
+```bash
+python -m experiments.run_business_benchmark \
+  --model-path /path/to/model \
+  --output-root /path/to/business-matrix \
+  --tier-profile tier-b16-g160-c192-s224 \
+  --context-limit 8192 \
+  --trace-request-count 800 \
+  --pressure-intensity 1 \
+  --logical-block-bytes 1048576 \
+  --plan-only
+```
+
+执行完整矩阵：
+
+```bash
+python -m experiments.run_business_benchmark \
+  --model-path /path/to/model \
+  --output-root /path/to/business-matrix \
+  --tier-profile tier-b16-g160-c192-s224 \
+  --context-limit 8192 \
+  --trace-request-count 800 \
+  --pressure-intensity 1 \
+  --logical-block-bytes 1048576
+```
+
+`--catalog`、`--arm` 可重复选择注册子集；省略时分别为完整 8+2 与 `lru`、`regret2_two`、
+`regret2_three`。`--max-runs` 只限制本次执行量，不能把不完整矩阵当作 scorecard。正式 scorecard 要求
+10 个容量点、三臂和全部 8+2 场景，且 `--trace-request-count >= 800`。
+
+相同点只允许 arm 改变。三臂的完整参数来自 registry，不能通过命令行改 policy、专家、recovery、GPU/CPU/SSD
+容量或任意 server argument。`native_runner --help` 的实际单点命令为：
 
 ```bash
 python -m src.runtime.native_runner \
-  --model-path /path/to/Qwen3-4B \
-  --trace /path/to/bundle/regret2-long-480/requests.jsonl \
-  --manifest /path/to/bundle/regret2-long-480/manifest.json \
-  --output-dir /path/to/runs/lru \
-  --policy lru \
-  --gpu-blocks 160 \
-  --cpu-gb 0.2109375 \
-  --ssd-gb 0.24610626697540283 \
-  --request-rate 3 \
-  --max-model-len 2048 \
-  --ssd-last-copy-admission \
-  --server-arg=--kv-cache-dtype=fp8 \
-  --server-arg=--attention-backend=TRITON_ATTN
+  --model-path /path/to/model \
+  --trace /path/to/bundle/requests.jsonl \
+  --manifest /path/to/bundle/manifest.json \
+  --events /path/to/bundle/events.jsonl \
+  --output-dir /path/to/run/lru \
+  --arm lru \
+  --logical-block-bytes 1048576
 ```
 
-在锁定的 vLLM 0.23.0 + Triton + CPU/SSD KV transfer 组合下，`fp8_per_token_head` 已由原生运行证实会静默破坏外部恢复输出；标准 `fp8` 已通过 544-request output qualification。该结论不外推到其他 vLLM 版本。
+候选臂把 `--arm` 改为注册 ID；如需诊断性文本对照，可增加
+`--reference-result /path/to/run/lru`，但跨运行文本对照不是性能资格。服务名、host、port、GPU 利用率和
+启动超时只能使用 `native_runner --help` 中列出的 common profile 参数。
 
-复制同一命令运行候选，只改以下参数：
+## 证据与恢复检查
 
-```bash
---output-dir /path/to/runs/regret2
---policy regret2
---reference-result /path/to/runs/lru
---output-probe-source any_external
-```
+每个 native result 至少应有：
 
-第三专家评估必须显式指定模式，并保持其他参数不变：
+- `result.json`：common profile、arm、请求汇总和 score 指标；
+- `inputs/requests.jsonl`、`inputs/manifest.json`、`inputs/events.jsonl`：实际执行的输入 bytes；
+- `requests.jsonl`：逐请求完成结果；
+- `resource-samples.jsonl`：必需的原始资源采样；
+- `events/`：全部 request terminal、`native_run_quiescent` 且 active/transfer/tier pending/primary inflight/
+  promotion 全为零后冻结的 formal event namespace；
+- `server.log`：server 关闭后的最终日志；
+- 可选的 `output-probe.json`、`output-isolation.json`、shadow 工件。
 
-```bash
-# 可信反馈报告，不改变两专家动作
---expected-recovery-mode shadow
+runner 先等待每个 formal request 的 terminal event，再等待 `native_run_quiescent` 的五项计数归零，之后才复制
+`events/`；probe 只能写入隔离的 `runtime-events-after-formal-cut`，不能污染 formal 指标。`process_start` 必须
+覆盖 scheduler 与每个 worker rank，记录实际 Python、SAVER metrics/spec/manager/policy 及 vLLM
+scheduler/worker module path、role、rank、world size 与 PID。git commit/dirty、完整 argv、server/KV 配置、
+环境和工件位置直接写入结果，不生成 hash 或摘要。worker world size 从 run profile 传给 reducer。最后一个
+request 后如仍有 connector 后台工作，patched vLLM 会继续零请求 drain step；最后一个
+completion 即使直接令现有计数归零，也由 one-shot latch 强制执行一次完整 manager drain，
+不会提前结束 scheduler。scorecard 从输入 requests、输出 `requests.jsonl`、events 和
+`resource-samples.jsonl` 重算 throughput、physical、外部 KV latency 与 resources，不接受手工编辑的汇总数字。
 
-# 生产热路径候选；默认仍为 off
---expected-recovery-mode online
-```
+矩阵恢复直接核对 plan、scenario/point/arm、profile、结果状态和必需 raw artifacts。不要覆盖结果目录或只复制
+`result.json`。
 
-完整前缀价值第一阶段只能以 shadow 运行：
+## active-KV +1 赛道
 
-```bash
---prefix-closure-mode shadow
-```
+active-KV 是独立的单请求赛道，不是 8+2 的第 11 个场景。它使用独立 workload、容量/输出 oracle 和资格
+记录；不能把 active-KV 的上下文倍数、额外 GPU scratch 或输出结果乘入 business matrix，也不能把它归因于
+`regret2_two`/`regret2_three`。本 business runner 的 common profile 固定 `active_kv_streaming=false`；
+active-KV 复现应沿其专用注册入口执行。
 
-结果的 `saver.prefix_closure_shadow` 必须同时报告 available candidates、position/generic censor、commit
-failure 与 selected/applied mismatch。该开关当前只验证特征覆盖和动作等价，不能作为三专家收益计入指标。
-任何 request/residency/deferred metadata overflow 都必须 fail-closed；不能把 unavailable successor value
-当作零外部性。
-
-`shadow` 的 `result.json` 会包含 `expected_recovery_shadow` 与对应工件路径。报告至少检查 paired coverage、
-censor rate、strict-new 数量、`loss_by_expert` 和 gate；仅有动作分歧不能证明在线收益。`online` 必须与同提交
-`off` 成对比较 physical、CPU/SSD 来源、goodput、mean/P95 TTFT 和实际 ERC 选择次数。
-
-`--promotion-destructive-threshold-blocks` 是默认 `0` 的危险实验开关，不属于正式复现参数；当前实现即使启用
-也不再按请求大小阈值决策。不要在正式候选中开启。
-
-需要历史对照时使用同边界 `--policy chain`，但 chain 不是当前候选。`--ssd-last-copy-admission` 必须在
-所有 A/B 侧显式一致；不能把确定性放置收益归因给 Regret2。正式比较还必须共用模型、trace、arrival、
-GPU blocks、CPU/SSD 容量、block size、输出长度与服务参数。
-
-合格 run 必须请求全部成功，代表性恢复边界与同服务 GPU reference 输出一致，physical/tier 资格有效；
-正命中必须有完整 payload 并实际完成 GPU load。策略事件、catalog、文件和 API counter 不算命中。
-
-每个输出目录至少包含：
-
-- `result.json`：环境、argv、run contract、吞吐/延迟和汇总资格；
-- `requests.jsonl`：逐请求结果；
-- `events/`：connector 原始物理事件；
-- `server.log`：服务日志；
-- 使用输出探针时的 `output-probe.json`。
-
-## 其他场景
-
-默认 native suite 仍用同一物化与运行链：
+## 本地检查
 
 ```bash
-python -m experiments.workload_generation \
-  --point tier-growing-recall --format canonical \
-  --model-path /path/to/Qwen3-4B --request-rate 3 \
-  --output-dir /path/to/workload
-```
-
-`tier-growing-recall` 固定 GPU/CPU/SSD=`160/192/224` blocks 与 `--max-model-len 2048`；普通点
-manifest 的 `design_capacity_blocks` 只是场景描述，正式资源以 argv、run contract 和原生
-`cache_geometry` 为准。旧 bundle 缺少 parent completion、phase barrier 或 root block 隔离时必须重物化。
-
-active-KV 固定点、真实 LoRA 模型切换和比赛边界编排的完整命令见
-[实验指南](../experiments/EXPERIMENT_GUIDE.md)。active-KV 的 GPU oracle 只用于同边界输出正确性，
-不作性能 baseline；其结果称为“单请求最高有效上下文扩展倍数”，不能与跨请求可复用工作集的
-“有效上下文扩展倍数”或策略命中收益相乘。
-
-`experiments.run_competition_metrics capacity --capacity-comparison regret2_experts` 在共同 last-copy
-数据面下编排 LRU、二专家 Regret2 和三专家 Regret2；默认 `legacy_pairwise` 保留历史整套数据面比较。
-容量、吞吐边界、heldout 和扩展 trace 只有
-[当前状态](current-status.md)书面 Go 后才能运行。
-
-## Release 检查
-
-只在最终候选、合并检查点或对外结论运行：
-
-```bash
+python -m src.runtime.native_runner --help
+python -m experiments.run_business_benchmark --help
 python -m pytest tests/test_saver -q
 python -m compileall -q src experiments tests/test_saver
 git diff --check

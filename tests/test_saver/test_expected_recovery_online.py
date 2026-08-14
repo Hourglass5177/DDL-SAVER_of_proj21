@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 import threading
 from itertools import combinations
@@ -14,11 +13,6 @@ from src.integration.vllm.offloading.policy import (
     Tier,
     _gate_expected_recovery_direct_pareto,
 )
-from src.runtime.native_runner import (
-    build_run_contract,
-    build_server_command,
-    parse_args,
-)
 from src.saver.engine.expected_recovery import ExpectedRecoveryPlanner
 from src.saver.engine.resident_index import (
     ResidentCandidate,
@@ -26,24 +20,6 @@ from src.saver.engine.resident_index import (
     ResidentRecoveryMetadata,
     ResidentValue,
 )
-
-
-def _native_args(tmp_path, *extra: str):
-    args = parse_args(
-        [
-            "--model-path",
-            "model",
-            "--trace",
-            "requests.jsonl",
-            "--output-dir",
-            str(tmp_path),
-            "--policy",
-            "regret2",
-            *extra,
-        ]
-    )
-    args.ssd_root = tmp_path / "ssd"
-    return args
 
 
 class _Metrics:
@@ -158,155 +134,7 @@ def _offloading_spec(monkeypatch, extra_config: dict[str, Any]):
     return SAVEROffloadingSpec(SimpleNamespace(), SimpleNamespace())
 
 
-@pytest.mark.parametrize(
-    ("cli", "mode"),
-    [
-        ((), "off"),
-        (("--expected-recovery-shadow",), "shadow"),
-        (("--expected-recovery-mode", "shadow"), "shadow"),
-        (("--expected-recovery-mode", "plan_only"), "plan_only"),
-        (("--expected-recovery-mode", "online"), "online"),
-        (("--expected-recovery-mode", "direct"), "direct"),
-    ],
-)
-def test_native_expected_recovery_mode_is_explicit_and_default_off(
-    tmp_path, cli, mode
-) -> None:
-    args = _native_args(tmp_path, *cli)
-    command = build_server_command(
-        args, metrics_dir=tmp_path / "events", run_id="mode"
-    )
-    config = json.loads(
-        command[command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-
-    assert args.expected_recovery_mode == mode
-    assert config["expected_recovery_mode"] == mode
-    assert args.expected_recovery_direct_tiers == []
-    assert config["expected_recovery_direct_tiers"] == []
-    assert args.expected_recovery_direct_pareto is False
-    assert config["expected_recovery_direct_pareto"] is False
-    assert args.expected_recovery_online_planner == "exact"
-    assert config["expected_recovery_online_planner"] == "exact"
-    assert config["expected_recovery_shadow"] is (mode == "shadow")
-
-
-def test_native_direct_tiers_repeat_into_config_and_run_contract(tmp_path) -> None:
-    args = _native_args(
-        tmp_path,
-        "--expected-recovery-mode",
-        "direct",
-        "--expected-recovery-direct-tier",
-        "gpu",
-        "--expected-recovery-direct-tier",
-        "ssd",
-    )
-    command = build_server_command(
-        args, metrics_dir=tmp_path / "events", run_id="tiers"
-    )
-    config = json.loads(
-        command[command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-    manifest = {
-        "point_id": "direct-tiers",
-        "arrival_process": {"request_rate": 3.0},
-    }
-    contract = build_run_contract(
-        args,
-        tmp_path / "trace.jsonl",
-        tmp_path / "manifest.json",
-        manifest,
-    )
-
-    assert args.expected_recovery_direct_tiers == ["gpu", "ssd"]
-    assert config["expected_recovery_direct_tiers"] == ["gpu", "ssd"]
-    assert contract["expected_recovery_direct_tiers"] == ["gpu", "ssd"]
-
-
-def test_native_direct_pareto_repeats_into_config_and_run_contract(
-    tmp_path,
-) -> None:
-    args = _native_args(
-        tmp_path,
-        "--expected-recovery-mode",
-        "direct",
-        "--expected-recovery-direct-tier",
-        "cpu",
-        "--expected-recovery-direct-pareto",
-    )
-    command = build_server_command(
-        args, metrics_dir=tmp_path / "events", run_id="pareto"
-    )
-    config = json.loads(
-        command[command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-    contract = build_run_contract(
-        args,
-        tmp_path / "trace.jsonl",
-        tmp_path / "manifest.json",
-        {"arrival_process": {"request_rate": 3.0}},
-    )
-
-    assert config["expected_recovery_direct_pareto"] is True
-    assert contract["expected_recovery_direct_pareto"] is True
-
-
-def test_native_online_risk_budget_repeats_into_config_and_contract(
-    tmp_path,
-) -> None:
-    args = _native_args(
-        tmp_path,
-        "--expected-recovery-mode",
-        "online",
-        "--expected-recovery-online-risk-budget",
-        "0.05",
-        "--expected-recovery-online-planner",
-        "greedy",
-    )
-    command = build_server_command(
-        args, metrics_dir=tmp_path / "events", run_id="risk-budget"
-    )
-    config = json.loads(
-        command[command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-    contract = build_run_contract(
-        args,
-        tmp_path / "trace.jsonl",
-        tmp_path / "manifest.json",
-        {"arrival_process": {"request_rate": 3.0}},
-    )
-
-    assert args.expected_recovery_online_risk_budget == pytest.approx(0.05)
-    assert args.expected_recovery_online_planner == "greedy"
-    assert config["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
-    assert config["expected_recovery_online_planner"] == "greedy"
-    assert contract["expected_recovery_online_risk_budget"] == pytest.approx(0.05)
-    assert contract["expected_recovery_online_planner"] == "greedy"
-
-
-def test_native_third_expert_prior_repeats_into_spec_config_and_contract(
-    tmp_path, monkeypatch
-) -> None:
-    default = _native_args(tmp_path)
-    args = _native_args(
-        tmp_path,
-        "--expected-recovery-mode",
-        "online",
-        "--regret2-third-expert-prior",
-        "4.5",
-    )
-    command = build_server_command(
-        args, metrics_dir=tmp_path / "events", run_id="third-prior"
-    )
-    config = json.loads(
-        command[command.index("--kv-transfer-config") + 1]
-    )["kv_connector_extra_config"]
-    contract = build_run_contract(
-        args,
-        tmp_path / "trace.jsonl",
-        tmp_path / "manifest.json",
-        {"arrival_process": {"request_rate": 3.0}},
-    )
+def test_third_expert_prior_reaches_spec_and_policy(monkeypatch) -> None:
     spec = _offloading_spec(
         monkeypatch,
         {
@@ -316,10 +144,6 @@ def test_native_third_expert_prior_repeats_into_spec_config_and_contract(
         },
     )
 
-    assert default.regret2_third_expert_prior == 0.0
-    assert args.regret2_third_expert_prior == pytest.approx(4.5)
-    assert config["regret2_third_expert_prior"] == pytest.approx(4.5)
-    assert contract["regret2_third_expert_prior"] == pytest.approx(4.5)
     assert spec.regret2_third_expert_prior == pytest.approx(4.5)
 
     inactive = SAVERPolicyCoordinator(
@@ -343,18 +167,6 @@ def test_native_third_expert_prior_repeats_into_spec_config_and_contract(
     ]["expected_recovery_cost"] == pytest.approx(math.exp(-2.25))
 
 
-@pytest.mark.parametrize("prior", ("-0.01", "8.01", "nan", "inf"))
-def test_native_third_expert_prior_validates_range(
-    tmp_path, prior: str
-) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--regret2-third-expert-prior",
-            prior,
-        )
-
-
 def test_spec_validates_third_expert_prior(monkeypatch) -> None:
     with pytest.raises(ValueError, match=r"must be in \[0, 8\]"):
         _offloading_spec(
@@ -366,122 +178,6 @@ def test_spec_validates_third_expert_prior(monkeypatch) -> None:
             monkeypatch,
             {"regret2_third_expert_prior": True},
         )
-
-
-@pytest.mark.parametrize("epsilon", ("-0.01", "0.251", "nan", "inf"))
-def test_native_online_risk_budget_validates_range(
-    tmp_path, epsilon: str
-) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--expected-recovery-mode",
-            "online",
-            "--expected-recovery-online-risk-budget",
-            epsilon,
-        )
-
-
-@pytest.mark.parametrize("mode", ("off", "shadow", "plan_only", "direct"))
-def test_native_online_risk_budget_requires_online_mode(
-    tmp_path, mode: str
-) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--expected-recovery-mode",
-            mode,
-            "--expected-recovery-online-risk-budget",
-            "0.05",
-        )
-
-
-def test_native_greedy_online_planner_requires_positive_risk_budget(
-    tmp_path,
-) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--expected-recovery-mode",
-            "online",
-            "--expected-recovery-online-planner",
-            "greedy",
-        )
-
-
-def test_native_direct_pareto_requires_direct_mode(tmp_path) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(tmp_path, "--expected-recovery-direct-pareto")
-
-
-def test_native_direct_pareto_rejects_explicit_gpu_tier(tmp_path) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--expected-recovery-mode",
-            "direct",
-            "--expected-recovery-direct-tier",
-            "gpu",
-            "--expected-recovery-direct-pareto",
-        )
-
-
-@pytest.mark.parametrize("mode", ("off", "shadow", "plan_only", "online"))
-def test_native_direct_tier_requires_direct_mode(tmp_path, mode: str) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--expected-recovery-mode",
-            mode,
-            "--expected-recovery-direct-tier",
-            "gpu",
-        )
-
-
-def test_native_direct_tier_rejects_unknown_tier(tmp_path) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--expected-recovery-mode",
-            "direct",
-            "--expected-recovery-direct-tier",
-            "remote",
-        )
-
-
-def test_native_rejects_shadow_alias_mode_conflict(tmp_path) -> None:
-    with pytest.raises(SystemExit):
-        _native_args(
-            tmp_path,
-            "--expected-recovery-shadow",
-            "--expected-recovery-mode",
-            "online",
-        )
-
-
-def test_run_contract_distinguishes_expected_recovery_modes(tmp_path) -> None:
-    manifest = {
-        "point_id": "contract",
-        "arrival_process": {"request_rate": 3.0},
-    }
-    off = _native_args(tmp_path / "off")
-    online = _native_args(
-        tmp_path / "online", "--expected-recovery-mode", "online"
-    )
-
-    off_contract = build_run_contract(
-        off, tmp_path / "trace.jsonl", tmp_path / "manifest.json", manifest
-    )
-    online_contract = build_run_contract(
-        online,
-        tmp_path / "trace.jsonl",
-        tmp_path / "manifest.json",
-        manifest,
-    )
-
-    assert off_contract["expected_recovery_mode"] == "off"
-    assert online_contract["expected_recovery_mode"] == "online"
-    assert off_contract != online_contract
 
 
 @pytest.mark.parametrize("mode", ("plan_only", "online", "direct"))
