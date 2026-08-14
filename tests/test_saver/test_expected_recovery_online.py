@@ -1710,13 +1710,35 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
     assert opportunity["selected_direct"] is False
     assert opportunity["selected_recovery"] is True
     assert opportunity["recovery_participating"] is True
-    assert opportunity["application_join_required"] is False
-    assert coordinator._expected_recovery_pending_decisions == {}
+    assert opportunity["application_join_required"] is True
+    assert coordinator._expected_recovery_pending_decisions == {
+        (
+            "online-gpu-2",
+            "gpu",
+            (coordinator.content_id(recovery),),
+        ): opportunity["decision_id"]
+    }
     selected = tuple((index, index, key) for index, key in enumerate(result[0]))
     coordinator.close_native_victims(
         "online-gpu-2", result[1], selected, selected
     )
-    assert metrics.named("erc_decision_applied") == []
+    assert coordinator._expected_recovery_pending_decisions == {}
+    assert metrics.named("erc_decision_applied") == [
+        {
+            "success": True,
+            "decision_id": opportunity["decision_id"],
+            "request_id": "online-gpu-2",
+            "tier": "gpu",
+            "selected_content_ids_hex": [
+                coordinator.content_id(recovery).hex()
+            ],
+            "applied_content_ids_hex": [
+                coordinator.content_id(recovery).hex()
+            ],
+            "selected_key_blocks": 1,
+            "applied_key_blocks": 1,
+        }
+    ]
     assert coordinator.regret2_engine is not None
     assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
     assert coordinator.regret2_engine.finish_request(

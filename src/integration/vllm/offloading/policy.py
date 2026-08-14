@@ -1164,13 +1164,14 @@ class SAVERPolicyCoordinator:
             selected_direct = bool(
                 selected_direct and eligibility_reason == "eligible"
             )
+        selected_expected_recovery = selected_direct or selected_recovery
         stats["plans"] += 1
         stats["available"] += int(available)
         stats["same_as_lru"] += int(same_as_lru)
         stats["same_as_reuse"] += int(same_as_reuse)
         stats["strict_new"] += int(strict_new)
         stats["selected_strict_new"] += int(
-            (selected_direct or selected_recovery) and strict_new
+            selected_expected_recovery and strict_new
         )
         risk_budget_fields: dict[str, Any] = {}
         if self.expected_recovery_online_risk_budget > 0.0:
@@ -1254,7 +1255,7 @@ class SAVERPolicyCoordinator:
                 selected_recovery=selected_recovery,
                 recovery_participating=recovery_participating,
                 application_join_required=(
-                    selected_direct
+                    selected_expected_recovery
                     and self.expected_recovery_mode == "online"
                     and tier == "gpu"
                 ),
@@ -1272,7 +1273,7 @@ class SAVERPolicyCoordinator:
                 pareto_scores=pareto_scores or {},
                 **risk_budget_fields,
             )
-        if selected_direct and tier == "gpu":
+        if selected_expected_recovery and tier == "gpu":
             self._expected_recovery_pending_decisions[
                 (request_id, tier, recovery_ids)
             ] = decision_id

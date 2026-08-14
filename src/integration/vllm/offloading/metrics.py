@@ -547,6 +547,12 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
 def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Join opt-in ERC opportunities to exact application acknowledgements."""
 
+    def is_selected(event: dict[str, Any]) -> bool:
+        return event.get("strict_new") is True and (
+            event.get("selected_direct") is True
+            or event.get("selected_recovery") is True
+        )
+
     def key(event: dict[str, Any]) -> tuple[str, int, str, int]:
         return (
             str(event.get("role") or "unknown"),
@@ -584,10 +590,7 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
     backing_safe = 0
     for event in opportunities.values():
         reasons[str(event.get("eligibility_reason") or "unknown")] += 1
-        selected += int(
-            event.get("selected_direct") is True
-            and event.get("strict_new") is True
-        )
+        selected += int(is_selected(event))
         eligible += int(event.get("eligibility_reason") == "eligible")
         strict_new += int(event.get("strict_new") is True)
         source_safe += int(event.get("source_safe") is True)
@@ -647,8 +650,7 @@ def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
         event_key
         for event_key, event in opportunities.items()
         if event.get("application_join_required") is True
-        and event.get("selected_direct") is True
-        and event.get("strict_new") is True
+        and is_selected(event)
     }
     joined = selected_keys & applied.keys()
     exact_applied = sum(applied[event_key].get("success") is True for event_key in joined)

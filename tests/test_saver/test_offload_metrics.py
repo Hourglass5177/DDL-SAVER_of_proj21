@@ -203,7 +203,9 @@ def test_expected_recovery_aggregation_fails_closed_on_malformed_action(tmp_path
     assert shadow["gate"]["passes"] is False
 
 
-def test_erc_decision_funnel_joins_selected_action(tmp_path):
+def test_erc_decision_funnel_joins_direct_and_online_selected_actions_once(
+    tmp_path,
+):
     metrics = OffloadMetrics(str(tmp_path), "erc-funnel", "scheduler")
     metrics.record(
         "erc_decision_opportunity",
@@ -215,6 +217,7 @@ def test_erc_decision_funnel_joins_selected_action(tmp_path):
         backing_safe=True,
         strict_new=True,
         selected_direct=True,
+        selected_recovery=False,
         application_join_required=True,
     )
     metrics.record(
@@ -223,21 +226,59 @@ def test_erc_decision_funnel_joins_selected_action(tmp_path):
         success=True,
         decision_id=1,
     )
+    metrics.record(
+        "erc_decision_opportunity",
+        segment_id=0,
+        success=True,
+        decision_id=2,
+        eligibility_reason="eligible",
+        source_safe=True,
+        backing_safe=True,
+        strict_new=True,
+        selected_direct=False,
+        selected_recovery=True,
+        application_join_required=True,
+    )
+    metrics.record(
+        "erc_decision_applied",
+        segment_id=0,
+        success=True,
+        decision_id=2,
+    )
+    metrics.record(
+        "erc_decision_opportunity",
+        segment_id=0,
+        success=True,
+        decision_id=3,
+        eligibility_reason="eligible",
+        source_safe=True,
+        backing_safe=True,
+        strict_new=True,
+        selected_direct=True,
+        selected_recovery=True,
+        application_join_required=True,
+    )
+    metrics.record(
+        "erc_decision_applied",
+        segment_id=0,
+        success=True,
+        decision_id=3,
+    )
 
     funnel = aggregate_metrics(tmp_path, "erc-funnel")["erc_decision_funnel"]
 
     assert funnel == {
         "available": True,
         "valid": True,
-        "opportunities": 1,
-        "eligible": 1,
-        "source_safe": 1,
-        "backing_safe": 1,
-        "strict_new": 1,
-        "selected": 1,
-        "joined_applications": 1,
-        "exact_applied": 1,
-        "eligibility_reasons": {"eligible": 1},
+        "opportunities": 3,
+        "eligible": 3,
+        "source_safe": 3,
+        "backing_safe": 3,
+        "strict_new": 3,
+        "selected": 3,
+        "joined_applications": 3,
+        "exact_applied": 3,
+        "eligibility_reasons": {"eligible": 3},
         "duplicate_opportunities": 0,
         "duplicate_applications": 0,
         "orphan_applications": 0,
