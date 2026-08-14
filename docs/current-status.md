@@ -1,5 +1,16 @@
 # DDL-SAVER 当前状态（2026-08-14）
 
+## 2026-08-14 benchmark evidence 里程碑
+
+已冻结 workload token/APC 身份、三臂注册和 native 结果内容封印的底层合同。正式比较只能按
+`lru`、`regret2_two`、`regret2_three` ID 选择完整策略臂，不能通过自由 server 参数伪造同名基线；
+trace 身份覆盖精确 token ID、cache domain、全局到达顺序、scored windows 与完整 data plane。结果封印
+重新读取 `result.json`、`requests.jsonl`、全部事件、日志和可选 probe/isolation/shadow 工件，拒绝
+symlink、特殊文件和观测到的并发修改，并支持结果目录整体搬迁。
+
+64 项主审回归通过。该阶段只冻结证据接口，尚未声称新性能结果；旧 runner 的自由参数、phase 时钟重置和
+路径型 run contract 正在由 v3 注册入口替换。完整威胁边界见[正式 benchmark 证据合同](benchmark-evidence.md)。
+
 ## 2026-08-14 prefix-closure shadow 里程碑
 
 已接入恢复成本感知完整前缀价值的第一阶段观测桥，但仍保持 **shadow-only、默认关闭**。它从锁定的
