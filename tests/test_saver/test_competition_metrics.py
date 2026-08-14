@@ -268,7 +268,10 @@ def test_scorecard_reports_native_ab_and_boundary_factors() -> None:
     assert fixed["continuous_reused_tokens"]["delta"] == 40
     assert fixed["passed"]
     assert scorecard["effective_context_extension_factor"] == 1.5
-    assert scorecard["effective_context_extension_factors"] == {"chain": 1.5}
+    assert scorecard["effective_context_extension_factors"] == {
+        "lru": 1.0,
+        "chain": 1.5,
+    }
     assert scorecard["sustainable_rps_factor"] == 1.25
 
 
@@ -879,6 +882,7 @@ def test_capacity_runner_compares_regret2_experts_on_common_dataplane(
 
     assert set(report["capacity"]) == {"lru", "two_expert", "three_expert"}
     assert report["effective_context_extension_factors"] == {
+        "lru": 1.0,
         "two_expert": 1.0,
         "three_expert": 1.0,
     }

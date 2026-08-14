@@ -920,7 +920,6 @@ def build_competition_scorecard(
     capacity_factors = {
         mode: confirmed_factor(result, lru_capacity)
         for mode, result in capacity.items()
-        if mode != "lru"
     }
     return {
         "schema_version": "saver.competition-scorecard.v2",
