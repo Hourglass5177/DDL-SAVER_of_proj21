@@ -1,5 +1,8 @@
 # 原生测量注意事项
 
+- 无限定语的“有效上下文扩展倍数”专指跨请求可复用工作集容量边界相对 LRU 的倍率；active-KV
+  单个在途请求的最长边界称为“单请求最高有效上下文扩展倍数”。两者不得混称或相乘。
+
 - GPU APC、CPU primary和SSD组成同一个可见复用路径。设计固定点时，活跃prefix工作集必须超过
   GPU容量，否则CPU replacement策略没有足够行动空间。
 - `cached_tokens`包含GPU-local与external恢复。物理连续prefix汇总必须减去已归因的external部分，

@@ -66,8 +66,9 @@ source-slot事务；regret2在GPU/CPU/SSD分别让LRU与reuse-prefix专家竞争
 feedback-v2 与第三专家均已实现；最新资格和原生结果见 `current-status.md`。
 
 原生证据分开解释：480请求长trace两次证明regret2相对同trace LRU增加约18.2%全trace连续物理prefix，
-评分窗口增加约19.3%，吞吐与TTFT guardrail通过；旧chain只作新增学习收益对照。pairwise容量与active-KV
-有效上下文属于数据层能力，不能与策略增量相乘。heldout、容量搜索和新矩阵仍需`current-status`另行Go。
+评分窗口增加约19.3%，吞吐与TTFT guardrail通过；旧chain只作新增学习收益对照。容量搜索得到的跨请求
+可复用工作集边界称为“有效上下文扩展倍数”；active-KV 的单个在途请求边界称为“单请求最高有效上下文
+扩展倍数”。两类能力不能相乘。heldout、容量搜索和新矩阵仍需`current-status`另行Go。
 
 ## GPU hook（模式有界）
 

@@ -115,10 +115,12 @@ manifest 的 `design_capacity_blocks` 只是场景描述，正式资源以 argv�
 
 active-KV 固定点、真实 LoRA 模型切换和比赛边界编排的完整命令见
 [实验指南](../experiments/EXPERIMENT_GUIDE.md)。active-KV 的 GPU oracle 只用于同边界输出正确性，
-不作性能 baseline，其有效上下文倍率不能与策略命中收益相乘。
+不作性能 baseline；其结果称为“单请求最高有效上下文扩展倍数”，不能与跨请求可复用工作集的
+“有效上下文扩展倍数”或策略命中收益相乘。
 
-`experiments.run_competition_metrics ab/throughput/capacity` 当前只编排 LRU/chain；原生 Regret2 必须直接用
-`native_runner --policy regret2`。容量、吞吐边界、heldout 和扩展 trace 只有
+`experiments.run_competition_metrics capacity --capacity-comparison regret2_experts` 在共同 last-copy
+数据面下编排 LRU、二专家 Regret2 和三专家 Regret2；默认 `legacy_pairwise` 保留历史整套数据面比较。
+容量、吞吐边界、heldout 和扩展 trace 只有
 [当前状态](current-status.md)书面 Go 后才能运行。
 
 ## Release 检查

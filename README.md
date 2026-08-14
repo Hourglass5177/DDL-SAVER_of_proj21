@@ -146,11 +146,16 @@ H2D 传输是锁定 vLLM patch 中的独立路径，不能与历史 MLT 结果�
 请求在 active 状态下跳过普通 prefix-cache 读路径，调度器使用外部已计算 token 和 null block 语义，
 每个 layer 的传输完成后才释放相应工作区。
 
-active-KV 默认关闭，必须通过显式 workload 和同边界 GPU oracle 验证。它的有效上下文 lower bound
+active-KV 默认关闭，必须通过显式 workload 和同边界 GPU oracle 验证。它的单请求最高有效上下文 lower bound
 是数据面结果，不是在线策略收益；active source、额外 oracle GPU 页、FP8 表示和 Regret2 的提升
 不能相乘。
 
 ## 4. Workload 与评价方法
+
+本文默认所称的**有效上下文扩展倍数**，是容量合同下可跨请求保留并再次物理复用的最大工作集边界，
+即候选策略最高通过 blocks 除以同资源 LRU 最高通过 blocks。active-KV 所测的单个在途请求可承载的
+最长 active KV 边界，统一称为**单请求最高有效上下文扩展倍数**。两者分母、生命周期和数据路径不同，
+必须分别报告，不能相乘。
 
 `experiments/workload_generation/` 生成 canonical v2 `requests.jsonl` 和 `manifest.json`。物化时
 使用目标 tokenizer 检查增长 edge 的完整块 LCP，独立 root 的首个完整块隔离；parent/dependency
@@ -343,7 +348,7 @@ python -m experiments.workload_generation \
 --active-kv-streaming --active-kv-scratch-blocks 64
 ```
 
-active-KV 的 GPU oracle 只负责同边界输出正确性，额外 GPU 页不计入候选资源；有效上下文倍率
+active-KV 的 GPU oracle 只负责同边界输出正确性，额外 GPU 页不计入候选资源；单请求最高有效上下文倍率
 也不能与 Regret2 或 last-copy 的结果相乘。完整场景和模型切换命令见
 [实验指南](experiments/EXPERIMENT_GUIDE.md)。
 
