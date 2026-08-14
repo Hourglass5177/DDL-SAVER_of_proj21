@@ -686,7 +686,7 @@ def test_capacity_family_changes_only_blocks_per_root():
         "pressure_blocks": 480,
         "pressure_root_count": 6,
         "pressure_relationship": "equal_independent_shift_roots",
-        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v4",
+        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v5",
         "score_grain": "first_request_per_root_per_phase",
         "score_root_count_per_barrier": 6,
         "score_request_ids": [

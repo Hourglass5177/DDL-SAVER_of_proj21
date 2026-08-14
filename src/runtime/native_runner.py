@@ -662,6 +662,26 @@ async def run_output_probe(
     probe_requests = [prime, reference]
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     rows = []
+    try:
+        reset_succeeded = _reset_gpu_prefix_cache(args)
+    except OSError as exc:
+        return {
+            "target_request_id": target_id,
+            "comparison_mode": (
+                "measured_target_vs_same_boundary_gpu_reference"
+            ),
+            "error": "gpu_prefix_cache_reset_failed",
+            "reset_error": f"{type(exc).__name__}: {exc}",
+        }
+    if reset_succeeded is not True:
+        return {
+            "target_request_id": target_id,
+            "comparison_mode": (
+                "measured_target_vs_same_boundary_gpu_reference"
+            ),
+            "error": "gpu_prefix_cache_reset_failed",
+            "reset_error": "reset_prefix_cache returned false",
+        }
     async with aiohttp.ClientSession(timeout=timeout) as session:
         for item in probe_requests:
             row = await _completion(
@@ -694,13 +714,26 @@ async def run_output_probe(
     }
 
 
-def _reset_gpu_prefix_cache(args: argparse.Namespace) -> None:
+def _reset_gpu_prefix_cache(args: argparse.Namespace) -> bool:
     request = urllib.request.Request(
         f"http://{args.host}:{args.port}/reset_prefix_cache",
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=args.request_timeout):
-        pass
+    with urllib.request.urlopen(request, timeout=args.request_timeout) as response:
+        payload = response.read()
+    if not payload:
+        return True
+    try:
+        result = json.loads(payload)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(result, bool):
+        return result
+    if isinstance(result, dict):
+        for key in ("success", "status"):
+            if isinstance(result.get(key), bool):
+                return result[key]
+    return False
 
 
 async def run_output_isolation(
@@ -1552,6 +1585,15 @@ def build_output_qualification(
         measured_target = {}
     prime = reference_rows[0] if reference_rows else {}
     reference = reference_rows[1] if len(reference_rows) > 1 else {}
+    capacity_contract = manifest.get("capacity_experiment")
+    fixed_precision_relative = (
+        probe.get("qualification_mode") == "fixed_precision_relative"
+        and isinstance(capacity_contract, dict)
+        and capacity_contract.get("schema_version")
+        == "saver.capacity-single-variable.v1"
+        and capacity_contract.get("invariant_id")
+        == "fixed-6-score-roots-equal-pressure-5-phases-v5"
+    )
     if not isinstance(reference.get("cached_tokens"), int) or reference.get(
         "cached_tokens", 0
     ) <= 0:
@@ -1564,18 +1606,33 @@ def build_output_qualification(
         and reference.get("cached_tokens") != measured_target.get("cached_tokens")
     ):
         invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
-    if prime and measured_target and (
-        prime.get("text") != measured_target.get("text")
-        or prime.get("prompt_tokens") != measured_target.get("prompt_tokens")
-        or prime.get("output_tokens") != measured_target.get("output_tokens")
-    ):
-        invalid_reasons.append("target_output_mismatch")
-    if prime and reference and (
-        reference.get("text") != prime.get("text")
-        or reference.get("prompt_tokens") != prime.get("prompt_tokens")
-        or reference.get("output_tokens") != prime.get("output_tokens")
-    ):
-        invalid_reasons.append("gpu_reference_output_mismatch")
+    output_fields = ("text", "prompt_tokens", "output_tokens")
+    prime_matches_target = bool(prime) and bool(measured_target) and all(
+        prime.get(field) == measured_target.get(field) for field in output_fields
+    )
+    prime_matches_reference = bool(prime) and bool(reference) and all(
+        prime.get(field) == reference.get(field) for field in output_fields
+    )
+    target_output_matches_reference = (
+        bool(measured_target)
+        and bool(reference)
+        and all(
+            measured_target.get(field) == reference.get(field)
+            for field in output_fields
+        )
+    )
+    relative_target_matches_reference = (
+        target_output_matches_reference
+        and measured_target.get("cached_tokens") == reference.get("cached_tokens")
+    )
+    if fixed_precision_relative:
+        if measured_target and reference and not relative_target_matches_reference:
+            invalid_reasons.append("target_output_mismatch")
+    else:
+        if prime and measured_target and not prime_matches_target:
+            invalid_reasons.append("target_output_mismatch")
+        if prime and reference and not prime_matches_reference:
+            invalid_reasons.append("gpu_reference_output_mismatch")
 
     source_by_request: dict[str, set[str]] = {}
     expected_source = probe.get("expected_source")
@@ -1653,11 +1710,16 @@ def build_output_qualification(
             else None
         ),
         "reference_cached_tokens": reference.get("cached_tokens"),
-        "target_matches_reference": len(reference_rows) == 2
-        and bool(measured_target)
-        and reference.get("text") == measured_target.get("text")
-        and reference.get("prompt_tokens") == measured_target.get("prompt_tokens")
-        and reference.get("output_tokens") == measured_target.get("output_tokens"),
+        "target_matches_reference": (
+            relative_target_matches_reference
+            if fixed_precision_relative
+            else target_output_matches_reference
+        ),
+        "cold_prime_output_diagnostic": {
+            "diagnostic_only": fixed_precision_relative,
+            "matches_measured_target": prime_matches_target,
+            "matches_gpu_reference": prime_matches_reference,
+        },
         "observed_target_sources": sorted(
             source_by_request.get(
                 str(measured_target.get("request_id") or ""), set()

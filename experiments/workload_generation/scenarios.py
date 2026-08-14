@@ -785,7 +785,7 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
         dynamic_output_probe=True,
         capacity_experiment=CapacityExperimentSpec(
             total_blocks,
-            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v4",
+            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v5",
         ),
     )
 

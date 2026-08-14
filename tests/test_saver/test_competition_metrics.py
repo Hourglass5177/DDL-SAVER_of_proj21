@@ -85,6 +85,13 @@ def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
             {
                 "block_tokens": block_tokens,
                 "score_phases": ["recall", "rerecall"],
+                "output_probe": {
+                    "required": True,
+                    "comparison_mode": (
+                        "measured_target_vs_same_boundary_gpu_reference"
+                    ),
+                    "expected_source": "any_reused",
+                },
                 "capacity_experiment": {
                     "schema_version": "saver.capacity-single-variable.v1",
                     "variable": "scored_working_set_blocks",
@@ -93,7 +100,7 @@ def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
                     "pressure_blocks": value,
                     "pressure_root_count": 6,
                     "pressure_relationship": "equal_independent_shift_roots",
-                    "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v4",
+                    "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v5",
                     "score_grain": "first_request_per_root_per_phase",
                     "score_root_count_per_barrier": 6,
                     "score_request_ids": list(SCORE_IDS),
@@ -804,6 +811,16 @@ def test_capacity_runner_uses_role_ranges_and_pairwise_only_native_arg(
         for call in calls
         if call not in candidate_calls
     )
+    manifest_paths = {call["manifest_path"] for call in calls}
+    assert manifest_paths == {
+        tmp_path / "out" / "capacity" / "manifests" / f"{value}.json"
+        for value in (132, 138, 372, 378)
+    }
+    for manifest_path in manifest_paths:
+        native_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert native_manifest["output_probe"]["qualification_mode"] == (
+            "fixed_precision_relative"
+        )
     assert report["capacity"]["lru"]["max_passing"] == 132
     assert report["capacity"]["pairwise"]["max_passing"] == 372
     assert report["effective_context_extension_factor"] == pytest.approx(372 / 132)
@@ -1214,12 +1231,12 @@ def test_capacity_trace_requires_explicit_single_variable_contract(tmp_path) -> 
 
     trace = _write_capacity_contract(tmp_path, 12)
     assert validate_capacity_contract(trace, 12) == (
-        "fixed-6-score-roots-equal-pressure-5-phases-v4"
+        "fixed-6-score-roots-equal-pressure-5-phases-v5"
     )
     manifest_path = tmp_path / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["capacity_experiment"]["invariant_id"] = (
-        "fixed-6-score-roots-equal-pressure-5-phases-v3"
+        "fixed-6-score-roots-equal-pressure-5-phases-v4"
     )
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(RuntimeError, match="single-variable"):

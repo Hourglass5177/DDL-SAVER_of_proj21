@@ -598,11 +598,155 @@ def test_same_server_output_probe_is_invalid_until_executed() -> None:
     ] is True
 
 
+def _capacity_relative_manifest() -> dict:
+    return {
+        "output_probe": {
+            "required": True,
+            "expected_source": "any_reused",
+            "qualification_mode": "fixed_precision_relative",
+        },
+        "capacity_experiment": {
+            "schema_version": "saver.capacity-single-variable.v1",
+            "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v5",
+        },
+    }
+
+
+def _capacity_probe_run() -> dict:
+    return {
+        "target_request_id": "capacity-target",
+        "reference_boundary_tokens": 48,
+        "measured_target": {
+            "request_id": "capacity-target",
+            "success": True,
+            "text": "cached-output",
+            "prompt_tokens": 64,
+            "output_tokens": 2,
+            "cached_tokens": 48,
+        },
+        "reference_rows": [
+            {
+                "request_id": "probe-prime-capacity-target",
+                "success": True,
+                "text": "cold-output",
+                "prompt_tokens": 64,
+                "output_tokens": 2,
+                "cached_tokens": 0,
+            },
+            {
+                "request_id": "probe-reference-capacity-target",
+                "success": True,
+                "text": "cached-output",
+                "prompt_tokens": 64,
+                "output_tokens": 2,
+                "cached_tokens": 48,
+            },
+        ],
+    }
+
+
+def _valid_external_load_telemetry() -> dict:
+    return {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [],
+        }
+    }
+
+
+def test_capacity_relative_output_accepts_cold_prime_divergence() -> None:
+    qualification = build_output_qualification(
+        _capacity_relative_manifest(),
+        _capacity_probe_run(),
+        _valid_external_load_telemetry(),
+    )
+
+    assert qualification["valid"] is True
+    assert qualification["target_matches_reference"] is True
+    assert qualification["cold_prime_output_diagnostic"] == {
+        "diagnostic_only": True,
+        "matches_measured_target": False,
+        "matches_gpu_reference": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("text", "different-cached-output"),
+        ("prompt_tokens", 63),
+        ("output_tokens", 3),
+        ("cached_tokens", 32),
+    ),
+)
+def test_capacity_relative_output_rejects_target_reference_divergence(
+    field, value
+) -> None:
+    probe_run = _capacity_probe_run()
+    probe_run["reference_rows"][1][field] = value
+
+    qualification = build_output_qualification(
+        _capacity_relative_manifest(),
+        probe_run,
+        _valid_external_load_telemetry(),
+    )
+
+    assert qualification["valid"] is False
+    assert "target_output_mismatch" in qualification["invalid_reasons"]
+
+
+def test_capacity_relative_output_requires_cold_prime() -> None:
+    probe_run = _capacity_probe_run()
+    probe_run["reference_rows"][0]["cached_tokens"] = 16
+
+    qualification = build_output_qualification(
+        _capacity_relative_manifest(),
+        probe_run,
+        _valid_external_load_telemetry(),
+    )
+
+    assert qualification["valid"] is False
+    assert "gpu_reference_prime_not_cold" in qualification["invalid_reasons"]
+
+
+def test_default_output_qualification_keeps_strict_cold_semantics() -> None:
+    manifest = _capacity_relative_manifest()
+    del manifest["output_probe"]["qualification_mode"]
+
+    qualification = build_output_qualification(
+        manifest,
+        _capacity_probe_run(),
+        _valid_external_load_telemetry(),
+    )
+
+    assert qualification["valid"] is False
+    assert "target_output_mismatch" in qualification["invalid_reasons"]
+    assert "gpu_reference_output_mismatch" in qualification["invalid_reasons"]
+    assert qualification["cold_prime_output_diagnostic"]["diagnostic_only"] is False
+
+
+def test_non_capacity_manifest_cannot_enable_relative_output_qualification() -> None:
+    manifest = _capacity_relative_manifest()
+    del manifest["capacity_experiment"]
+
+    qualification = build_output_qualification(
+        manifest,
+        _capacity_probe_run(),
+        _valid_external_load_telemetry(),
+    )
+
+    assert qualification["valid"] is False
+    assert "target_output_mismatch" in qualification["invalid_reasons"]
+    assert "gpu_reference_output_mismatch" in qualification["invalid_reasons"]
+
+
 def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -> None:
     calls = []
+    events = []
 
     async def fake_completion(_session, *, request, **_kwargs):
         calls.append(dict(request))
+        events.append(str(request["request_id"]))
         role = str(request["request_id"]).split("-", 2)[1]
         return {
             "request_id": request["request_id"],
@@ -622,6 +766,10 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     monkeypatch.setattr(
         "src.runtime.native_runner._prompt_token_ids",
         lambda _model_path, _prompt: list(range(64)),
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args: events.append("reset") or True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -675,6 +823,11 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
         },
     )
     assert qualification["valid"] is True
+    assert events == [
+        "reset",
+        "probe-prime-recall-one",
+        "probe-reference-recall-one",
+    ]
     assert len(calls) == 2
     assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
     assert all("probe-target-" not in row["request_id"] for row in calls)
@@ -755,6 +908,66 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     )
     assert still_invalid["valid"] is False
     assert "gpu_reference_output_mismatch" in still_invalid["invalid_reasons"]
+
+
+def test_same_server_probe_stops_when_gpu_reset_returns_false(monkeypatch) -> None:
+    async def unexpected_completion(*_args, **_kwargs):
+        pytest.fail("probe completion ran after a failed cache reset")
+
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, _prompt: list(range(64)),
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args: False,
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._completion", unexpected_completion
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(ClientTimeout=lambda **_kwargs: None),
+    )
+    request = {
+        "request_id": "recall-one",
+        "phase": "recall",
+        "prompt": "x",
+        "prompt_tokens": 64,
+        "output_tokens": 2,
+    }
+    measured = {
+        "request_id": "recall-one",
+        "success": True,
+        "text": "same",
+        "prompt_tokens": 64,
+        "output_tokens": 2,
+        "cached_tokens": 48,
+    }
+    manifest = {
+        "point_id": "point",
+        "output_probe": {
+            "required": True,
+            "target_request_id": "recall-one",
+            "expected_source": "any_reused",
+        },
+    }
+    args = Namespace(
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+    )
+
+    probe_run = asyncio.run(
+        run_output_probe(args, [request], [measured], manifest)
+    )
+
+    assert probe_run["error"] == "gpu_prefix_cache_reset_failed"
+    assert probe_run["reset_error"] == "reset_prefix_cache returned false"
 
 
 def test_inherited_gpu_oracle_uses_real_target_and_active_terminal(
@@ -936,6 +1149,10 @@ def test_inactive_active_context_probe_primes_parent_boundary(
     monkeypatch.setattr(
         "src.runtime.native_runner._prompt_token_ids",
         lambda _model_path, prompt: token_ids[prompt],
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args: True,
     )
     monkeypatch.setitem(
         sys.modules,

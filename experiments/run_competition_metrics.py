@@ -70,6 +70,7 @@ def _validated_capacity_contract(
     manifest = _read_json(trace.with_name("manifest.json"))
     rows = _read_jsonl(trace)
     contract = manifest.get("capacity_experiment")
+    output_probe = manifest.get("output_probe")
     score_phases = tuple(manifest.get("score_phases") or ())
     score_request_ids = tuple(
         contract.get("score_request_ids") or ()
@@ -170,6 +171,11 @@ def _validated_capacity_contract(
 
     if (
         not isinstance(contract, dict)
+        or not isinstance(output_probe, dict)
+        or output_probe.get("required") is not True
+        or output_probe.get("comparison_mode")
+        != "measured_target_vs_same_boundary_gpu_reference"
+        or output_probe.get("expected_source") != "any_reused"
         or value < 6
         or value % 6
         or manifest_block_tokens != 16
@@ -193,7 +199,7 @@ def _validated_capacity_contract(
         or contract.get("pressure_relationship")
         != "equal_independent_shift_roots"
         or contract.get("invariant_id")
-        != "fixed-6-score-roots-equal-pressure-5-phases-v4"
+        != "fixed-6-score-roots-equal-pressure-5-phases-v5"
         or contract.get("score_grain")
         != "first_request_per_root_per_phase"
         or score_phases != ("recall", "rerecall")
@@ -286,6 +292,17 @@ def _validated_capacity_contract(
     return manifest, signature
 
 
+def _write_capacity_native_manifest(
+    manifest: dict[str, Any], path: Path
+) -> Path:
+    native_manifest = dict(manifest)
+    output_probe = dict(native_manifest.get("output_probe") or {})
+    output_probe["qualification_mode"] = "fixed_precision_relative"
+    native_manifest["output_probe"] = output_probe
+    _write_json(path, native_manifest)
+    return path
+
+
 def validate_capacity_contract(trace: Path, value: int) -> str:
     manifest, _signature = _validated_capacity_contract(trace, value)
     return str(manifest["capacity_experiment"]["invariant_id"])
@@ -300,6 +317,7 @@ def build_native_command(
     request_rate: float | None,
     reference_result: Path | None,
     extra_native_args: tuple[str, ...] = (),
+    manifest_path: Path | None = None,
 ) -> list[str]:
     command = [
         sys.executable,
@@ -320,8 +338,9 @@ def build_native_command(
         "--port",
         str(args.port),
     ]
-    if args.manifest is not None:
-        command.extend(["--manifest", str(args.manifest)])
+    selected_manifest = manifest_path or args.manifest
+    if selected_manifest is not None:
+        command.extend(["--manifest", str(selected_manifest)])
     if args.gpu_blocks is not None:
         command.extend(["--gpu-blocks", str(args.gpu_blocks)])
     if request_rate is not None:
@@ -345,6 +364,7 @@ def run_native(
     reference_result: Path | None = None,
     accept_failed_point: bool = False,
     extra_native_args: tuple[str, ...] = (),
+    manifest_path: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     command = build_native_command(
         args,
@@ -354,6 +374,7 @@ def run_native(
         request_rate=request_rate,
         reference_result=reference_result,
         extra_native_args=extra_native_args,
+        manifest_path=manifest_path,
     )
     started_ns = time.time_ns()
     completed = subprocess.run(command, cwd=REPO, check=False)
@@ -564,6 +585,10 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             nonlocal capacity_family_signature
             trace = Path(str(args.trace).format(value=value))
             manifest, family_signature = _validated_capacity_contract(trace, value)
+            native_manifest_path = _write_capacity_native_manifest(
+                manifest,
+                root / "manifests" / f"{value}.json",
+            )
             score_phases = tuple(manifest.get("score_phases") or ())
             capacity_contract = manifest.get("capacity_experiment") or {}
             invariant_id = str(capacity_contract["invariant_id"])
@@ -610,6 +635,7 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                     request_rate=args.request_rate,
                     accept_failed_point=True,
                     extra_native_args=arms["lru"][1],
+                    manifest_path=native_manifest_path,
                 )
                 reference_by_value[value] = (
                     reference_point,
@@ -634,6 +660,7 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                     ),
                     accept_failed_point=True,
                     extra_native_args=native_extra_args,
+                    manifest_path=native_manifest_path,
                 )
             if role == "lru" and value not in reference_by_value:
                 reference_by_value[value] = (point, result, rows)
