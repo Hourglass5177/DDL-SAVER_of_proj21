@@ -1,25 +1,43 @@
-"""Materializers for the shared policy-workload scenario IR."""
+"""Fail-closed materialization for registered business-workload v3 points."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol
 
 from src.runtime.adaptive_trace import (
     _fit_suffix_to_prompt,
     _fit_text,
-    build_event_stream,
     build_scored_windows,
+    iter_event_stream,
     summarize_event_stream,
 )
 
+from .business_ir import (
+    BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION,
+    BUSINESS_WORKLOAD_SUITE_SCHEMA_VERSION,
+    BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION,
+)
 from .model import (
-    WORKLOAD_CANONICAL_SCHEMA_VERSION,
-    WORKLOAD_SUITE_SCHEMA_VERSION,
     ContentNode,
     WorkloadPointSpec,
+)
+
+CANONICAL_DATA_PLANE_FIELDS = (
+    "request_id",
+    "arrival_offset_ms",
+    "prompt",
+    "prompt_tokens",
+    "output_tokens",
+    "namespace",
+    "model_route",
+    "parent_request_id",
+    "depends_on_request_id",
 )
 
 
@@ -37,15 +55,12 @@ def write_json(path: Path, payload: Any) -> None:
     )
 
 
-def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        "".join(
-            json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
-            for row in rows
-        ),
-        encoding="utf-8",
-    )
+    with path.open("w", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True))
+            stream.write("\n")
 
 
 def _identity_seed(
@@ -59,9 +74,13 @@ def _identity_seed(
     # ordinal alone made distinct roots look isolated to the LCP validator but
     # produced false native cache identity overlap on the capacity family.
     digest = hashlib.sha256(
-        f"{kind}\0{namespace}\0{identity}".encode("utf-8")
+        f"{kind}\0{namespace}\0{identity}".encode()
     ).hexdigest()
     return f"{digest} DDL SAVER {kind} {namespace} {identity}. "
+
+
+def _semantic_seed(segments: tuple[Any, ...]) -> str:
+    return "\n\n".join(str(segment.text).strip() for segment in segments)
 
 
 def _lcp(left: list[int], right: list[int]) -> int:
@@ -73,31 +92,155 @@ def _lcp(left: list[int], right: list[int]) -> int:
     return count
 
 
+class _PrefixTrieIndex:
+    """Exact earliest-source LCP index with linear token traversal."""
+
+    def __init__(self) -> None:
+        self._children: list[dict[int, int]] = [{}]
+        self._earliest_request: list[int | None] = [None]
+
+    def query_and_insert(
+        self, token_ids: list[int], request_index: int
+    ) -> tuple[int | None, int]:
+        node_index = 0
+        best_source: int | None = None
+        lcp_tokens = 0
+        for token_id in token_ids:
+            child_index = self._children[node_index].get(token_id)
+            if child_index is None:
+                break
+            node_index = child_index
+            lcp_tokens += 1
+            best_source = self._earliest_request[node_index]
+
+        node_index = 0
+        for token_id in token_ids:
+            child_index = self._children[node_index].get(token_id)
+            if child_index is None:
+                child_index = len(self._children)
+                self._children[node_index][token_id] = child_index
+                self._children.append({})
+                self._earliest_request.append(None)
+            node_index = child_index
+            if self._earliest_request[node_index] is None:
+                self._earliest_request[node_index] = request_index
+        return best_source, lcp_tokens
+
+
+def _sha256_payload(payload: Any) -> str:
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def canonical_data_plane_fingerprint(rows: list[dict[str, Any]]) -> str:
+    """Fingerprint exactly the fields that schedule or reach native requests."""
+    return _sha256_payload(
+        [
+            {field: row.get(field) for field in CANONICAL_DATA_PLANE_FIELDS}
+            for row in rows
+        ]
+    )
+
+
+def tokenizer_block_chain_measurement(
+    rows: list[dict[str, Any]],
+    tokenizer: TokenizerLike,
+    *,
+    block_tokens: int,
+    score_windows: tuple[str, ...],
+) -> dict[str, Any]:
+    """Measure v3 content identity from tokenizer blocks and their prefix chain.
+
+    A block with the same token IDs but a different predecessor is a different
+    APC identity.  No event-stream logical content identifier participates.
+    """
+    if block_tokens <= 0 or not score_windows:
+        raise ValueError("token block-chain measurement needs geometry and scores")
+    score_set = set(score_windows)
+    observations_in_score: Counter[str] = Counter()
+    unique_by_window: dict[str, set[str]] = {}
+    cold_by_window: dict[str, set[str]] = {}
+    seen_before: set[str] = set()
+    for row in rows:
+        window = str(row["score_window"])
+        token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
+        complete_count = len(token_ids) // block_tokens
+        parent_digest = _sha256_payload(
+            {
+                "namespace": row["namespace"],
+                "model_route": row["model_route"],
+                "root": True,
+            }
+        )
+        chain: list[str] = []
+        for offset in range(0, complete_count * block_tokens, block_tokens):
+            block_ids = token_ids[offset : offset + block_tokens]
+            block_digest = _sha256_payload(
+                {
+                    "parent": parent_digest,
+                    "token_ids": block_ids,
+                }
+            )
+            chain.append(block_digest)
+            parent_digest = block_digest
+        identities = set(chain)
+        unique_by_window.setdefault(window, set()).update(identities)
+        cold_by_window.setdefault(window, set()).update(identities - seen_before)
+        seen_before.update(identities)
+        if window in score_set:
+            observations_in_score.update(chain)
+    repeated = {
+        identity
+        for identity, count in observations_in_score.items()
+        if count >= 2
+    }
+    return {
+        "identity_basis": "tokenizer_complete_token_block_prefix_chain_sha256",
+        "event_logical_content_id_used": False,
+        "score_reuse_threshold": 2,
+        "repeated_unique_complete_blocks": len(repeated),
+        "instantaneous_unique_blocks_by_window": {
+            window: len(unique_by_window.get(window, set()))
+            for window in unique_by_window
+        },
+        "cold_first_observation_blocks_by_window": {
+            window: len(cold_by_window.get(window, set()))
+            for window in cold_by_window
+        },
+    }
 def _tokenized_footprint(
     rows: list[dict[str, Any]],
     tokenizer: TokenizerLike,
     block_tokens: int,
 ) -> dict[str, Any]:
     """Count complete APC paths without persisting content identities."""
-    seen_paths: set[tuple[str, str, tuple[tuple[int, ...], ...]]] = set()
+    seen_paths: set[str] = set()
     complete_blocks_by_request: dict[str, int] = {}
     cumulative_by_phase: dict[str, int] = {}
     for row in rows:
         token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
         block_count = len(token_ids) // block_tokens
         complete_blocks_by_request[str(row["request_id"])] = block_count
-        blocks = tuple(
-            tuple(token_ids[offset : offset + block_tokens])
-            for offset in range(0, block_count * block_tokens, block_tokens)
+        parent_digest = _sha256_payload(
+            {
+                "namespace": row["namespace"],
+                "model_route": row["model_route"],
+                "root": True,
+            }
         )
-        for end in range(1, len(blocks) + 1):
-            seen_paths.add(
-                (
-                    str(row["namespace"]),
-                    str(row["model_route"]),
-                    blocks[:end],
-                )
+        for offset in range(0, block_count * block_tokens, block_tokens):
+            parent_digest = _sha256_payload(
+                {
+                    "parent": parent_digest,
+                    "token_ids": token_ids[offset : offset + block_tokens],
+                }
             )
+            seen_paths.add(parent_digest)
         cumulative_by_phase[str(row["phase"])] = len(seen_paths)
     return {
         "basis": "complete_token_blocks",
@@ -109,14 +252,11 @@ def _tokenized_footprint(
 def materialize_canonical_rows(
     point: WorkloadPointSpec,
     tokenizer: TokenizerLike,
-    *,
-    request_rate: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Materialize native-ready text from the same content graph.
-
-    Prompts are materialized with the model tokenizer at the requested rate.
-    """
+    """Materialize native-ready v3 text from the registered content graph."""
     point.validate()
+    if point.business_workload is None or point.arrival_process is None:
+        raise ValueError("only registered business-workload v3 points are supported")
     node_text: dict[str, tuple[str, int]] = {}
     nodes = point.node_map()
 
@@ -142,6 +282,9 @@ def materialize_canonical_rows(
             seed = _identity_seed(
                 "extension", node.namespace, node.content_id, ordinal=node_ordinal
             )
+        semantic_text = _semantic_seed(node.prompt_segments)
+        if semantic_text:
+            seed += semantic_text + " "
         seed += "Preserve this deterministic prefix for cache workload evaluation. "
         if node.parent_id is None:
             result = _fit_text(tokenizer, seed, target)
@@ -154,12 +297,9 @@ def materialize_canonical_rows(
         node_text[node.content_id] = result
         return result
 
-    if request_rate is not None and request_rate <= 0:
-        raise ValueError("canonical request rate must be positive")
-
     rows: list[dict[str, Any]] = []
-    token_ids_by_request: list[list[int]] = []
-    content_paths_by_request: list[tuple[str, ...]] = []
+    reuse_indices: dict[tuple[str, str, str], _PrefixTrieIndex] = {}
+    first_block_owner: dict[tuple[int, ...], str] = {}
     prompts_by_request: dict[str, str] = {}
     seen_validation_groups: set[str] = set()
     for request_index, request in enumerate(point.requests):
@@ -187,6 +327,9 @@ def materialize_canonical_rows(
                     if item.content_id == request.leaf_id
                 ),
             )
+            extension_semantics = _semantic_seed(node.prompt_segments)
+            if extension_semantics:
+                extension_seed += extension_semantics + " "
             extension, prefix_tokens = _fit_suffix_to_prompt(
                 tokenizer,
                 parent_prompt,
@@ -232,7 +375,7 @@ def materialize_canonical_rows(
                 tokenizer.encode(prefix + suffix, add_special_tokens=False)
             )
         else:
-            suffix_seed = (
+            suffix_seed = _semantic_seed(request.prompt_segments) or (
                 f"Request {request.request_id} asks for the next deterministic action. "
             )
             suffix, prompt_tokens = _fit_suffix_to_prompt(
@@ -250,132 +393,301 @@ def materialize_canonical_rows(
             if parent_token_ids is not None
             else None
         )
-        best_source_index: int | None = None
-        best_lcp = 0
         content_path = tuple(
             node.content_id for node in point.content_path(request.leaf_id)
         )
-        for prior_index, prior_ids in enumerate(token_ids_by_request):
-            if (
-                rows[prior_index]["namespace"] != request.namespace
-                or rows[prior_index]["model_route"] != request.model_route
-            ):
-                continue
-            prior_path = content_paths_by_request[prior_index]
-            if (
-                not prior_path
-                or not content_path
-                or prior_path[0] != content_path[0]
-            ):
-                continue
-            lcp = _lcp(prior_ids, prompt_ids)
-            if lcp > best_lcp:
-                best_source_index = prior_index
-                best_lcp = lcp
+        root_id = content_path[0]
+        first_block = tuple(prompt_ids[: point.block_tokens])
+        prior_root = first_block_owner.setdefault(first_block, root_id)
+        if prior_root != root_id:
+            raise ValueError(
+                "independent content roots share a complete prefix block: "
+                f"{prior_root}, {root_id}"
+            )
+        reuse_index = reuse_indices.setdefault(
+            (request.namespace, request.model_route, root_id),
+            _PrefixTrieIndex(),
+        )
+        best_source_index, best_lcp = reuse_index.query_and_insert(
+            prompt_ids, request_index
+        )
         validation_group = (
             f"{request.namespace}:{request.model_route}:{content_path[0]}"
         )
         first_observation = validation_group not in seen_validation_groups
         seen_validation_groups.add(validation_group)
-        rows.append(
-            {
-                "schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
-                "request_id": request.request_id,
-                "arrival_offset_ms": (
-                    request.timestamp * 1000.0 / request_rate
-                    if request_rate is not None
-                    else request.timestamp
-                ),
-                "prompt": prompt,
-                "prompt_tokens": prompt_tokens,
-                "prefix_tokens": prefix_tokens,
-                "suffix_tokens": suffix_tokens,
-                "output_tokens": request.output_tokens,
-                "block_tokens": point.block_tokens,
-                "namespace": request.namespace,
-                "resource_pool": point.resource_pool.pool_id,
-                "phase": request.phase,
-                "scenario": request.scenario,
-                "tenant_id": request.tenant_id,
-                "session_id": request.tenant_id,
-                "model_route": request.model_route,
-                "prefix_group": request.leaf_id,
-                "parent_request_id": request.parent_request_id or "",
-                "depends_on_request_id": (
-                    request.depends_on_request_id
-                    or request.parent_request_id
-                    or ""
-                ),
-                "content_path": list(content_path),
-                "expected_reuse_class": (
-                    "shared_prefix" if best_source_index is not None else "cold"
-                ),
-                "eligible_reuse_tokens": (
-                    best_lcp // point.block_tokens * point.block_tokens
-                ),
-                "token_lcp_tokens": best_lcp,
-                "parent_token_lcp_tokens": parent_lcp,
-                "parent_eligible_reuse_tokens": (
-                    parent_lcp // point.block_tokens * point.block_tokens
-                    if parent_lcp is not None
-                    else 0
-                ),
-                "reuse_distance_requests": (
-                    request_index - best_source_index
-                    if best_source_index is not None
-                    else None
-                ),
-                "reuse_source_request_id": (
-                    rows[best_source_index]["request_id"]
-                    if best_source_index is not None
-                    else ""
-                ),
-                "validation_group": validation_group,
-                "validation_role": (
-                    "first_observation" if first_observation else "repeat_observation"
-                ),
-                "epoch": request.epoch,
-                "score_window": request.score_window or request.phase,
-                "event_time_us": int(round(
-                    (request.timestamp * 1_000_000.0 / request_rate)
-                    if request_rate is not None
-                    else request.timestamp * 1000.0
-                )),
-                "analysis_metadata": {
-                    "phase": request.phase,
-                    "scenario": request.scenario,
-                    "tenant_id": request.tenant_id,
-                    "model_route": request.model_route,
-                },
-            }
-        )
-        token_ids_by_request.append(prompt_ids)
-        content_paths_by_request.append(content_path)
+        row = {
+            "schema_version": BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION,
+            "request_id": request.request_id,
+            "arrival_offset_ms": request.timestamp,
+            "prompt": prompt,
+            "prompt_tokens": prompt_tokens,
+            "prefix_tokens": prefix_tokens,
+            "suffix_tokens": suffix_tokens,
+            "output_tokens": request.output_tokens,
+            "block_tokens": point.block_tokens,
+            "namespace": request.namespace,
+            "resource_pool": point.resource_pool.pool_id,
+            "phase": request.phase,
+            "scenario": request.scenario,
+            "tenant_id": request.tenant_id,
+            "session_id": request.session_id or request.tenant_id,
+            "shared_identity_id": request.shared_identity_id or "",
+            "model_route": request.model_route,
+            "prefix_group": request.leaf_id,
+            "parent_request_id": request.parent_request_id or "",
+            "depends_on_request_id": (
+                request.depends_on_request_id
+                or request.parent_request_id
+                or ""
+            ),
+            "content_path": list(content_path),
+            "expected_reuse_class": (
+                "shared_prefix" if best_source_index is not None else "cold"
+            ),
+            "eligible_reuse_tokens": (
+                best_lcp // point.block_tokens * point.block_tokens
+            ),
+            "token_lcp_tokens": best_lcp,
+            "parent_token_lcp_tokens": parent_lcp,
+            "parent_eligible_reuse_tokens": (
+                parent_lcp // point.block_tokens * point.block_tokens
+                if parent_lcp is not None
+                else 0
+            ),
+            "reuse_distance_requests": (
+                request_index - best_source_index
+                if best_source_index is not None
+                else None
+            ),
+            "reuse_source_request_id": (
+                rows[best_source_index]["request_id"]
+                if best_source_index is not None
+                else ""
+            ),
+            "validation_group": validation_group,
+            "validation_role": (
+                "first_observation" if first_observation else "repeat_observation"
+            ),
+            "epoch": request.epoch,
+            "score_window": request.score_window or request.phase,
+            "event_time_us": round(request.timestamp * 1000.0),
+        }
+        rows.append(row)
         prompts_by_request[request.request_id] = prompt
-
-    for left_index, left_ids in enumerate(token_ids_by_request):
-        left_root = content_paths_by_request[left_index][0]
-        for right_index in range(left_index):
-            right_root = content_paths_by_request[right_index][0]
-            if left_root == right_root:
-                continue
-            if _lcp(left_ids, token_ids_by_request[right_index]) >= point.block_tokens:
-                raise ValueError(
-                    "independent content roots share a complete prefix block: "
-                    f"{left_root}, {right_root}"
-                )
     return rows
+
+
+def _build_business_workload_contract(
+    point: WorkloadPointSpec,
+    rows: list[dict[str, Any]],
+    tokenizer: TokenizerLike,
+) -> dict[str, Any]:
+    from .business_catalog import (
+        BUSINESS_TEMPLATE_REGISTRY,
+        BUSINESS_WORKLOAD_CATALOG,
+        DESIGN_REFERENCE_REGISTRY,
+        PRESSURE_INJECTION_REGISTRY,
+        TIER_PROFILE_REGISTRY,
+        WORKING_SET_ANCHOR_REGISTRY,
+        WORKING_SET_SWEEP_REGISTRY,
+    )
+    from .business_compiler import validate_business_workload_point
+
+    validate_business_workload_point(point)
+    contract = point.business_workload
+    if contract is None:
+        raise ValueError("business workload contract is missing")
+    entry = BUSINESS_WORKLOAD_CATALOG[contract.catalog_id]
+    template = BUSINESS_TEMPLATE_REGISTRY[entry.template_id]
+    pressure = PRESSURE_INJECTION_REGISTRY[entry.pressure_injection_id]
+    profile = TIER_PROFILE_REGISTRY[contract.selection.tier_profile_id]
+    block_measurement = tokenizer_block_chain_measurement(
+        rows,
+        tokenizer,
+        block_tokens=point.block_tokens,
+        score_windows=contract.windows.score_windows,
+    )
+    if (
+        block_measurement["repeated_unique_complete_blocks"]
+        != contract.expected_repeated_working_set_blocks
+    ):
+        raise ValueError(
+            "tokenizer-derived repeated working set differs from the code-bound contract"
+        )
+    max_prompt_tokens = max(int(row["prompt_tokens"]) for row in rows)
+    if max_prompt_tokens >= contract.selection.context_limit:
+        raise ValueError("business workload reaches the selected context limit")
+    windows = [
+        {
+            "window_id": window.window_id,
+            "role": window.role,
+            "score": window.role == "score",
+            "barrier_before": index > 0,
+            "request_count": window.request_count,
+            "request_ids": list(window.request_ids),
+        }
+        for index, window in enumerate(contract.windows.windows)
+    ]
+    reusable_blocks = int(block_measurement["repeated_unique_complete_blocks"])
+    if reusable_blocks == 0:
+        static_eligibility = {
+            "eligible": False,
+            "reason": "no_scored_reusable_working_set",
+            "basis": "scored_reusable_complete_block_chains",
+            "reusable_working_set_blocks": 0,
+            "gpu_capacity_blocks": profile.tier_blocks[0],
+        }
+    else:
+        static_eligibility = {
+            "eligible": reusable_blocks > profile.tier_blocks[0],
+            "reason": (
+                "reusable_working_set_exceeds_gpu_capacity"
+                if reusable_blocks > profile.tier_blocks[0]
+                else "reusable_working_set_fits_gpu_capacity"
+            ),
+            "basis": "scored_reusable_complete_block_chains",
+            "reusable_working_set_blocks": reusable_blocks,
+            "gpu_capacity_blocks": profile.tier_blocks[0],
+        }
+    return {
+        "schema_version": contract.schema_version,
+        "catalog_id": contract.catalog_id,
+        "template_id": contract.template_id,
+        "topology_id": contract.topology_id,
+        "reportable": contract.reportable,
+        "pressure_injection": {
+            "injection_id": pressure.injection_id,
+            "mechanism": pressure.mechanism,
+            "intensity": contract.selection.pressure_intensity,
+            "registered_intensity_levels": list(pressure.intensity_levels),
+        },
+        "design_references": [
+            {
+                "reference_id": reference.reference_id,
+                "revision": reference.revision,
+                "url": reference.url,
+                "semantic_use": reference.semantic_use,
+                "registry_digest": reference.registry_digest,
+                "artifact_sha256": reference.artifact_sha256,
+            }
+            for reference in (
+                DESIGN_REFERENCE_REGISTRY[reference_id]
+                for reference_id in contract.design_reference_ids
+            )
+        ],
+        "prompt_segments": [asdict(segment) for segment in template.prompt_segments],
+        "axis_selection": asdict(contract.selection),
+        "registered_axes": asdict(entry.axes),
+        "tier_profile": asdict(profile),
+        "working_set_grid": {
+            "fixed_dimensions": [
+                "catalog_id",
+                "tier_profile_id",
+                "context_limit",
+                "trace_request_count",
+                "pressure_intensity",
+            ],
+            "anchors": [
+                asdict(anchor)
+                for anchor in WORKING_SET_ANCHOR_REGISTRY.values()
+                if anchor.tier_profile_id == contract.selection.tier_profile_id
+            ],
+            "sweep_axis_field": "working_set_blocks",
+            "sweep_points": [
+                asdict(sweep_point)
+                for sweep_point in WORKING_SET_SWEEP_REGISTRY.values()
+                if sweep_point.tier_profile_id
+                == contract.selection.tier_profile_id
+            ],
+            "arm_boundary_metric": "maximum_runtime_passed_working_set_blocks",
+            "effective_context_extension_metric": {
+                "name": "cross_request_effective_context_extension_multiplier",
+                "numerator": "arm_maximum_runtime_passed_working_set_blocks",
+                "denominator": "same_group_lru_maximum_runtime_passed_working_set_blocks",
+                "group_by": [
+                    "catalog_id",
+                    "tier_profile_id",
+                    "context_limit",
+                    "trace_request_count",
+                    "pressure_intensity",
+                ],
+                "boundary_source": "physical_runtime_store_load_telemetry",
+            },
+            "same_point_required_across_arms": True,
+            "cross_scenario_averaging_allowed": False,
+            "cross_tier_profile_ratio_allowed": False,
+        },
+        "windows": windows,
+        "registry_binding": asdict(entry.registry_binding),
+        "working_set": block_measurement,
+        "static_eligibility": static_eligibility,
+        "analysis_contract": {
+            "mapping_location": "manifest_only",
+            "policy_visible": False,
+            "trace_contains_analysis_labels": False,
+        },
+        "analysis_mapping": {
+            item.request_id: item.label_map()
+            for item in contract.analysis_mapping
+        },
+        "identity_contract": {
+            "request_and_content_ids_opaque": True,
+            "tenant_private_and_shared_planes_explicit": True,
+        },
+        "arm_identities": [asdict(arm) for arm in contract.arm_identities],
+        "actual_geometry": {
+            "request_count": len(rows),
+            "max_prompt_tokens": max_prompt_tokens,
+        },
+    }
+
+
+def _validate_rows_against_registered_point(
+    point: WorkloadPointSpec,
+    rows: list[dict[str, Any]],
+    tokenizer: TokenizerLike,
+) -> WorkloadPointSpec:
+    from .business_compiler import build_business_workload
+
+    contract = point.business_workload
+    if contract is None:
+        raise ValueError("only registered business-workload v3 points are supported")
+    selection = contract.selection
+    regenerated = build_business_workload(
+        contract.catalog_id,
+        tier_profile_id=selection.tier_profile_id,
+        working_set_blocks=selection.working_set_blocks,
+        context_limit=selection.context_limit,
+        trace_request_count=selection.trace_request_count,
+        pressure_intensity=selection.pressure_intensity,
+    )
+    if point != regenerated:
+        raise ValueError("supplied point differs from the code-regenerated point")
+    expected_rows = materialize_canonical_rows(regenerated, tokenizer)
+    if len(rows) != len(expected_rows):
+        raise ValueError("supplied rows differ from the code-regenerated point count")
+    for index, (actual, expected) in enumerate(zip(rows, expected_rows, strict=True)):
+        if actual == expected:
+            continue
+        differing_fields = sorted(
+            key
+            for key in set(actual) | set(expected)
+            if actual.get(key) != expected.get(key)
+        )
+        raise ValueError(
+            "supplied rows differ from the code-regenerated point at "
+            f"index {index}: {', '.join(differing_fields)}"
+        )
+    return regenerated
 
 
 def build_canonical_manifest(
     point: WorkloadPointSpec,
     rows: list[dict[str, Any]],
     tokenizer: TokenizerLike,
-    *,
-    request_rate: float,
 ) -> dict[str, Any]:
-    if request_rate <= 0:
-        raise ValueError("canonical request rate must be positive")
+    point = _validate_rows_against_registered_point(point, rows, tokenizer)
     phases: list[str] = []
     for row in rows:
         phase = str(row["phase"])
@@ -388,10 +700,13 @@ def build_canonical_manifest(
         "shared_namespaces": list(point.resource_pool.shared_namespaces),
     }
     tokenized_footprint = _tokenized_footprint(rows, tokenizer, point.block_tokens)
-    event_rows = build_event_stream(
-        rows,
-        tokenizer=tokenizer,
-        block_tokens=point.block_tokens,
+    event_summary = summarize_event_stream(
+        iter_event_stream(
+            rows,
+            tokenizer=tokenizer,
+            block_tokens=point.block_tokens,
+        ),
+        scored_phases=(point.scored_window_phases or point.score_phases),
     )
     if point.tier_capacity is not None:
         tier = point.tier_capacity
@@ -452,10 +767,22 @@ def build_canonical_manifest(
                 "binding": "descriptive_only",
             }
         )
+    if point.arrival_process is None:
+        raise ValueError("registered v3 point has no arrival process")
+    arrival_process = point.arrival_process.manifest(len(rows))
+    arrival_process.update(
+        {
+            "phase_barriers": True,
+            "phase_order": phases,
+            "offset_timebase": "trace_global_ms",
+            "window_rebase_allowed": False,
+        }
+    )
     manifest = {
-        "schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
-        "trace_schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
-        "suite_schema_version": WORKLOAD_SUITE_SCHEMA_VERSION,
+        "schema_version": BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION,
+        "trace_schema_version": BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION,
+        "row_schema_version": BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION,
+        "suite_schema_version": BUSINESS_WORKLOAD_SUITE_SCHEMA_VERSION,
         "point_id": point.point_id,
         "workload_scenario": point.point_id,
         "role": point.role,
@@ -466,12 +793,7 @@ def build_canonical_manifest(
         "request_count": len(rows),
         "request_order": [row["request_id"] for row in rows],
         "block_tokens": point.block_tokens,
-        "arrival_process": {
-            "kind": "fixed_rate",
-            "request_rate": request_rate,
-            "phase_barriers": True,
-            "phase_order": phases,
-        },
+        "arrival_process": arrival_process,
         "sampling": {
             "temperature": 0.0,
             "ignore_eos": True,
@@ -485,10 +807,7 @@ def build_canonical_manifest(
         "tokenized_footprint": tokenized_footprint,
         "event_stream": {
             "path": "events.jsonl",
-            **summarize_event_stream(
-                event_rows,
-                scored_phases=(point.scored_window_phases or point.score_phases),
-            ),
+            **event_summary,
         },
         "scored_windows": build_scored_windows(
             rows,
@@ -515,50 +834,12 @@ def build_canonical_manifest(
             "policy_visible_metadata": False,
         },
     }
-    if point.capacity_experiment is not None:
-        score_phases = set(point.score_phases)
-        node_by_id = {node.content_id: node for node in point.nodes}
-        seen_roots: set[tuple[str, str]] = set()
-        score_request_ids: list[str] = []
-        score_request_ids_by_phase = {
-            phase: [] for phase in point.score_phases
-        }
-        for request in point.requests:
-            if request.phase not in score_phases:
-                continue
-            root_id = point.content_path(request.leaf_id)[0].content_id
-            score_key = (request.phase, root_id)
-            if score_key in seen_roots:
-                continue
-            seen_roots.add(score_key)
-            score_request_ids.append(request.request_id)
-            score_request_ids_by_phase[request.phase].append(request.request_id)
-        scored_roots = {
-            root_id for phase, root_id in seen_roots if phase == point.score_phases[0]
-        }
-        pressure_roots = {
-            point.content_path(request.leaf_id)[0].content_id
-            for request in point.requests
-            if request.phase == "shift"
-        }
-        manifest["capacity_experiment"] = {
-            "schema_version": "saver.capacity-single-variable.v1",
-            "variable": "scored_working_set_blocks",
-            "value": point.capacity_experiment.value,
-            "scored_working_set_blocks": sum(
-                node_by_id[root_id].block_count for root_id in scored_roots
-            ),
-            "pressure_blocks": sum(
-                node_by_id[root_id].block_count for root_id in pressure_roots
-            ),
-            "pressure_root_count": len(pressure_roots),
-            "pressure_relationship": "equal_independent_shift_roots",
-            "invariant_id": point.capacity_experiment.invariant_id,
-            "score_grain": point.capacity_experiment.score_grain,
-            "score_root_count_per_barrier": len(seen_roots) // len(score_phases),
-            "score_request_ids": score_request_ids,
-            "score_request_ids_by_phase": score_request_ids_by_phase,
-        }
+    business_contract = _build_business_workload_contract(
+        point,
+        rows,
+        tokenizer,
+    )
+    manifest["business_workload"] = business_contract
     return manifest
 
 
@@ -566,37 +847,31 @@ def write_canonical_bundle(
     point: WorkloadPointSpec,
     output_dir: Path,
     tokenizer: TokenizerLike,
-    *,
-    request_rate: float,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    rows = materialize_canonical_rows(
-        point,
-        tokenizer,
-        request_rate=request_rate,
-    )
-    manifest = build_canonical_manifest(
-        point,
-        rows,
-        tokenizer,
-        request_rate=request_rate,
-    )
+    rows = materialize_canonical_rows(point, tokenizer)
+    manifest = build_canonical_manifest(point, rows, tokenizer)
     output_dir.mkdir(parents=True, exist_ok=True)
     trace_path = output_dir / "requests.jsonl"
     manifest_path = output_dir / "manifest.json"
-    event_rows = build_event_stream(
-        rows,
-        tokenizer=tokenizer,
-        block_tokens=point.block_tokens,
-    )
     write_jsonl(trace_path, rows)
-    write_jsonl(output_dir / "events.jsonl", event_rows)
+    write_jsonl(
+        output_dir / "events.jsonl",
+        iter_event_stream(
+            rows,
+            tokenizer=tokenizer,
+            block_tokens=point.block_tokens,
+        ),
+    )
     write_json(manifest_path, manifest)
     return trace_path, manifest_path, manifest
 
 
 __all__ = [
+    "CANONICAL_DATA_PLANE_FIELDS",
     "build_canonical_manifest",
+    "canonical_data_plane_fingerprint",
     "materialize_canonical_rows",
-    "write_json",
+    "tokenizer_block_chain_measurement",
     "write_canonical_bundle",
+    "write_json",
 ]

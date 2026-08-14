@@ -6,14 +6,12 @@ import random
 from dataclasses import replace
 
 from .model import (
-    CapacityExperimentSpec,
     ContentNode,
     RequestSpec,
     ResourcePoolSpec,
     TierCapacitySpec,
     WorkloadPointSpec,
 )
-
 
 BLOCK_TOKENS = 16
 OUTPUT_TOKENS = 32
@@ -101,9 +99,7 @@ def _append_growing_turn(
             scenario=scenario,
             tenant_id=session,
             parent_request_id=(
-                f"{point_id}-{session}-turn-{turn - 1:02d}"
-                if turn > 1
-                else None
+                f"{point_id}-{session}-turn-{turn - 1:02d}" if turn > 1 else None
             ),
         )
     )
@@ -124,7 +120,6 @@ def _point(
     output_probe_request_id: str | None = None,
     output_probe_expected_source: str | None = "gpu_local",
     dynamic_output_probe: bool = False,
-    capacity_experiment: CapacityExperimentSpec | None = None,
     namespaces: tuple[str, ...] = ("model-a",),
     trace_kind: str = "canonical",
     session_count: int | None = None,
@@ -149,7 +144,6 @@ def _point(
             or (requests[-1].request_id if output_probe else None)
         ),
         output_probe_expected_source=output_probe_expected_source,
-        capacity_experiment=capacity_experiment,
         trace_kind=trace_kind,
         session_count=session_count,
         epoch_count=epoch_count,
@@ -250,9 +244,7 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         tier_capacity=tier_capacity,
         score_phases=("cpu-recall", "recall"),
         output_probe=True,
-        output_probe_request_id=(
-            "tier-growing-recall-tier-gpu-b-turn-09"
-        ),
+        output_probe_request_id=("tier-growing-recall-tier-gpu-b-turn-09"),
         output_probe_expected_source="any_reused",
     )
 
@@ -260,15 +252,9 @@ def build_tier_growing_point() -> WorkloadPointSpec:
 def build_conversation_growing_point() -> WorkloadPointSpec:
     point_id = "conversation-growing-recall"
     nodes = (
-        *_conversation_chain(
-            "session-a", 8, root_blocks=96, extension_blocks=4
-        ),
-        *_conversation_chain(
-            "session-b", 8, root_blocks=96, extension_blocks=4
-        ),
-        *_conversation_chain(
-            "session-c", 8, root_blocks=96, extension_blocks=4
-        ),
+        *_conversation_chain("session-a", 8, root_blocks=96, extension_blocks=4),
+        *_conversation_chain("session-b", 8, root_blocks=96, extension_blocks=4),
+        *_conversation_chain("session-c", 8, root_blocks=96, extension_blocks=4),
     )
     rows: list[RequestSpec] = []
 
@@ -319,9 +305,7 @@ def build_conversation_growing_point() -> WorkloadPointSpec:
         capacity_blocks=576,
         tier_capacity=tier_capacity,
         score_phases=("recall",),
-        output_probe_request_id=(
-            "conversation-growing-recall-session-b-turn-08"
-        ),
+        output_probe_request_id=("conversation-growing-recall-session-b-turn-08"),
         output_probe_expected_source="any_reused",
     )
 
@@ -742,62 +726,12 @@ def build_agent_model_switch_point() -> WorkloadPointSpec:
     )
 
 
-def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
-    """Build a fixed-shape member of the single-variable capacity family."""
-    scored_root_count = 6
-    if total_blocks < scored_root_count or total_blocks % scored_root_count:
-        raise ValueError(
-            "capacity scored blocks must be at least 6 and divide evenly across 6 roots"
-        )
-    blocks_per_root = total_blocks // scored_root_count
-    point_id = f"canonical-capacity-{total_blocks}-blocks"
-    learn = tuple(f"capacity-learn-{index}" for index in range(6))
-    shift = tuple(f"capacity-shift-{index}" for index in range(6))
-    order = (0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5)
-    ordered_learn = tuple(learn[index] for index in order)
-    ordered_shift = tuple(shift[index] for index in order)
-    return _point(
-        point_id,
-        "adaptability",
-        "canonical_capacity",
-        _flat_nodes((*learn, *shift), blocks_per_root),
-        _flat_requests(
-            "canonical-capacity",
-            "canonical_capacity",
-            (
-                ("learn", ordered_learn),
-                ("shift", ordered_shift),
-                ("recall", ordered_learn),
-                ("reshift", ordered_shift),
-                ("rerecall", ordered_learn),
-            ),
-            suffix_blocks=0,
-            suffix_tokens=1,
-        ),
-        (
-            f"Fixed 12-root, five-phase capacity point with {blocks_per_root} "
-            f"blocks per root, {total_blocks} scored learn blocks, and "
-            f"{total_blocks} independent shift-pressure blocks."
-        ),
-        score_phases=("recall", "rerecall"),
-        output_probe=True,
-        output_probe_expected_source="any_reused",
-        dynamic_output_probe=True,
-        capacity_experiment=CapacityExperimentSpec(
-            total_blocks,
-            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v5",
-        ),
-    )
-
-
 def _build_active_kv_parent_chain_point(
     point_id: str,
     prefix_blocks: tuple[int, ...],
 ) -> WorkloadPointSpec:
     labels = (
-        ("root", "middle", "target")
-        if len(prefix_blocks) == 3
-        else ("root", "child")
+        ("root", "middle", "target") if len(prefix_blocks) == 3 else ("root", "child")
     )
     nodes: list[ContentNode] = []
     requests: list[RequestSpec] = []
@@ -1922,9 +1856,7 @@ def build_regret2_point(point_id: str) -> WorkloadPointSpec:
         "regret2-long": "regret2-long-480",
         "regret2-scan-drift": "regret2-scan-drift-480",
         "regret2-scan-drift-shadow": "regret2-scan-drift-shadow-544",
-        "regret2-recovery-cost-contrast": (
-            "regret2-recovery-cost-contrast-shadow-544"
-        ),
+        "regret2-recovery-cost-contrast": ("regret2-recovery-cost-contrast-shadow-544"),
         "regret2-branch-tier": "regret2-branch-tier-480",
         "regret2-stable-rag": "regret2-stable-rag-480",
         "regret2-extension": "regret2-extension-800",
@@ -1955,22 +1887,21 @@ __all__ = [
     "BLOCK_TOKENS",
     "CAPACITY_PREFIX_BLOCKS",
     "build_active_kv_workloads",
-    "build_capacity_point",
     "build_agent_model_switch_point",
     "build_high_stable_hot_cold_point",
     "build_multi_tenant_abrupt_recall_point",
     "build_native_workloads",
+    "build_rag_long_doc_point",
     "build_regret2_branch_tier_point",
     "build_regret2_extension_point",
     "build_regret2_long_trace",
     "build_regret2_long_trace_point",
     "build_regret2_mechanism_point",
     "build_regret2_point",
+    "build_regret2_recovery_cost_contrast_point",
     "build_regret2_scan_drift_point",
     "build_regret2_scan_drift_shadow_point",
-    "build_regret2_recovery_cost_contrast_point",
     "build_regret2_smoke_point",
     "build_regret2_stable_rag_point",
     "build_regret2_workloads",
-    "build_rag_long_doc_point",
 ]

@@ -4,18 +4,55 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol
 
-
-POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION = "saver.policy-workload-canonical.v2"
+BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION = "saver.business-workload-row.v3"
+BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION = "saver.business-workload-trace.v3"
 POLICY_WORKLOAD_EVENT_SCHEMA_VERSION = "saver.policy-workload-event.v1"
 
 
 class TokenizerLike(Protocol):
     def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]: ...
+
+
+@dataclass(frozen=True)
+class ScheduledWindow:
+    """One synchronization/score window on the trace-global clock."""
+
+    window_id: str
+    role: str
+    score: bool
+    barrier_before: bool
+    request_start_index: int
+    request_end_index: int
+    first_arrival_offset_ms: float
+    last_arrival_offset_ms: float
+
+
+@dataclass(frozen=True)
+class ScheduledRequest:
+    """A request position whose offset is never rebased at a window boundary."""
+
+    request_index: int
+    request_id: str
+    window_id: str
+    window_role: str
+    score: bool
+    global_arrival_offset_ms: float
+
+
+@dataclass(frozen=True)
+class ExecutionSchedule:
+    """Validated v3 rows plus normalized runner scheduling metadata."""
+
+    rows: tuple[Mapping[str, Any], ...]
+    windows: tuple[ScheduledWindow, ...]
+    requests: tuple[ScheduledRequest, ...]
+    offset_timebase: str = "trace_global_ms"
 
 
 def _token_ids(tokenizer: TokenizerLike, text: str) -> list[int]:
@@ -88,28 +125,33 @@ def _fit_boundary(
     return best_text, best_count
 
 
-def load_trace(
+def _read_trace_bundle(
     path: Path,
     manifest_path: Path | None = None,
 ) -> tuple[list[dict], dict]:
-    """Load the one supported native workload format."""
-    requests = [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    with path.open(encoding="utf-8") as stream:
+        requests = [json.loads(line) for line in stream if line.strip()]
     manifest_file = manifest_path or path.with_name("manifest.json")
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    if manifest.get("schema_version") != POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION:
-        raise ValueError("only canonical workloads are supported")
+    return requests, manifest
+
+
+def _validate_trace_bundle(
+    requests: Sequence[Mapping[str, Any]],
+    manifest: Mapping[str, Any],
+) -> None:
+    if (
+        manifest.get("schema_version") != BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION
+        or manifest.get("trace_schema_version")
+        != BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION
+        or manifest.get("row_schema_version") != BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION
+    ):
+        raise ValueError("only registered business-workload v3 traces are supported")
     if len(requests) != int(manifest.get("request_count", -1)):
         raise ValueError("workload request count disagrees with manifest")
     request_ids = [row.get("request_id") for row in requests]
     if request_ids != manifest.get("request_order") or len(set(request_ids)) != len(request_ids):
         raise ValueError("workload request order is invalid")
-    rate = float(manifest.get("arrival_process", {}).get("request_rate", 0))
-    if rate <= 0:
-        raise ValueError("workload request rate must be positive")
     required = {
         "request_id",
         "arrival_offset_ms",
@@ -124,7 +166,8 @@ def load_trace(
         if not required.issubset(row):
             raise ValueError("canonical request is incomplete")
         if (
-            not isinstance(row["prompt"], str)
+            row.get("schema_version") != BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION
+            or not isinstance(row["prompt"], str)
             or not row["prompt"]
             or int(row["prompt_tokens"]) <= 0
             or int(row["output_tokens"]) <= 0
@@ -149,8 +192,15 @@ def load_trace(
     ):
         raise ValueError("canonical arrivals must be monotonic")
     arrival = manifest.get("arrival_process", {})
-    if arrival.get("phase_barriers") is not True:
-        raise ValueError("canonical workload must require phase barriers")
+    if (
+        not isinstance(arrival, Mapping)
+        or arrival.get("authoritative") is not True
+        or int(arrival.get("request_count", -1)) != len(requests)
+        or arrival.get("phase_barriers") is not True
+        or arrival.get("offset_timebase") != "trace_global_ms"
+        or arrival.get("window_rebase_allowed") is not False
+    ):
+        raise ValueError("canonical workload scheduling contract is invalid")
     observed_phases: list[str] = []
     for row in requests:
         phase = str(row["phase"])
@@ -160,7 +210,146 @@ def load_trace(
             observed_phases.append(phase)
     if observed_phases != arrival.get("phase_order"):
         raise ValueError("workload phase order disagrees with manifest")
+    kind = str(arrival.get("kind") or "")
+    if kind == "fixed":
+        interval = float(arrival.get("fixed_interval_ms", 0.0) or 0.0)
+        if interval <= 0:
+            raise ValueError("fixed arrival interval must be positive")
+        expected_offsets = [index * interval for index in range(len(requests))]
+    elif kind == "explicit":
+        values = arrival.get("explicit_offsets_ms")
+        if not isinstance(values, list) or len(values) != len(requests):
+            raise ValueError("explicit arrival must bind every request")
+        expected_offsets = [float(value) for value in values]
+    elif kind == "fanout":
+        size = int(arrival.get("fanout_size", 0) or 0)
+        interval = float(arrival.get("fanout_interval_ms", 0.0) or 0.0)
+        intra = float(arrival.get("intra_fanout_ms", 0.0) or 0.0)
+        if size <= 1 or interval <= 0 or intra < 0 or intra * (size - 1) >= interval:
+            raise ValueError("fanout arrival geometry is invalid")
+        expected_offsets = [
+            (index // size) * interval + (index % size) * intra
+            for index in range(len(requests))
+        ]
+    elif kind == "session-think":
+        values = arrival.get("session_think_ms")
+        if (
+            not isinstance(values, list)
+            or not values
+            or any(float(value) <= 0 for value in values)
+        ):
+            raise ValueError("session-think arrival geometry is invalid")
+        delays = [float(value) for value in values]
+        next_ready: dict[str, float] = {}
+        expected_offsets = []
+        floor = 0.0
+        for index, row in enumerate(requests):
+            session_id = str(row.get("session_id") or row.get("tenant_id") or "")
+            offset = max(floor, next_ready.get(session_id, 0.0))
+            expected_offsets.append(offset)
+            next_ready[session_id] = offset + delays[index % len(delays)]
+            floor = offset
+    else:
+        raise ValueError("arrival process kind is not registered")
+    observed_offsets = [float(row["arrival_offset_ms"]) for row in requests]
+    if observed_offsets != expected_offsets:
+        raise ValueError("row arrivals disagree with authoritative arrival process")
+    business = manifest.get("business_workload")
+    if not isinstance(business, Mapping):
+        raise TypeError("business-workload v3 trace needs its registered contract")
+    windows = business.get("windows")
+    if not isinstance(windows, list):
+        raise TypeError("business-workload windows are missing")
+    expected_window_ids: list[str] = []
+    for window_index, window in enumerate(windows):
+        if not isinstance(window, Mapping):
+            raise TypeError("business-workload window is invalid")
+        role = str(window.get("role") or "")
+        if (
+            role not in {"warmup", "score", "cooldown"}
+            or window.get("score") is not (role == "score")
+            or window.get("barrier_before") is not (window_index > 0)
+        ):
+            raise ValueError("business-workload window schedule is invalid")
+        ids = window.get("request_ids")
+        if not isinstance(ids, list) or len(ids) != int(window.get("request_count", -1)):
+            raise ValueError("business-workload window binding is invalid")
+        expected_window_ids.extend(str(value) for value in ids)
+    if expected_window_ids != request_ids:
+        raise ValueError("business-workload windows disagree with trace order")
+
+
+def load_trace(
+    path: Path,
+    manifest_path: Path | None = None,
+) -> tuple[list[dict], dict]:
+    """Read and strictly validate the one supported native workload format."""
+    requests, manifest = _read_trace_bundle(path, manifest_path)
+    _validate_trace_bundle(requests, manifest)
     return requests, manifest
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def build_execution_schedule(
+    rows: Sequence[Mapping[str, Any]],
+    manifest: Mapping[str, Any],
+) -> ExecutionSchedule:
+    """Strictly validate in-memory snapshot objects and freeze their schedule."""
+    _validate_trace_bundle(rows, manifest)
+    windows_payload = manifest["business_workload"]["windows"]
+    scheduled_windows: list[ScheduledWindow] = []
+    scheduled_requests: list[ScheduledRequest] = []
+    request_index = 0
+    for window in windows_payload:
+        start = request_index
+        role = str(window["role"])
+        score = bool(window["score"])
+        for request_id in window["request_ids"]:
+            row = rows[request_index]
+            scheduled_requests.append(
+                ScheduledRequest(
+                    request_index=request_index,
+                    request_id=str(request_id),
+                    window_id=str(window["window_id"]),
+                    window_role=role,
+                    score=score,
+                    global_arrival_offset_ms=float(row["arrival_offset_ms"]),
+                )
+            )
+            request_index += 1
+        scheduled_windows.append(
+            ScheduledWindow(
+                window_id=str(window["window_id"]),
+                role=role,
+                score=score,
+                barrier_before=bool(window["barrier_before"]),
+                request_start_index=start,
+                request_end_index=request_index,
+                first_arrival_offset_ms=float(rows[start]["arrival_offset_ms"]),
+                last_arrival_offset_ms=float(rows[request_index - 1]["arrival_offset_ms"]),
+            )
+        )
+    return ExecutionSchedule(
+        rows=tuple(_freeze(row) for row in rows),
+        windows=tuple(scheduled_windows),
+        requests=tuple(scheduled_requests),
+    )
+
+
+def load_execution_schedule(
+    path: Path,
+    manifest_path: Path | None = None,
+) -> ExecutionSchedule:
+    """Read a v3 bundle once and delegate to the in-memory schedule builder."""
+    rows, manifest = _read_trace_bundle(path, manifest_path)
+    return build_execution_schedule(rows, manifest)
 
 
 def verify_canonical_token_lcp(
@@ -269,14 +458,14 @@ def _row_epoch(row: Mapping[str, Any]) -> int | None:
     return None
 
 
-def build_event_stream(
+def iter_event_stream(
     requests: Sequence[Mapping[str, Any]],
     *,
     tokenizer: TokenizerLike | None = None,
     block_tokens: int | None = None,
     logical_bytes: int = 1,
     kv_group_count: int = 1,
-) -> list[dict[str, Any]]:
+) -> Iterator[dict[str, Any]]:
     """Expand requests into complete-block events using actual token IDs.
 
     The canonical materializer supplies a tokenizer.  The length-only mode is
@@ -285,17 +474,14 @@ def build_event_stream(
     no content summary or manifest identity is involved.
     """
     if not requests:
-        return []
+        return
     if block_tokens is None:
         block_tokens = int(requests[0].get("block_tokens", 0) or 0)
     if block_tokens <= 0 or logical_bytes <= 0 or kv_group_count <= 0:
         raise ValueError("event stream geometry must be positive")
-    block_ids: dict[
-        tuple[str, str, tuple[tuple[int, ...], ...]], str
-    ] = {}
+    block_ids: dict[tuple[str, str, str, tuple[int, ...]], str] = {}
     last_event_by_block: dict[str, int] = {}
     last_request_by_block: dict[str, int] = {}
-    events: list[dict[str, Any]] = []
     event_seq = 0
     for request_index, row in enumerate(requests):
         token_ids, source_kind = _row_token_ids(row, tokenizer)
@@ -310,13 +496,10 @@ def build_event_stream(
         )
         request_window = str(row.get("score_window") or phase)
         complete_tokens = len(token_ids) // block_tokens * block_tokens
-        blocks = tuple(
-            tuple(token_ids[token_start : token_start + block_tokens])
-            for token_start in range(0, complete_tokens, block_tokens)
-        )
-        for block_index, block in enumerate(blocks):
-            token_start = block_index * block_tokens
-            key = (namespace, route, blocks[: block_index + 1])
+        parent_identity = ""
+        for token_start in range(0, complete_tokens, block_tokens):
+            block = tuple(token_ids[token_start : token_start + block_tokens])
+            key = (namespace, route, parent_identity, block)
             logical_id = block_ids.get(key)
             if logical_id is None:
                 logical_id = f"logical-block-{len(block_ids):06d}"
@@ -348,11 +531,11 @@ def build_event_stream(
             )
             event_row = event.as_dict()
             event_row["token_source"] = source_kind
-            events.append(event_row)
+            yield event_row
             last_event_by_block[logical_id] = event_seq
             last_request_by_block[logical_id] = request_index
+            parent_identity = logical_id
             event_seq += 1
-    return events
 
 
 def build_scored_windows(
@@ -366,7 +549,7 @@ def build_scored_windows(
     Windows are contiguous groups in the supplied event/request stream.  A
     window only selects rows for scoring; replay still consumes every row.
     """
-    selected = set(str(value) for value in scored_phases or ())
+    selected = {str(value) for value in scored_phases or ()}
     if not rows:
         return []
     event_rows = "event_seq" in rows[0]
@@ -407,19 +590,61 @@ def build_scored_windows(
 
 
 def summarize_event_stream(
-    events: Sequence[Mapping[str, Any]],
+    events: Iterable[Mapping[str, Any]],
     *,
     scored_phases: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    windows = build_scored_windows(events, scored_phases=scored_phases)
-    phase_order = list(dict.fromkeys(str(row.get("phase") or "") for row in events))
+    selected = {str(value) for value in scored_phases or ()}
+    request_ids: set[str] = set()
+    phase_order: list[str] = []
+    windows: list[dict[str, Any]] = []
+    event_count = 0
+    event_time_start_us: int | None = None
+    event_time_end_us: int | None = None
+    for row in events:
+        event_count += 1
+        event_time_us = int(row["event_time_us"])
+        if event_time_start_us is None:
+            event_time_start_us = event_time_us
+        event_time_end_us = event_time_us
+        request_id = str(row.get("request_id") or "")
+        request_ids.add(request_id)
+        phase = str(row.get("phase") or "")
+        if not phase_order or phase_order[-1] != phase:
+            if phase in phase_order:
+                raise ValueError("event phases must be contiguous")
+            phase_order.append(phase)
+        window_id = str(row.get("window_id") or phase)
+        if not windows or windows[-1]["window_id"] != window_id:
+            windows.append(
+                {
+                    "window_id": window_id,
+                    "phase": phase,
+                    "score": not selected or window_id in selected,
+                    "start_event_seq": int(row.get("event_seq", event_count - 1)),
+                    "end_event_seq": int(row.get("event_seq", event_count - 1)),
+                    "start_request_index": int(row.get("request_index", 0)),
+                    "end_request_index": int(row.get("request_index", 0)),
+                    "request_ids": [request_id],
+                    "_seen_request_ids": {request_id},
+                }
+            )
+        else:
+            window = windows[-1]
+            window["end_event_seq"] = int(row.get("event_seq", event_count - 1))
+            window["end_request_index"] = int(row.get("request_index", 0))
+            if request_id not in window["_seen_request_ids"]:
+                window["_seen_request_ids"].add(request_id)
+                window["request_ids"].append(request_id)
+    for window in windows:
+        del window["_seen_request_ids"]
     return {
         "schema_version": POLICY_WORKLOAD_EVENT_SCHEMA_VERSION,
-        "event_count": len(events),
-        "request_count": len({str(row.get("request_id") or "") for row in events}),
+        "event_count": event_count,
+        "request_count": len(request_ids),
         "phase_order": phase_order,
-        "event_time_start_us": int(events[0]["event_time_us"]) if events else None,
-        "event_time_end_us": int(events[-1]["event_time_us"]) if events else None,
+        "event_time_start_us": event_time_start_us,
+        "event_time_end_us": event_time_end_us,
         "scored_windows": windows,
     }
 
@@ -578,7 +803,7 @@ def load_trace_fixture(path: Path, *, adapter: str) -> list[dict[str, Any]]:
     else:
         records = payload
     if not isinstance(records, list):
-        raise ValueError("trace fixture must contain a list of records")
+        raise TypeError("trace fixture must contain a list of records")
     return adapter_for(adapter).adapt(records)
 
 
@@ -589,21 +814,25 @@ def adapt_trace_fixture(
 
 
 __all__ = [
-    "POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION",
+    "BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION",
+    "BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION",
     "POLICY_WORKLOAD_EVENT_SCHEMA_VERSION",
-    "ShareGPTAdapter",
+    "ExecutionSchedule",
     "MooncakeAdapter",
+    "ScheduledRequest",
+    "ScheduledWindow",
+    "ShareGPTAdapter",
     "TraceEvent",
     "TraceLabAdapter",
     "adapt_trace_fixture",
     "adapter_for",
-    "build_event_stream",
+    "build_execution_schedule",
     "build_scored_windows",
-    "_fit_suffix_to_prompt",
-    "_fit_text",
+    "iter_event_stream",
     "load_event_stream",
-    "load_trace_fixture",
+    "load_execution_schedule",
     "load_trace",
+    "load_trace_fixture",
     "summarize_event_stream",
     "verify_canonical_token_lcp",
 ]

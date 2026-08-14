@@ -1,20 +1,21 @@
-"""CLI for the canonical DDL-SAVER policy workload suite."""
+"""CLI for the registered DDL-SAVER business-workload v3 suite."""
 
 from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import asdict
 from pathlib import Path
 
-from .model import WORKLOAD_SUITE_SCHEMA_VERSION
-from .materialize import write_canonical_bundle, write_json
-from .scenarios import (
-    build_active_kv_workloads,
-    build_capacity_point,
-    build_native_workloads,
-    build_regret2_point,
-    build_regret2_workloads,
+from .business_catalog import (
+    BUSINESS_WORKLOAD_CATALOG,
+    DEFAULT_AXES,
+    TIER_PROFILE_REGISTRY,
+    WORKING_SET_SWEEP_REGISTRY,
 )
+from .business_ir import BUSINESS_WORKLOAD_SUITE_SCHEMA_VERSION
+from .business_workloads import build_business_workload
+from .materialize import write_canonical_bundle, write_json
 
 
 def _path(value: str) -> Path:
@@ -23,60 +24,70 @@ def _path(value: str) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate policy-discriminative DDL-SAVER workloads"
+        description="Generate the registered DDL-SAVER business-workload v3 suite"
     )
     parser.add_argument("--output-dir", type=_path)
     parser.add_argument(
-        "--point",
+        "--catalog",
         default="all",
-        help=(
-            "workload point ID; active-kv-long, active-kv-boundary, "
-            "active-kv-capacity, active-kv-shared-branch, and "
-            "active-kv-tier-growing and regret2 mechanism/smoke/long/extension "
-            "are explicit-only, while all preserves the default native suite"
+        choices=("all", *BUSINESS_WORKLOAD_CATALOG),
+        help="registered business catalog ID; all emits the formal 8+2 suite",
+    )
+    parser.add_argument("--tier-profile", choices=tuple(TIER_PROFILE_REGISTRY))
+    parser.add_argument(
+        "--working-set-blocks",
+        type=int,
+        choices=tuple(
+            dict.fromkeys(
+                point.working_set_blocks
+                for point in WORKING_SET_SWEEP_REGISTRY.values()
+            )
         ),
+    )
+    parser.add_argument(
+        "--context-limit", type=int, choices=DEFAULT_AXES.context_limits
+    )
+    parser.add_argument(
+        "--trace-request-count",
+        type=int,
+        choices=DEFAULT_AXES.trace_request_counts,
+    )
+    parser.add_argument(
+        "--pressure-intensity",
+        type=float,
+        choices=DEFAULT_AXES.pressure_intensities,
     )
     parser.add_argument("--format", choices=("canonical",), default="canonical")
     parser.add_argument("--model-path", type=_path)
-    parser.add_argument("--request-rate", type=float)
-    parser.add_argument("--capacity-blocks", type=int, action="append", default=[])
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
 
-    default_points = (
-        tuple(build_capacity_point(value) for value in args.capacity_blocks)
-        if args.capacity_blocks
-        else build_native_workloads()
-    )
-    available_points = (
-        default_points
-        if args.capacity_blocks
-        else (
-            *default_points,
-            *build_active_kv_workloads(),
-            *build_regret2_workloads(),
-        )
-    )
     if args.list:
-        print("\n".join(point.point_id for point in available_points))
+        print("\n".join(BUSINESS_WORKLOAD_CATALOG))
         return 0
     if args.output_dir is None:
         parser.error("--output-dir is required unless --list is used")
     if args.model_path is None:
         parser.error("--model-path is required")
-    if args.request_rate is None or args.request_rate <= 0:
-        parser.error("--request-rate must be positive")
-    if args.point == "all":
-        selected = list(default_points)
-    elif args.point.startswith("regret2-"):
-        try:
-            selected = [build_regret2_point(args.point)]
-        except KeyError:
-            selected = []
-    else:
-        selected = [point for point in available_points if point.point_id == args.point]
-    if not selected:
-        parser.error(f"unknown workload point: {args.point}")
+    catalog_ids = (
+        tuple(BUSINESS_WORKLOAD_CATALOG)
+        if args.catalog == "all"
+        else (args.catalog,)
+    )
+    try:
+        selected = [
+            build_business_workload(
+                catalog_id,
+                tier_profile_id=args.tier_profile,
+                working_set_blocks=args.working_set_blocks,
+                context_limit=args.context_limit,
+                trace_request_count=args.trace_request_count,
+                pressure_intensity=args.pressure_intensity,
+            )
+            for catalog_id in catalog_ids
+        ]
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from transformers import AutoTokenizer
 
@@ -93,7 +104,6 @@ def main() -> int:
             point,
             point_dir,
             tokenizer,
-            request_rate=args.request_rate,
         )
         summaries.append(
             {
@@ -101,11 +111,12 @@ def main() -> int:
                 "format": args.format,
                 "trace": str(trace_path),
                 "manifest": str(manifest_path),
+                "axis_selection": asdict(point.business_workload.selection),
             }
         )
     suite_manifest = {
-        "schema_version": WORKLOAD_SUITE_SCHEMA_VERSION,
-        "suite_id": "ddl-saver-native-fixed-points.v2",
+        "schema_version": BUSINESS_WORKLOAD_SUITE_SCHEMA_VERSION,
+        "suite_id": "ddl-saver-business-workloads-8-plus-2.v3",
         "points": summaries,
     }
     write_json(args.output_dir / "suite.json", suite_manifest)

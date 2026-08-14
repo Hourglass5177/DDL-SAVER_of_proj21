@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-
-WORKLOAD_SUITE_SCHEMA_VERSION = "saver.policy-workload-suite.v2"
-WORKLOAD_CANONICAL_SCHEMA_VERSION = "saver.policy-workload-canonical.v2"
+if TYPE_CHECKING:
+    from .business_ir import (
+        ArrivalProcessSpec,
+        BusinessWorkloadContractSpec,
+        PromptSegmentSpec,
+    )
 
 
 @dataclass(frozen=True)
@@ -17,6 +21,9 @@ class ContentNode:
     namespace: str = "model-a"
     sharing_scope: str = "content_shared"
     block_bytes: int = 1
+    prompt_segments: tuple[PromptSegmentSpec, ...] = ()
+    owner_tenant_id: str | None = None
+    shared_identity_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -36,13 +43,21 @@ class RequestSpec:
     suffix_tokens: int | None = None
     epoch: int | None = None
     score_window: str | None = None
+    session_id: str | None = None
+    shared_identity_id: str | None = None
+    prompt_segments: tuple[PromptSegmentSpec, ...] = ()
 
 
 @dataclass(frozen=True)
-class CapacityExperimentSpec:
-    value: int
-    invariant_id: str = "fixed-6-score-roots-equal-pressure-5-phases-v4"
-    score_grain: str = "first_request_per_root_per_phase"
+class RequestAnalysisSpec:
+    request_id: str
+    labels: tuple[tuple[str, str], ...]
+
+    def label_map(self) -> dict[str, str]:
+        result = dict(self.labels)
+        if len(result) != len(self.labels):
+            raise ValueError("request analysis labels must be unique")
+        return result
 
 
 @dataclass(frozen=True)
@@ -74,11 +89,12 @@ class WorkloadPointSpec:
     output_probe: bool = False
     output_probe_request_id: str | None = None
     output_probe_expected_source: str | None = None
-    capacity_experiment: CapacityExperimentSpec | None = None
     trace_kind: str = "canonical"
     session_count: int | None = None
     epoch_count: int | None = None
     scored_window_phases: tuple[str, ...] = ()
+    arrival_process: ArrivalProcessSpec | None = None
+    business_workload: BusinessWorkloadContractSpec | None = None
 
     def node_map(self) -> dict[str, ContentNode]:
         return {node.content_id: node for node in self.nodes}
@@ -155,6 +171,19 @@ class WorkloadPointSpec:
                 raise ValueError("content node identity and geometry must be positive")
             if node.namespace not in namespaces:
                 raise ValueError("content node namespace is outside the resource pool")
+            if node.sharing_scope not in {
+                "content_shared",
+                "public_shared",
+                "tenant_shared",
+                "tenant_private",
+            }:
+                raise ValueError("content node sharing scope is invalid")
+            if node.sharing_scope == "tenant_private" and not node.owner_tenant_id:
+                raise ValueError("private content needs an owner tenant")
+            if node.sharing_scope == "tenant_shared" and not node.shared_identity_id:
+                raise ValueError("tenant-shared content needs a shared identity")
+            for segment in node.prompt_segments:
+                segment.validate()
             previous_block_bytes = block_bytes_by_namespace.setdefault(
                 node.namespace, node.block_bytes
             )
@@ -180,6 +209,19 @@ class WorkloadPointSpec:
                 raise ValueError("request namespace is outside the resource pool")
             if any(node.namespace != request.namespace for node in path):
                 raise ValueError("request namespace disagrees with its content path")
+            leaf = path[-1]
+            if (
+                leaf.sharing_scope == "tenant_private"
+                and leaf.owner_tenant_id != request.tenant_id
+            ):
+                raise ValueError("request cannot cross a tenant-private identity")
+            if (
+                leaf.sharing_scope == "tenant_shared"
+                and leaf.shared_identity_id != request.shared_identity_id
+            ):
+                raise ValueError("request cannot cross a tenant-shared identity")
+            for segment in request.prompt_segments:
+                segment.validate()
             if request.parent_request_id is not None:
                 parent_request = requests_by_id.get(request.parent_request_id)
                 if parent_request is None:
@@ -202,15 +244,34 @@ class WorkloadPointSpec:
             raise ValueError("score phases must name workload phases")
         if self.output_probe_request_id not in {None, *request_ids}:
             raise ValueError("output probe target must name a workload request")
-        if self.capacity_experiment is not None:
-            if self.capacity_experiment.value <= 0:
-                raise ValueError("capacity experiment value must be positive")
-            if not self.capacity_experiment.invariant_id:
-                raise ValueError("capacity experiment invariant must be named")
         if self.session_count is not None and self.session_count <= 0:
             raise ValueError("workload session count must be positive")
         if self.epoch_count is not None and self.epoch_count <= 0:
             raise ValueError("workload epoch count must be positive")
+        if self.arrival_process is not None:
+            self.arrival_process.validate(len(self.requests))
+            expected_offsets = self.arrival_process.offsets(
+                len(self.requests),
+                session_ids=tuple(
+                    request.session_id or request.tenant_id
+                    for request in self.requests
+                ),
+            )
+            if tuple(request.timestamp for request in self.requests) != expected_offsets:
+                raise ValueError("request timestamps disagree with the arrival contract")
+        if self.business_workload is not None:
+            self.business_workload.validate(tuple(request_ids))
+            if self.business_workload.arrival != self.arrival_process:
+                raise ValueError("business and point arrival contracts disagree")
+            tier_profile = self.business_workload.tier_profile
+            if self.block_tokens != tier_profile.block_tokens:
+                raise ValueError("business block geometry disagrees with the point")
+            if self.tier_capacity is None or (
+                self.tier_capacity.gpu_blocks,
+                self.tier_capacity.cpu_blocks,
+                self.tier_capacity.ssd_blocks,
+            ) != tier_profile.tier_blocks:
+                raise ValueError("business tier geometry disagrees with the point")
         window_ids = {
             request.score_window or request.phase for request in self.requests
         }

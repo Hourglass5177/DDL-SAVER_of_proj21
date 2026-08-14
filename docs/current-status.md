@@ -1,5 +1,19 @@
 # DDL-SAVER 当前状态（2026-08-14）
 
+## 2026-08-14 业务 workload v3 里程碑
+
+正式 workload 已从机制型“3+1”重构为 8 个真实跨请求业务场景、2 个退化护栏和独立 active-KV 轨道。
+LongDoc、单/多轮 RAG、长对话、工具 Agent、Coding Agent、shared-prefix fan-out 与混合生产拓扑都包含
+完整请求依赖、冷热污染、暂停返回、热点漂移或恢复成本差异；原三个机制压力已作为正交维度注入多个场景。
+
+硬件 tier profile 与 working-set 容量轴完全分离。每个 profile 有 10 个正式 sweep 点，覆盖三个层级边界的
+before/at/after 与 overflow；容量边界只能由原生 runtime 资格从小到大连续验证，anchor 和 manifest 不自报
+策略收益。arrival 使用 trace-global offset 与显式 window barrier，禁止 phase rebase；event 生成改为单遍
+iterator，1,536,000 events 的验证峰值 RSS 为 16,424 KiB。
+
+主审复跑 35 项 v3/语义测试通过；子任务另完成 5,325/5,325 全轴构建、3,000 请求物化和百万事件压力
+验证。正式定义与生成方式见[业务 workload v3](business-workloads.md)。
+
 ## 2026-08-14 benchmark evidence 里程碑
 
 已冻结 workload token/APC 身份、三臂注册和 native 结果内容封印的底层合同。正式比较只能按

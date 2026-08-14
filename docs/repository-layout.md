@@ -11,11 +11,13 @@
 | `src/runtime/competition_metrics.py` | 容量/RPS 边界、SLO goodput 与比赛汇总 |
 | `src/runtime/prefix_reuse_metrics.py` | 连续 prefix / scatter reducer |
 | `experiments/run_competition_metrics.py` | 只编排同一 native runner 的固定点和正式边界 |
-| `experiments/workload_generation/` | parent-chain IR 与 canonical tokenizer 物化 |
+| `experiments/workload_generation/business_*.py` | 8+2 注册业务 IR、拓扑、压力注入、容量轴与编译器 |
+| `experiments/workload_generation/materialize.py` | v3 canonical tokenizer 物化与流式 event 输出 |
 | `patches/vllm/` | 锁定 vLLM 版本的最窄 GPU APC hook 补丁 |
 | `tests/test_saver/` | 当前活跃状态机的聚焦测试 |
 | `docs/contest/` | 比赛原始材料 |
 | `docs/benchmark-evidence.md` | 正式实验身份、内容完整性和 trust-anchor 边界 |
+| `docs/business-workloads.md` | 8+2 场景、实验轴、全局时钟与容量指标合同 |
 
 工作树不保存 legacy、archive、analysis、handoff、可再生结果、模型或临时日志；历史过程由 Git 保存。
 `AGENTS.md` 与 `CLAUDE.md` 是忽略的本地协作规范。
