@@ -1027,23 +1027,6 @@ def select_output_probe_target(
         if isinstance(capacity_contract, dict)
         else set()
     )
-    configured_id = str(probe.get("target_request_id") or "")
-    if configured_id:
-        target = request_by_id.get(configured_id)
-        if target is None:
-            return {"target_request_id": configured_id, "error": "probe_target_missing"}
-        if scored_request_ids and configured_id not in scored_request_ids:
-            return {
-                "target_request_id": configured_id,
-                "error": "probe_target_not_scored",
-            }
-        if str(target.get("phase") or "") not in score_phases:
-            return {
-                "target_request_id": configured_id,
-                "error": "probe_target_not_in_score_phase",
-            }
-        return {"target_request_id": configured_id}
-
     successful = {
         str(row.get("request_id") or ""): row
         for row in measured_results
@@ -1066,29 +1049,50 @@ def select_output_probe_target(
             )
 
     expected_source = str(probe.get("expected_source") or "")
+
+    def observed(request_id: str) -> bool:
+        measured = successful.get(request_id)
+        if measured is None:
+            return False
+        cached = (
+            isinstance(measured.get("cached_tokens"), int)
+            and int(measured["cached_tokens"]) > 0
+        )
+        if not cached:
+            return False
+        sources = sources_by_request.get(request_id, set())
+        return (
+            (expected_source == "gpu_local" and not sources)
+            or expected_source == "any_reused"
+            or (expected_source == "any_external" and bool(sources))
+            or expected_source in sources
+        )
+
+    configured_id = str(probe.get("target_request_id") or "")
+    if configured_id:
+        target = request_by_id.get(configured_id)
+        if target is None:
+            return {"target_request_id": configured_id, "error": "probe_target_missing"}
+        if scored_request_ids and configured_id not in scored_request_ids:
+            return {
+                "target_request_id": configured_id,
+                "error": "probe_target_not_scored",
+            }
+        if str(target.get("phase") or "") not in score_phases:
+            return {
+                "target_request_id": configured_id,
+                "error": "probe_target_not_in_score_phase",
+            }
+        if observed(configured_id):
+            return {"target_request_id": configured_id}
+
     for request in requests:
         request_id = str(request["request_id"])
         if str(request.get("phase") or "") not in score_phases:
             continue
         if scored_request_ids and request_id not in scored_request_ids:
             continue
-        measured = successful.get(request_id)
-        if measured is None:
-            continue
-        sources = sources_by_request.get(request_id, set())
-        cached = (
-            isinstance(measured.get("cached_tokens"), int)
-            and int(measured["cached_tokens"]) > 0
-        )
-        if not cached:
-            continue
-        observed = (
-            (expected_source == "gpu_local" and not sources)
-            or expected_source == "any_reused"
-            or (expected_source == "any_external" and bool(sources))
-            or expected_source in sources
-        )
-        if observed:
+        if observed(request_id):
             return {"target_request_id": request_id}
     return {"target_request_id": None, "error": "probe_source_target_not_observed"}
 

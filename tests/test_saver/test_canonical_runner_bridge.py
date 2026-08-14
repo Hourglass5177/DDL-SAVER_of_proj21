@@ -1728,6 +1728,13 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
         manifest, requests, results, metrics
     ) == {"target_request_id": "selected"}
 
+    manifest["output_probe"]["target_request_id"] = "repeat"
+    manifest["capacity_experiment"]["score_request_ids"].append("repeat")
+    results[2]["cached_tokens"] = 0
+    assert select_output_probe_target(
+        manifest, requests, results, metrics
+    ) == {"target_request_id": "selected"}
+
     manifest["output_probe"]["target_request_id"] = "learn"
     assert select_output_probe_target(
         manifest, requests, results, metrics
