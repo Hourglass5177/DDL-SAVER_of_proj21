@@ -1976,12 +1976,49 @@ def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     metric = build_native_physical_prefix_reuse(raw, requests, saver)
 
     assert metric["valid"] is True
-    assert metric["continuous_reused_tokens"] == 48
+    assert metric["continuous_reused_tokens"] == 64
     assert metric["ordinary_reused_tokens"] == 64
     assert metric["by_phase"]["learn"]["continuous_reused_tokens"] == 48
-    assert metric["by_phase"]["recall"]["continuous_reused_tokens"] == 0
+    assert metric["by_phase"]["recall"]["continuous_reused_tokens"] == 16
     assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 16
-    assert metric["per_request"][1]["first_gap_position"] == 0
+    assert metric["per_request"][1]["first_gap_position"] == 1
+
+
+def test_physical_prefix_excludes_post_preemption_request_local_recovery() -> None:
+    requests = [
+        {
+            "request_id": "preempted",
+            "prompt_tokens": 47,
+            "output_tokens": 2,
+            "block_tokens": 16,
+            "eligible_reuse_tokens": 0,
+            "phase": "recall",
+        }
+    ]
+    raw = {
+        "cached_tokens": [0],
+        "errors": [""],
+        "input_lens": [47],
+        "output_lens": [2],
+    }
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [
+                _signature(
+                    "preempted",
+                    [(0, "cpu_primary"), (1, "cpu_primary")],
+                )
+            ],
+        }
+    }
+
+    metric = build_native_physical_prefix_reuse(raw, requests, saver)
+
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 0
+    assert metric["ordinary_reused_tokens"] == 0
+    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 0
 
 
 def test_native_external_kv_access_latency_uses_actual_physical_weights():

@@ -429,6 +429,7 @@ def build_native_physical_prefix_reuse(
 
     completions = []
     external_tokens: dict[int, int] = {}
+    external_positions_by_offset: dict[int, set[int]] = {}
     expected_groups_by_offset: dict[int, int] = {}
     for offset, grouped_signatures in signatures_by_offset.items():
         request = requests[offset]
@@ -442,16 +443,9 @@ def build_native_physical_prefix_reuse(
         block_tokens, groups = next(iter(geometries))
         if block_tokens != request_block_tokens:
             return _unavailable("external_trace_block_size_mismatch")
-        total_external_blocks = sum(
-            len({int(source["logical_position"]) for source in item["key_sources"]})
-            for item in grouped_signatures
-        )
         api_cached = int(cached[offset] or 0)
         if api_cached < 0 or api_cached % block_tokens:
             return _unavailable("api_cached_tokens_geometry_invalid")
-        total = total_external_blocks * block_tokens
-        if total > api_cached:
-            return _unavailable("external_tokens_exceed_cached_tokens")
         merged_pairs: list[dict[str, Any]] = []
         occupied: set[tuple[int, int]] = set()
         for signature in grouped_signatures:
@@ -472,18 +466,32 @@ def build_native_physical_prefix_reuse(
                         "source": str(item["source"]),
                     }
                 )
+        # ``cached_tokens`` describes the first scheduled prefill. External
+        # loads beyond that boundary are later restorations after preemption,
+        # not cross-request prefix reuse. Keep validating every reported pair,
+        # but exclude those request-local restorations from this metric.
+        api_cached_blocks = api_cached // block_tokens
+        merged_pairs = [
+            item
+            for item in merged_pairs
+            if int(item["logical_position"]) < api_cached_blocks
+        ]
+        positions = {int(item["logical_position"]) for item in merged_pairs}
+        total = len(positions) * block_tokens
         external_tokens[offset] = total
-        expected_groups_by_offset[offset] = groups
-        completions.append(
-            {
-                "request_id": str(requests[offset]["request_id"]),
-                "success": True,
-                "payload_complete": True,
-                "gpu_load_completed": True,
-                "expected_kv_groups": groups,
-                "key_position_pairs": merged_pairs,
-            }
-        )
+        external_positions_by_offset[offset] = positions
+        if merged_pairs:
+            expected_groups_by_offset[offset] = groups
+            completions.append(
+                {
+                    "request_id": str(requests[offset]["request_id"]),
+                    "success": True,
+                    "payload_complete": True,
+                    "gpu_load_completed": True,
+                    "expected_kv_groups": groups,
+                    "key_position_pairs": merged_pairs,
+                }
+            )
 
     metric_requests = []
     for offset, request in enumerate(requests):
