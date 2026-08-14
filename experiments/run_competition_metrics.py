@@ -496,6 +496,12 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
     boundaries: dict[str, BoundaryResult[int]] = {}
     comparison = getattr(args, "capacity_comparison", "legacy_pairwise")
     if comparison == "regret2_experts":
+        gpu_blocks = getattr(args, "gpu_blocks", None)
+        if gpu_blocks is not None and args.start_capacity <= gpu_blocks:
+            raise ValueError(
+                "regret2 expert capacity search must start above GPU capacity "
+                "so the same-boundary output probe enters the cross-tier path"
+            )
         arms = {
             "lru": ("lru", ("--ssd-last-copy-admission",)),
             "two_expert": (

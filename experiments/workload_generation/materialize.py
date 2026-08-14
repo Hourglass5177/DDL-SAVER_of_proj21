@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Protocol
@@ -54,10 +55,15 @@ def _identity_seed(
     *,
     ordinal: int | None = None,
 ) -> str:
-    # Keep the discriminator textual and early so independent roots diverge
-    # before the first complete block without an opaque content summary.
+    # Repeat a root-specific high-entropy discriminator throughout fitted
+    # content.  A short readable ordinal alone keeps the prefix LCP distinct
+    # but allows later complete blocks of the repeated seed to collide across
+    # roots, which is not a valid independent working set for the native cache.
+    digest = hashlib.sha256(
+        f"{kind}\0{namespace}\0{identity}".encode("utf-8")
+    ).hexdigest()
     prefix = f"{ordinal:04d}" if ordinal is not None else identity
-    return f"{prefix}-DDL-SAVER-{kind}-{namespace}-{identity}. "
+    return f"{digest} {prefix} {digest} "
 
 
 def _lcp(left: list[int], right: list[int]) -> int:
@@ -138,7 +144,6 @@ def materialize_canonical_rows(
             seed = _identity_seed(
                 "extension", node.namespace, node.content_id, ordinal=node_ordinal
             )
-        seed += "Preserve this deterministic prefix for cache workload evaluation. "
         if node.parent_id is None:
             result = _fit_text(tokenizer, seed, target)
         else:
@@ -228,8 +233,11 @@ def materialize_canonical_rows(
                 tokenizer.encode(prefix + suffix, add_special_tokens=False)
             )
         else:
-            suffix_seed = (
-                f"Request {request.request_id} asks for the next deterministic action. "
+            suffix_seed = _identity_seed(
+                "request-suffix",
+                request.namespace,
+                request.request_id,
+                ordinal=request_index + 1,
             )
             suffix, prompt_tokens = _fit_suffix_to_prompt(
                 tokenizer,
@@ -358,6 +366,22 @@ def materialize_canonical_rows(
             if _lcp(left_ids, token_ids_by_request[right_index]) >= point.block_tokens:
                 raise ValueError(
                     "independent content roots share a complete prefix block: "
+                    f"{left_root}, {right_root}"
+                )
+            left_prefix_tokens = int(rows[left_index]["prefix_tokens"])
+            right_prefix_tokens = int(rows[right_index]["prefix_tokens"])
+            left_blocks = {
+                tuple(left_ids[start : start + point.block_tokens])
+                for start in range(0, left_prefix_tokens, point.block_tokens)
+            }
+            right_ids = token_ids_by_request[right_index]
+            right_blocks = {
+                tuple(right_ids[start : start + point.block_tokens])
+                for start in range(0, right_prefix_tokens, point.block_tokens)
+            }
+            if left_blocks & right_blocks:
+                raise ValueError(
+                    "independent content roots share complete block content: "
                     f"{left_root}, {right_root}"
                 )
     return rows

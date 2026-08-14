@@ -890,6 +890,19 @@ def test_capacity_runner_compares_regret2_experts_on_common_dataplane(
     )
 
 
+def test_regret2_capacity_search_rejects_gpu_resident_probe_start(tmp_path) -> None:
+    with pytest.raises(ValueError, match="start above GPU capacity"):
+        _run_capacity(
+            Namespace(
+                output_dir=tmp_path / "out",
+                trace=tmp_path / "{value}" / "requests.jsonl",
+                request_rate=3.0,
+                start_capacity=96,
+                max_capacity=192,
+                gpu_blocks=160,
+                capacity_comparison="regret2_experts",
+            )
+        )
 def test_capacity_runner_inherits_closed_pairwise_points_without_native(
     tmp_path, monkeypatch
 ) -> None:
