@@ -1644,7 +1644,12 @@ def test_replay_waits_for_parent_but_keeps_independent_session_concurrent(monkey
     assert rows[2]["window_id"] == "window-learn"
 
 
-def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
+def _signature(
+    request_id: str,
+    positions: list[tuple[int, str]],
+    *,
+    prefill_scope: str = "initial",
+) -> dict:
     sources = []
     for position, source in positions:
         for group in range(2):
@@ -1660,6 +1665,7 @@ def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
         "request_id": request_id,
         "position_basis": "promotion_plan_prefix",
         "position_scope": "full_prefix",
+        "prefill_scope": prefill_scope,
         "block_tokens": 16,
         "expected_kv_groups": 2,
         "key_sources": sources,
@@ -1968,7 +1974,11 @@ def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
             "valid": True,
             "completed_request_signatures": [
                 _signature("one", [(1, "cpu_primary"), (2, "ssd_promotion")]),
-                _signature("two", [(2, "cpu_primary")]),
+                _signature(
+                    "two",
+                    [(2, "cpu_primary")],
+                    prefill_scope="post_preemption",
+                ),
             ]
         }
     }
@@ -2008,6 +2018,7 @@ def test_physical_prefix_excludes_post_preemption_request_local_recovery() -> No
                 _signature(
                     "preempted",
                     [(0, "cpu_primary"), (1, "cpu_primary")],
+                    prefill_scope="post_preemption",
                 )
             ],
         }
@@ -2019,6 +2030,89 @@ def test_physical_prefix_excludes_post_preemption_request_local_recovery() -> No
     assert metric["continuous_reused_tokens"] == 0
     assert metric["ordinary_reused_tokens"] == 0
     assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 0
+
+
+def test_physical_prefix_keeps_initial_attribution_across_overlapping_recovery(
+) -> None:
+    requests = [
+        {
+            "request_id": "overlap",
+            "prompt_tokens": 47,
+            "output_tokens": 2,
+            "block_tokens": 16,
+            "eligible_reuse_tokens": 32,
+            "phase": "recall",
+        }
+    ]
+    raw = {
+        "cached_tokens": [32],
+        "errors": [""],
+        "input_lens": [47],
+        "output_lens": [2],
+    }
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [
+                _signature("overlap", [(1, "cpu_primary")]),
+                _signature(
+                    "overlap",
+                    [(0, "cpu_primary"), (1, "cpu_primary")],
+                    prefill_scope="post_preemption",
+                ),
+            ],
+        }
+    }
+
+    metric = build_native_physical_prefix_reuse(raw, requests, saver)
+
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 32
+    assert metric["ordinary_reused_tokens"] == 32
+    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 16
+    assert metric["per_request"][0]["external_tokens"] == 16
+
+
+@pytest.mark.parametrize("fault", ["negative", "group_index", "mixed_source"])
+def test_post_preemption_recovery_is_strictly_validated(fault: str) -> None:
+    signature = _signature(
+        "post",
+        [(2, "cpu_primary")],
+        prefill_scope="post_preemption",
+    )
+    if fault == "negative":
+        for source in signature["key_sources"]:
+            source["logical_position"] = -1
+    elif fault == "group_index":
+        signature["key_sources"][1]["group_index"] = 2
+    else:
+        signature["key_sources"][1]["source"] = "ssd_promotion"
+    requests = [
+        {
+            "request_id": "post",
+            "prompt_tokens": 47,
+            "output_tokens": 2,
+            "block_tokens": 16,
+            "eligible_reuse_tokens": 16,
+            "phase": "recall",
+        }
+    ]
+    raw = {
+        "cached_tokens": [16],
+        "errors": [""],
+        "input_lens": [47],
+        "output_lens": [2],
+    }
+    saver = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [signature],
+        }
+    }
+
+    metric = build_native_physical_prefix_reuse(raw, requests, saver)
+
+    assert metric["valid"] is False
 
 
 def test_native_external_kv_access_latency_uses_actual_physical_weights():
@@ -2116,7 +2210,13 @@ def test_active_streamed_tokens_are_excluded_from_ordinary_physical_reuse():
     saver = {
         "external_gpu_loads": {
             "valid": True,
-            "completed_request_signatures": [],
+            "completed_request_signatures": [
+                _signature(
+                    "cmpl-target-0-server",
+                    [(0, "cpu_primary"), (1, "cpu_primary")],
+                    prefill_scope="post_preemption",
+                )
+            ],
         },
         "active_kv_streaming": {
             "available": True,

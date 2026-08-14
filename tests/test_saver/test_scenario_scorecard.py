@@ -263,6 +263,7 @@ def _native_run(
                 "event": "external_gpu_load_completed",
                 "request_id": "score",
                 "success": True,
+                "prefill_scope": "initial",
                 "position_basis": "promotion_plan_prefix",
                 "block_tokens": 16,
                 "expected_kv_groups": 1,

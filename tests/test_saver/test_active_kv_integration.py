@@ -8,28 +8,27 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-
 from vllm import _custom_ops as ops
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ActiveKVLease,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
-    OffloadingConnectorWorker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
+from vllm.v1.attention.backends import triton_attn
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
 from vllm.v1.kv_offload.cpu import gpu_worker as cpu_gpu_worker
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.gpu_worker import SingleDirectionOffloadingHandler
 from vllm.v1.request import RequestStatus
-from vllm.v1.attention.backends import triton_attn
-from vllm.v1.core import kv_cache_utils
 from vllm.v1.worker.gpu import model_runner as gpu_v2_model_runner
 
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
@@ -222,7 +221,7 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
     pool.reserve_active_kv_scratch(64)
     scratch_updates = []
     manager = SimpleNamespace(
-        set_external_lookup_position_base=lambda *args: None,
+        set_external_lookup_position_base=lambda *args, **kwargs: None,
         set_active_kv_scratch_block_ids=lambda ids: scratch_updates.append(
             tuple(ids)
         ),
@@ -252,6 +251,7 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         max_tokens=32,
         active_kv_streaming=True,
         skip_reading_prefix_cache=True,
+        prefill_stats=object(),
     )
 
     assert connector.get_num_new_matched_tokens(boundary, 0) == (None, False)
@@ -272,6 +272,7 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         max_tokens=48,
         active_kv_streaming=True,
         skip_reading_prefix_cache=True,
+        prefill_stats=object(),
     )
     assert connector.get_num_new_matched_tokens(larger_output, 0) == (
         1280,

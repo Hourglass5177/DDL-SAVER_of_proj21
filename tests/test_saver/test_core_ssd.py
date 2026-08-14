@@ -1344,6 +1344,7 @@ def test_source_slot_exchange_preserves_payloads_for_reordered_cpu_slots(
         req_context=context,
         keys=token_keys,
         logical_position_base=0,
+        initial_prefill=True,
     )
     offer = PromotionSourceSlotOffer(
         victim_keys=tuple(victims),

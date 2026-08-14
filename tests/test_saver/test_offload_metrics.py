@@ -821,6 +821,7 @@ metrics.record(
     "external_gpu_load_completed",
     success=True,
     request_id="request-1",
+    prefill_scope="initial",
     block_tokens=16,
     expected_kv_groups=1,
     key_source_classes=[{
@@ -869,6 +870,7 @@ def test_external_kv_access_latency_is_preserved_and_physically_weighted(
             "external_gpu_load_completed",
             success=True,
             request_id=request_id,
+            prefill_scope="initial",
             block_tokens=block_tokens,
             expected_kv_groups=1,
             physical_key_blocks=physical_blocks,
@@ -919,6 +921,7 @@ def test_invalid_external_latency_does_not_invalidate_physical_attribution(
         "external_gpu_load_completed",
         success=True,
         request_id="request-1",
+        prefill_scope="initial",
         block_tokens=16,
         expected_kv_groups=1,
         physical_key_blocks=1,

@@ -444,6 +444,7 @@ def _manager(primary, secondary):
     manager._promotion_plans = {}
     manager._promotion_scans = {}
     manager._external_lookup_position_bases = {}
+    manager._external_lookup_initial_prefills = {}
     manager._external_lookup_verified_positions = {}
     manager._direct_ready_prefix_positions = {}
     manager._promotion_bypass = set()
@@ -517,6 +518,7 @@ def _scan(request_id, keys, base=0):
 def _assert_empty(manager):
     assert manager._promotion_plans == {}
     assert manager._external_lookup_position_bases == {}
+    assert manager._external_lookup_initial_prefills == {}
     assert manager._direct_ready_prefix_positions == {}
     assert manager._promotion_reserved_refs == {}
     assert manager._promotion_job_tokens == {}
@@ -529,8 +531,10 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
         def __init__(self):
             self.positions = []
 
-        def set_external_lookup_position_base(self, request_id, position):
-            self.positions.append((request_id, position))
+        def set_external_lookup_position_base(
+            self, request_id, position, *, initial_prefill
+        ):
+            self.positions.append((request_id, position, initial_prefill))
 
     manager = Manager()
 
@@ -544,14 +548,19 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
             self.manager = manager
 
         def get_num_new_matched_tokens(self, request, num_computed_tokens):
-            assert manager.positions == [(request.request_id, 3)]
             return 64, True
 
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = Scheduler()
-    request = SimpleNamespace(request_id="base-owner")
+    request = SimpleNamespace(request_id="base-owner", prefill_stats=object())
 
     assert connector.get_num_new_matched_tokens(request, 96) == (64, True)
+    request.prefill_stats = None
+    assert connector.get_num_new_matched_tokens(request, 64) == (64, True)
+    assert manager.positions == [
+        (request.request_id, 3, True),
+        (request.request_id, 2, False),
+    ]
 
 
 def test_connector_passes_terminal_disposition_to_cpu_policy():
@@ -1299,7 +1308,9 @@ def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(
         },
     }
     manager._external_gpu_load_attributions[context.req_id] = (
-        _ExternalGpuLoadAttribution(sources, positions, "promotion_plan_prefix")
+        _ExternalGpuLoadAttribution(
+            sources, positions, "promotion_plan_prefix", True
+        )
     )
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
@@ -1342,6 +1353,7 @@ def test_failed_gpu_load_does_not_commit_ssd_recency(monkeypatch):
             },
             {key: 3 for key in keys},
             "promotion_plan_prefix",
+            True,
         )
     )
 
@@ -1410,11 +1422,15 @@ def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):
     manager = _manager(primary, tier)
     context = ReqContext("direct-ready")
 
-    manager.set_external_lookup_position_base(context.req_id, 8)
+    manager.set_external_lookup_position_base(
+        context.req_id, 8, initial_prefill=True
+    )
     scan = manager._scan_for(context)
     for key in scan_keys:
         manager._append_scan_key(scan, key)
-    manager.set_external_lookup_position_base(context.req_id, 9)
+    manager.set_external_lookup_position_base(
+        context.req_id, 9, initial_prefill=False
+    )
     assert scan.logical_position_base == 8
     assert manager._promotion_scans == {context.req_id: scan}
     monkeypatch.setattr(
@@ -1436,6 +1452,7 @@ def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):
         if name == "external_gpu_load_completed"
     )
     assert event["position_basis"] == "direct_ready_lookup_prefix"
+    assert event["prefill_scope"] == "initial"
     assert [row["logical_position"] for row in event["key_position_pairs"]] == [
         8,
         8,
@@ -1515,7 +1532,8 @@ def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     manager = _manager(primary, tier)
     manager._promotion_scans["terminal"] = _scan("terminal", [_key(44)])
     manager._external_lookup_position_bases["terminal"] = 2
-    manager._direct_ready_prefix_positions["terminal"] = {_key(45): 0}
+    manager._external_lookup_initial_prefills["terminal"] = True
+    manager._direct_ready_prefix_positions["terminal"] = ({_key(45): 0}, True)
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "on_request_finished",
@@ -1525,14 +1543,17 @@ def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     manager.on_request_finished(ReqContext("terminal"))
     assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
+    assert manager._external_lookup_initial_prefills == {}
     assert manager._direct_ready_prefix_positions == {}
 
     manager._promotion_scans["shutdown"] = _scan("shutdown", [_key(45)])
     manager._external_lookup_position_bases["shutdown"] = 3
-    manager._direct_ready_prefix_positions["shutdown"] = {_key(46): 0}
+    manager._external_lookup_initial_prefills["shutdown"] = False
+    manager._direct_ready_prefix_positions["shutdown"] = ({_key(46): 0}, False)
     manager.shutdown()
     assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
+    assert manager._external_lookup_initial_prefills == {}
     assert manager._direct_ready_prefix_positions == {}
 
 

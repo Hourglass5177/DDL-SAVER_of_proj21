@@ -407,8 +407,15 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         block_tokens = int(event.get("block_tokens", 0) or 0)
         expected_groups = int(event.get("expected_kv_groups", 0) or 0)
+        prefill_scope = str(event.get("prefill_scope") or "")
         sources = event.get("key_source_classes")
-        if not request_id or block_tokens <= 0 or expected_groups <= 0 or not isinstance(sources, list):
+        if (
+            not request_id
+            or block_tokens <= 0
+            or expected_groups <= 0
+            or prefill_scope not in {"initial", "post_preemption"}
+            or not isinstance(sources, list)
+        ):
             invalid.append(f"{request_id}:missing_geometry")
             continue
 
@@ -478,6 +485,7 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
                 "tokens": len(by_position) * block_tokens,
                 "block_tokens": block_tokens,
                 "expected_kv_groups": expected_groups,
+                "prefill_scope": prefill_scope,
                 "key_sources": ordered_sources,
                 "external_kv_access_latency_us": (
                     _external_kv_access_latency(event, ordered_sources, block_tokens)

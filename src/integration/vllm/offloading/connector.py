@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 class SAVEROffloadingConnector(OffloadingConnector):
     """Bind SAVER's scheduler policy to vLLM's optional GPU APC hook."""
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         assert self.connector_scheduler is not None
         self._gpu_block_pool = gpu_block_pool
         manager = self.connector_scheduler.manager
@@ -72,6 +72,7 @@ class SAVEROffloadingConnector(OffloadingConnector):
             manager.set_external_lookup_position_base(
                 request.request_id,
                 num_computed_tokens // group_config.offloaded_block_size,
+                initial_prefill=request.prefill_stats is not None,
             )
             return self.connector_scheduler.get_num_new_matched_tokens(
                 request, num_computed_tokens
@@ -80,6 +81,7 @@ class SAVEROffloadingConnector(OffloadingConnector):
         self.connector_scheduler.manager.set_external_lookup_position_base(
             request.request_id,
             num_computed_tokens // group_config.offloaded_block_size,
+            initial_prefill=request.prefill_stats is not None,
         )
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens

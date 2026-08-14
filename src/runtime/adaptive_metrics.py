@@ -404,10 +404,12 @@ def build_native_physical_prefix_reuse(
             return _unavailable("completed_request_signature_unmatched")
         block_tokens = int(signature.get("block_tokens", 0) or 0)
         groups = int(signature.get("expected_kv_groups", 0) or 0)
+        prefill_scope = str(signature.get("prefill_scope") or "")
         sources = signature.get("key_sources")
         if (
             block_tokens <= 0
             or groups <= 0
+            or prefill_scope not in {"initial", "post_preemption"}
             or not isinstance(sources, list)
             or not sources
         ):
@@ -422,9 +424,23 @@ def build_native_physical_prefix_reuse(
             for item in sources
         ):
             return _unavailable("completed_request_source_invalid")
-        positions = {int(item["logical_position"]) for item in sources}
-        if len(sources) != len(positions) * groups:
+        by_position: dict[int, list[dict[str, Any]]] = {}
+        for item in sources:
+            position = int(item["logical_position"])
+            if position < 0:
+                return _unavailable("completed_request_source_invalid")
+            by_position.setdefault(position, []).append(item)
+        expected_group_indices = set(range(groups))
+        if not all(
+            len(items) == groups
+            and {int(item["group_index"]) for item in items}
+            == expected_group_indices
+            and len({str(item["source"]) for item in items}) == 1
+            for items in by_position.values()
+        ):
             return _unavailable("incomplete_external_kv_group")
+        if prefill_scope == "post_preemption":
+            continue
         signatures_by_offset.setdefault(offset, []).append(signature)
 
     completions = []
@@ -466,16 +482,17 @@ def build_native_physical_prefix_reuse(
                         "source": str(item["source"]),
                     }
                 )
-        # ``cached_tokens`` describes the first scheduled prefill. External
-        # loads beyond that boundary are later restorations after preemption,
-        # not cross-request prefix reuse. Keep validating every reported pair,
-        # but exclude those request-local restorations from this metric.
+        # ``cached_tokens`` and initial external-load batches describe the same
+        # first scheduled prefill. Post-preemption batches were validated and
+        # excluded above; this boundary remains a strict consistency check.
         api_cached_blocks = api_cached // block_tokens
-        merged_pairs = [
-            item
+        if any(
+            int(item["logical_position"]) >= api_cached_blocks
             for item in merged_pairs
-            if int(item["logical_position"]) < api_cached_blocks
-        ]
+        ):
+            return _unavailable(
+                "initial_external_position_exceeds_api_cached_tokens"
+            )
         positions = {int(item["logical_position"]) for item in merged_pairs}
         total = len(positions) * block_tokens
         external_tokens[offset] = total

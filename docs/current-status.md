@@ -33,12 +33,17 @@
   60-byte 元数据空间，避免登记 224 个逻辑块却实际只有 223 个槽，并自然覆盖多 KV-group 模型。
 - scorecard 每个场景固定输出五个指标组：跨请求有效上下文容量、连续物理复用率、总 token 吞吐、外部 KV 访问
   延迟、资源使用；不跨场景平均。
+- 外部 CPU/SSD→GPU 完成事件显式记录 `prefill_scope=initial|post_preemption`。该身份直接来自 vLLM
+  `Request.prefill_stats` 生命周期，并沿 lookup、promotion scan/plan、load attribution 和 reducer 传递；只有首次
+  prefill 参与跨请求物理前缀归因。抢占后的请求内恢复仍纳入外部访问延迟和严格 KV-group 校验，但不冒充跨请求
+  命中，也不会因与首次位置重叠而误判整次运行无效。
 
 ## 本地检查
 
 2026-08-15 在 `proj21-vllm` 环境完成 Release 全仓复核：`662 passed, 20 warnings`（12:04）。受影响文件 Ruff、
 `compileall` 和 `git diff --check` 通过；违规的内容摘要与内容封存实现已从 `src/experiments/tests` 删除。
-随后针对 SSD 精确容量与 matrix 恢复绑定完成 `61 passed, 20 warnings` 的定向复核。
+随后针对 SSD 精确容量与 matrix 恢复绑定完成 `61 passed, 20 warnings` 的定向复核；首次 prefill 与抢占恢复
+归因修复完成 `166 passed, 2 warnings` 的定向复核，并完成 Release 全仓 `670 passed, 20 warnings` 复核。
 测试通过不等于云端性能收益，只有完整 8+2 scorecard 产生后才可讨论五指标结论：
 
 ```bash
@@ -56,5 +61,8 @@ Release 全仓复核。云端独立目录的首个 160-request LongDoc/LRU smoke
 `29376/29376=100%`，总 token 吞吐 `1640.86 token/s`，外部 KV 访问延迟
 `1681.42 us/physical-key-block`；实际 cache geometry 为 GPU/CPU/SSD=`160/192/224`，event barrier、quiescence、
 输出资格、tier pressure 与资源采样均有效。该点 WSS=144，属于低压正确性 smoke，不能用于性能收益结论。
-下一步是运行一个跨 CPU/SSD 的三臂代表点，再决定是否启动可恢复的 8+2 正式矩阵。第三专家收益在三臂云端结果
-产生前保持“尚未证实”。
+800-request、WSS=576 的原生诊断进一步发现：vLLM API 的 `cached_tokens` 只覆盖首次 scheduled prefill，而
+后续抢占恢复仍会产生合法 external-load 事件。旧 bridge 会把这种事件误判为跨请求复用不一致；仅按 logical
+position 截断又无法处理非零首次命中与后续恢复重叠。当前实现已经改为显式批次身份，旧运行仅保留作根因证据，
+不进入正式结论。下一步是在新事件合同上重跑该三臂代表点，再决定正式 8+2 容量轴的执行顺序。第三专家收益在
+合格三臂云端结果产生前保持“尚未证实”。

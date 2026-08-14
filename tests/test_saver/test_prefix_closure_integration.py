@@ -200,6 +200,7 @@ def test_external_positions_preserve_base_and_fail_closed_on_repeats_gaps() -> N
     manager = object.__new__(SAVERTieringOffloadingManager)
     manager._coordinator = coordinator
     manager._external_lookup_position_bases = {}
+    manager._external_lookup_initial_prefills = {}
     manager._external_lookup_verified_positions = {}
 
     prefix = (_key(20), _key(21))
@@ -207,7 +208,9 @@ def test_external_positions_preserve_base_and_fail_closed_on_repeats_gaps() -> N
     coordinator.observe_prefix_closure_access(
         "nonzero", ((0, prefix[0]), (1, prefix[1]))
     )
-    manager.set_external_lookup_position_base("nonzero", 2)
+    manager.set_external_lookup_position_base(
+        "nonzero", 2, initial_prefill=True
+    )
     for relative_position, key in enumerate(suffix):
         manager.set_external_lookup_position("nonzero", key, relative_position)
         position = manager._consume_external_lookup_position("nonzero", key)
@@ -223,7 +226,9 @@ def test_external_positions_preserve_base_and_fail_closed_on_repeats_gaps() -> N
     assert coordinator.prefix_closure_index.chain_count == 1
 
     repeated = _key(24)
-    manager.set_external_lookup_position_base("repeated", 0)
+    manager.set_external_lookup_position_base(
+        "repeated", 0, initial_prefill=True
+    )
     for relative_position in (0, 1):
         manager.set_external_lookup_position("repeated", repeated, relative_position)
         position = manager._consume_external_lookup_position("repeated", repeated)
@@ -236,7 +241,7 @@ def test_external_positions_preserve_base_and_fail_closed_on_repeats_gaps() -> N
         coordinator.observe_lookup(repeated, "repeated")
     coordinator.finish_request("repeated", commit_allowed=True)
 
-    manager.set_external_lookup_position_base("gap", 2)
+    manager.set_external_lookup_position_base("gap", 2, initial_prefill=True)
     manager.set_external_lookup_position("gap", _key(25), 1)
     gap_position = manager._consume_external_lookup_position("gap", _key(25))
     assert gap_position == 3
@@ -248,7 +253,9 @@ def test_external_positions_preserve_base_and_fail_closed_on_repeats_gaps() -> N
     coordinator.observe_lookup(_key(25), "gap")
     coordinator.finish_request("gap", commit_allowed=True)
 
-    manager.set_external_lookup_position_base("mismatch", 0)
+    manager.set_external_lookup_position_base(
+        "mismatch", 0, initial_prefill=True
+    )
     manager.set_external_lookup_position("mismatch", _key(26), 0)
     assert manager._consume_external_lookup_position("mismatch", _key(27)) is None
     coordinator.finish_request("mismatch", commit_allowed=True)

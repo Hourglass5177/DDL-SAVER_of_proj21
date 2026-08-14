@@ -37,6 +37,7 @@ from .policy import (
 class _PromotionScan:
     req_context: ReqContext
     logical_position_base: int = 0
+    initial_prefill: bool = False
     keys: list[OffloadKey] = field(default_factory=list)
     key_set: set[OffloadKey] = field(default_factory=set)
     ready_keys: set[OffloadKey] = field(default_factory=set)
@@ -49,6 +50,7 @@ class _PromotionScan:
 @dataclass
 class _PromotionPlan:
     req_context: ReqContext
+    initial_prefill: bool
     prefix_keys: set[OffloadKey]
     pinned_keys: set[OffloadKey]
     pending_keys: set[OffloadKey]
@@ -67,6 +69,7 @@ class _ExternalGpuLoadAttribution:
     source_by_key: dict[OffloadKey, dict[str, Any]]
     logical_position_by_key: dict[OffloadKey, int]
     position_basis: str
+    initial_prefill: bool
     prepared_ns: int | None = None
 
 
@@ -605,11 +608,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_plans: dict[str, _PromotionPlan] = {}
         self._promotion_scans: dict[str, _PromotionScan] = {}
         self._external_lookup_position_bases: dict[str, int] = {}
+        self._external_lookup_initial_prefills: dict[str, bool] = {}
         self._external_lookup_verified_positions: dict[
             str, tuple[OffloadKey, int]
         ] = {}
         self._direct_ready_prefix_positions: dict[
-            str, dict[OffloadKey, int]
+            str, tuple[dict[OffloadKey, int], bool]
         ] = {}
         self._promotion_bypass: set[str] = set()
         self._promotion_reserved_refs: dict[OffloadKey, int] = {}
@@ -815,6 +819,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_bypass.add(req_id)
         self._promotion_scans.pop(req_id, None)
         self._external_lookup_position_bases.pop(req_id, None)
+        self._external_lookup_initial_prefills.pop(req_id, None)
         self._external_lookup_verified_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._saver_metrics.record(
@@ -830,12 +835,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 logical_position_base=self._external_lookup_position_bases.get(
                     req_id, 0
                 ),
+                initial_prefill=self._external_lookup_initial_prefills.get(
+                    req_id, False
+                ),
             )
             self._promotion_scans[req_id] = scan
         return scan
 
     def set_external_lookup_position_base(
-        self, req_id: str, logical_block_position: int
+        self,
+        req_id: str,
+        logical_block_position: int,
+        *,
+        initial_prefill: bool,
     ) -> None:
         if self._coordinator.prefix_closure_enabled:
             if (
@@ -851,6 +863,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         else:
             position = int(logical_block_position)
         self._external_lookup_position_bases[req_id] = position
+        self._external_lookup_initial_prefills[req_id] = bool(initial_prefill)
         if self._coordinator.prefix_closure_enabled:
             self._external_lookup_verified_positions.pop(req_id, None)
 
@@ -1257,6 +1270,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         position_basis: str = "prepare_key_order",
         external_kv_access_batch_latency_us: float | None = None,
         external_kv_access_latency_us: float | None = None,
+        initial_prefill: bool = False,
     ) -> dict[str, Any]:
         """Build one CPU-to-GPU source-attribution batch for a lifecycle edge."""
         key_list = list(keys)
@@ -1287,6 +1301,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             "logical_positions": logical_positions,
             "position_basis": position_basis,
             "expected_kv_groups": expected_groups,
+            "prefill_scope": (
+                "initial" if initial_prefill else "post_preemption"
+            ),
             "logical_group_evidence": group_evidence,
             "key_position_pairs": [
                 {
@@ -1382,6 +1399,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         position_basis: str = "prepare_key_order",
         external_kv_access_batch_latency_us: float | None = None,
         external_kv_access_latency_us: float | None = None,
+        *,
+        initial_prefill: bool,
     ) -> bool:
         """Record a physical batch only when every completed key is sourced."""
         key_list = list(keys)
@@ -1416,6 +1435,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     external_kv_access_latency_us=(
                         external_kv_access_latency_us
                     ),
+                    initial_prefill=initial_prefill,
                 ),
             )
             return False
@@ -1478,6 +1498,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     external_kv_access_latency_us=(
                         external_kv_access_latency_us
                     ),
+                    initial_prefill=initial_prefill,
                 ),
             )
             return False
@@ -1492,6 +1513,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 position_basis,
                 external_kv_access_batch_latency_us,
                 external_kv_access_latency_us,
+                initial_prefill,
             ),
         )
         return True
@@ -1578,6 +1600,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_id = scan.req_context.req_id
         plan = _PromotionPlan(
             req_context=scan.req_context,
+            initial_prefill=scan.initial_prefill,
             prefix_keys=prefix_keys,
             pinned_keys=set(ready_keys),
             pending_keys=set(load_keys),
@@ -1690,7 +1713,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             self._direct_ready_prefix_positions[req_id] = (
                 self._logical_position_by_key(
                     scan.keys, scan.logical_position_base
-                )
+                ),
+                scan.initial_prefill,
             )
             return True
         self._direct_ready_prefix_positions.pop(req_id, None)
@@ -1801,6 +1825,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         plan = _PromotionPlan(
             req_context=scan.req_context,
+            initial_prefill=scan.initial_prefill,
             prefix_keys=prefix_keys,
             pinned_keys=set(ready_keys),
             pending_keys=set(load_keys),
@@ -1956,14 +1981,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         key_list = list(keys)
         prepare_started_ns = time.perf_counter_ns() if key_list else None
         scan = self._promotion_scans.pop(req_context.req_id, None)
-        direct_positions = self._direct_ready_prefix_positions.pop(
+        direct_ready = self._direct_ready_prefix_positions.pop(
             req_context.req_id, None
         )
+        direct_positions = None if direct_ready is None else direct_ready[0]
+        initial_prefill = False if direct_ready is None else direct_ready[1]
         if direct_positions is None and scan is not None:
             direct_positions = self._logical_position_by_key(
                 scan.keys, scan.logical_position_base
             )
+            initial_prefill = scan.initial_prefill
         self._external_lookup_position_bases.pop(req_context.req_id, None)
+        self._external_lookup_initial_prefills.pop(req_context.req_id, None)
         self._external_lookup_verified_positions.pop(
             req_context.req_id, None
         )
@@ -1983,6 +2012,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 key: plan.logical_position_by_key[key] for key in key_list
             }
             position_basis = "promotion_plan_prefix"
+            initial_prefill = plan.initial_prefill
         elif (
             direct_positions is not None
             and all(key in direct_positions for key in key_list)
@@ -2022,6 +2052,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     source_by_key=source_by_key,
                     logical_position_by_key=positions,
                     position_basis=position_basis,
+                    initial_prefill=initial_prefill,
                     prepared_ns=prepare_started_ns,
                 )
             )
@@ -2153,6 +2184,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 "prepare_key_order" if attribution is None else attribution.position_basis,
                 batch_latency_us,
                 per_physical_key_block_latency_us,
+                initial_prefill=(
+                    False if attribution is None else attribution.initial_prefill
+                ),
             )
             if (
                 recorded
@@ -2393,6 +2427,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_bypass.discard(req_id)
         self._promotion_scans.pop(req_id, None)
         self._external_lookup_position_bases.pop(req_id, None)
+        self._external_lookup_initial_prefills.pop(req_id, None)
         self._external_lookup_verified_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._external_gpu_load_attributions.pop(req_id, None)
@@ -2425,6 +2460,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_plans.clear()
         self._promotion_scans.clear()
         self._external_lookup_position_bases.clear()
+        self._external_lookup_initial_prefills.clear()
         self._external_lookup_verified_positions.clear()
         self._direct_ready_prefix_positions.clear()
         self._promotion_bypass.clear()
