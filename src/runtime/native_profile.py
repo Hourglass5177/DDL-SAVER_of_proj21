@@ -196,6 +196,21 @@ def registered_runtime_geometry(
     ):
         raise ValueError("native tier block geometry is invalid")
     gpu_blocks, cpu_blocks, ssd_blocks = blocks
+    block_tokens = int(profile["block_tokens"])
+    tier_max_model_len = int(profile["max_model_len"])
+    actual = business.get("actual_geometry")
+    max_model_len = (
+        actual.get("max_request_tokens")
+        if isinstance(actual, Mapping)
+        else None
+    )
+    if (
+        type(max_model_len) is not int
+        or max_model_len <= 0
+        or max_model_len > tier_max_model_len
+        or max_model_len > gpu_blocks * block_tokens
+    ):
+        raise ValueError("native request length does not fit the registered GPU tier")
     return NativeRuntimeGeometry(
         tier_profile_id=str(profile["tier_profile_id"]),
         gpu_blocks=gpu_blocks,
@@ -204,8 +219,8 @@ def registered_runtime_geometry(
         logical_block_bytes=logical_block_bytes,
         cpu_bytes=cpu_blocks * logical_block_bytes,
         ssd_bytes=ssd_blocks * logical_block_bytes,
-        block_tokens=int(profile["block_tokens"]),
-        max_model_len=int(profile["max_model_len"]),
+        block_tokens=block_tokens,
+        max_model_len=max_model_len,
     )
 
 

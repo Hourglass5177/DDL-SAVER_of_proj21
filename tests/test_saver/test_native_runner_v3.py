@@ -107,7 +107,8 @@ def test_formal_cli_accepts_only_registered_arm_and_common_profile_fields(tmp_pa
 
 
 def test_registered_geometry_converts_exact_logical_blocks_to_bytes():
-    geometry = registered_runtime_geometry(_manifest(), logical_block_bytes=256)
+    manifest = _manifest()
+    geometry = registered_runtime_geometry(manifest, logical_block_bytes=256)
 
     assert geometry.gpu_blocks == 160
     assert geometry.cpu_blocks == 192
@@ -115,7 +116,10 @@ def test_registered_geometry_converts_exact_logical_blocks_to_bytes():
     assert geometry.cpu_bytes == 192 * 256
     assert geometry.ssd_bytes == 224 * 256
     assert geometry.block_tokens == 16
-    assert geometry.max_model_len == 8192
+    assert geometry.max_model_len == manifest["business_workload"][
+        "actual_geometry"
+    ]["max_request_tokens"]
+    assert geometry.max_model_len <= geometry.gpu_blocks * geometry.block_tokens
 
 
 @pytest.mark.parametrize(

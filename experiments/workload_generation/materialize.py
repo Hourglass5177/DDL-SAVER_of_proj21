@@ -494,6 +494,10 @@ def _build_business_workload_contract(
             "tokenizer-derived repeated working set differs from the code-bound contract"
         )
     max_prompt_tokens = max(int(row["prompt_tokens"]) for row in rows)
+    max_request_tokens = max(
+        int(row["prompt_tokens"]) + int(row["output_tokens"])
+        for row in rows
+    )
     if max_prompt_tokens >= contract.selection.context_limit:
         raise ValueError("business workload reaches the selected context limit")
     windows = [
@@ -615,6 +619,7 @@ def _build_business_workload_contract(
         "actual_geometry": {
             "request_count": len(rows),
             "max_prompt_tokens": max_prompt_tokens,
+            "max_request_tokens": max_request_tokens,
         },
     }
 
