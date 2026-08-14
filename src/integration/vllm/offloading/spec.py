@@ -21,7 +21,7 @@ from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 from .manager import SAVERPrimaryTierOffloadingManager, SAVERTieringOffloadingManager
 from .metrics import OffloadMetrics
 from .policy import SAVERPolicyCoordinator
-from .ssd_tier import SAVERSSDSecondaryTier
+from .ssd_tier import SAVERSSDSecondaryTier, ssd_backing_capacity_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -461,7 +461,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     self,
                     primary.get_kv_memoryview(),
                     root_dir=self.ssd_root,
-                    capacity_bytes=self.ssd_bytes,
+                    capacity_bytes=ssd_backing_capacity_bytes(
+                        self.ssd_bytes,
+                        self.kv_bytes_per_offloaded_block,
+                    ),
                     n_read_threads=int(self.extra_config.get("ssd_read_threads", 0)),
                     n_write_threads=int(self.extra_config.get("ssd_write_threads", 0)),
                     max_pending_jobs=(

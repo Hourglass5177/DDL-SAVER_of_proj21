@@ -43,6 +43,11 @@ _SLOT_HEADER = struct.Struct("<8sI32sIiII")
 _IOV_MAX = int(os.sysconf("SC_IOV_MAX"))
 
 
+def ssd_backing_capacity_bytes(payload_bytes: int, block_bytes: int) -> int:
+    """Return slab bytes for the physical KV slots in a payload budget."""
+    return (payload_bytes // block_bytes) * (block_bytes + _SLOT_HEADER.size)
+
+
 def _key_parts(key: OffloadKey) -> tuple[bytes, int]:
     return bytes(get_offload_block_hash(key)), int(get_offload_group_idx(key))
 

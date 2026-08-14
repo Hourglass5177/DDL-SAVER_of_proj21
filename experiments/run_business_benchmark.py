@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import shutil
@@ -31,7 +32,12 @@ from src.runtime.business_matrix import (
     validate_matrix_run,
     write_or_validate_matrix_plan,
 )
-from src.runtime.native_runner import native_result_succeeded
+from src.runtime.native_profile import (
+    FORMAL_MAX_CONCURRENCY,
+    FORMAL_STORE_ADMISSION_MODE,
+    RUN_PROFILE_SCHEMA_VERSION,
+)
+from src.runtime.native_runner import git_identity, native_result_succeeded
 from src.runtime.scenario_scorecard import build_business_scorecard
 
 _SCRATCH_MARKER = ".saver-business-matrix-scratch-v1"
@@ -114,12 +120,42 @@ def _disk_preflight(root: Path, *, logical_block_bytes: int, ssd_blocks: int) ->
 
 
 def _existing_run(
-    root: Path, run: dict[str, Any]
+    root: Path,
+    run: dict[str, Any],
+    runtime_contract: dict[str, Any],
 ) -> tuple[bool, Any | None]:
     result_path = root / run["result_relative_path"]
     if not result_path.exists():
         return False, None
-    return True, validate_matrix_run(root=root, run=run)
+    return True, validate_matrix_run(
+        root=root,
+        run=run,
+        runtime_contract=runtime_contract,
+    )
+
+
+def _matrix_runtime_contract(args: argparse.Namespace) -> dict[str, Any]:
+    tier = TIER_PROFILE_REGISTRY[args.tier_profile]
+    gpu_blocks, cpu_blocks, ssd_blocks = tier.tier_blocks
+    identity = git_identity()
+    return {
+        "schema_version": RUN_PROFILE_SCHEMA_VERSION,
+        "model_path": str(args.model_path.resolve()),
+        "repo_path": str(REPO.resolve()),
+        "git_commit": identity["commit"],
+        "git_dirty": identity["dirty"],
+        "vllm_version": importlib.metadata.version("vllm"),
+        "gpu_blocks": gpu_blocks,
+        "cpu_bytes": cpu_blocks * args.logical_block_bytes,
+        "ssd_bytes": ssd_blocks * args.logical_block_bytes,
+        "logical_block_bytes": args.logical_block_bytes,
+        "block_tokens": tier.block_tokens,
+        "max_concurrency": FORMAL_MAX_CONCURRENCY,
+        "worker_world_size": 1,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "served_model_name": args.served_model_name,
+        "store_admission_mode": FORMAL_STORE_ADMISSION_MODE,
+    }
 
 
 def _native_command(
@@ -175,6 +211,7 @@ def _execute_run(
     trace_path: Path,
     manifest_path: Path,
     event_path: Path,
+    runtime_contract: dict[str, Any],
 ) -> None:
     final_result = root / run["result_relative_path"]
     final_dir = final_result.parent
@@ -234,7 +271,11 @@ def _execute_run(
     final_dir.parent.mkdir(parents=True, exist_ok=True)
     os.replace(attempt, final_dir)
     result = json.loads(final_result.read_text(encoding="utf-8"))
-    validate_matrix_run(root=root, run=run)
+    validate_matrix_run(
+        root=root,
+        run=run,
+        runtime_contract=runtime_contract,
+    )
 
 
 def execute_matrix(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, Any]:
@@ -249,6 +290,7 @@ def execute_matrix(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, 
         local_files_only=True,
     )
     tier = TIER_PROFILE_REGISTRY[args.tier_profile]
+    runtime_contract = plan["runtime_contract"]
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for run in plan["runs"]:
         grouped[(run["scenario_id"], run["point_id"])].append(run)
@@ -258,7 +300,7 @@ def execute_matrix(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, 
         for runs in grouped.values():
             pending = []
             for run in runs:
-                complete, _spec = _existing_run(root, run)
+                complete, _spec = _existing_run(root, run, runtime_contract)
                 if complete:
                     completed_count += 1
                 else:
@@ -295,6 +337,7 @@ def execute_matrix(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, 
                     trace_path=trace_path,
                     manifest_path=manifest_path,
                     event_path=event_path,
+                    runtime_contract=runtime_contract,
                 )
                 executed_count += 1
                 completed_count += 1
@@ -320,7 +363,13 @@ def execute_matrix(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, 
         if not result_path.exists():
             matrix_complete = False
             continue
-        specs.append(validate_matrix_run(root=root, run=run))
+        specs.append(
+            validate_matrix_run(
+                root=root,
+                run=run,
+                runtime_contract=runtime_contract,
+            )
+        )
         completed_count += 1
     scorecard_path = None
     if matrix_complete and plan["complete_scorecard_matrix"] is True:
@@ -388,11 +437,13 @@ def main(argv: list[str] | None = None) -> int:
     root = args.output_root.resolve()
     _require_external_output_root(root)
     root.mkdir(parents=True, exist_ok=True)
+    runtime_contract = _matrix_runtime_contract(args)
     plan = build_business_matrix_plan(
         tier_profile_id=args.tier_profile,
         context_limit=args.context_limit,
         trace_request_count=args.trace_request_count,
         pressure_intensity=args.pressure_intensity,
+        runtime_contract=runtime_contract,
         scenario_ids=args.catalogs,
         arm_ids=args.arms,
     )

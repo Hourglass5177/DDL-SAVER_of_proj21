@@ -20,7 +20,7 @@ from experiments.workload_generation import (
 from .benchmark_arms import BENCHMARK_ARMS, validate_bound_arm
 from .scenario_scorecard import NativeResult
 
-MATRIX_PLAN_SCHEMA_VERSION = "saver.business-matrix-plan.v2"
+MATRIX_PLAN_SCHEMA_VERSION = "saver.business-matrix-plan.v3"
 MATRIX_SCENARIOS = (*BUSINESS_SCENARIO_IDS, *BUSINESS_GUARDRAIL_IDS)
 MATRIX_ARMS = ("lru", "regret2_two", "regret2_three")
 
@@ -56,6 +56,7 @@ def build_business_matrix_plan(
     context_limit: int,
     trace_request_count: int,
     pressure_intensity: float,
+    runtime_contract: Mapping[str, Any],
     scenario_ids: Sequence[str] = MATRIX_SCENARIOS,
     arm_ids: Sequence[str] = MATRIX_ARMS,
 ) -> dict[str, Any]:
@@ -76,6 +77,9 @@ def build_business_matrix_plan(
         raise ValueError("matrix arms must be registered with LRU first")
     if tier_profile_id not in TIER_PROFILE_REGISTRY:
         raise ValueError("matrix tier profile is not registered")
+    runtime = dict(runtime_contract)
+    if not runtime:
+        raise ValueError("matrix runtime contract is required")
     sweep = _working_set_sweep(tier_profile_id)
     runs: list[dict[str, Any]] = []
     for scenario_id in scenarios:
@@ -119,6 +123,7 @@ def build_business_matrix_plan(
             "trace_request_count": trace_request_count,
             "pressure_intensity": pressure_intensity,
         },
+        "runtime_contract": runtime,
         "working_set_sweep": list(sweep),
         "reportable": trace_request_count >= 800,
         "complete_scorecard_matrix": (
@@ -139,7 +144,12 @@ def write_or_validate_matrix_plan(path: Path, plan: Mapping[str, Any]) -> None:
     _atomic_json(path, plan)
 
 
-def validate_matrix_run(*, root: Path, run: Mapping[str, Any]) -> NativeResult:
+def validate_matrix_run(
+    *,
+    root: Path,
+    run: Mapping[str, Any],
+    runtime_contract: Mapping[str, Any],
+) -> NativeResult:
     result_path = root / str(run["result_relative_path"])
     result = json.loads(result_path.read_text(encoding="utf-8"))
     if not isinstance(result, dict):
@@ -147,10 +157,12 @@ def validate_matrix_run(*, root: Path, run: Mapping[str, Any]) -> NativeResult:
     run_contract = result.get("run_contract")
     workload = result.get("workload_contract")
     registered = result.get("registered_workload")
+    run_profile = result.get("run_profile")
     if (
         not isinstance(run_contract, Mapping)
         or not isinstance(workload, Mapping)
         or not isinstance(registered, Mapping)
+        or not isinstance(run_profile, Mapping)
         or result.get("arm_id") != run.get("arm_id")
         or run_contract.get("benchmark_arm_id") != run.get("arm_id")
         or run_contract.get("scenario_id") != run.get("scenario_id")
@@ -160,6 +172,10 @@ def validate_matrix_run(*, root: Path, run: Mapping[str, Any]) -> NativeResult:
         or workload.get("axis_selection") != run.get("axis_selection")
         or registered.get("scenario_id") != run.get("scenario_id")
         or registered.get("point_id") != run.get("point_id")
+        or any(
+            run_profile.get(field) != value
+            for field, value in runtime_contract.items()
+        )
     ):
         raise ValueError("native matrix result fields differ from the plan")
     validate_bound_arm(str(run["arm_id"]), run_contract)

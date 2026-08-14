@@ -21,6 +21,8 @@ from src.runtime.business_matrix import (
     write_or_validate_matrix_plan,
 )
 
+_RUNTIME_CONTRACT = {"logical_block_bytes": 256, "git_commit": "fixture"}
+
 
 def test_full_registered_plan_is_exactly_ten_scenarios_by_ten_points_by_three_arms():
     plan = build_business_matrix_plan(
@@ -28,6 +30,7 @@ def test_full_registered_plan_is_exactly_ten_scenarios_by_ten_points_by_three_ar
         context_limit=8192,
         trace_request_count=800,
         pressure_intensity=1.0,
+        runtime_contract=_RUNTIME_CONTRACT,
     )
 
     assert plan["scenario_order"] == list(MATRIX_SCENARIOS)
@@ -54,6 +57,7 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
             context_limit=8192,
             trace_request_count=800,
             pressure_intensity=1.0,
+            runtime_contract=_RUNTIME_CONTRACT,
             scenario_ids=("longdoc",),
             arm_ids=("regret2_three",),
         )
@@ -63,6 +67,7 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
             context_limit=8192,
             trace_request_count=800,
             pressure_intensity=1.0,
+            runtime_contract=_RUNTIME_CONTRACT,
             scenario_ids=("longdoc",),
             arm_ids=("regret2_three", "lru"),
         )
@@ -72,6 +77,7 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
         context_limit=8192,
         trace_request_count=160,
         pressure_intensity=1.0,
+        runtime_contract=_RUNTIME_CONTRACT,
         scenario_ids=("longdoc",),
         arm_ids=("lru", "regret2_three"),
     )
@@ -86,6 +92,7 @@ def test_matrix_plan_is_immutable_on_resume(tmp_path: Path):
         context_limit=8192,
         trace_request_count=160,
         pressure_intensity=1.0,
+        runtime_contract=_RUNTIME_CONTRACT,
         scenario_ids=("longdoc",),
         arm_ids=("lru",),
     )
@@ -93,7 +100,7 @@ def test_matrix_plan_is_immutable_on_resume(tmp_path: Path):
     write_or_validate_matrix_plan(path, plan)
     write_or_validate_matrix_plan(path, plan)
     changed = json.loads(json.dumps(plan))
-    changed["runs"][0]["arm_id"] = "regret2_three"
+    changed["runtime_contract"]["logical_block_bytes"] = 512
     with pytest.raises(ValueError, match="differs"):
         write_or_validate_matrix_plan(path, changed)
 
@@ -206,6 +213,7 @@ def test_unqualified_native_result_is_retained_as_last_failure(
             trace_path=tmp_path / "trace.jsonl",
             manifest_path=tmp_path / "manifest.json",
             event_path=tmp_path / "events.jsonl",
+            runtime_contract={},
         )
 
     failures = list((root / "failures").iterdir())

@@ -50,6 +50,24 @@ _GROUP_FIELDS = (
     "trace_request_count",
     "pressure_intensity",
 )
+_MATRIX_PROFILE_FIELDS = (
+    "schema_version",
+    "model_path",
+    "repo_path",
+    "git_commit",
+    "git_dirty",
+    "vllm_version",
+    "gpu_blocks",
+    "cpu_bytes",
+    "ssd_bytes",
+    "logical_block_bytes",
+    "block_tokens",
+    "max_concurrency",
+    "worker_world_size",
+    "gpu_memory_utilization",
+    "served_model_name",
+    "store_admission_mode",
+)
 _RESOURCE_PATHS = {
     "cpu_cores_mean": ("process_tree", "cpu_cores_mean"),
     "rss_peak_bytes": ("process_tree", "rss_peak_bytes"),
@@ -762,6 +780,19 @@ def _sweep_values(run: _Run) -> tuple[int, ...]:
 def _group_scorecard(
     group_runs: Sequence[_Run],
 ) -> dict[str, Any]:
+    reference_profile = group_runs[0].result.get("run_profile")
+    if not isinstance(reference_profile, Mapping):
+        raise TypeError("native result has no run profile")
+    expected_profile = {
+        field: reference_profile.get(field) for field in _MATRIX_PROFILE_FIELDS
+    }
+    for run in group_runs[1:]:
+        profile = run.result.get("run_profile")
+        if not isinstance(profile, Mapping) or any(
+            profile.get(field) != value
+            for field, value in expected_profile.items()
+        ):
+            raise ValueError("capacity sweep does not share one runtime profile")
     by_point: dict[int, dict[str, _Run]] = defaultdict(dict)
     for run in group_runs:
         if run.arm_id in by_point[run.working_set_blocks]:

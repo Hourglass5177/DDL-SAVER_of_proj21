@@ -34,6 +34,22 @@ from src.integration.vllm.offloading.policy import (
 from src.integration.vllm.offloading.ssd_tier import SAVERSSDSecondaryTier
 
 
+def test_ssd_backing_capacity_accounts_for_every_physical_group_slot() -> None:
+    physical_block_bytes = 256
+    logical_blocks = 224
+    groups = 2
+    payload_bytes = logical_blocks * groups * physical_block_bytes
+
+    backing_bytes = ssd_module.ssd_backing_capacity_bytes(
+        payload_bytes,
+        physical_block_bytes,
+    )
+
+    assert backing_bytes // (
+        physical_block_bytes + ssd_module._SLOT_HEADER.size
+    ) == logical_blocks * groups
+
+
 def _key(seed: int, group: int = 0) -> bytes:
     return bytes([seed]) * 16 + group.to_bytes(4, "big")
 
