@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -212,6 +213,19 @@ def _wait_for_server(proc: subprocess.Popen, host: str, port: int, timeout: floa
             pass
         time.sleep(0.5)
     raise TimeoutError("vLLM startup timed out")
+
+
+def _ensure_server_port_free(host: str, port: int) -> None:
+    """Reject an already-listening endpoint instead of reusing a stale server."""
+    try:
+        with socket.create_connection((host, port), timeout=0.25):
+            pass
+    except OSError:
+        return
+    raise RuntimeError(
+        f"native runner port {host}:{port} is already in use; "
+        "refusing to reuse an unowned server"
+    )
 
 
 def _stop_server(proc: subprocess.Popen) -> None:
@@ -1715,6 +1729,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     measured_saver_metrics: dict[str, Any] = {}
     from src.integration.vllm.offloading.metrics import aggregate_metrics
 
+    _ensure_server_port_free(args.host, args.port)
     with server_log.open("w", encoding="utf-8") as log:
         proc = subprocess.Popen(
             command,

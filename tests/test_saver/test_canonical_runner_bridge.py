@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -28,6 +29,7 @@ from src.runtime.adaptive_metrics import (
 from src.runtime.adaptive_trace import load_trace, verify_canonical_token_lcp
 from src.runtime.native_runner import (
     _completion,
+    _ensure_server_port_free,
     _model_for_request,
     arrival_offsets,
     build_output_qualification,
@@ -46,6 +48,19 @@ from src.runtime.native_runner import (
     select_output_probe_target,
     validate_native_geometry,
 )
+
+
+def test_native_runner_rejects_an_already_listening_server_port() -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with pytest.raises(RuntimeError, match="already in use"):
+            _ensure_server_port_free("127.0.0.1", port)
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        unused_port = unused.getsockname()[1]
+    _ensure_server_port_free("127.0.0.1", unused_port)
 
 
 class _CharacterTokenizer:
