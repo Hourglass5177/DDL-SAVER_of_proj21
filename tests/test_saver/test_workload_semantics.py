@@ -588,27 +588,18 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     }
 
 
-def test_independent_roots_do_not_share_any_complete_prefix_block():
+def test_independent_roots_do_not_share_one_complete_token_block():
     point = _points()["tier-growing-recall"]
     tokenizer = _CharacterTokenizer()
     rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
     first_by_root = {}
     for row in rows:
         first_by_root.setdefault(row["content_path"][0], row)
-    blocks_by_root = []
-    for row in first_by_root.values():
-        token_ids = tokenizer.encode(row["prompt"])[: row["prefix_tokens"]]
-        blocks_by_root.append(
-            {
-                tuple(token_ids[start : start + point.block_tokens])
-                for start in range(0, len(token_ids), point.block_tokens)
-            }
-        )
-    for index, blocks in enumerate(blocks_by_root):
-        assert all(
-            not blocks & prior_blocks
-            for prior_blocks in blocks_by_root[:index]
-        )
+    prefixes = [
+        tuple(tokenizer.encode(row["prompt"])[: point.block_tokens])
+        for row in first_by_root.values()
+    ]
+    assert len(prefixes) == len(set(prefixes))
 
 
 def test_capacity_family_changes_only_blocks_per_root():

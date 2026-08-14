@@ -903,6 +903,8 @@ def test_regret2_capacity_search_rejects_gpu_resident_probe_start(tmp_path) -> N
                 capacity_comparison="regret2_experts",
             )
         )
+
+
 def test_capacity_runner_inherits_closed_pairwise_points_without_native(
     tmp_path, monkeypatch
 ) -> None:
