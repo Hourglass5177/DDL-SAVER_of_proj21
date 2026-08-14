@@ -27,7 +27,10 @@
   零请求 drain step；最后 completion 的 one-shot latch 保证至少再推进一次完整 manager drain。quiescence
   reducer 对五项状态只接受精确整数零。scheduler 和 profile 规定的每个 worker rank 分别上报实际模块路径；
   rank 缺失、重复 PID 或 world size 不一致时结果不合格。
-- matrix resume 直接核对场景、容量点、arm、profile 字段和完成状态，不使用内容摘要或内容封存。
+- matrix plan v3 直接绑定场景、容量点、arm、commit/dirty、模型、vLLM、逻辑块字节和公共 tier 资源；resume
+  直接比较这些字段和完成状态，不使用内容摘要或内容封存。scorecard 还要求同一容量轴共享同一公共 profile。
+- `ssd_bytes_to_use` 表示可用 KV payload；SSD tier 在已知物理 block 和 KV-group 数后，为每个 run-slab 槽补足
+  60-byte 元数据空间，避免登记 224 个逻辑块却实际只有 223 个槽，并自然覆盖多 KV-group 模型。
 - scorecard 每个场景固定输出五个指标组：跨请求有效上下文容量、连续物理复用率、总 token 吞吐、外部 KV 访问
   延迟、资源使用；不跨场景平均。
 
@@ -35,6 +38,7 @@
 
 2026-08-15 在 `proj21-vllm` 环境完成 Release 全仓复核：`662 passed, 20 warnings`（12:04）。受影响文件 Ruff、
 `compileall` 和 `git diff --check` 通过；违规的内容摘要与内容封存实现已从 `src/experiments/tests` 删除。
+随后针对 SSD 精确容量与 matrix 恢复绑定完成 `61 passed, 20 warnings` 的定向复核。
 测试通过不等于云端性能收益，只有完整 8+2 scorecard 产生后才可讨论五指标结论：
 
 ```bash
@@ -48,6 +52,9 @@ git diff --check
 ## 当前唯一任务
 
 已完成且不重做：本地 8+2 workload/matrix 重构、v2 排空修复、GPU 有界第三专家接入、摘要/内容封存体系删除和
-Release 全仓复核。下一步是在云端独立干净目录验证补丁与模型环境，先运行一个 160-request 单点 LRU smoke；
-smoke 的输出、quiescence、资源采样或磁盘增长不合格则停止正式矩阵并修复，全部合格后才启动可恢复的 8+2 三臂
-矩阵。第三专家收益在云端结果产生前保持“尚未证实”。
+Release 全仓复核。云端独立目录的首个 160-request LongDoc/LRU smoke 已闭合：160/160 请求成功，连续物理复用
+`29376/29376=100%`，总 token 吞吐 `1640.86 token/s`，外部 KV 访问延迟
+`1681.42 us/physical-key-block`；实际 cache geometry 为 GPU/CPU/SSD=`160/192/224`，event barrier、quiescence、
+输出资格、tier pressure 与资源采样均有效。该点 WSS=144，属于低压正确性 smoke，不能用于性能收益结论。
+下一步是运行一个跨 CPU/SSD 的三臂代表点，再决定是否启动可恢复的 8+2 正式矩阵。第三专家收益在三臂云端结果
+产生前保持“尚未证实”。
