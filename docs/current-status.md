@@ -217,3 +217,15 @@ ERC-vs-LRU/ERC-vs-reuse paired budget，不更新 live score、选择计数、ba
 shadow 容量不足仅丢弃样本。新增 committed-live/provisional-shadow 交错与容量 1 压力回归；独立复核确认三项
 缺陷闭合且 live feedback delay 与二专家等价，最终全仓为 `709 passed, 20 warnings`。下一步提交、同步云端，
 只重复同一 LongDoc/WSS=576/n800 三专家固定点。
+
+云端等价 commit `7906c39` 的双通道固定点完成并首次通过新 output 合同：800/800 请求成功，目标 727 实际从
+SSD promotion 恢复 1,152 tokens，输出与 reference 一致。但性能不晋级：连续物理复用
+`396176/625536=63.33%`，吞吐 `6026.10 token/s`，mean TTFT `1623.9 ms`，mean dispatch lag `81.0 ms`；
+相对冻结二专家分别为 `-1.81` 个百分点、`-1.19%`、`+149.0%` 和 `+771.9%`。ERC 2,020 次机会中只规划
+7 次、2 次 eligible、0 次选择/应用，因此退化不能归因于第三专家接管。
+
+事件时序定位到最早真实动作分叉在 request 41，恢复分叉在 request 54，大规模 dispatch backlog 到 request 80
+才出现；backlog 是放大器，不是首因。正式三专家 arm 独有的 prefix-closure shadow 从 request 0 起执行约
+348k 次 lookup、23.5k 次候选 closure 查询和 800 次 chain replay，而 ERC planner 仅 7 次/218 frontier nodes。
+下一严格单变量是将正式 arm 的 `prefix_closure_mode` 从 `shadow` 改为 `off`；prefix-closure 仍保留为显式诊断，
+不删除实现。该改动不触碰 ERC 双通道、prior、cadence、risk budget、反馈或三级数据面，只重复一次冻结固定点。
