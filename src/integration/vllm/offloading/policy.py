@@ -680,6 +680,20 @@ class SAVERPolicyCoordinator:
                 reason=reason,
             )
 
+    def _complete_prefix_closure_gpu_decision(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, int, OffloadKey | None]],
+        selected_keys: Sequence[OffloadKey],
+    ) -> None:
+        adapter = self._prefix_closure
+        if adapter is None:
+            return
+        if self.prefix_closure_mode == "shadow":
+            adapter.record_gpu_decision(request_id, candidates, selected_keys)
+        else:
+            adapter.synchronize_physical_events()
+
     def censor_prefix_request(
         self,
         request_id: str,
@@ -2449,8 +2463,6 @@ class SAVERPolicyCoordinator:
         groups: tuple[_Regret2CandidateGroup, ...],
         tier: str,
     ) -> dict[bytes, tuple[float, int, int, int, int, int]] | None:
-        if self._prefix_closure is not None:
-            self._prefix_closure.synchronize_physical_events()
         index = self.prefix_closure_index
         if self.prefix_closure_mode != "online" or index is None:
             return None
@@ -2495,8 +2507,6 @@ class SAVERPolicyCoordinator:
         required_units: int,
         candidates: tuple[ResidentCandidate, ...],
     ) -> ResidentCandidatePlan | None:
-        if self._prefix_closure is not None:
-            self._prefix_closure.synchronize_physical_events()
         index = self.prefix_closure_index
         if self.prefix_closure_mode != "online" or index is None:
             return None
@@ -3775,15 +3785,9 @@ class SAVERPolicyCoordinator:
                 )
             return None, None
         if not self.victim_selection_enabled:
-            if (
-                self.prefix_closure_mode == "shadow"
-                and self._prefix_closure is not None
-            ):
-                self._prefix_closure.record_gpu_decision(
-                    request_id,
-                    candidate_rows,
-                    cached_native,
-                )
+            self._complete_prefix_closure_gpu_decision(
+                request_id, candidate_rows, cached_native
+            )
             return None, None
         result = self.select_regret2_eviction(
             candidate_cached_keys,
@@ -3802,15 +3806,9 @@ class SAVERPolicyCoordinator:
                 (selection_done_ns - candidate_done_ns) / 1_000.0,
             )
         if result is None:
-            if (
-                self.prefix_closure_mode == "shadow"
-                and self._prefix_closure is not None
-            ):
-                self._prefix_closure.record_gpu_decision(
-                    request_id,
-                    candidate_rows,
-                    cached_native,
-                )
+            self._complete_prefix_closure_gpu_decision(
+                request_id, candidate_rows, cached_native
+            )
             if profile is not None:
                 _accumulate_hot_path(
                     profile,
@@ -3862,15 +3860,9 @@ class SAVERPolicyCoordinator:
             and self.regret2_engine is not None
             and self.regret2_engine.has_erc_shadow(token)
         ):
-            if (
-                self.prefix_closure_mode == "shadow"
-                and self._prefix_closure is not None
-            ):
-                self._prefix_closure.record_gpu_decision(
-                    request_id,
-                    candidate_rows,
-                    cached_native,
-                )
+            self._complete_prefix_closure_gpu_decision(
+                request_id, candidate_rows, cached_native
+            )
             if profile is not None:
                 _accumulate_hot_path(
                     profile,
@@ -3891,15 +3883,9 @@ class SAVERPolicyCoordinator:
                 and self.expected_recovery_mode == "online"
             ):
                 self._erc_decision_counts["missing_applications"] += 1
-            if (
-                self.prefix_closure_mode == "shadow"
-                and self._prefix_closure is not None
-            ):
-                self._prefix_closure.record_gpu_decision(
-                    request_id,
-                    candidate_rows,
-                    cached_native,
-                )
+            self._complete_prefix_closure_gpu_decision(
+                request_id, candidate_rows, cached_native
+            )
             if profile is not None:
                 _accumulate_hot_path(
                     profile,
@@ -3907,15 +3893,9 @@ class SAVERPolicyCoordinator:
                     (time.perf_counter_ns() - started_ns) / 1_000.0,
                 )
             return None, None
-        if (
-            self.prefix_closure_mode == "shadow"
-            and self._prefix_closure is not None
-        ):
-            self._prefix_closure.record_gpu_decision(
-                request_id,
-                candidate_rows,
-                selected_keys,
-            )
+        self._complete_prefix_closure_gpu_decision(
+            request_id, candidate_rows, selected_keys
+        )
         if profile is not None:
             _accumulate_hot_path(
                 profile,

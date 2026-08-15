@@ -486,3 +486,9 @@ telemetry 又对 `22340` 个候选重复查询并维护直方图，是与动作�
 当前唯一任务拆出轻量 `synchronize_physical_events()`，GPU/CPU/SSD expected-closure 查询前只 drain readiness，继续
 跳过 candidate shadow 扫描与直方图。目标是恢复 bounded-union 的动作/命中，同时保留已观察到的约 `274ms` TTFT
 下降；仍只运行一次同输入双专家。
+
+query-before-sync fixed point 继续证明时序所有权错误：physical `63.04%`、mean TTFT `851.86ms`。旧
+`record_gpu_decision()` 在 victim 选择完成后 drain，影响下一动作；提前到查询前会改变当前动作可见状态。
+
+当前唯一任务把 lightweight sync 精确放回原五个 decision-complete 调用点：shadow 模式仍完整记录，online 模式只在
+相同时序 drain，不做候选统计。删除 helper 查询前 sync；目标为恢复 bounded-union 动作并保留 no-shadow 热路径收益。
