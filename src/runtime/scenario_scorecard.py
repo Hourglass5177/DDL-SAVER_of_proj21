@@ -112,6 +112,14 @@ class _Run:
     def working_set_blocks(self) -> int:
         return int(self.selection["working_set_blocks"])
 
+    @property
+    def reusable_working_set_blocks(self) -> int:
+        return int(
+            self.workload_contract["static_eligibility"][
+                "reusable_working_set_blocks"
+            ]
+        )
+
 
 def _finite_number(value: Any, *, nonnegative: bool = True) -> bool:
     return (
@@ -950,6 +958,7 @@ def _group_scorecard(
         points.append(
             {
                 "working_set_blocks": working_set,
+                "reusable_working_set_blocks": arms["lru"].reusable_working_set_blocks,
                 "runtime_qualification": qualification,
                 "cache_hit_rate": _metric_comparison(
                     hit_values,
@@ -992,12 +1001,15 @@ def _group_scorecard(
             for working_set in sweep:
                 if qualifications[working_set][arm]["passed"] is not True:
                     break
-                boundary = working_set
+                boundary = by_point[working_set][arm].reusable_working_set_blocks
             boundaries[arm] = boundary
     lru_boundary = boundaries["lru"]
     two_boundary = boundaries["regret2_two"]
     capacity = {
-        "definition": "largest continuously runtime-passed registered sweep point",
+        "definition": (
+            "tokenizer-measured reusable blocks at the largest continuously "
+            "runtime-passed registered sweep point"
+        ),
         "unit": "reusable_working_set_blocks",
         "absolute": boundaries,
         "vs_lru_factor": {

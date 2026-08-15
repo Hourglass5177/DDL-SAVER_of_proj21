@@ -33,7 +33,9 @@
 
 每个场景、每个容量点都记录同一组五个 headline 指标，不跨场景平均：
 
-1. `cross_request_effective_context`：从最小容量点起连续通过的最大 `working_set_blocks`，并给出同组 LRU 倍率。
+1. `cross_request_effective_context`：从最小容量点起连续通过后，在边界点由 tokenizer 实测的最大可复用完整
+   prefix blocks，并给出同组 LRU 倍率。注册 `working_set_blocks` 控制内容预算；增长链和分支形成的真实历史块
+   由 manifest 单独测量，不能用内容预算替代。
 2. `cache_hit_rate`：score windows 内的连续物理 prefix reuse fraction；首个物理缺口即停止。
 3. `total_token_throughput`：成功请求的 input+output token / 实测运行时长。
 4. `external_kv_access_latency`：按物理 key block 加权的外部 KV 访问延迟；没有外部物理负载时为合法 N/A。

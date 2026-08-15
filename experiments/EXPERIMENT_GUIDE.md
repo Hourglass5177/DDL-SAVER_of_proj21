@@ -89,7 +89,8 @@ runner 只从 `--arm` 查 registry，并从 manifest/模型/仓库/环境/SSD �
 
 每个场景的每个容量点都输出同五个指标组：
 
-1. 跨请求有效上下文容量：从最小点连续通过的最大 working set 及相对 LRU 倍率；
+1. 跨请求有效上下文容量：从最小点连续通过后，取边界点 tokenizer 实测的可复用完整 prefix blocks 及相对
+   LRU 倍率；注册 working set 只是内容预算，不冒充增长链的真实物理工作集；
 2. 连续物理 prefix reuse rate；
 3. 总 token 吞吐；
 4. 按物理 key block 加权的外部 KV 访问延迟；

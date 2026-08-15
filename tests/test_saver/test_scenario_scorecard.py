@@ -440,6 +440,9 @@ def _native_run(
                 "trace_request_count": 2,
                 "pressure_intensity": 1.0,
             },
+            "static_eligibility": {
+                "reusable_working_set_blocks": working_set,
+            },
             "working_set_grid": {
                 "sweep_points": [
                     {"working_set_blocks": value} for value in _SWEEP

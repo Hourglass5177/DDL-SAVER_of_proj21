@@ -373,8 +373,8 @@ def validate_business_workload_point(point: WorkloadPointSpec) -> None:
         actual.block_count for expected, actual in zip(graph.nodes, point.nodes, strict=True)
         if expected.stable
     )
-    if stable_blocks != contract.expected_repeated_working_set_blocks:
-        raise ValueError("registered repeated working set does not match compiled blocks")
+    if stable_blocks != contract.target_repeated_content_blocks:
+        raise ValueError("registered reusable content budget does not match compiled blocks")
     counts = Counter(request.score_window for request in point.requests)
     if counts != {window.window_id: window.request_count for window in contract.windows.windows}:
         raise ValueError("business point differs from explicit window counts")
@@ -458,7 +458,7 @@ def build_business_workload(
             arrival=arrival,
             analysis_mapping=analysis,
             catalog_revision=entry.catalog_revision,
-            expected_repeated_working_set_blocks=stable_expected,
+            target_repeated_content_blocks=stable_expected,
             reportable=(
                 selection.trace_request_count >= entry.axes.minimum_reportable_trace_request_count
             ),

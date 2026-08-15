@@ -532,3 +532,9 @@ overflow；首轮仅取消 w04 后实测仍为 580，确认还需移除 w03 的�
 重新物化并核对各窗口真实容量区间，通过后依次运行该新输入的
 SQL-LRU 与 `regret2_two`。停止条件：若同一异构场景中 CPU reuse 仍降低 physical reuse，则停止阈值微调，直接
 冻结或替换 reuse 专家；若有明确正收益，再进入 RAG 与 Agent 代表点。
+
+真实 tokenizer 复核确认 w03/w04 取消合成压力后累计工作集为 `544/574`，w05 为 `595`，已准确形成三级内到
+overflow 的跃迁。随后暴露出旧合同将注册内容预算 576 强制等同于真实可复用前缀的错误：mixed 增长链和分支会
+额外形成可重复历史块，实测为 582。现已把两者分离：注册轴继续控制同 trace 内容预算，manifest 记录 tokenizer
+实测可复用 blocks，scorecard 的容量绝对值和倍率使用后者。21 项 workload/matrix/scorecard 聚焦回归通过；
+下一步重新物化同一点，通过后运行新输入 SQL-LRU 与双专家，不重复已闭合的 LongDoc。

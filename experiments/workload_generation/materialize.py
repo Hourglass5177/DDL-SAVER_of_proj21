@@ -504,13 +504,6 @@ def _build_business_workload_contract(
         block_tokens=point.block_tokens,
         score_windows=contract.windows.score_windows,
     )
-    if (
-        block_measurement["repeated_unique_complete_blocks"]
-        != contract.expected_repeated_working_set_blocks
-    ):
-        raise ValueError(
-            "tokenizer-derived repeated working set differs from the code-bound contract"
-        )
     max_prompt_tokens = max(int(row["prompt_tokens"]) for row in rows)
     max_request_tokens = max(
         int(row["prompt_tokens"]) + int(row["output_tokens"])
@@ -598,11 +591,11 @@ def _build_business_workload_contract(
                 if sweep_point.tier_profile_id
                 == contract.selection.tier_profile_id
             ],
-            "arm_boundary_metric": "maximum_runtime_passed_working_set_blocks",
+            "arm_boundary_metric": "maximum_runtime_passed_reusable_blocks",
             "effective_context_extension_metric": {
                 "name": "cross_request_effective_context_extension_multiplier",
-                "numerator": "arm_maximum_runtime_passed_working_set_blocks",
-                "denominator": "same_group_lru_maximum_runtime_passed_working_set_blocks",
+                "numerator": "arm_maximum_runtime_passed_reusable_blocks",
+                "denominator": "same_group_lru_maximum_runtime_passed_reusable_blocks",
                 "group_by": [
                     "catalog_id",
                     "tier_profile_id",

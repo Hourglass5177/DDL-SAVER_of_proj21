@@ -454,7 +454,7 @@ class BusinessWorkloadContractSpec:
     arrival: ArrivalProcessSpec
     analysis_mapping: tuple[RequestAnalysisSpec, ...]
     catalog_revision: str
-    expected_repeated_working_set_blocks: int
+    target_repeated_content_blocks: int
     reportable: bool
     schema_version: str = BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION
 
@@ -469,7 +469,7 @@ class BusinessWorkloadContractSpec:
             or not self.catalog_revision
             or self.selection.tier_profile_id != self.tier_profile.tier_profile_id
             or self.selection.context_limit > self.tier_profile.max_model_len
-            or self.expected_repeated_working_set_blocks < 0
+            or self.target_repeated_content_blocks < 0
         ):
             raise ValueError("business workload contract identity is invalid")
         self.tier_profile.validate()
