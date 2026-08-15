@@ -596,6 +596,9 @@ class SAVERPolicyCoordinator:
         self._request_keys: dict[str, set[OffloadKey]] = {}
         self._request_order: dict[str, list[bytes]] = {}
         self._request_positions: dict[str, dict[bytes, int]] = {}
+        self._request_authoritative_positions: dict[
+            str, dict[bytes, int]
+        ] = {}
         self._active_request_ids: set[str] = set()
         self._ready_keys: dict[str, set[OffloadKey]] = {}
         self._ready_groups: dict[str, dict[bytes, set[int]]] = {}
@@ -3423,6 +3426,7 @@ class SAVERPolicyCoordinator:
         keys: Iterable[OffloadKey],
         request_id: str,
         source_by_key: dict[OffloadKey, dict[str, Any]],
+        logical_position_by_key: dict[OffloadKey, int] | None = None,
     ) -> int:
         engine = self.regret2_engine
         if engine is None and not self.expected_recovery_tracking_enabled:
@@ -3431,6 +3435,33 @@ class SAVERPolicyCoordinator:
         ssd_groups = 0
         external_groups = 0
         for group in self._complete_regret2_groups(keys):
+            logical_positions = (
+                {
+                    logical_position_by_key[key]
+                    for key in group.keys
+                    if key in logical_position_by_key
+                }
+                if logical_position_by_key is not None
+                else set()
+            )
+            logical_position = (
+                next(iter(logical_positions))
+                if len(logical_positions) == 1
+                and all(key in logical_position_by_key for key in group.keys)
+                else None
+            )
+            if logical_position is not None:
+                self._request_positions.setdefault(request_id, {})[
+                    group.content_id
+                ] = logical_position
+                self._request_authoritative_positions.setdefault(
+                    request_id, {}
+                )[group.content_id] = logical_position
+                for key in group.keys:
+                    state = self._state(key)
+                    state.token_start = logical_position * self.block_tokens
+                    state.logical_position_known = True
+                    state.request_positions[request_id] = logical_position
             if self._expected_recovery_transaction_tracking:
                 self._expected_recovery_request_complete_contents.setdefault(
                     request_id, set()
@@ -3506,6 +3537,7 @@ class SAVERPolicyCoordinator:
                 cost=cost,
                 epoch=epoch,
                 access_tier="cpu" if source == "cpu_primary" else "ssd",
+                logical_position=logical_position,
             )
         self._observe_expected_recovery_source_mix(
             ssd_groups=ssd_groups,
@@ -3839,6 +3871,9 @@ class SAVERPolicyCoordinator:
             self.content_id(key): int(position) for position, key in candidates
         }
         self.begin_request(request_id)
+        self._request_authoritative_positions.setdefault(
+            request_id, {}
+        ).update(positions)
         self._observe_order(
             (key for _position, key in candidates),
             request_id,
@@ -4103,6 +4138,9 @@ class SAVERPolicyCoordinator:
                 if not self.regret2_engine.tracks(group.content_id):
                     continue
                 recomputed_access = group.content_id in recomputed_contents
+                logical_positions = {
+                    staged[key][0] for key in group.keys
+                }
                 self.regret2_engine.observe_access(
                     request_id,
                     group.content_id,
@@ -4110,6 +4148,11 @@ class SAVERPolicyCoordinator:
                     cost=1.0 if recomputed_access else 0.0,
                     epoch=self._content_epochs.get(group.content_id),
                     access_tier="gpu",
+                    logical_position=(
+                        next(iter(logical_positions))
+                        if len(logical_positions) == 1
+                        else None
+                    ),
                 )
         for key in completed:
             staged.pop(key, None)
@@ -4293,6 +4336,18 @@ class SAVERPolicyCoordinator:
             )
         self._expected_recovery_risk_plan_cache.pop(req_id, None)
         was_active = req_id in self._active_request_ids
+        authoritative_positions = self._request_authoritative_positions.get(
+            req_id, {}
+        )
+        position_values = set(authoritative_positions.values())
+        prefix_length = None
+        if position_values:
+            candidate_prefix_length = max(position_values) + 1
+            if (
+                len(authoritative_positions) == candidate_prefix_length
+                and position_values == set(range(candidate_prefix_length))
+            ):
+                prefix_length = candidate_prefix_length
         self._active_request_ids.discard(req_id)
         self._request_order.pop(req_id, None)
         for key in self._request_keys.pop(req_id, set()):
@@ -4315,6 +4370,7 @@ class SAVERPolicyCoordinator:
                 (refresh_done_ns - finish_started_ns) / 1_000.0,
             )
         self._request_positions.pop(req_id, None)
+        self._request_authoritative_positions.pop(req_id, None)
         self._ready_keys.pop(req_id, None)
         self._ready_groups.pop(req_id, None)
         self._request_reused.pop(req_id, None)
@@ -4334,6 +4390,7 @@ class SAVERPolicyCoordinator:
             commit = self.regret2_engine.finish_request(
                 req_id,
                 commit_allowed=commit_allowed,
+                prefix_length=prefix_length,
             )
             if self.metrics is not None:
                 feedback_fields: dict[str, Any] = {
@@ -4452,6 +4509,7 @@ class SAVERPolicyCoordinator:
                 self.eviction_engine.abort_chain(generation)
             self._request_order.pop(req_id, None)
             self._request_positions.pop(req_id, None)
+            self._request_authoritative_positions.pop(req_id, None)
             for key in self._request_keys.pop(req_id, set()):
                 state = self._states.get(key)
                 if state is not None:
@@ -5019,6 +5077,7 @@ class SAVERPolicyCoordinator:
         self._request_keys.clear()
         self._request_order.clear()
         self._request_positions.clear()
+        self._request_authoritative_positions.clear()
         self._active_request_ids.clear()
         self._ready_keys.clear()
         self._ready_groups.clear()

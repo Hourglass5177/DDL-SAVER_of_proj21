@@ -180,6 +180,8 @@ class _AttributionEvent:
     source: str
     mode: str
     observed_seq: int
+    logical_position: int | None = None
+    prefix_length: int | None = None
     erc_shadow: bool = False
     clean: bool = False
 
@@ -1149,56 +1151,64 @@ class Regret2Engine:
             return "epoch_mismatch"
 
         losses = [0.0] * len(self._experts)
+        physical_miss_losses = [0.0] * len(self._experts)
+        recovery_cost_losses = [0.0] * len(self._experts)
         selected_in_plan = action.selected_expert in candidate.experts
         if selected_in_plan:
             if cost is None:
                 return "missing_cost"
-            for expert in candidate.experts:
-                share = candidate.shares[expert]
-                assert share is not None
-                losses[expert] = float(cost) * share
+            sources = (str(source),) * len(candidate.experts)
+            costs = (cost,) * len(candidate.experts)
             mode = "overlap" if len(candidate.experts) > 1 else "factual"
-            loss_tuple = tuple(losses)
-            return _LossAttribution(
-                loss_tuple,
-                str(source),
-                mode,
-                (0.0,) * len(self._experts),
-                loss_tuple,
+        else:
+            observed_tier = (
+                str(access_tier).lower()
+                if access_tier is not None
+                else _SOURCE_TIER.get(str(source))
             )
+            if observed_tier != action.tier:
+                return None
+            sources = tuple(
+                candidate.fallback_sources[expert]
+                for expert in candidate.experts
+            )
+            costs = tuple(
+                candidate.fallback_costs[expert]
+                for expert in candidate.experts
+            )
+            mode = "counterfactual"
 
-        observed_tier = (
-            str(access_tier).lower()
-            if access_tier is not None
-            else _SOURCE_TIER.get(str(source))
-        )
-        if observed_tier != action.tier:
-            return None
-        fallback_sources = {
-            candidate.fallback_sources[expert]
-            for expert in candidate.experts
-        }
-        if None in fallback_sources:
-            return "missing_source"
-        fallback_costs = {
-            candidate.fallback_costs[expert]
-            for expert in candidate.experts
-        }
-        if None in fallback_costs:
-            return "missing_cost"
-        for expert in candidate.experts:
-            fallback_cost = candidate.fallback_costs[expert]
+        normalized_sources: list[str] = []
+        for position, expert in enumerate(candidate.experts):
+            expert_source = sources[position]
+            if expert_source is None:
+                return "missing_source"
+            expert_cost = costs[position]
+            if expert_cost is None:
+                return "missing_cost"
+            normalized_source = str(expert_source).lower()
             share = candidate.shares[expert]
-            assert fallback_cost is not None
             assert share is not None
-            losses[expert] = float(fallback_cost) * share
-        loss_tuple = tuple(losses)
+            direct_loss = float(expert_cost) * share
+            losses[expert] = direct_loss
+            if normalized_source == "recompute":
+                physical_miss_losses[expert] = direct_loss
+            else:
+                recovery_cost_losses[expert] = direct_loss
+            normalized_sources.append(normalized_source)
+
+        distinct_sources = tuple(dict.fromkeys(normalized_sources))
+        attributed_source = (
+            distinct_sources[0]
+            if len(distinct_sources) == 1
+            else "mixed:" + ",".join(distinct_sources)
+        )
         return _LossAttribution(
-            loss_tuple,
-            str(next(iter(fallback_sources))),
-            "counterfactual",
-            (0.0,) * len(self._experts),
-            loss_tuple,
+            tuple(losses),
+            attributed_source,
+            mode,
+            tuple(physical_miss_losses),
+            tuple(recovery_cost_losses),
         )
 
     @staticmethod
@@ -1354,6 +1364,7 @@ class Regret2Engine:
         cost: float | None,
         epoch: int | None,
         access_tier: str | None,
+        logical_position: int | None,
         legacy: bool,
         erc_shadow: bool,
     ) -> int:
@@ -1516,6 +1527,7 @@ class Regret2Engine:
                 attributed_source,
                 mode,
                 observed_seq,
+                logical_position=logical_position,
                 erc_shadow=erc_shadow,
             )
             self._feedback_by_request.setdefault(str(request_id), []).append(event)
@@ -1533,6 +1545,7 @@ class Regret2Engine:
         cost: float | None,
         epoch: int | None,
         access_tier: str | None,
+        logical_position: int | None,
         legacy: bool,
     ) -> int:
         staged = self._stage_access_lane(
@@ -1542,6 +1555,7 @@ class Regret2Engine:
             cost=cost,
             epoch=epoch,
             access_tier=access_tier,
+            logical_position=logical_position,
             legacy=legacy,
             erc_shadow=False,
         )
@@ -1552,6 +1566,7 @@ class Regret2Engine:
             cost=cost,
             epoch=epoch,
             access_tier=access_tier,
+            logical_position=logical_position,
             legacy=False,
             erc_shadow=True,
         )
@@ -1565,6 +1580,7 @@ class Regret2Engine:
         cost: float | None,
         epoch: int | None = None,
         access_tier: str | None = None,
+        logical_position: int | None = None,
     ) -> int:
         """Stage one complete-access attribution under feedback-v2 semantics."""
 
@@ -1575,6 +1591,7 @@ class Regret2Engine:
             cost=cost,
             epoch=epoch,
             access_tier=access_tier,
+            logical_position=logical_position,
             legacy=False,
         )
 
@@ -1668,6 +1685,7 @@ class Regret2Engine:
                 cost=None,
                 epoch=epoch,
                 access_tier=access_tier,
+                logical_position=None,
                 legacy=True,
             )
         return self.observe_access(
@@ -1677,6 +1695,121 @@ class Regret2Engine:
             cost=cost if cost is None else float(cost),
             epoch=epoch,
             access_tier=access_tier,
+        )
+
+    def _effective_recovery_cost_v2_losses(
+        self,
+        committed: list[tuple[_AttributionEvent, _AppliedDecision]],
+    ) -> tuple[
+        list[tuple[float, ...] | None],
+        list[tuple[float, ...] | None],
+        list[tuple[float, ...] | None],
+        list[tuple[float, ...] | None],
+    ]:
+        active = [
+            list(event.active_losses)
+            if event.active_losses is not None
+            else None
+            for event, _action in committed
+        ]
+        baseline_v2 = [
+            list(event.baseline_v2_losses)
+            if event.baseline_v2_losses is not None
+            else None
+            for event, _action in committed
+        ]
+        recompute = [
+            list(event.physical_miss_losses)
+            if event.physical_miss_losses is not None
+            else None
+            for event, _action in committed
+        ]
+        physical_recovery = [
+            list(event.recovery_cost_losses)
+            if event.recovery_cost_losses is not None
+            else None
+            for event, _action in committed
+        ]
+        by_action: dict[tuple[int, str], list[int]] = {}
+        for index, (event, action) in enumerate(committed):
+            if (
+                self._loss_semantics != "recovery_cost_v2"
+                or event.erc_shadow
+                or action.loss_semantics != "recovery_cost_v2"
+            ):
+                continue
+            by_action.setdefault((event.token, action.tier), []).append(
+                index
+            )
+
+        for event_indices in by_action.values():
+            for expert in range(len(self._experts)):
+                recompute_events = [
+                    index
+                    for index in event_indices
+                    if recompute[index] is not None
+                    and recompute[index][expert] > 0.0
+                ]
+                if not recompute_events or any(
+                    (event := committed[index][0]).logical_position is None
+                    or event.prefix_length is None
+                    or event.logical_position < 0
+                    or event.logical_position >= event.prefix_length
+                    for index in recompute_events
+                ):
+                    continue
+                earliest = min(
+                    recompute_events,
+                    key=lambda index: (
+                        committed[index][0].logical_position,
+                        committed[index][0].observed_seq,
+                    ),
+                )
+                earliest_event = committed[earliest][0]
+                assert earliest_event.logical_position is not None
+                assert earliest_event.prefix_length is not None
+                direct_recompute = 0.0
+                for index in recompute_events:
+                    event_recompute = recompute[index]
+                    assert event_recompute is not None
+                    direct_recompute += event_recompute[expert]
+                closure_fraction = min(
+                    1.0,
+                    max(
+                        0.0,
+                        float(
+                            earliest_event.prefix_length
+                            - earliest_event.logical_position
+                        )
+                        / float(earliest_event.prefix_length),
+                    ),
+                )
+                closure_topup = max(
+                    0.0, closure_fraction - direct_recompute
+                )
+                if closure_topup == 0.0:
+                    continue
+                assert active[earliest] is not None
+                assert recompute[earliest] is not None
+                active[earliest][expert] += closure_topup
+                recompute[earliest][expert] += closure_topup
+                if baseline_v2[earliest] is not None:
+                    baseline_v2[earliest][expert] += closure_topup
+
+        return (
+            [tuple(losses) if losses is not None else None for losses in active],
+            [
+                tuple(losses) if losses is not None else None
+                for losses in baseline_v2
+            ],
+            [
+                tuple(losses) if losses is not None else None
+                for losses in recompute
+            ],
+            [
+                tuple(losses) if losses is not None else None
+                for losses in physical_recovery
+            ],
         )
 
     def _update_paired_action_clock(
@@ -1738,6 +1871,13 @@ class Regret2Engine:
                 return 0
             committed.append((event, action))
 
+        (
+            effective_active_losses,
+            effective_baseline_v2_losses,
+            effective_physical_miss_losses,
+            effective_recovery_cost_losses,
+        ) = self._effective_recovery_cost_v2_losses(committed)
+
         active_losses_by_tier = [
             [0.0] * len(self._experts) for _tier in self._tiers
         ]
@@ -1754,7 +1894,11 @@ class Regret2Engine:
         ] = [{} for _tier in self._tiers]
         paired_selection = self._uses_paired_advantage()
         pair_specs = self._paired_specs()
-        for event, action in committed:
+        for event_index, (event, action) in enumerate(committed):
+            event_active_losses = effective_active_losses[event_index]
+            event_baseline_v2_losses = effective_baseline_v2_losses[
+                event_index
+            ]
             tier_index = _TIER_DEPTH[action.tier]
             action_deltas: dict[str, float] = {}
             action_updates: set[str] = set()
@@ -1783,7 +1927,7 @@ class Regret2Engine:
                     first, second, _channel = pair_specs[pair_name]
                     if not {first, second}.issubset(action.participants):
                         continue
-                    losses = event.active_losses
+                    losses = event_active_losses
                     if losses is None or not (
                         first in candidate_experts
                         or second in candidate_experts
@@ -1794,11 +1938,11 @@ class Regret2Engine:
                     )
                     action_updates.add(pair_name)
                 continue
-            if event.active_losses is not None:
+            if event_active_losses is not None:
                 active_participants_by_tier[tier_index].update(
                     action.participants
                 )
-                for expert, loss in enumerate(event.active_losses):
+                for expert, loss in enumerate(event_active_losses):
                     active_losses_by_tier[tier_index][expert] += loss
                 active_tier_updates[tier_index] = True
                 feedback_tier_updates[tier_index] = True
@@ -1811,9 +1955,9 @@ class Regret2Engine:
                     if not {first, second}.issubset(action.participants):
                         continue
                     losses = (
-                        event.baseline_v2_losses
+                        event_baseline_v2_losses
                         if channel == "baseline_v2"
-                        else event.active_losses
+                        else event_active_losses
                     )
                     if losses is None or not (
                         first in candidate_experts
@@ -1859,8 +2003,11 @@ class Regret2Engine:
                         )
         updates = sum(feedback_tier_updates)
 
-        for event, action in committed:
-            losses = event.active_losses or event.legacy_losses
+        for event_index, (event, action) in enumerate(committed):
+            losses = (
+                effective_active_losses[event_index]
+                or event.legacy_losses
+            )
             if losses is not None and not event.erc_shadow:
                 self._attribution_events += 1
                 self._applied_loss_semantic_counts[action.loss_semantics] += 1
@@ -1878,13 +2025,13 @@ class Regret2Engine:
                     if prior_cost is None
                     else 0.8 * prior_cost + 0.2 * event_cost
                 )
-                if event.physical_miss_losses is not None:
+                if effective_physical_miss_losses[event_index] is not None:
                     self._physical_miss_loss += sum(
-                        event.physical_miss_losses
+                        effective_physical_miss_losses[event_index]
                     )
-                if event.recovery_cost_losses is not None:
+                if effective_recovery_cost_losses[event_index] is not None:
                     self._recovery_cost_loss += sum(
-                        event.recovery_cost_losses
+                        effective_recovery_cost_losses[event_index]
                     )
             action.pending_events -= 1
             self._remove_event_from_request(event)
@@ -1974,10 +2121,16 @@ class Regret2Engine:
                 erc_shadow=event.erc_shadow,
             )
 
-    def _clean_feedback(self, request_id: str) -> int:
+    def _clean_feedback(
+        self,
+        request_id: str,
+        *,
+        prefix_length: int | None,
+    ) -> int:
         events = tuple(self._feedback_by_request.get(request_id, ()))
         for event in events:
             event.clean = True
+            event.prefix_length = prefix_length
         return self._commit_request_lane(
             request_id, erc_shadow=False
         ) + self._commit_request_lane(request_id, erc_shadow=True)
@@ -2049,7 +2202,11 @@ class Regret2Engine:
             self._terminal_capacity_evictions += 1
 
     def finish_request(
-        self, request_id: str, *, commit_allowed: bool
+        self,
+        request_id: str,
+        *,
+        commit_allowed: bool,
+        prefix_length: int | None = None,
     ) -> Regret2Commit:
         request_id = str(request_id)
         prior = self._terminal_requests.get(request_id)
@@ -2073,7 +2230,10 @@ class Regret2Engine:
                 action_published, action_updates = self._commit_action(token)
                 published += action_published
                 updates += action_updates
-            updates += self._clean_feedback(request_id)
+            updates += self._clean_feedback(
+                request_id,
+                prefix_length=prefix_length,
+            )
             self._drain_legacy_requests()
             self._clean_commits += 1
         else:

@@ -394,3 +394,16 @@ n800/pressure=1 的同一输入，并依次运行 LRU、`regret2_two`。旧 LRU 
 数值。主要指标是 scored continuous physical reuse；继续条件为 action-clock 相对 LRU/旧双专家不出现超过
 0.5 个百分点的新增退化、吞吐不低于 LRU 的 97%，且输出、scored SSD promotion、event barrier 与 quiescence
 全部有效。若 action 扫描造成热路径退化，先用该 run 的 CPU/dispatch 证据定位，不进入前缀闭包候选。
+
+上述固定点已经闭合。新物化输入上的冻结 LRU 为 `422880/625536=67.60%` 连续物理复用、`6139.98 token/s`、
+mean TTFT `199.26ms`；action-clock 双专家为 `406816/625536=65.03%`、`6140.21 token/s`、`409.03ms`，两臂
+均为 800/800，输出、scored tier pressure、event barrier 与 quiescence 有效。旧 action 时钟使用同一输入和冻结
+LRU 的单次消融只有 `389312/625536=62.24%`、`6137.26 token/s`、`754.43ms`。因此 action-clock 相对旧时钟
+确定提高 `2.80` 个百分点并显著降低 TTFT，保留该语义修复；但双专家仍低于 LRU `2.57` 个百分点，不能晋级为
+最终策略。
+
+当前唯一任务进入请求级 prefix-closure feedback：复用权威逻辑位置和请求完整前缀长度，把同一 action/expert
+造成的最早缺口到前缀末端作为一次闭包损失，保持真实恢复来源、action-time fallback、per-tier budget 和现有两
+专家不变，不引入第三专家、常驻 heap 或新模式。先完成聚焦红测和关键代码审计，再只复用上述冻结 LRU 与输入运行
+一次 `regret2_two`。继续条件为连续物理复用相对 action-clock 至少提高 1 个百分点、吞吐不低于冻结 LRU 的 97%、
+正确性与运行资格有效；若有明确改善但仍未追平 LRU，先按动作与分层来源定位剩余可修根因，不直接宣布 No-Go。

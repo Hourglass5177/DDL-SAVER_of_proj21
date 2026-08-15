@@ -87,6 +87,7 @@ def test_hybrid_regret2_keeps_gpu_hook_dormant() -> None:
         policy_mode="regret2",
     )
     assert manager.gpu_apc_hook is None
+    assert manager.external_position_tracking_enabled is True
 
 
 def _activate_admission_chain(manager: SAVERPrimaryTierOffloadingManager) -> None:
@@ -1312,6 +1313,65 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
         row["external_kv_access_latency_us"]
         for row in event["key_source_classes"]
     } == {2_000.0}
+
+
+@pytest.mark.parametrize(
+    ("position_basis", "expected_positions"),
+    (
+        ("verified_lookup_prefix", "authoritative"),
+        ("prepare_key_order", None),
+    ),
+)
+def test_completed_gpu_load_passes_only_authoritative_positions_to_feedback(
+    monkeypatch, position_basis, expected_positions
+):
+    keys = [_key(60, group) for group in (0, 1)]
+    primary, tier = _Primary(2), _Secondary([])
+    primary.state.update({key: True for key in keys})
+    manager = _manager(primary, tier)
+    context = ReqContext("feedback-position")
+    positions = {key: 7 for key in keys}
+    sources = {key: {"source": "cpu_primary"} for key in keys}
+    observed = []
+    manager._coordinator.regret2_engine = SimpleNamespace(
+        cost_feedback_enabled=True
+    )
+    manager._coordinator.observe_external_load_feedback = (
+        lambda loaded, request_id, source_by_key, logical_position_by_key: (
+            observed.append(
+                (
+                    tuple(loaded),
+                    request_id,
+                    source_by_key,
+                    logical_position_by_key,
+                )
+            )
+        )
+    )
+    manager._external_gpu_load_attributions[context.req_id] = (
+        _ExternalGpuLoadAttribution(
+            sources,
+            positions,
+            position_basis,
+            True,
+        )
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.complete_load(keys, context)
+
+    assert len(observed) == 1
+    loaded, request_id, source_by_key, logical_position_by_key = observed[0]
+    assert loaded == tuple(keys)
+    assert request_id == context.req_id
+    assert source_by_key is sources
+    assert logical_position_by_key is (
+        positions if expected_positions == "authoritative" else None
+    )
 
 
 def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(

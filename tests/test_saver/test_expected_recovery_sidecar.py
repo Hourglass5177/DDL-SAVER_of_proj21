@@ -526,7 +526,9 @@ def test_shadow_does_not_change_v2_online_external_or_gpu_observe(
             cost: float | None,
             epoch: int | None = None,
             access_tier: str | None = None,
+            logical_position: int | None = None,
         ) -> int:
+            del logical_position
             assert access_tier is not None
             calls.append((source, cost, epoch, access_tier))
             return 0

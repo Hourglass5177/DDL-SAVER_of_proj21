@@ -912,6 +912,418 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
     assert batch_decision.expert == split_decision.expert == "reuse_prefix"
 
 
+def test_prefix_closure_uses_normalized_earliest_recompute_gap() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"early-gap", 1, "recompute", 1.0),
+            (b"lru-2", 2, "recompute", 1.0),
+            (b"lru-3", 3, "recompute", 1.0),
+            (b"lru-4", 4, "recompute", 1.0),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"reuse-1", 5, "recompute", 0.8),
+            (b"reuse-2", 6, "recompute", 0.8),
+            (b"reuse-3", 7, "recompute", 0.8),
+            (b"reuse-4", 8, "recompute", 0.8),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback",
+        b"early-gap",
+        source="recompute",
+        cost=1.0,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=2,
+    ) == 1
+    engine.finish_request(
+        "feedback",
+        commit_allowed=True,
+        prefix_length=8,
+    )
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert tier["scores"] == pytest.approx((-0.75, 0.0))
+    assert tier["paired_advantage_budget"] == pytest.approx({_BASE_V2: 0.75})
+    assert summary["physical_miss_loss"] == pytest.approx(0.75)
+    assert summary["recovery_cost_loss"] == 0.0
+
+
+def test_prefix_closure_does_not_double_count_nested_gaps() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"early-gap", 1, "recompute", 1.0),
+            (b"nested-gap", 2, "recompute", 1.0),
+            (b"lru-3", 3, "recompute", 1.0),
+            (b"lru-4", 4, "recompute", 1.0),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"reuse-first", 3, "recompute", 1.0),
+            (b"reuse-second", 4, "recompute", 1.0),
+            (b"reuse-third", 5, "recompute", 1.0),
+            (b"reuse-fourth", 6, "recompute", 1.0),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    for position, content_id, epoch in (
+        (2, b"early-gap", 1),
+        (5, b"nested-gap", 2),
+    ):
+        assert engine.observe_access(
+            "feedback",
+            content_id,
+            source="recompute",
+            cost=1.0,
+            epoch=epoch,
+            access_tier="gpu",
+            logical_position=position,
+        ) == 1
+    engine.finish_request(
+        "feedback",
+        commit_allowed=True,
+        prefix_length=8,
+    )
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert tier["scores"] == pytest.approx((-0.75, 0.0))
+    assert tier["paired_advantage_budget"] == pytest.approx({_BASE_V2: 0.75})
+    assert summary["physical_miss_loss"] == pytest.approx(0.75)
+    assert summary["recovery_cost_loss"] == 0.0
+
+
+@pytest.mark.parametrize("source", ("gpu_primary", "cpu_primary", "ssd_promotion"))
+def test_prefix_closure_does_not_expand_physical_recovery(source: str) -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"physical", 1, source, 0.2)),
+        _plan("reuse_prefix", (b"retained", 2, "recompute", 1.0)),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback",
+        b"physical",
+        source=source,
+        cost=0.2,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=0,
+    ) == 1
+    engine.finish_request(
+        "feedback",
+        commit_allowed=True,
+        prefix_length=4,
+    )
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert tier["scores"] == pytest.approx((-0.2, 0.0))
+    assert tier["paired_advantage_budget"] == pytest.approx({_BASE_V2: 0.2})
+    assert summary["physical_miss_loss"] == 0.0
+    assert summary["recovery_cost_loss"] == pytest.approx(0.2)
+
+
+def test_cpu_observation_keeps_action_time_ssd_fallback_cost_unexpanded() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan("lru", (b"chosen", 1, "recompute", 1.0)),
+        _plan("reuse_prefix", (b"retained", 2, "ssd_promotion", 0.2)),
+    )
+    _select_and_close(engine, "action", plans, tier="cpu")
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback",
+        b"retained",
+        source="cpu_primary",
+        cost=0.0,
+        epoch=2,
+        access_tier="cpu",
+        logical_position=0,
+    ) == 1
+    engine.finish_request(
+        "feedback",
+        commit_allowed=True,
+        prefix_length=4,
+    )
+
+    tier = engine.state_summary()["tiers"]["cpu"]
+    assert tier["scores"] == pytest.approx((0.0, -0.2))
+    assert tier["paired_advantage_budget"] == pytest.approx({_BASE_V2: -0.2})
+
+
+def test_prefix_closure_falls_back_when_recompute_positions_are_incomplete() -> None:
+    engine = Regret2Engine()
+    plans = (
+        _plan(
+            "lru",
+            (b"known", 1, "recompute", 1.0),
+            (b"unknown", 2, "recompute", 1.0),
+            (b"lru-3", 3, "recompute", 1.0),
+            (b"lru-4", 4, "recompute", 1.0),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"reuse-1", 5, "recompute", 1.0),
+            (b"reuse-2", 6, "recompute", 1.0),
+            (b"reuse-3", 7, "recompute", 1.0),
+            (b"reuse-4", 8, "recompute", 1.0),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    for content_id, epoch, position in (
+        (b"known", 1, 2),
+        (b"unknown", 2, None),
+    ):
+        assert engine.observe_access(
+            "feedback",
+            content_id,
+            source="recompute",
+            cost=1.0,
+            epoch=epoch,
+            access_tier="gpu",
+            logical_position=position,
+        ) == 1
+    engine.finish_request(
+        "feedback",
+        commit_allowed=True,
+        prefix_length=8,
+    )
+
+    tier = engine.state_summary()["tiers"]["gpu"]
+    assert tier["scores"] == pytest.approx((-0.5, 0.0))
+    assert tier["paired_advantage_budget"] == pytest.approx({_BASE_V2: 0.5})
+
+
+def test_prefix_closure_feedback_keeps_tier_budgets_isolated() -> None:
+    engine = Regret2Engine()
+    for tier, position, epoch in (("gpu", 1, 1), ("cpu", 2, 5)):
+        plans = (
+            _plan(
+                "lru",
+                (f"{tier}-gap".encode(), epoch, "recompute", 1.0),
+                (f"{tier}-lru-2".encode(), epoch + 1, "recompute", 1.0),
+                (f"{tier}-lru-3".encode(), epoch + 2, "recompute", 1.0),
+                (f"{tier}-lru-4".encode(), epoch + 3, "recompute", 1.0),
+            ),
+            _plan(
+                "reuse_prefix",
+                (f"{tier}-retained".encode(), epoch + 2, "recompute", 1.0),
+                (f"{tier}-reuse-2".encode(), epoch + 4, "recompute", 1.0),
+                (f"{tier}-reuse-3".encode(), epoch + 5, "recompute", 1.0),
+                (f"{tier}-reuse-4".encode(), epoch + 6, "recompute", 1.0),
+            ),
+        )
+        _select_and_close(engine, f"{tier}-action", plans, tier=tier)
+        engine.finish_request(f"{tier}-action", commit_allowed=True)
+
+    for tier, position, epoch in (
+        ("gpu", 1, 1),
+        ("cpu", 2, 5),
+    ):
+        assert engine.observe_access(
+            "feedback",
+            f"{tier}-gap".encode(),
+            source="recompute",
+            cost=1.0,
+            epoch=epoch,
+            access_tier=tier,
+            logical_position=position,
+        ) == 1
+    engine.finish_request(
+        "feedback",
+        commit_allowed=True,
+        prefix_length=4,
+    )
+
+    summary = engine.state_summary()["tiers"]
+    assert summary["gpu"]["paired_advantage_budget"] == pytest.approx(
+        {_BASE_V2: 0.75}
+    )
+    assert summary["cpu"]["paired_advantage_budget"] == pytest.approx(
+        {_BASE_V2: 0.5}
+    )
+    assert summary["ssd"]["paired_advantage_budget"] == {_BASE_V2: 0.0}
+
+
+def test_prefix_closure_preserves_batch_split_action_clock_equivalence() -> None:
+    def run(*, batched: bool) -> dict[str, object]:
+        engine = Regret2Engine()
+        actions = (("first", 2, 1), ("second", 4, 5))
+        for name, position, epoch in actions:
+            plans = (
+                _plan(
+                    "lru",
+                    (f"{name}-gap".encode(), epoch, "recompute", 1.0),
+                    (f"{name}-lru-2".encode(), epoch + 1, "recompute", 1.0),
+                    (f"{name}-lru-3".encode(), epoch + 2, "recompute", 1.0),
+                    (f"{name}-lru-4".encode(), epoch + 3, "recompute", 1.0),
+                ),
+                _plan(
+                    "reuse_prefix",
+                    (f"{name}-retained".encode(), epoch + 2, "recompute", 1.0),
+                    (f"{name}-reuse-2".encode(), epoch + 4, "recompute", 1.0),
+                    (f"{name}-reuse-3".encode(), epoch + 5, "recompute", 1.0),
+                    (f"{name}-reuse-4".encode(), epoch + 6, "recompute", 1.0),
+                ),
+            )
+            _select_and_close(engine, f"{name}-action", plans)
+            engine.finish_request(f"{name}-action", commit_allowed=True)
+
+        reversed_actions = tuple(reversed(actions))
+        feedback_groups = (
+            (reversed_actions,)
+            if batched
+            else tuple((action,) for action in reversed_actions)
+        )
+        for index, group in enumerate(feedback_groups):
+            request_id = f"feedback-{index}"
+            for name, position, epoch in group:
+                assert engine.observe_access(
+                    request_id,
+                    f"{name}-gap".encode(),
+                    source="recompute",
+                    cost=1.0,
+                    epoch=epoch,
+                    access_tier="gpu",
+                    logical_position=position,
+                ) == 1
+            engine.finish_request(
+                request_id,
+                commit_allowed=True,
+                prefix_length=8,
+            )
+        return engine.state_summary()["tiers"]["gpu"]
+
+    batched = run(batched=True)
+    split = run(batched=False)
+
+    assert batched["paired_advantage_budget"] == pytest.approx(
+        split["paired_advantage_budget"]
+    )
+    assert batched["paired_advantage_updates"] == split[
+        "paired_advantage_updates"
+    ] == {_BASE_V2: 2}
+    assert batched["paired_advantage_budget"] == pytest.approx(
+        {_BASE_V2: 0.75 * (63.0 / 64.0) + 0.5}
+    )
+
+
+def test_coordinator_uses_authoritative_external_position_without_expanding_it() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=1,
+        policy_mode="regret2",
+    )
+    engine = coordinator.regret2_engine
+    assert engine is not None
+    external = _offload_key(20)
+    recompute = _offload_key(21)
+    plans = (
+        _plan(
+            "lru",
+            (coordinator.content_id(external), 1, "cpu_primary", 0.2),
+            (coordinator.content_id(recompute), 1, "recompute", 1.0),
+            (b"lru-3", 2, "recompute", 1.0),
+            (b"lru-4", 3, "recompute", 1.0),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"reuse-1", 4, "recompute", 1.0),
+            (b"reuse-2", 5, "recompute", 1.0),
+            (b"reuse-3", 6, "recompute", 1.0),
+            (b"reuse-4", 7, "recompute", 1.0),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    coordinator.stage_hits(
+        "feedback",
+        (
+            (0, _offload_key(22)),
+            (3, _offload_key(23)),
+        ),
+    )
+    coordinator.stage_new_blocks("feedback", ((2, recompute),))
+    coordinator._recompute_cost_us = 100.0
+    sources = {
+        external: {
+            "source": "cpu_primary",
+            "recovery_cost_us": 20.0,
+            "residency_epoch": 1,
+        }
+    }
+    coordinator.observe_external_load_feedback(
+        (external,),
+        "feedback",
+        sources,
+        {external: 1},
+    )
+    coordinator.complete_access("feedback", 3)
+    coordinator.finish_request("feedback")
+
+    tier = engine.state_summary()["tiers"]["gpu"]
+    assert tier["scores"] == pytest.approx((-0.55, 0.0))
+    assert tier["paired_advantage_budget"] == pytest.approx({_BASE_V2: 0.55})
+
+
+def test_coordinator_incomplete_prefix_falls_back_to_direct_recompute() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=1,
+        policy_mode="regret2",
+    )
+    engine = coordinator.regret2_engine
+    assert engine is not None
+    gap = _offload_key(30)
+    plans = (
+        _plan(
+            "lru",
+            (coordinator.content_id(gap), 1, "recompute", 1.0),
+            (b"lru-2", 2, "recompute", 1.0),
+            (b"lru-3", 3, "recompute", 1.0),
+            (b"lru-4", 4, "recompute", 1.0),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"reuse-1", 5, "recompute", 1.0),
+            (b"reuse-2", 6, "recompute", 1.0),
+            (b"reuse-3", 7, "recompute", 1.0),
+            (b"reuse-4", 8, "recompute", 1.0),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    coordinator.stage_new_blocks(
+        "feedback",
+        ((1, gap), (3, _offload_key(31))),
+    )
+    coordinator.complete_access("feedback", 2)
+    coordinator.finish_request("feedback")
+
+    tier = engine.state_summary()["tiers"]["gpu"]
+    assert tier["scores"] == pytest.approx((-0.25, 0.0))
+    assert tier["paired_advantage_budget"] == pytest.approx({_BASE_V2: 0.25})
+
+
 def test_paired_advantage_same_action_candidates_match_split_feedback() -> None:
     def run(*, batched: bool) -> Regret2Engine:
         engine = Regret2Engine()

@@ -675,7 +675,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     @property
     def external_position_tracking_enabled(self) -> bool:
-        return self._coordinator.prefix_closure_enabled
+        engine = getattr(self._coordinator, "regret2_engine", None)
+        return self._coordinator.prefix_closure_enabled or bool(
+            engine is not None
+            and getattr(engine, "cost_feedback_enabled", False)
+        )
 
     @property
     def active_kv_scratch_block_ids(self) -> tuple[int, ...]:
@@ -853,7 +857,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         *,
         initial_prefill: bool,
     ) -> None:
-        if self._coordinator.prefix_closure_enabled:
+        if self.external_position_tracking_enabled:
             if (
                 isinstance(logical_block_position, bool)
                 or not isinstance(logical_block_position, int)
@@ -868,7 +872,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             position = int(logical_block_position)
         self._external_lookup_position_bases[req_id] = position
         self._external_lookup_initial_prefills[req_id] = bool(initial_prefill)
-        if self._coordinator.prefix_closure_enabled:
+        if self.external_position_tracking_enabled:
             self._external_lookup_verified_positions.pop(req_id, None)
             self._external_lookup_batch_positions[req_id] = {}
 
@@ -879,7 +883,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         relative_position: int,
     ) -> None:
         """Accept one upstream-provided offset for the immediately next lookup."""
-        if not self._coordinator.prefix_closure_enabled:
+        if not self.external_position_tracking_enabled:
             return
         base = self._external_lookup_position_bases.get(req_id)
         if (
@@ -889,11 +893,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             or relative_position < 0
             or req_id in self._external_lookup_verified_positions
         ):
-            self._coordinator.censor_prefix_request(
-                req_id,
-                reason="external_position_unverified",
-                source="external_lookup",
-            )
+            if self._coordinator.prefix_closure_enabled:
+                self._coordinator.censor_prefix_request(
+                    req_id,
+                    reason="external_position_unverified",
+                    source="external_lookup",
+                )
             self._external_lookup_verified_positions.pop(req_id, None)
             return
         self._external_lookup_verified_positions[req_id] = (
@@ -910,21 +915,23 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             req_id, None
         )
         if verified is None or verified[0] != key:
-            self._coordinator.censor_prefix_request(
-                req_id,
-                reason="external_position_unverified",
-                source="external_lookup",
-            )
+            if self._coordinator.prefix_closure_enabled:
+                self._coordinator.censor_prefix_request(
+                    req_id,
+                    reason="external_position_unverified",
+                    source="external_lookup",
+                )
             return None
         logical_position = verified[1]
         positions = self._external_lookup_batch_positions.setdefault(req_id, {})
         prior = positions.get(key)
         if prior is not None and prior != logical_position:
-            self._coordinator.censor_prefix_request(
-                req_id,
-                reason="external_position_conflict",
-                source="external_lookup",
-            )
+            if self._coordinator.prefix_closure_enabled:
+                self._coordinator.censor_prefix_request(
+                    req_id,
+                    reason="external_position_conflict",
+                    source="external_lookup",
+                )
             positions[key] = None
         elif key not in positions:
             positions[key] = logical_position
@@ -1100,11 +1107,14 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         req_id = req_context.req_id
-        if self._coordinator.prefix_closure_enabled:
+        if self.external_position_tracking_enabled:
             logical_position = self._consume_external_lookup_position(
                 req_id, key
             )
-            if logical_position is not None:
+            if (
+                logical_position is not None
+                and self._coordinator.prefix_closure_enabled
+            ):
                 self._coordinator.observe_prefix_lookup(
                     key,
                     req_id,
@@ -2244,6 +2254,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     key_list,
                     req_context.req_id,
                     attribution.source_by_key,
+                    (
+                        None
+                        if attribution.position_basis == "prepare_key_order"
+                        else attribution.logical_position_by_key
+                    ),
                 )
 
     def complete_store(
