@@ -10,6 +10,9 @@ _THREE_EXPERTS = (
     "reuse_prefix",
     "expected_recovery_cost",
 )
+_BASE_V2 = "base_v2_reuse_over_lru"
+_ERC_ACTIVE_LRU = "erc_active_over_lru"
+_ERC_ACTIVE_REUSE = "erc_active_over_reuse"
 
 
 def _plan(
@@ -113,6 +116,243 @@ def test_v3_action_lambda_is_not_double_normalized_for_large_actions() -> None:
     assert engine.state_summary()["tiers"]["gpu"]["scores"] == pytest.approx(
         (-0.02, 0.0)
     )
+
+
+def test_base_budget_timing_matches_two_and_three_expert_actions() -> None:
+    two = Regret2Engine()
+    three = _v3_engine(experts=_THREE_EXPERTS)
+    selected: list[tuple[str, str]] = []
+
+    for index, cost in enumerate((0.6, 0.6, 0.6)):
+        plans = (
+            _plan(
+                "lru",
+                (f"lru-{index}".encode(), 1, 10 + index, "cpu_primary", 0.2),
+            ),
+            _plan(
+                "reuse_prefix",
+                (f"reuse-{index}".encode(), 1, 20 + index, "recompute", 0.8),
+            ),
+        )
+        triple = plans + (
+            _plan(
+                "expected_recovery_cost",
+                (f"erc-{index}".encode(), 1, 30 + index, "cpu_primary", 0.1),
+            ),
+        )
+        round_selected = []
+        for name, engine, action_plans in (
+            ("two", two, plans),
+            ("three", three, triple),
+        ):
+            decision = engine.select(
+                "gpu", f"{name}-action-{index}", action_plans
+            )
+            assert decision is not None
+            round_selected.append(decision.expert)
+            assert engine.close_applied(
+                decision.token,
+                decision.plan.logical_content_ids,
+                decision.plan.release_units,
+            )
+            engine.finish_request(
+                f"{name}-action-{index}", commit_allowed=True
+            )
+            assert engine.observe_access(
+                f"{name}-feedback-{index}",
+                decision.plan.logical_content_ids[0],
+                source="cpu_primary",
+                cost=cost,
+                epoch=decision.plan.residency_epochs[0],
+            ) == 1
+            engine.finish_request(
+                f"{name}-feedback-{index}", commit_allowed=True
+            )
+        selected.append(tuple(round_selected))
+        two_budget = two.state_summary()["tiers"]["gpu"][
+            "paired_advantage_budget"
+        ][_BASE_V2]
+        three_budget = three.state_summary()["tiers"]["gpu"][
+            "paired_advantage_budget"
+        ][_BASE_V2]
+        assert three_budget == pytest.approx(two_budget)
+
+    assert selected == [("lru", "lru"), ("lru", "lru"), ("reuse_prefix",) * 2]
+
+
+def test_formal_v3_active_cost_and_v2_shadow_train_separate_budgets() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 0.8)),
+        _plan(
+            "expected_recovery_cost",
+            (b"erc", 1, 3, "cpu_primary", 0.1),
+        ),
+    )
+    _select_and_commit(engine, plans)
+    assert engine.observe_access(
+        "feedback",
+        b"chosen",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=1,
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert tier["scores_by_expert"] == pytest.approx(
+        {"lru": -0.02, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0}
+    )
+    assert tier["paired_advantage_budget"] == pytest.approx(
+        {_BASE_V2: 0.4, _ERC_ACTIVE_LRU: 0.02, _ERC_ACTIVE_REUSE: 0.0}
+    )
+    assert tier["paired_advantage_updates"] == {
+        _BASE_V2: 1,
+        _ERC_ACTIVE_LRU: 1,
+        _ERC_ACTIVE_REUSE: 0,
+    }
+    assert summary["normalized_cost_emas"] == pytest.approx(
+        {"cpu_primary": 0.02}
+    )
+
+
+def test_pair_relevance_uses_candidate_experts_not_action_roster() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    plans = (
+        _plan("lru", (b"lru", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 0.8)),
+        _plan(
+            "expected_recovery_cost",
+            (b"erc-only", 1, 3, "cpu_primary", 0.4),
+        ),
+    )
+    _select_and_commit(engine, plans)
+    assert engine.observe_access(
+        "feedback",
+        b"erc-only",
+        source="gpu_primary",
+        cost=0.0,
+        epoch=3,
+        access_tier="gpu",
+    ) == 1
+    engine.finish_request("feedback", commit_allowed=True)
+
+    tier = engine.state_summary()["tiers"]["gpu"]
+    assert tier["paired_advantage_budget"] == pytest.approx(
+        {_BASE_V2: 0.0, _ERC_ACTIVE_LRU: -0.02, _ERC_ACTIVE_REUSE: -0.02}
+    )
+    assert tier["paired_advantage_updates"] == {
+        _BASE_V2: 0,
+        _ERC_ACTIVE_LRU: 1,
+        _ERC_ACTIVE_REUSE: 1,
+    }
+
+
+def test_sparse_subsets_update_only_pairs_with_both_plans() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    lru_erc = (
+        _plan("lru", (b"lru-only", 1, 1, "recompute", 1.0)),
+        _plan(
+            "expected_recovery_cost",
+            (b"erc-a", 1, 2, "cpu_primary", 0.2),
+        ),
+    )
+    _select_and_commit(engine, lru_erc, request_id="lru-erc-action")
+    assert engine.observe_access(
+        "lru-erc-feedback",
+        b"lru-only",
+        source="recompute",
+        cost=1.0,
+        epoch=1,
+    ) == 1
+    engine.finish_request("lru-erc-feedback", commit_allowed=True)
+
+    reuse_erc = (
+        _plan(
+            "reuse_prefix",
+            (b"reuse-only", 1, 3, "recompute", 1.0),
+        ),
+        _plan(
+            "expected_recovery_cost",
+            (b"erc-b", 1, 4, "cpu_primary", 0.2),
+        ),
+    )
+    _select_and_commit(engine, reuse_erc, request_id="reuse-erc-action")
+    assert engine.observe_access(
+        "reuse-erc-feedback",
+        b"reuse-only",
+        source="recompute",
+        cost=1.0,
+        epoch=3,
+    ) == 1
+    engine.finish_request("reuse-erc-feedback", commit_allowed=True)
+
+    updates = engine.state_summary()["tiers"]["gpu"][
+        "paired_advantage_updates"
+    ]
+    assert updates == {
+        _BASE_V2: 0,
+        _ERC_ACTIVE_LRU: 1,
+        _ERC_ACTIVE_REUSE: 1,
+    }
+
+
+def test_two_v3_learns_base_from_v2_shadow() -> None:
+    engine = _v3_engine()
+    plans = (
+        _plan("lru", (b"lru", 1, 1, "recompute", 1.0)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "cpu_primary", 0.1)),
+    )
+    for index in range(2):
+        _select_and_commit(engine, plans, request_id=f"action-{index}")
+        assert engine.observe_access(
+            f"feedback-{index}",
+            b"lru",
+            source="recompute",
+            cost=1.0,
+            epoch=1,
+        ) == 1
+        engine.finish_request(f"feedback-{index}", commit_allowed=True)
+
+    decision = engine.select("gpu", "takeover", plans)
+    assert decision is not None and decision.expert == "reuse_prefix"
+
+
+def test_three_v2_learns_erc_against_current_base() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    plans = (
+        _plan(
+            "lru",
+            (b"shared", 1, 1, "recompute", 1.0),
+            (b"lru", 1, 2, "recompute", 1.0),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"shared", 1, 1, "recompute", 1.0),
+            (b"reuse", 1, 3, "recompute", 1.0),
+        ),
+        _plan(
+            "expected_recovery_cost",
+            (b"erc-a", 1, 4, "cpu_primary", 0.1),
+            (b"erc-b", 1, 5, "cpu_primary", 0.1),
+        ),
+    )
+    for index in range(3):
+        _select_and_commit(engine, plans, request_id=f"action-{index}")
+        assert engine.observe_access(
+            f"feedback-{index}",
+            b"shared",
+            source="recompute",
+            cost=1.0,
+            epoch=1,
+        ) == 1
+        engine.finish_request(f"feedback-{index}", commit_allowed=True)
+
+    decision = engine.select("gpu", "takeover", plans)
+    assert decision is not None
+    assert decision.expert == "expected_recovery_cost"
 
 
 def test_v3_counterfactual_uses_each_experts_own_fallback() -> None:
@@ -222,7 +462,7 @@ def test_v3_missing_cost_rules_and_missing_source_censor() -> None:
         source="unknown",
         cost=0.1,
         epoch=3,
-    ) == 0
+    ) == 1
     engine.finish_request("feedback", commit_allowed=True)
     engine.finish_request("unknown", commit_allowed=True)
 
@@ -232,6 +472,78 @@ def test_v3_missing_cost_rules_and_missing_source_censor() -> None:
     assert summary["recovery_cost_loss"] == 0.0
     assert summary["censors"]["missing_cost"] == 0
     assert summary["censors"]["missing_source"] == 1
+    assert summary["tiers"]["gpu"]["paired_advantage_updates"][
+        _BASE_V2
+    ] == 1
+
+
+def test_formal_v3_active_and_shadow_censors_are_independent() -> None:
+    plans = (
+        _plan("lru", (b"chosen", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 0.8)),
+        _plan(
+            "expected_recovery_cost",
+            (b"erc", 1, 3, "cpu_primary", 0.1),
+        ),
+    )
+
+    active_only = _v3_engine(experts=_THREE_EXPERTS)
+    _select_and_commit(active_only, plans)
+    assert active_only.observe_access(
+        "active-only",
+        b"chosen",
+        source="cpu_primary",
+        cost=None,
+        epoch=1,
+    ) == 1
+    active_only.finish_request("active-only", commit_allowed=True)
+    active_summary = active_only.state_summary()
+    assert active_summary["attribution_events"] == 1
+    assert active_summary["censors"]["missing_cost"] == 0
+    assert active_summary["baseline_v2_censors"]["missing_cost"] == 1
+    assert active_summary["tiers"]["gpu"][
+        "paired_advantage_updates"
+    ][_BASE_V2] == 0
+
+    shadow_only = _v3_engine(experts=_THREE_EXPERTS)
+    _select_and_commit(shadow_only, plans)
+    assert shadow_only.observe_access(
+        "shadow-only",
+        b"chosen",
+        source="unknown",
+        cost=0.4,
+        epoch=1,
+    ) == 1
+    result = shadow_only.finish_request("shadow-only", commit_allowed=True)
+    shadow_summary = shadow_only.state_summary()
+    assert result.feedback_updates == 0
+    assert shadow_summary["attribution_events"] == 0
+    assert shadow_summary["applied_loss_semantic_counts"] == {
+        "recovery_cost_v2": 0,
+        "physical_hit_cost_v3": 0,
+    }
+    assert shadow_summary["attribution_sources"] == {}
+    assert shadow_summary["normalized_cost_emas"] == {}
+    assert shadow_summary["censors"]["missing_source"] == 1
+    assert shadow_summary["baseline_v2_censors"] == {
+        "missing_cost": 0,
+        "missing_source": 0,
+        "epoch_mismatch": 0,
+    }
+    assert shadow_summary["tiers"]["gpu"][
+        "paired_advantage_budget"
+    ][_BASE_V2] == pytest.approx(0.4)
+
+    shadow_only.reset()
+    reset_summary = shadow_only.state_summary()
+    assert reset_summary["tiers"]["gpu"][
+        "paired_advantage_budget"
+    ] == {_BASE_V2: 0.0, _ERC_ACTIVE_LRU: 0.0, _ERC_ACTIVE_REUSE: 0.0}
+    assert reset_summary["baseline_v2_censors"] == {
+        "missing_cost": 0,
+        "missing_source": 0,
+        "epoch_mismatch": 0,
+    }
 
 
 def test_v3_unaccessed_candidates_do_not_receive_maturity_loss() -> None:

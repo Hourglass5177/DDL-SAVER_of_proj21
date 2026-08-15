@@ -22,6 +22,9 @@ REGRET2_PENDING_CAPACITY = 4096
 REGRET2_THIRD_EXPERT = "expected_recovery_cost"
 REGRET2_THIRD_EXPERT_PRIOR_MAX = 8.0
 _PAIRED_TAKEOVER_THRESHOLD = 1.0
+_BASE_V2_REUSE_OVER_LRU = "base_v2_reuse_over_lru"
+_ERC_ACTIVE_OVER_LRU = "erc_active_over_lru"
+_ERC_ACTIVE_OVER_REUSE = "erc_active_over_reuse"
 _FORMAL_EXPERT_RANK = {
     expert: rank
     for rank, expert in enumerate((*REGRET2_EXPERTS, REGRET2_THIRD_EXPERT))
@@ -159,8 +162,8 @@ class _AttributionEvent:
     request_id: str
     token: int
     logical_content_id: bytes
-    v2_losses: tuple[float, ...] | None
-    v2_participants: tuple[int, ...] | None
+    active_losses: tuple[float, ...] | None
+    baseline_v2_losses: tuple[float, ...] | None
     physical_miss_losses: tuple[float, ...] | None
     recovery_cost_losses: tuple[float, ...] | None
     legacy_losses: tuple[float, ...] | None
@@ -337,6 +340,11 @@ class Regret2Engine:
             "capacity": 0,
             "reset": 0,
         }
+        self._baseline_v2_censors = {
+            "missing_cost": 0,
+            "missing_source": 0,
+            "epoch_mismatch": 0,
+        }
         self._terminal_capacity_evictions = 0
         self._feedback_aborts_rearmed = 0
         self._feedback_delays: list[int] = []
@@ -348,11 +356,14 @@ class Regret2Engine:
             "physical_hit_cost_v3": 0,
         }
         paired_initial = {}
-        if self._uses_paired_lru_advantage():
+        if self._uses_paired_advantage():
             paired_initial = {
-                REGRET2_EXPERTS[1]: 0.0,
+                _BASE_V2_REUSE_OVER_LRU: 0.0,
                 **(
-                    {REGRET2_THIRD_EXPERT: -self._third_expert_prior}
+                    {
+                        _ERC_ACTIVE_OVER_LRU: -self._third_expert_prior,
+                        _ERC_ACTIVE_OVER_REUSE: -self._third_expert_prior,
+                    }
                     if REGRET2_THIRD_EXPERT in self._expert_indices
                     else {}
                 ),
@@ -386,7 +397,7 @@ class Regret2Engine:
             REGRET2_THIRD_EXPERT,
         }
 
-    def _uses_paired_lru_advantage(self) -> bool:
+    def _uses_paired_advantage(self) -> bool:
         return self._selection_semantics == "v2" and frozenset(
             self._experts
         ) in {
@@ -477,7 +488,7 @@ class Regret2Engine:
         self, tier: str, participants: tuple[int, ...]
     ) -> int:
         state = self._selection_tiers[tier]
-        paired_selection = self._uses_paired_lru_advantage()
+        paired_selection = self._uses_paired_advantage()
         lru = (
             self._expert_indices[REGRET2_EXPERTS[0]]
             if paired_selection
@@ -487,21 +498,20 @@ class Regret2Engine:
             budgets = self._paired_advantages[tier]
             reuse = self._expert_indices[REGRET2_EXPERTS[1]]
             selected = lru
-            base_budget = 0.0
             if (
                 reuse in participants
-                and budgets[REGRET2_EXPERTS[1]]
+                and budgets[_BASE_V2_REUSE_OVER_LRU]
                 > _PAIRED_TAKEOVER_THRESHOLD
             ):
                 selected = reuse
-                base_budget = budgets[REGRET2_EXPERTS[1]]
             third = self._expert_indices.get(REGRET2_THIRD_EXPERT)
             if third is not None and third in participants:
-                third_budget = budgets[REGRET2_THIRD_EXPERT]
-                if (
-                    third_budget > _PAIRED_TAKEOVER_THRESHOLD
-                    and third_budget > base_budget
-                ):
+                third_budget = budgets[
+                    _ERC_ACTIVE_OVER_REUSE
+                    if selected == reuse
+                    else _ERC_ACTIVE_OVER_LRU
+                ]
+                if third_budget > _PAIRED_TAKEOVER_THRESHOLD:
                     selected = third
         else:
             weights = self._weights(tier, participants=participants)
@@ -1074,6 +1084,7 @@ class Regret2Engine:
                 continue
             candidate = action.candidates[logical_content_id]
             legacy_result = None
+            baseline_v2_result = None
             if legacy:
                 legacy_attribution = self._legacy_losses(
                     action, candidate, source=source
@@ -1105,6 +1116,22 @@ class Regret2Engine:
                         access_tier=access_tier,
                     )
                 )
+                if self._uses_paired_advantage():
+                    if action.loss_semantics == "recovery_cost_v2":
+                        baseline_v2_result = (
+                            result
+                            if isinstance(result, _LossAttribution)
+                            else None
+                        )
+                    elif action.loss_semantics == "physical_hit_cost_v3":
+                        baseline_v2_result = self._recovery_cost_v2_losses(
+                            action,
+                            candidate,
+                            source=source,
+                            cost=cost,
+                            epoch=epoch,
+                            access_tier=access_tier,
+                        )
                 if self._selection_semantics in {"legacy_v1", "legacy_only"}:
                     legacy_result = self._legacy_losses(
                         action, candidate, source=source
@@ -1113,24 +1140,43 @@ class Regret2Engine:
             if isinstance(result, str):
                 self._censors[result] += 1
                 result = None
-                censored = True
+                active_censored = True
             else:
-                censored = False
+                active_censored = False
+            if isinstance(baseline_v2_result, str):
+                self._baseline_v2_censors[baseline_v2_result] += 1
+                baseline_v2_result = None
+                baseline_v2_censored = True
+            else:
+                baseline_v2_censored = False
 
-            if result is None and legacy_result is None and not censored:
+            if (
+                result is None
+                and baseline_v2_result is None
+                and legacy_result is None
+                and not active_censored
+                and not baseline_v2_censored
+            ):
                 self._index_candidate(token, logical_content_id)
                 continue
 
             action.remaining.remove(logical_content_id)
-            if result is None and legacy_result is None:
+            if (
+                result is None
+                and baseline_v2_result is None
+                and legacy_result is None
+            ):
                 self._maybe_remove_action(token)
                 continue
 
-            attribution = result or legacy_result
+            attribution = result or legacy_result or baseline_v2_result
             assert attribution is not None
             if result is not None:
                 attributed_source = result.source
                 mode = result.mode
+            elif baseline_v2_result is not None:
+                attributed_source = baseline_v2_result.source
+                mode = baseline_v2_result.mode
             else:
                 _, attributed_source, mode = attribution
             self._sequence += 1
@@ -1139,7 +1185,11 @@ class Regret2Engine:
                 token,
                 logical_content_id,
                 result.losses if result is not None else None,
-                action.participants if result is not None else None,
+                (
+                    baseline_v2_result.losses
+                    if baseline_v2_result is not None
+                    else None
+                ),
                 (
                     result.physical_miss_losses
                     if result is not None
@@ -1290,43 +1340,71 @@ class Regret2Engine:
                 return 0
             committed.append((event, action))
 
-        v2_losses_by_tier = [
+        active_losses_by_tier = [
             [0.0] * len(self._experts) for _tier in self._tiers
         ]
-        v2_participants_by_tier: list[set[int]] = [
+        active_participants_by_tier: list[set[int]] = [
             set() for _tier in self._tiers
         ]
         feedback_tier_updates = [False] * len(self._tiers)
-        v2_tier_updates = [False] * len(self._tiers)
+        active_tier_updates = [False] * len(self._tiers)
         paired_deltas = [
             dict.fromkeys(self._paired_advantages[tier], 0.0)
             for tier in self._tiers
         ]
         paired_updates = [set[str]() for _tier in self._tiers]
-        lru = self._expert_indices.get(REGRET2_EXPERTS[0])
+        paired_selection = self._uses_paired_advantage()
+        pair_specs: dict[str, tuple[int, int, str]] = {}
+        if paired_selection:
+            lru = self._expert_indices[REGRET2_EXPERTS[0]]
+            reuse = self._expert_indices[REGRET2_EXPERTS[1]]
+            pair_specs[_BASE_V2_REUSE_OVER_LRU] = (
+                lru,
+                reuse,
+                "baseline_v2",
+            )
+            erc = self._expert_indices.get(REGRET2_THIRD_EXPERT)
+            if erc is not None:
+                pair_specs[_ERC_ACTIVE_OVER_LRU] = (lru, erc, "active")
+                pair_specs[_ERC_ACTIVE_OVER_REUSE] = (
+                    reuse,
+                    erc,
+                    "active",
+                )
         for event, action in committed:
             tier_index = _TIER_DEPTH[action.tier]
-            feedback_tier_updates[tier_index] = True
-            if event.v2_losses is not None:
-                assert event.v2_participants is not None
-                v2_participants_by_tier[tier_index].update(
-                    event.v2_participants
+            if event.active_losses is not None:
+                active_participants_by_tier[tier_index].update(
+                    action.participants
                 )
-                for expert, loss in enumerate(event.v2_losses):
-                    v2_losses_by_tier[tier_index][expert] += loss
-                v2_tier_updates[tier_index] = True
-                if self._uses_paired_lru_advantage() and lru in (
-                    event.v2_participants
-                ):
-                    for expert_name in paired_deltas[tier_index]:
-                        expert = self._expert_indices[expert_name]
-                        if expert in event.v2_participants:
-                            paired_deltas[tier_index][expert_name] += (
-                                event.v2_losses[lru]
-                                - event.v2_losses[expert]
-                            )
-                            paired_updates[tier_index].add(expert_name)
+                for expert, loss in enumerate(event.active_losses):
+                    active_losses_by_tier[tier_index][expert] += loss
+                active_tier_updates[tier_index] = True
+                feedback_tier_updates[tier_index] = True
+            if paired_selection:
+                candidate_experts = action.candidates[
+                    event.logical_content_id
+                ].experts
+                for pair_name in paired_deltas[tier_index]:
+                    first, second, channel = pair_specs[pair_name]
+                    if not {first, second}.issubset(action.participants):
+                        continue
+                    losses = (
+                        event.baseline_v2_losses
+                        if channel == "baseline_v2"
+                        else event.active_losses
+                    )
+                    if losses is None or not (
+                        first in candidate_experts
+                        or second in candidate_experts
+                    ):
+                        continue
+                    paired_deltas[tier_index][pair_name] += (
+                        losses[first] - losses[second]
+                    )
+                    paired_updates[tier_index].add(pair_name)
             if event.legacy_losses is not None:
+                feedback_tier_updates[tier_index] = True
                 totals = self._legacy_pending_losses.setdefault(
                     event.request_id, {}
                 ).setdefault(
@@ -1337,43 +1415,50 @@ class Regret2Engine:
 
         for tier, state in self._tiers.items():
             tier_index = _TIER_DEPTH[tier]
-            if not v2_tier_updates[tier_index]:
-                continue
-            for expert in v2_participants_by_tier[tier_index]:
-                loss = v2_losses_by_tier[tier_index][expert]
-                state.scores[expert] = state.scores[expert] * self.decay - loss
-                state.clean_feedback_counts[expert] += 1
-            for expert_name in paired_updates[tier_index]:
-                self._paired_advantages[tier][expert_name] = (
+            if active_tier_updates[tier_index]:
+                for expert in active_participants_by_tier[tier_index]:
+                    loss = active_losses_by_tier[tier_index][expert]
+                    state.scores[expert] = (
+                        state.scores[expert] * self.decay - loss
+                    )
+                    state.clean_feedback_counts[expert] += 1
+                state.feedback_updates += 1
+            for pair_name in paired_updates[tier_index]:
+                self._paired_advantages[tier][pair_name] = (
                     self.decay
-                    * self._paired_advantages[tier][expert_name]
-                    + paired_deltas[tier_index][expert_name]
+                    * self._paired_advantages[tier][pair_name]
+                    + paired_deltas[tier_index][pair_name]
                 )
-                self._paired_advantage_updates[tier][expert_name] += 1
-            state.feedback_updates += 1
+                self._paired_advantage_updates[tier][pair_name] += 1
         updates = sum(feedback_tier_updates)
 
         for event, action in committed:
-            self._attribution_events += 1
-            self._applied_loss_semantic_counts[action.loss_semantics] += 1
-            self._attribution_modes[event.mode] += 1
-            self._attribution_sources[event.source] = (
-                self._attribution_sources.get(event.source, 0) + 1
-            )
-            self._feedback_delays.append(event.observed_seq - action.applied_seq)
-            losses = event.v2_losses or event.legacy_losses
-            assert losses is not None
-            event_cost = max(losses)
-            prior_cost = self._cost_emas.get(event.source)
-            self._cost_emas[event.source] = (
-                event_cost
-                if prior_cost is None
-                else 0.8 * prior_cost + 0.2 * event_cost
-            )
-            if event.physical_miss_losses is not None:
-                self._physical_miss_loss += sum(event.physical_miss_losses)
-            if event.recovery_cost_losses is not None:
-                self._recovery_cost_loss += sum(event.recovery_cost_losses)
+            losses = event.active_losses or event.legacy_losses
+            if losses is not None:
+                self._attribution_events += 1
+                self._applied_loss_semantic_counts[action.loss_semantics] += 1
+                self._attribution_modes[event.mode] += 1
+                self._attribution_sources[event.source] = (
+                    self._attribution_sources.get(event.source, 0) + 1
+                )
+                self._feedback_delays.append(
+                    event.observed_seq - action.applied_seq
+                )
+                event_cost = max(losses)
+                prior_cost = self._cost_emas.get(event.source)
+                self._cost_emas[event.source] = (
+                    event_cost
+                    if prior_cost is None
+                    else 0.8 * prior_cost + 0.2 * event_cost
+                )
+                if event.physical_miss_losses is not None:
+                    self._physical_miss_loss += sum(
+                        event.physical_miss_losses
+                    )
+                if event.recovery_cost_losses is not None:
+                    self._recovery_cost_loss += sum(
+                        event.recovery_cost_losses
+                    )
             action.pending_events -= 1
             self._remove_event_from_request(event)
             self._remove_event_from_action(event)
@@ -1640,10 +1725,10 @@ class Regret2Engine:
                     for participants, currents in smooth_currents
                 ),
                 "feedback_updates": state.feedback_updates,
-                "paired_lru_advantage_budget": dict(
+                "paired_advantage_budget": dict(
                     self._paired_advantages[tier]
                 ),
-                "paired_lru_advantage_updates": dict(
+                "paired_advantage_updates": dict(
                     self._paired_advantage_updates[tier]
                 ),
             }
@@ -1674,7 +1759,7 @@ class Regret2Engine:
             )
         delay_count = len(self._feedback_delays)
         selection_tiers = self._tier_summary(self._selection_tiers)
-        shadow_v2_tiers = self._tier_summary(self._tiers)
+        feedback_tiers = self._tier_summary(self._tiers)
         applied_semantics = tuple(
             semantics
             for semantics, count in self._applied_loss_semantic_counts.items()
@@ -1692,10 +1777,10 @@ class Regret2Engine:
             "eta": self.eta,
             "decay": self.decay,
             "third_expert_prior": self._third_expert_prior,
-            "paired_lru_advantage_rule": {
-                "enabled": self._uses_paired_lru_advantage(),
+            "paired_advantage_rule": {
+                "enabled": self._uses_paired_advantage(),
                 "requires_lru_participant": True,
-                "update": "decay*B+sum(loss_lru-loss_expert)",
+                "update": "decay*B+sum(loss_first-loss_second)",
                 "takeover_threshold": _PAIRED_TAKEOVER_THRESHOLD,
                 "strict_takeover": True,
                 "sleeping_experts": True,
@@ -1724,7 +1809,7 @@ class Regret2Engine:
             "pending_capacity": self._pending_capacity,
             "tiers": selection_tiers,
             "selection_tiers": selection_tiers,
-            "shadow_v2_tiers": shadow_v2_tiers,
+            "feedback_tiers": feedback_tiers,
             "arbitrations": self._arbitrations,
             "disagreements": self._disagreements,
             "applied": self._applied,
@@ -1745,6 +1830,12 @@ class Regret2Engine:
             },
             "normalized_cost_emas": dict(self._cost_emas),
             "censors": dict(self._censors),
+            **(
+                {"baseline_v2_censors": dict(self._baseline_v2_censors)}
+                if self._loss_semantics == "physical_hit_cost_v3"
+                and self._uses_optional_recovery_expert()
+                else {}
+            ),
             "censored_attributions": sum(self._censors.values()),
             "capacity_censors": self._censors["capacity"],
             "reset_censors": self._censors["reset"],

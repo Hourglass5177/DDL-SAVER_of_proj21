@@ -41,9 +41,11 @@ def _prefer_expected_recovery(
     coordinator: SAVERPolicyCoordinator, tier: Tier
 ) -> None:
     assert coordinator.regret2_engine is not None
-    coordinator.regret2_engine._paired_advantages[tier.name.lower()][
-        "expected_recovery_cost"
-    ] = 2.0
+    budgets = coordinator.regret2_engine._paired_advantages[
+        tier.name.lower()
+    ]
+    budgets["erc_active_over_lru"] = 2.0
+    budgets["erc_active_over_reuse"] = 2.0
 
 
 def _seed_indexed_candidates(

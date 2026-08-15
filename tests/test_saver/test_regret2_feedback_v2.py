@@ -13,6 +13,9 @@ _THREE_EXPERTS = (
     "reuse_prefix",
     "expected_recovery_cost",
 )
+_BASE_V2 = "base_v2_reuse_over_lru"
+_ERC_ACTIVE_LRU = "erc_active_over_lru"
+_ERC_ACTIVE_REUSE = "erc_active_over_reuse"
 
 
 def _plan(
@@ -632,12 +635,12 @@ def test_paired_advantage_cold_start_and_equal_loss_stay_on_lru() -> None:
 
     summary = engine.state_summary()
     tier = summary["tiers"]["gpu"]
-    assert tier["paired_lru_advantage_budget"] == {"reuse_prefix": 0.0}
+    assert tier["paired_advantage_budget"] == {_BASE_V2: 0.0}
     assert tier["scores"] == pytest.approx((-0.3, -0.3))
-    assert summary["paired_lru_advantage_rule"] == {
+    assert summary["paired_advantage_rule"] == {
         "enabled": True,
         "requires_lru_participant": True,
-        "update": "decay*B+sum(loss_lru-loss_expert)",
+        "update": "decay*B+sum(loss_first-loss_second)",
         "takeover_threshold": 1.0,
         "strict_takeover": True,
         "sleeping_experts": True,
@@ -711,9 +714,10 @@ def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
         ) == 1
         engine.finish_request(f"{request}-feedback", commit_allowed=True)
 
-    feedback("gain", "lru", 2.0)
-    feedback("drift", "reuse_prefix", 2.0)
-    feedback("regain", "lru", 2.0)
+    feedback("gain-a", "lru", 1.0)
+    feedback("gain-b", "lru", 1.0)
+    feedback("drift", "reuse_prefix", 1.0)
+    feedback("regain", "lru", 1.0)
 
     final_plans = (
         _plan("lru", (b"final-lru", 1, "cpu_primary", 0.2)),
@@ -724,7 +728,12 @@ def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
 
 
 def test_mixed_subsets_update_only_event_paired_advantages_once() -> None:
-    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    engine = Regret2Engine(
+        experts=_THREE_EXPERTS,
+        loss_semantics="physical_hit_cost_v3",
+        third_expert_prior=2.0,
+    )
+    engine._paired_advantages["gpu"][_BASE_V2] = 0.8
     pair = (
         _plan("lru", (b"pair-lru", 1, "cpu_primary", 0.2)),
         _plan("reuse_prefix", (b"pair-reuse", 2, "recompute", 0.8)),
@@ -761,22 +770,27 @@ def test_mixed_subsets_update_only_event_paired_advantages_once() -> None:
         "mixed-feedback",
         b"triple-shared",
         source="cpu_primary",
-        cost=4.0,
+        cost=0.4,
         epoch=3,
     ) == 1
     engine.finish_request("mixed-feedback", commit_allowed=True)
 
     tier = engine.state_summary()["tiers"]["gpu"]
-    assert tier["paired_lru_advantage_budget"] == pytest.approx(
-        {"reuse_prefix": 0.4, "expected_recovery_cost": 2.0}
+    assert tier["paired_advantage_budget"] == pytest.approx(
+        {
+            _BASE_V2: 0.8 * (63.0 / 64.0) + 0.4,
+            _ERC_ACTIVE_LRU: -2.0 * (63.0 / 64.0) + 0.01,
+            _ERC_ACTIVE_REUSE: -2.0 * (63.0 / 64.0) + 0.01,
+        }
     )
-    assert tier["paired_lru_advantage_updates"] == {
-        "reuse_prefix": 1,
-        "expected_recovery_cost": 1,
+    assert tier["paired_advantage_updates"] == {
+        _BASE_V2: 1,
+        _ERC_ACTIVE_LRU: 1,
+        _ERC_ACTIVE_REUSE: 1,
     }
 
 
-def test_third_expert_requires_strict_advantage_over_base() -> None:
+def test_third_expert_uses_only_budget_relative_to_selected_base() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     plans = (
         _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
@@ -787,19 +801,31 @@ def test_third_expert_requires_strict_advantage_over_base() -> None:
         ),
     )
     budgets = engine._paired_advantages["gpu"]
-    budgets.update(reuse_prefix=2.0, expected_recovery_cost=2.0)
-    tied = engine.select("gpu", "third-tied", plans)
-    assert tied is not None and tied.expert == "reuse_prefix"
-    assert engine.discard(tied.token)
+    budgets.update(
+        {
+            _BASE_V2: 20.0,
+            _ERC_ACTIVE_LRU: 100.0,
+            _ERC_ACTIVE_REUSE: 1.0,
+        }
+    )
+    reuse = engine.select("gpu", "third-reuse", plans)
+    assert reuse is not None and reuse.expert == "reuse_prefix"
+    assert engine.discard(reuse.token)
 
-    budgets["expected_recovery_cost"] = 2.1
+    budgets[_ERC_ACTIVE_REUSE] = 1.1
     ahead = engine.select("gpu", "third-ahead", plans)
     assert ahead is not None and ahead.expert == "expected_recovery_cost"
     assert engine.discard(ahead.token)
 
-    budgets.update(reuse_prefix=0.0, expected_recovery_cost=1.0)
+    budgets.update({_BASE_V2: 0.0, _ERC_ACTIVE_LRU: 1.0})
     exact = engine.select("gpu", "third-exact", plans)
     assert exact is not None and exact.expert == "lru"
+
+    assert engine.discard(exact.token)
+    budgets[_ERC_ACTIVE_LRU] = 1.1
+    lru_takeover = engine.select("gpu", "third-over-lru", plans)
+    assert lru_takeover is not None
+    assert lru_takeover.expert == "expected_recovery_cost"
 
 
 def test_reordered_named_roster_uses_the_same_paired_budget() -> None:
@@ -817,8 +843,7 @@ def test_reordered_named_roster_uses_the_same_paired_budget() -> None:
     )
     for index, engine in enumerate((canonical, reordered)):
         engine._paired_advantages["gpu"].update(
-            reuse_prefix=1.5,
-            expected_recovery_cost=1.25,
+            {_BASE_V2: 1.5, _ERC_ACTIVE_REUSE: 0.5}
         )
         decision = engine.select("gpu", f"reordered-{index}", plans)
         assert decision is not None and decision.expert == "reuse_prefix"
@@ -837,8 +862,7 @@ def test_named_two_expert_subsets_use_paired_only_with_lru() -> None:
         ),
     }
     engine._paired_advantages["gpu"].update(
-        reuse_prefix=2.0,
-        expected_recovery_cost=3.0,
+        {_BASE_V2: 2.0, _ERC_ACTIVE_LRU: 3.0, _ERC_ACTIVE_REUSE: 3.0}
     )
 
     lru_reuse = engine.select(
@@ -1002,9 +1026,10 @@ def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> Non
     aborted.finish_request("aborted-feedback", commit_allowed=False)
     aborted_tier = aborted.state_summary()["tiers"]["gpu"]
     assert aborted_tier["clean_feedback_counts"] == (0, 0, 0)
-    assert aborted_tier["paired_lru_advantage_budget"] == {
-        "reuse_prefix": 0.0,
-        "expected_recovery_cost": -4.5,
+    assert aborted_tier["paired_advantage_budget"] == {
+        _BASE_V2: 0.0,
+        _ERC_ACTIVE_LRU: -4.5,
+        _ERC_ACTIVE_REUSE: -4.5,
     }
 
     censored = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
@@ -1020,9 +1045,10 @@ def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> Non
     censored.finish_request("censored-feedback", commit_allowed=True)
     censored_tier = censored.state_summary()["tiers"]["gpu"]
     assert censored_tier["clean_feedback_counts"] == (0, 0, 0)
-    assert censored_tier["paired_lru_advantage_updates"] == {
-        "reuse_prefix": 0,
-        "expected_recovery_cost": 0,
+    assert censored_tier["paired_advantage_updates"] == {
+        _BASE_V2: 0,
+        _ERC_ACTIVE_LRU: 0,
+        _ERC_ACTIVE_REUSE: 0,
     }
 
     absent = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
@@ -1044,9 +1070,11 @@ def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> Non
         "reuse_prefix": 1,
         "expected_recovery_cost": 0,
     }
-    assert absent.state_summary()["tiers"]["gpu"][
-        "paired_lru_advantage_budget"
-    ]["expected_recovery_cost"] == -4.5
+    absent_budgets = absent.state_summary()["tiers"]["gpu"][
+        "paired_advantage_budget"
+    ]
+    assert absent_budgets[_ERC_ACTIVE_LRU] == -4.5
+    assert absent_budgets[_ERC_ACTIVE_REUSE] == -4.5
 
 
 def test_reset_preserves_third_expert_prior_and_clears_feedback_counts() -> None:
@@ -1078,9 +1106,10 @@ def test_reset_preserves_third_expert_prior_and_clears_feedback_counts() -> None
     assert summary["tiers"]["gpu"][
         "third_expert_effective_penalty"
     ] == pytest.approx(4.5)
-    assert summary["tiers"]["gpu"]["paired_lru_advantage_budget"] == {
-        "reuse_prefix": 0.0,
-        "expected_recovery_cost": -4.5,
+    assert summary["tiers"]["gpu"]["paired_advantage_budget"] == {
+        _BASE_V2: 0.0,
+        _ERC_ACTIVE_LRU: -4.5,
+        _ERC_ACTIVE_REUSE: -4.5,
     }
 
 
@@ -1238,7 +1267,7 @@ def test_legacy_v1_selection_uses_legacy_scores_and_scheduler_state() -> None:
 
     summary = engine.state_summary()
     selection = summary["selection_tiers"]["gpu"]
-    shadow = summary["shadow_v2_tiers"]["gpu"]
+    shadow = summary["feedback_tiers"]["gpu"]
     assert third.expert == "reuse_prefix"
     assert selection["scores"] == (-1.0, 0.0)
     assert selection["weights"] == pytest.approx((math.exp(-0.5), 1.0))
@@ -1290,7 +1319,7 @@ def test_legacy_v1_complete_access_stages_distinct_selection_and_v2_losses(
         expected_legacy,
         0.0,
     )
-    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == pytest.approx(
+    assert summary["feedback_tiers"]["gpu"]["scores"] == pytest.approx(
         (-0.1, 0.0)
     )
     assert summary["attribution_modes"]["factual"] == 1
@@ -1327,10 +1356,10 @@ def test_legacy_v1_aggregates_one_request_tier_before_decay() -> None:
     summary = engine.state_summary()
     assert summary["selection_tiers"]["gpu"]["scores"] == (-1.0, 0.0)
     assert summary["selection_tiers"]["gpu"]["feedback_updates"] == 1
-    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == pytest.approx(
+    assert summary["feedback_tiers"]["gpu"]["scores"] == pytest.approx(
         (-0.2, 0.0)
     )
-    assert summary["shadow_v2_tiers"]["gpu"]["feedback_updates"] == 1
+    assert summary["feedback_tiers"]["gpu"]["feedback_updates"] == 1
 
 
 def test_legacy_v1_keeps_early_clean_feedback_requests_distinct() -> None:
@@ -1407,7 +1436,7 @@ def test_legacy_v1_abort_discards_selection_and_shadow_losses(
 
     summary = engine.state_summary()
     assert summary["selection_tiers"]["gpu"]["scores"] == (0.0, 0.0)
-    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert summary["feedback_tiers"]["gpu"]["scores"] == (0.0, 0.0)
     assert summary["attribution_events"] == 0
 
 
@@ -1427,7 +1456,7 @@ def test_default_selection_semantics_remains_v2() -> None:
     summary = engine.state_summary()
     assert summary["selection_semantics"] == "v2"
     assert summary["tiers"] == summary["selection_tiers"]
-    assert summary["selection_tiers"] == summary["shadow_v2_tiers"]
+    assert summary["selection_tiers"] == summary["feedback_tiers"]
     assert summary["tiers"]["gpu"]["scores"] == pytest.approx((-0.25, 0.0))
 
 
@@ -1447,7 +1476,7 @@ def test_legacy_only_commits_legacy_feedback_without_v2_shadow() -> None:
     summary = engine.state_summary()
     assert not engine.cost_feedback_enabled
     assert summary["selection_tiers"]["gpu"]["scores"] == (-1.0, 0.0)
-    assert summary["shadow_v2_tiers"]["gpu"]["scores"] == (0.0, 0.0)
+    assert summary["feedback_tiers"]["gpu"]["scores"] == (0.0, 0.0)
     assert summary["attribution_modes"]["legacy"] == 1
 
 

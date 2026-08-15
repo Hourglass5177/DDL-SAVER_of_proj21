@@ -130,3 +130,23 @@ quiescence 输出紧凑摘要；170 项本地与云端聚焦回归及独立审�
 `682 passed, 20 warnings`。独立审计发现并闭合了无 LRU sparse subset 使用 roster 数组索引打破平局的问题；
 审计其余结论无实质缺陷。下一步只运行修复后的聚焦测试和静态检查，随后提交、同步云端并在冻结输入上依次跑
 新的二专家和三专家；LRU 直接继承 `67.78%`、`6139.84 token/s`、mean TTFT `191.2 ms` 的合格结果。
+
+Paired-LRU 首版在云端等价 commit `72346f7` 完成同一冻结点。新二专家合格：连续物理复用
+`407488/625536=65.14%`，相对旧二专家 `60.44%` 明显恢复；吞吐 `6098.85 token/s`，mean TTFT
+`652.3 ms`，mean dispatch lag `9.3 ms`。131 次学习选择中只有 10 次 CPU reuse，其余为 LRU。新三专家也通过
+正确性资格，但连续物理复用降至 `59.84%`、吞吐 `6056.49 token/s`、mean TTFT `1118.0 ms`；ERC 的
+1,868 次机会中 25 次 eligible、实际选择仍为 0。三专家同样只有 10 次 CPU reuse，却出现在不同请求时序。
+
+根因已沿损失归因闭合：三方 action 的 active loss 为 `physical_hit_cost_v3`，二方 action 为
+`recovery_cost_v2`，首版却把两者写入同一个 reuse-vs-LRU 预算；ERC-only candidate 还会让无关的 base 预算做
+零增量衰减。当前唯一修复是把层级仲裁拆成三条同语义 paired 预算：reuse-vs-LRU 使用 v2（含三方 action 的
+v2 shadow），ERC-vs-LRU 和 ERC-vs-reuse 使用 v3；先选 base，再只用 ERC 相对当前 base 的预算判断接管。
+修复后继承 LRU 与新二专家，只重跑三专家；若 ERC 仍未选择而三专家 physical 仍低于新二专家 `65.14%`，停止
+并定位第三候选的非选择时序影响，不调 prior、不扩容量轴。
+
+三通道实现及一次独立审计已完成。审计另外发现并闭合两处允许路径缺陷：任意 v3 action 都生成 base-v2 shadow，
+所以 two-v3 不会冻结；three-v2 的 ERC pair 使用该 action 自身的 active v2，仍保持同语义比较。sparse subset 只有
+pair 两端都实际提交计划时才允许更新，不再把缺席专家的零值当作损失。摘要已直接改名为
+`paired_advantage_*` 与 `feedback_tiers`，不保留误导兼容别名。核心反馈、三专家在线规划与应用闭合测试为
+`159 passed, 2 warnings`，Ruff、compileall、diff-check、受保护文件和禁用内容扫描通过。下一步提交、同步云端并
+仅重跑三专家固定点。
