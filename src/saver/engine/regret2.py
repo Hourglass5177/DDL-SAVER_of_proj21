@@ -583,7 +583,37 @@ class Regret2Engine:
             if paired_selection
             else None
         )
-        if lru is not None and lru in participants:
+        if paired_selection and len(self._experts) == 2:
+            reuse = self._expert_indices[REGRET2_EXPERTS[1]]
+            advantage = self._paired_advantages[tier][
+                _BASE_V2_REUSE_OVER_LRU
+            ]
+            effective_scores = tuple(
+                0.0 if expert == lru else advantage
+                for expert in participants
+            )
+            best = max(effective_scores)
+            weights = tuple(
+                math.exp(self.eta * (score - best))
+                for score in effective_scores
+            )
+            currents = (
+                state.currents
+                if participants == self._all_experts
+                else state.subset_currents.setdefault(
+                    participants, [0.0] * len(participants)
+                )
+            )
+            selected_position = self._advance_smooth_currents(
+                currents,
+                weights,
+                tuple(
+                    REGRET2_EXPERTS.index(self._experts[expert])
+                    for expert in participants
+                ),
+            )
+            selected = participants[selected_position]
+        elif lru is not None and lru in participants:
             budgets = self._paired_advantages[tier]
             reuse = self._expert_indices[REGRET2_EXPERTS[1]]
             selected = lru
@@ -2417,19 +2447,29 @@ class Regret2Engine:
             if len(applied_semantics) == 1
             else "mixed"
         )
+        paired_advantage_rule = {
+            "enabled": self._uses_paired_advantage(),
+            "requires_lru_participant": True,
+            "update": "decay*B+sum(loss_first-loss_second)",
+            "selection": (
+                "smooth_weighted"
+                if len(self._experts) == 2
+                else "strict_takeover"
+            ),
+            "sleeping_experts": True,
+        }
+        if len(self._experts) == 2:
+            paired_advantage_rule["eta"] = self.eta
+        else:
+            paired_advantage_rule["takeover_threshold"] = (
+                _PAIRED_TAKEOVER_THRESHOLD
+            )
         return {
             "policy_id": self.policy_id,
             "eta": self.eta,
             "decay": self.decay,
             "third_expert_prior": self._third_expert_prior,
-            "paired_advantage_rule": {
-                "enabled": self._uses_paired_advantage(),
-                "requires_lru_participant": True,
-                "update": "decay*B+sum(loss_first-loss_second)",
-                "takeover_threshold": _PAIRED_TAKEOVER_THRESHOLD,
-                "strict_takeover": True,
-                "sleeping_experts": True,
-            },
+            "paired_advantage_rule": paired_advantage_rule,
             "experts": self._experts,
             "online_roster": self._experts,
             "feedback_semantics": (

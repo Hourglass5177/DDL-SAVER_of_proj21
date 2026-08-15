@@ -418,3 +418,16 @@ LRU 的单次消融只有 `389312/625536=62.24%`、`6137.26 token/s`、`754.43ms
 更靠后的完整 group，再以 reuse/seen/recency 排序。聚焦测试必须证明 LRU 计划不变、reuse 计划保留更早前缀且
 仍按完整 group 释放。之后继续复用冻结 LRU 与同一输入只跑一次双专家；继续条件为物理复用相对 closure 至少
 提高 1 个百分点、吞吐不低于冻结 LRU 的 97%，并重点检查 w02 早期退化和 mean TTFT。
+
+closure-aware ranking fixed point 已闭合：`423520/625536=67.71%`，相对 closure feedback `65.86%` 提高
+`1.85` 个百分点并略高于冻结 LRU `67.60%`；吞吐 `6137.20 token/s`，800/800、输出和运行资格有效。但该 run
+的全部 Regret2 选择仍为 LRU，`reuse_prefix` 接管为零，mean TTFT `1089.71ms`。这证明此前容量退化确由错误
+reuse 动作造成，位置优先的 counterfactual 已让预算停止错误接管；同时也证明当前 paired-LRU gate 把修正后的
+第二专家完全压制，现状只是带规划开销的 LRU，不能作为最终策略。
+
+当前唯一任务进入同输入 smooth-selection 结构消融：从第三专家引入前的历史实现精确恢复两专家的平滑在线选择
+公式，只作用于现有 `lru/reuse_prefix` 仲裁，保持 closure feedback、position-first resident ranking、action-clock、
+数据面和固定输入不变，不恢复旧 workload、第三专家或自由参数。先用动作序列测试证明冷启动两专家都有有界暴露、
+反馈优势能连续改变份额且无优势时不会永久偏离 LRU；再复用冻结 LRU 只跑一次双专家。继续条件为至少发生真实
+reuse 接管、总物理复用高于冻结 LRU 1 个百分点或呈现逐窗口明确增长，吞吐不低于 97%；若命中改善但 TTFT 仍高，
+再做已定位的 resident 规划热路径合并。

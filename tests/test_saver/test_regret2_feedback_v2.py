@@ -660,7 +660,7 @@ def test_plan_tuple_order_is_not_used_as_the_global_expert_index() -> None:
     ).published_decisions == 1
 
 
-def test_paired_advantage_cold_start_and_equal_loss_stay_on_lru() -> None:
+def test_paired_advantage_cold_start_and_equal_loss_share_exposure() -> None:
     engine = Regret2Engine()
     plans = (
         _plan(
@@ -674,10 +674,13 @@ def test_paired_advantage_cold_start_and_equal_loss_stay_on_lru() -> None:
             (b"reuse-only", 3, "recompute", 0.8),
         ),
     )
+    cold_experts = []
     for index in range(4):
         decision = engine.select("gpu", f"cold-{index}", plans)
-        assert decision is not None and decision.expert == "lru"
+        assert decision is not None
+        cold_experts.append(decision.expert)
         assert engine.discard(decision.token)
+    assert cold_experts == ["lru", "reuse_prefix", "lru", "reuse_prefix"]
 
     _select_and_close(engine, "equal-action", plans)
     engine.finish_request("equal-action", commit_allowed=True)
@@ -698,90 +701,57 @@ def test_paired_advantage_cold_start_and_equal_loss_stay_on_lru() -> None:
         "enabled": True,
         "requires_lru_participant": True,
         "update": "decay*B+sum(loss_first-loss_second)",
-        "takeover_threshold": 1.0,
-        "strict_takeover": True,
+        "selection": "smooth_weighted",
         "sleeping_experts": True,
+        "eta": 0.5,
     }
     next_decision = engine.select("gpu", "equal-next", plans)
-    assert next_decision is not None and next_decision.expert == "lru"
+    assert next_decision is not None
+    assert next_decision.expert == "reuse_prefix"
 
 
-def test_paired_advantage_takeover_threshold_is_strict() -> None:
+def test_paired_advantage_changes_share_without_starving_lru() -> None:
     engine = Regret2Engine()
-
-    def train(request: str, cost: float) -> None:
-        plans = (
-            _plan("lru", (f"{request}-lru".encode(), 1, "cpu_primary", 0.2)),
-            _plan(
-                "reuse_prefix",
-                (f"{request}-reuse".encode(), 2, "recompute", 0.8),
-            ),
-        )
-        decision = _select_and_close(engine, f"{request}-action", plans)
-        assert decision.expert == "lru"
-        engine.finish_request(f"{request}-action", commit_allowed=True)
-        assert engine.observe_access(
-            f"{request}-feedback",
-            plans[0].logical_content_ids[0],
-            source="cpu_primary",
-            cost=cost,
-            epoch=1,
-        ) == 1
-        engine.finish_request(f"{request}-feedback", commit_allowed=True)
-
-    train("exact", 1.0)
+    engine._paired_advantages["gpu"][_BASE_V2] = 2.0
     plans = (
         _plan("lru", (b"threshold-lru", 1, "cpu_primary", 0.2)),
         _plan("reuse_prefix", (b"threshold-reuse", 2, "recompute", 0.8)),
     )
-    exact = engine.select("gpu", "threshold-exact", plans)
-    assert exact is not None and exact.expert == "lru"
-    assert engine.discard(exact.token)
+    selections = []
+    for index in range(100):
+        decision = engine.select("gpu", f"share-{index}", plans)
+        assert decision is not None
+        selections.append(decision.expert)
+        assert engine.discard(decision.token)
 
-    train("above", 0.1)
-    above = engine.select("gpu", "threshold-above", plans)
-    assert above is not None and above.expert == "reuse_prefix"
+    assert selections.count("reuse_prefix") > selections.count("lru")
+    assert selections.count("lru") > 0
 
 
-def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
+def test_paired_advantage_smooth_share_tracks_drift() -> None:
     engine = Regret2Engine()
-
-    def feedback(request: str, expected: str, cost: float) -> None:
-        plans = (
-            _plan("lru", (f"{request}-lru".encode(), 1, "cpu_primary", 0.2)),
-            _plan(
-                "reuse_prefix",
-                (f"{request}-reuse".encode(), 2, "recompute", 0.8),
-            ),
-        )
-        decision = _select_and_close(engine, f"{request}-action", plans)
-        assert decision.expert == expected
-        engine.finish_request(f"{request}-action", commit_allowed=True)
-        content = next(
-            plan.logical_content_ids[0]
-            for plan in plans
-            if plan.expert == expected
-        )
-        assert engine.observe_access(
-            f"{request}-feedback",
-            content,
-            source="cpu_primary",
-            cost=cost,
-            epoch=1 if expected == "lru" else 2,
-        ) == 1
-        engine.finish_request(f"{request}-feedback", commit_allowed=True)
-
-    feedback("gain-a", "lru", 1.0)
-    feedback("gain-b", "lru", 1.0)
-    feedback("drift", "reuse_prefix", 1.0)
-    feedback("regain", "lru", 1.0)
-
-    final_plans = (
-        _plan("lru", (b"final-lru", 1, "cpu_primary", 0.2)),
-        _plan("reuse_prefix", (b"final-reuse", 2, "recompute", 0.8)),
+    plans = (
+        _plan("lru", (b"drift-lru", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"drift-reuse", 2, "recompute", 0.8)),
     )
-    decision = engine.select("gpu", "final", final_plans)
-    assert decision is not None and decision.expert == "reuse_prefix"
+
+    def sample(label: str, advantage: float) -> list[str]:
+        engine._paired_advantages["gpu"][_BASE_V2] = advantage
+        selections = []
+        for index in range(64):
+            decision = engine.select("gpu", f"{label}-{index}", plans)
+            assert decision is not None
+            selections.append(decision.expert)
+            assert engine.discard(decision.token)
+        return selections
+
+    gain = sample("gain", 4.0)
+    drift = sample("drift", -4.0)
+    regain = sample("regain", 4.0)
+
+    assert gain.count("reuse_prefix") > gain.count("lru")
+    assert drift.count("lru") > drift.count("reuse_prefix")
+    assert regain.count("reuse_prefix") > regain.count("lru")
 
 
 def test_mixed_subsets_update_only_event_paired_advantages_once_per_action() -> None:
@@ -851,6 +821,7 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
     def run(*, batched: bool) -> Regret2Engine:
         engine = Regret2Engine()
         actions = (("first", 0.4, 1), ("second", 0.8, 2))
+        observed = []
         for name, cost, epoch in actions:
             plans = (
                 _plan(
@@ -862,10 +833,16 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
                     (f"{name}-reuse".encode(), epoch + 2, "recompute", 0.8),
                 ),
             )
-            _select_and_close(engine, f"{name}-action", plans)
+            decision = _select_and_close(engine, f"{name}-action", plans)
             engine.finish_request(f"{name}-action", commit_allowed=True)
+            selected_epoch = (
+                epoch if decision.expert == "lru" else epoch + 2
+            )
+            observed.append(
+                (decision.plan.logical_content_ids[0], cost, selected_epoch)
+            )
 
-        event_order = tuple(reversed(actions))
+        event_order = tuple(reversed(observed))
         feedback_groups = (
             (event_order,)
             if batched
@@ -873,10 +850,10 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
         )
         for index, group in enumerate(feedback_groups):
             request_id = f"feedback-{index}"
-            for name, cost, epoch in group:
+            for content_id, cost, epoch in group:
                 assert engine.observe_access(
                     request_id,
-                    f"{name}-lru".encode(),
+                    content_id,
                     source="cpu_primary",
                     cost=cost,
                     epoch=epoch,
@@ -890,7 +867,7 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
     split_tier = split.state_summary()["tiers"]["gpu"]
 
     assert batched_tier["paired_advantage_budget"] == pytest.approx(
-        {_BASE_V2: 1.19375}
+        {_BASE_V2: -0.40625}
     )
     assert batched_tier["paired_advantage_budget"] == pytest.approx(
         split_tier["paired_advantage_budget"]
@@ -909,7 +886,7 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
     batch_decision = batched.select("gpu", "batch-next", next_plans)
     split_decision = split.select("gpu", "split-next", next_plans)
     assert batch_decision is not None and split_decision is not None
-    assert batch_decision.expert == split_decision.expert == "reuse_prefix"
+    assert batch_decision.expert == split_decision.expert
 
 
 def test_prefix_closure_uses_normalized_earliest_recompute_gap() -> None:
@@ -1396,7 +1373,10 @@ def test_shadow_feedback_interleaving_preserves_live_base_action_clock() -> None
         _select_and_close(engine, f"{name}-action", plans)
         engine.finish_request(f"{name}-action", commit_allowed=True)
 
-    reference = Regret2Engine()
+    reference = Regret2Engine(
+        experts=_THREE_EXPERTS,
+        loss_semantics="physical_hit_cost_v3",
+    )
     interleaved = Regret2Engine(
         experts=_THREE_EXPERTS,
         loss_semantics="physical_hit_cost_v3",
