@@ -526,8 +526,9 @@ physical 降至 `394144/625536=63.01%`。LongDoc 同点不再调阈值；当前�
 标签或用跨场景平均掩盖 LongDoc 退化。
 
 首个异构代表点选择 `mixed-production`、WSS=576、context=8192、n=800。真实 Qwen tokenizer 物化发现 w04
-累计唯一工作集为 586 blocks，提前越过三级总容量 576；原因是 mixed 场景在 w04 额外注入 cold pressure slot，
-而编译期权重低估了其真实 token footprint。现仅取消 w04 的额外压力注入，保留该窗口的真实业务回访以及 w05 起
-overflow；聚焦场景语义测试通过。下一步在云端重新物化并核对各窗口真实容量区间，通过后依次运行该新输入的
+累计唯一工作集为 586 blocks，提前越过三级总容量 576；原因是 mixed 场景在 w03/w04 额外注入 cold pressure
+slot，而编译期权重低估了其真实 token footprint。只取消这两个窗口的额外合成压力，保留真实业务回访以及 w05 起
+overflow；首轮仅取消 w04 后实测仍为 580，确认还需移除 w03 的合成残留。聚焦场景语义测试通过。下一步在云端
+重新物化并核对各窗口真实容量区间，通过后依次运行该新输入的
 SQL-LRU 与 `regret2_two`。停止条件：若同一异构场景中 CPU reuse 仍降低 physical reuse，则停止阈值微调，直接
 冻结或替换 reuse 专家；若有明确正收益，再进入 RAG 与 Agent 代表点。

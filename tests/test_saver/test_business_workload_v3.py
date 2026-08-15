@@ -288,7 +288,7 @@ def test_mixed_production_is_a_real_remap_of_multiturn_rag_tool_and_repository()
     assert all(parent.tenant_id == child.tenant_id for parent, child in parent_edges)
     assert all(parent.session_id == child.session_id for parent, child in dependency_edges)
     assert not any(
-        request.pressure_only and request.window_index == 4
+        request.pressure_only and request.window_index in {3, 4}
         for request in graph.requests
     )
 

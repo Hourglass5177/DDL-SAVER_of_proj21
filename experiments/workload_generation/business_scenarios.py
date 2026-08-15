@@ -584,7 +584,7 @@ def _mixed(windows: WindowContractSpec, template: BusinessTemplateSpec) -> Scena
             role="mixed_subgraph_revisit",
             pressure_reference=(
                 None
-                if window_index == 4
+                if window_index in {3, 4}
                 else template.design_reference_ids[0]
             ),
         )
