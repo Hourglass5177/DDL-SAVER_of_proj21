@@ -60,6 +60,7 @@ _EXPECTED_RECOVERY_DIRECT_TIERS = frozenset({"gpu", "cpu", "ssd"})
 _EXPECTED_RECOVERY_PARETO_ABS_TOL = 1e-12
 _EXPECTED_RECOVERY_PARETO_REL_TOL = 1e-9
 _EXPECTED_RECOVERY_SHADOW_SAMPLE_INTERVAL = 16
+_REUSE_SHADOW_SAMPLE_INTERVAL = 16
 
 
 @dataclass(frozen=True)
@@ -561,6 +562,7 @@ class SAVERPolicyCoordinator:
         }
         self._erc_eligibility_reasons: Counter[str] = Counter()
         self._erc_shadow_sample_opportunities: Counter[str] = Counter()
+        self._reuse_shadow_sample_opportunities: Counter[str] = Counter()
         self._erc_risk_budget = (
             {
                 "opportunities": 0,
@@ -1935,6 +1937,14 @@ class SAVERPolicyCoordinator:
         )
         return sample, sample
 
+    def _reuse_planner_admitted(self, tier: str) -> bool:
+        engine = self.regret2_engine
+        if engine is not None and engine.reuse_expert_can_take_over(tier):
+            return True
+        opportunity = self._reuse_shadow_sample_opportunities[tier]
+        self._reuse_shadow_sample_opportunities[tier] += 1
+        return opportunity % _REUSE_SHADOW_SAMPLE_INTERVAL == 0
+
     def select_indexed_regret2_eviction(
         self,
         required_units: int,
@@ -1967,7 +1977,46 @@ class SAVERPolicyCoordinator:
         risk_budget_participating = False
         recovery: ResidentCandidatePlan | None = None
         lock = self._expected_recovery_lock
-        if lock is None:
+        sparse_base = bool(
+            lock is None
+            and self.expected_recovery_mode == "off"
+            and self.prefix_closure_mode == "off"
+        )
+        if sparse_base:
+            lru = self.resident_candidates.plan(
+                tier_name, "lru", required_units, legal
+            )
+            if lru is None:
+                indexed = None
+            elif not self._reuse_planner_admitted(tier_name):
+                if profile is not None:
+                    prefix = f"indexed_{tier_name}"
+                    now_ns = time.perf_counter_ns()
+                    _accumulate_hot_path(profile, f"{prefix}_calls", 1)
+                    _accumulate_hot_path(
+                        profile, f"{prefix}_required_units", required_units
+                    )
+                    _accumulate_hot_path(
+                        profile,
+                        f"{prefix}_candidate_plan_us",
+                        (now_ns - started_ns) / 1_000.0,
+                    )
+                    _accumulate_hot_path(
+                        profile,
+                        f"{prefix}_total_us",
+                        (now_ns - started_ns) / 1_000.0,
+                    )
+                return (
+                    cast(tuple[OffloadKey, ...], lru.physical_keys),
+                    None,
+                    "regret2_lru_sampled",
+                )
+            else:
+                value = self.resident_candidates.plan(
+                    tier_name, "reuse_prefix", required_units, legal
+                )
+                indexed = (lru, value) if value is not None else None
+        elif lock is None:
             indexed = self.resident_candidates.plans(
                 tier_name,
                 required_units,
@@ -5228,6 +5277,7 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_decisions.clear()
         self._expected_recovery_risk_plan_cache.clear()
         self._erc_shadow_sample_opportunities.clear()
+        self._reuse_shadow_sample_opportunities.clear()
         self._expected_recovery_ssd_share_ewma = None
         self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False

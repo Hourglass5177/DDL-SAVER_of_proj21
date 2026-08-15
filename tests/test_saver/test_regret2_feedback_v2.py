@@ -1523,6 +1523,15 @@ def test_expected_recovery_takeover_threshold_is_strict() -> None:
     assert engine.third_expert_can_take_over("ssd")
 
 
+def test_reuse_takeover_threshold_is_strict() -> None:
+    engine = Regret2Engine()
+    engine._paired_advantages["cpu"][_BASE_V2] = 1.0
+    assert not engine.reuse_expert_can_take_over("cpu")
+
+    engine._paired_advantages["cpu"][_BASE_V2] = 1.000001
+    assert engine.reuse_expert_can_take_over("cpu")
+
+
 def test_third_takeover_uses_the_configured_expert_name() -> None:
     generic = Regret2Engine(experts=("lru", "reuse_prefix", "other"))
     generic._paired_advantages["gpu"][_THIRD_ACTIVE_LRU] = 1.1

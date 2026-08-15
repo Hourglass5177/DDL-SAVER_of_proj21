@@ -444,6 +444,16 @@ class Regret2Engine:
         )
         return budgets[active_budget] > _PAIRED_TAKEOVER_THRESHOLD
 
+    def reuse_expert_can_take_over(self, tier: str) -> bool:
+        if not self._uses_paired_advantage():
+            return False
+        budgets = self._paired_advantages.get(tier.lower())
+        return bool(
+            budgets is not None
+            and budgets[_BASE_V2_REUSE_OVER_LRU]
+            > _PAIRED_TAKEOVER_THRESHOLD
+        )
+
     def _uses_optional_third_expert(self) -> bool:
         return len(self._experts) == 3 and self._third_expert is not None
 

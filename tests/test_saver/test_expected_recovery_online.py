@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections import Counter
 from itertools import combinations
 from types import SimpleNamespace
 from typing import Any
@@ -507,6 +508,34 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
         "selected_strict_new": 0,
     }
     assert metrics.named("expected_recovery_plan_status") == []
+
+
+def test_formal_two_expert_samples_reuse_until_takeover(monkeypatch) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    _seed_indexed_candidates(coordinator)
+    calls = Counter()
+    original = coordinator.resident_candidates.plan
+
+    def counted_plan(tier, expert, required_units, legal):
+        calls[expert] += 1
+        return original(tier, expert, required_units, legal)
+
+    monkeypatch.setattr(coordinator.resident_candidates, "plan", counted_plan)
+    for index in range(17):
+        result = coordinator.select_indexed_regret2_eviction(
+            1,
+            tier=Tier.CPU,
+            request_id=f"sample-{index}",
+            legal=lambda _candidate: True,
+        )
+        assert result is not None
+        if result[1] is not None:
+            assert coordinator.discard_regret2_selection(result[1])
+
+    assert calls == {"lru": 17, "reuse_prefix": 2}
 
 
 def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
