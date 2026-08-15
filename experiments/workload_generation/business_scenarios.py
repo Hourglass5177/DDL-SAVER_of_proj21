@@ -582,7 +582,11 @@ def _mixed(windows: WindowContractSpec, template: BusinessTemplateSpec) -> Scena
             window_index,
             stable_leaves,
             role="mixed_subgraph_revisit",
-            pressure_reference=template.design_reference_ids[0],
+            pressure_reference=(
+                None
+                if window_index == 4
+                else template.design_reference_ids[0]
+            ),
         )
     return graph.finish()
 

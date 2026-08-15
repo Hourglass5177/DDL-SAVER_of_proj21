@@ -524,3 +524,10 @@ native-yield 候选将抢断降至 32 次，吞吐 `6140.31 token/s`，mean TTFT
 physical 降至 `394144/625536=63.01%`。LongDoc 同点不再调阈值；当前唯一任务转到含冷热、漂移和延迟返回的正式
 业务场景，验证 CPU reuse 的反馈优势是否能转化为真实命中。若仍系统性误判，则冻结/替换该专家，而不是修改 workload
 标签或用跨场景平均掩盖 LongDoc 退化。
+
+首个异构代表点选择 `mixed-production`、WSS=576、context=8192、n=800。真实 Qwen tokenizer 物化发现 w04
+累计唯一工作集为 586 blocks，提前越过三级总容量 576；原因是 mixed 场景在 w04 额外注入 cold pressure slot，
+而编译期权重低估了其真实 token footprint。现仅取消 w04 的额外压力注入，保留该窗口的真实业务回访以及 w05 起
+overflow；聚焦场景语义测试通过。下一步在云端重新物化并核对各窗口真实容量区间，通过后依次运行该新输入的
+SQL-LRU 与 `regret2_two`。停止条件：若同一异构场景中 CPU reuse 仍降低 physical reuse，则停止阈值微调，直接
+冻结或替换 reuse 专家；若有明确正收益，再进入 RAG 与 Agent 代表点。

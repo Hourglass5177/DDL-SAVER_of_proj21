@@ -262,6 +262,7 @@ def test_rag_tool_and_repository_semantics_exist_as_graph_structure_not_labels()
 
 
 def test_mixed_production_is_a_real_remap_of_multiturn_rag_tool_and_repository():
+    graph = _graph_for("mixed-production")
     point = build_business_workload("mixed-production", trace_request_count=160)
     by_id = {request.request_id: request for request in point.requests}
     parent_edges = [
@@ -286,6 +287,10 @@ def test_mixed_production_is_a_real_remap_of_multiturn_rag_tool_and_repository()
     assert any(not node.parent_id and node.sharing_scope == "public_shared" for node in point.nodes)
     assert all(parent.tenant_id == child.tenant_id for parent, child in parent_edges)
     assert all(parent.session_id == child.session_id for parent, child in dependency_edges)
+    assert not any(
+        request.pressure_only and request.window_index == 4
+        for request in graph.requests
+    )
 
 
 @pytest.mark.parametrize("catalog_id", ["long-chat", "tool-agent", "mixed-production"])
