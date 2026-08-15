@@ -22,6 +22,7 @@ class BenchmarkArm:
     arm_id: str
     display_name: str
     policy: str
+    request_preemption_policy: str
     regret2_selection_semantics: str
     regret2_loss_semantics: str
     regret2_third_expert_prior: float
@@ -39,6 +40,8 @@ class BenchmarkArm:
             raise ValueError("benchmark arm identity is invalid")
         if self.policy not in {"lru", "regret2"}:
             raise ValueError("benchmark arm policy is invalid")
+        if self.request_preemption_policy not in {"native", "sql"}:
+            raise ValueError("benchmark arm request-preemption policy is invalid")
         if self.regret2_selection_semantics != "v2":
             raise ValueError("business benchmark requires Regret2 selection v2")
         if self.regret2_loss_semantics not in {
@@ -79,6 +82,7 @@ class BenchmarkArm:
         signature = (
             self.display_name,
             self.policy,
+            self.request_preemption_policy,
             self.regret2_selection_semantics,
             self.regret2_loss_semantics,
             self.regret2_third_expert_prior,
@@ -94,6 +98,7 @@ class BenchmarkArm:
             "lru": (
                 "Common last-copy LRU",
                 "lru",
+                "sql",
                 "v2",
                 "recovery_cost_v2",
                 0.0,
@@ -108,6 +113,7 @@ class BenchmarkArm:
             "regret2_two": (
                 "Original two-expert Regret2",
                 "regret2",
+                "sql",
                 "v2",
                 "recovery_cost_v2",
                 0.0,
@@ -139,6 +145,7 @@ _ARMS = {
         arm_id="lru",
         display_name="Common last-copy LRU",
         policy="lru",
+        request_preemption_policy="sql",
         regret2_selection_semantics="v2",
         regret2_loss_semantics="recovery_cost_v2",
         regret2_third_expert_prior=0.0,
@@ -153,6 +160,7 @@ _ARMS = {
         arm_id="regret2_two",
         display_name="Original two-expert Regret2",
         policy="regret2",
+        request_preemption_policy="sql",
         regret2_selection_semantics="v2",
         regret2_loss_semantics="recovery_cost_v2",
         regret2_third_expert_prior=0.0,
@@ -174,6 +182,7 @@ BENCHMARK_ARMS: Mapping[str, BenchmarkArm] = MappingProxyType(_ARMS)
 
 ARM_RUN_FIELDS = (
     "policy",
+    "request_preemption_policy",
     "regret2_selection_semantics",
     "regret2_loss_semantics",
     "regret2_third_expert_prior",

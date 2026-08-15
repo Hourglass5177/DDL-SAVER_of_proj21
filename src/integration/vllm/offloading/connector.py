@@ -13,6 +13,8 @@ from vllm.v1.request import Request, RequestStatus
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
 
+    from ..preemption import InstrumentedRequestPreemptionHook
+
 
 class SAVEROffloadingConnector(OffloadingConnector):
     """Bind SAVER's scheduler policy to vLLM's optional GPU APC hook."""
@@ -117,6 +119,10 @@ class SAVEROffloadingConnector(OffloadingConnector):
     ):
         self._finish_policy(request)
         return super().request_finished_all_groups(request, block_ids)
+
+    def get_request_preemption_hook(self) -> InstrumentedRequestPreemptionHook:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.manager.get_request_preemption_hook()
 
 
 __all__ = ["SAVEROffloadingConnector"]

@@ -106,6 +106,7 @@ def _bind_formal_runtime_args(
     """Expose typed registry values to the vLLM command/probe helpers."""
 
     args.policy = arm.policy
+    args.request_preemption_policy = arm.request_preemption_policy
     args.regret2_selection_semantics = arm.regret2_selection_semantics
     args.regret2_loss_semantics = arm.regret2_loss_semantics
     args.regret2_third_expert_prior = arm.regret2_third_expert_prior
@@ -165,6 +166,7 @@ def build_server_command(
         ),
         "store_admission_mode": args.store_admission_mode,
         "policy_mode": args.policy,
+        "request_preemption_policy": args.request_preemption_policy,
         "prefix_closure_mode": str(args.prefix_closure_mode),
         "regret2_selection_semantics": args.regret2_selection_semantics,
         "regret2_loss_semantics": args.regret2_loss_semantics,
@@ -1191,6 +1193,7 @@ def build_run_contract(
     }
     for field in (
         "policy",
+        "request_preemption_policy",
         "regret2_selection_semantics",
         "regret2_loss_semantics",
         "regret2_third_expert_prior",
@@ -2281,6 +2284,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": "saver.native-run.v3",
         "arm_id": arm.arm_id,
         "policy": arm.policy,
+        "request_preemption_policy": arm.request_preemption_policy,
         "run_contract": run_contract,
         "correctness_contract": correctness_contract,
         "registered_workload": registered_workload.as_dict(),
@@ -2357,6 +2361,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "resources": resources,
         "event_barrier": event_barrier,
         "saver": measured_saver_metrics,
+        "request_preemption": measured_saver_metrics.get(
+            "request_preemption", {}
+        ),
     }
     expected_recovery_shadow = measured_saver_metrics.get("expected_recovery_shadow")
     if isinstance(expected_recovery_shadow, dict):

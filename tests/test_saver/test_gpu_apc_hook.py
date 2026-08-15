@@ -722,3 +722,50 @@ def test_access_completion_runs_after_confirmed_model_output() -> None:
     assert external_source.rindex(
         "self.kv_cache_manager.cache_blocks"
     ) < external_source.rindex("complete_gpu_apc_access")
+
+
+def test_allocate_failure_exposes_exact_current_shortfall() -> None:
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.max_model_len = 128
+    manager.empty_kv_cache_blocks = KVCacheBlocks(((),))
+    manager.block_pool = SimpleNamespace(get_num_free_blocks=lambda: 3)
+    manager.coordinator = SimpleNamespace(
+        remove_skipped_blocks=lambda *_args: None,
+        get_num_blocks_to_allocate=lambda **_kwargs: 7,
+    )
+    request = SimpleNamespace(
+        request_id="shortfall",
+        num_computed_tokens=0,
+        num_tokens=1,
+        active_kv_streaming=False,
+    )
+
+    assert manager.allocate_slots(request, 1) is None
+    assert manager.last_allocation_shortfall_blocks == 4
+
+
+def test_candidate_relief_counts_only_blocks_preemption_can_free_now() -> None:
+    exclusive = KVCacheBlock(1)
+    shared = KVCacheBlock(2)
+    null = KVCacheBlock(0, is_null=True)
+    exclusive.ref_cnt = 1
+    shared.ref_cnt = 2
+    null.ref_cnt = 1
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.coordinator = SimpleNamespace(
+        get_blocks=lambda _request_id: ([exclusive, shared, null],)
+    )
+
+    assert manager.get_num_releasable_blocks("victim") == 1
+
+
+def test_scheduler_closes_request_preemption_after_execution_and_fixes_index() -> None:
+    source = inspect.getsource(Scheduler.schedule)
+
+    assert "if victim_index < req_index" in source
+    assert source.index("if victim_index < req_index") < source.index(
+        "self._preempt_request"
+    )
+    assert source.index("self._preempt_request") < source.index(
+        "close_selection"
+    )

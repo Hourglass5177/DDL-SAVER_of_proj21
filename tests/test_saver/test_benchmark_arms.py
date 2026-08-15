@@ -27,6 +27,10 @@ def _bound_contract(arm_id: str) -> dict[str, object]:
 
 def test_registry_contains_exact_two_formal_arms() -> None:
     assert tuple(BENCHMARK_ARMS) == ("lru", "regret2_two")
+    assert all(
+        arm.request_preemption_policy == "sql"
+        for arm in BENCHMARK_ARMS.values()
+    )
     assert BENCHMARK_ARMS["lru"].expert_roster == ()
     assert BENCHMARK_ARMS["regret2_two"].expert_roster == (
         "lru",
@@ -79,6 +83,7 @@ def test_arm_contract_fields_are_compared_directly() -> None:
         ("regret2_two", {"regret2_third_expert_prior": 0.01}),
         ("regret2_two", {"expected_recovery_online_risk_budget": 0.20}),
         ("regret2_two", {"prefix_closure_mode": "shadow"}),
+        ("regret2_two", {"request_preemption_policy": "native"}),
     ),
 )
 def test_arm_id_has_one_unique_registered_contract(

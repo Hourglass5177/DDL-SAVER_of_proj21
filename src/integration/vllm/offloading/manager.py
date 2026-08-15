@@ -25,6 +25,10 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 
+from ..preemption import (
+    InstrumentedRequestPreemptionHook,
+    RequestPreemptionPolicy,
+)
 from .metrics import OffloadMetrics
 from .policy import (
     PromotionSourceSlotOffer,
@@ -591,6 +595,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         ssd_last_copy_admission_enabled: bool,
         promotion_destructive_threshold_blocks: int,
         coordinator: SAVERPolicyCoordinator,
+        request_preemption_policy: RequestPreemptionPolicy,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -657,10 +662,17 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_defer_reason: str | None = None
         self._active_kv_scratch_block_ids: tuple[int, ...] = ()
         self._native_run_quiescent = False
+        self._request_preemption_hook = InstrumentedRequestPreemptionHook(
+            request_preemption_policy,
+            self._saver_metrics,
+        )
 
     @property
     def ssd_last_copy_admission_enabled(self) -> bool:
         return self._ssd_last_copy_admission_enabled
+
+    def get_request_preemption_hook(self) -> InstrumentedRequestPreemptionHook:
+        return self._request_preemption_hook
 
     @property
     def gpu_apc_hook(self) -> SAVERPolicyCoordinator | None:

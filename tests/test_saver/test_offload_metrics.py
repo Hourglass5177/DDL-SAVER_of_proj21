@@ -94,6 +94,61 @@ def test_native_run_quiescence_is_immediate_and_reduced(tmp_path):
     assert isinstance(quiescence["last_timestamp_ns"], int)
 
 
+def test_request_preemption_is_reduced_to_compact_scalar_totals(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "request-preemption", "scheduler")
+    metrics.record(
+        "request_preemption_applied",
+        success=True,
+        policy="sql",
+        scheduling_policy="fcfs",
+        candidate_count=3,
+        shortfall_blocks=2,
+        selected_computed_tokens=16,
+        selected_releasable_blocks=3,
+        selected_victims_needed=1,
+        selected_relief_excess_blocks=1,
+        applied_releasable_blocks=3,
+        fallback=False,
+    )
+    metrics.record(
+        "request_preemption_applied",
+        success=True,
+        policy="sql",
+        scheduling_policy="priority",
+        candidate_count=2,
+        shortfall_blocks=4,
+        selected_computed_tokens=8,
+        selected_releasable_blocks=2,
+        selected_victims_needed=2,
+        selected_relief_excess_blocks=0,
+        applied_releasable_blocks=2,
+        fallback=False,
+    )
+
+    summary = aggregate_metrics(tmp_path, "request-preemption")[
+        "request_preemption"
+    ]
+
+    assert summary == {
+        "count": 2,
+        "totals": {
+            "candidate_count": 5,
+            "shortfall_blocks": 6,
+            "selected_computed_tokens": 24,
+            "selected_releasable_blocks": 5,
+            "selected_victims_needed": 3,
+            "selected_relief_excess_blocks": 1,
+            "applied_releasable_blocks": 5,
+            "fallback": 0,
+        },
+        "policies": {"sql": 2},
+        "scheduling_policies": {"fcfs": 1, "priority": 1},
+    }
+    raw = metrics.path.read_text()
+    assert '"candidates"' not in raw
+    assert '"request_id"' not in raw
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     (

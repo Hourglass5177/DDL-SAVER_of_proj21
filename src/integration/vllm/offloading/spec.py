@@ -18,6 +18,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 
+from ..preemption import create_request_preemption_policy
 from .manager import SAVERPrimaryTierOffloadingManager, SAVERTieringOffloadingManager
 from .metrics import OffloadMetrics
 from .policy import SAVERPolicyCoordinator
@@ -47,6 +48,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         ).lower()
         if self.prefix_closure_mode not in {"off", "shadow", "online"}:
             raise ValueError("prefix_closure_mode must be off, shadow or online")
+        self.request_preemption_policy = str(
+            self.extra_config.get("request_preemption_policy", "native")
+        ).lower()
         if self.active_kv_streaming and self.active_kv_scratch_blocks != 64:
             raise ValueError("active_kv_scratch_blocks must be 64")
         if self.num_blocks < 1:
@@ -459,6 +463,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_dir=metrics_dir,
             metrics_run_id=metrics_run_id,
             coordinator=coordinator,
+            request_preemption_policy=create_request_preemption_policy(
+                self.request_preemption_policy
+            ),
         )
         last_copy_enabled = bool(self.ssd_last_copy_admission)
         secondary = []

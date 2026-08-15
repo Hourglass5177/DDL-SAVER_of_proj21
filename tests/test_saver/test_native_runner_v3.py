@@ -183,6 +183,7 @@ def test_server_command_receives_the_exact_registered_arm(
     extra = transfer["kv_connector_extra_config"]
 
     assert extra["policy_mode"] == arm.policy
+    assert extra["request_preemption_policy"] == arm.request_preemption_policy
     assert extra["regret2_selection_semantics"] == arm.regret2_selection_semantics
     assert extra["regret2_loss_semantics"] == arm.regret2_loss_semantics
     assert extra["regret2_third_expert_prior"] == arm.regret2_third_expert_prior
@@ -221,6 +222,7 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
     assert contract["expert_roster"] == ["lru", "reuse_prefix"]
     assert contract["expected_recovery_mode"] == "off"
     assert contract["prefix_closure_mode"] == "off"
+    assert contract["request_preemption_policy"] == "sql"
     assert "trace_path" not in contract
     assert "request_rate" not in contract
 

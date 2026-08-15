@@ -91,6 +91,17 @@ _GPU_APC_FUNNEL_FIELDS = {
     ),
 }
 
+_REQUEST_PREEMPTION_FIELDS = (
+    "candidate_count",
+    "shortfall_blocks",
+    "selected_computed_tokens",
+    "selected_releasable_blocks",
+    "selected_victims_needed",
+    "selected_relief_excess_blocks",
+    "applied_releasable_blocks",
+    "fallback",
+)
+
 
 class _MetricsSink:
     """One buffered append stream shared by producers in this process."""
@@ -628,6 +639,9 @@ def aggregate_metrics(
     phase_samples: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     gpu_apc_totals: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     gpu_apc_reasons: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    request_preemption_totals: dict[str, int] = defaultdict(int)
+    request_preemption_policies: dict[str, int] = defaultdict(int)
+    request_preemption_scheduling_policies: dict[str, int] = defaultdict(int)
     processes: set[tuple[str, int]] = set()
     identity: dict[str, Any] = {}
     process_identities: list[dict[str, Any]] = []
@@ -659,6 +673,15 @@ def aggregate_metrics(
                 gpu_apc_totals[name][field] += int(value)
         if name in _GPU_APC_FUNNEL_FIELDS and event.get("reason"):
             gpu_apc_reasons[name][str(event["reason"])] += count
+        if name == "request_preemption_applied":
+            for field in _REQUEST_PREEMPTION_FIELDS:
+                value = event.get(field)
+                if isinstance(value, (bool, int, float)):
+                    request_preemption_totals[field] += int(value)
+            request_preemption_policies[str(event["policy"])] += count
+            request_preemption_scheduling_policies[
+                str(event["scheduling_policy"])
+            ] += count
         processes.add((str(event.get("role") or "unknown"), int(event.get("pid", 0) or 0)))
         if name == "process_start":
             process_identity = {
@@ -923,6 +946,14 @@ def aggregate_metrics(
                 "reasons": dict(gpu_apc_reasons[name]),
             }
             for name in _GPU_APC_FUNNEL_FIELDS
+        },
+        "request_preemption": {
+            "count": int(counts.get("request_preemption_applied", 0)),
+            "totals": dict(request_preemption_totals),
+            "policies": dict(request_preemption_policies),
+            "scheduling_policies": dict(
+                request_preemption_scheduling_policies
+            ),
         },
         "external_gpu_loads": external,
         "external_kv_access_latency_us": external[
