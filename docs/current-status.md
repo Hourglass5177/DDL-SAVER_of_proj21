@@ -452,3 +452,12 @@ root 后缀之上；位置不能作为跨 root 的无限优先级。
 按 `在线复用概率 ×（失去的当前物理块 token + 依赖该块的连续后继 token）` 排序；已有其他 tier 完整副本时当前
 块损失为零。索引尚无完整 clean-chain 证据时该次计划与 LRU 一致，证据成熟后才产生不同动作。该结构不增加第三
 专家和自由参数，直接对齐跨请求有效上下文目标。聚焦测试后仍只复用同一冻结 LRU 跑一次；继续条件沿用上一固定点。
+
+GPU expected-closure fixed point 方向有效但未最终合格：`419664/625536=67.09%`，比旧 smooth 提高 `1.80` 个
+百分点，仍比冻结 LRU 低 `0.51` 个百分点；吞吐 `6105.79 token/s`，mean TTFT `951.66ms`。w02/w03 分别达到
+`74.56%/71.85%`，相对 LRU 高 `7.19/2.80` 个百分点，但 w04--w06 转为退化。索引 telemetry 显示 800 次 clean
+commit 全部成功、`21636/22340=96.8%` 候选 externality 可用，不是容量耗尽。结构断点是 GPU 已用 expected closure，
+CPU/SSD resident 计划仍使用旧 position-first 排名，深层填满后重新制造错误保留。
+
+当前唯一任务把同一 `reuse probability × effective closure tokens` 排名接入 CPU/SSD resident snapshot；任何候选
+externality 不完整时该次 value 计划等同 LRU。GPU、平滑仲裁、反馈、arm、输入均不变，只跑一次同输入双专家。

@@ -22,6 +22,7 @@ from src.saver.engine.chain_survival import (
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
 )
+from src.saver.engine.resident_index import ResidentCandidate, ResidentValue
 
 
 def _key(content: int, group: int = 0) -> bytes:
@@ -572,6 +573,57 @@ def test_gpu_regret2_reuse_priority_uses_expected_closure_loss() -> None:
 
     assert priorities is not None
     assert priorities[b"late"] < priorities[b"early"]
+
+
+def test_indexed_regret2_reuse_plan_uses_expected_closure_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    coordinator.prefix_closure_mode = "online"
+    coordinator.prefix_closure_index = SimpleNamespace(
+        closure_externality=lambda content_id, _tier: SimpleNamespace(
+            available=True,
+            successor_tokens=160 if content_id == b"early" else 0,
+        )
+    )
+    early, late = _key(242), _key(243)
+    candidates = (
+        ResidentCandidate(
+            "cpu",
+            b"early",
+            (early,),
+            1,
+            1,
+            ResidentValue(0, 0, 0, 0),
+            1,
+            1,
+        ),
+        ResidentCandidate(
+            "cpu",
+            b"late",
+            (late,),
+            1,
+            2,
+            ResidentValue(9, 9, 0, 1),
+            2,
+            2,
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator.resident_candidates,
+        "snapshot_legal",
+        lambda _tier, _legal: candidates,
+    )
+
+    plan = coordinator._indexed_closure_value_plan(
+        "cpu", 1, lambda _candidate: True
+    )
+
+    assert plan is not None
+    assert plan.logical_content_ids == (b"late",)
 
 
 def test_destructive_promotion_rejects_when_no_cold_one_shot_plan(

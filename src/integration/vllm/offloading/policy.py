@@ -2019,6 +2019,10 @@ class SAVERPolicyCoordinator:
                 )
             return None
         lru, value = indexed
+        if self.prefix_closure_mode == "online":
+            value = self._indexed_closure_value_plan(
+                tier_name, required_units, legal
+            ) or lru
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         if risk_budget_applies:
             planner_admitted, shadow_sample = (
@@ -2477,6 +2481,68 @@ class SAVERPolicyCoordinator:
                 group.lru_order,
             )
         return priorities
+
+    def _indexed_closure_value_plan(
+        self,
+        tier: str,
+        required_units: int,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> ResidentCandidatePlan | None:
+        index = self.prefix_closure_index
+        if self.prefix_closure_mode != "online" or index is None:
+            return None
+
+        def has_other_copy(key: OffloadKey) -> bool:
+            if tier == "cpu":
+                return self.gpu_is_ready(key) or self.ssd_is_ready(key)
+            return self.gpu_is_ready(key) or self.cpu_is_ready(key)
+
+        ranked: list[
+            tuple[tuple[float, int, int, int, int], ResidentCandidate]
+        ] = []
+        for candidate in self.resident_candidates.snapshot_legal(tier, legal):
+            content_id = cast(bytes, candidate.logical_content_id)
+            externality = index.closure_externality(content_id, tier)
+            if not externality.available:
+                return None
+            direct_tokens = (
+                0
+                if all(
+                    has_other_copy(key)
+                    for key in cast(
+                        tuple[OffloadKey, ...], candidate.physical_keys
+                    )
+                )
+                else self.block_tokens
+            )
+            effective_tokens = direct_tokens + externality.successor_tokens
+            value = candidate.value
+            reuse_probability = (value.reuse_count + 1.0) / (
+                value.request_seen_count + 2.0
+            )
+            ranked.append(
+                (
+                    (
+                        reuse_probability * effective_tokens,
+                        effective_tokens,
+                        value.reuse_count,
+                        value.last_access_step,
+                        candidate.lru_event,
+                    ),
+                    candidate,
+                )
+            )
+
+        selected: list[ResidentCandidate] = []
+        released = 0
+        for _priority, candidate in sorted(ranked, key=lambda item: item[0]):
+            if released + candidate.release_units > required_units:
+                continue
+            selected.append(candidate)
+            released += candidate.release_units
+            if released == required_units:
+                return ResidentCandidatePlan("reuse_prefix", tuple(selected))
+        return None
 
     def _expected_recovery_group_plan(
         self,
