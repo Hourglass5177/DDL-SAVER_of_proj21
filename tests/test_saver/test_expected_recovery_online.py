@@ -524,6 +524,7 @@ def test_formal_two_expert_samples_reuse_until_takeover(monkeypatch) -> None:
         return original(tier, expert, required_units, legal)
 
     monkeypatch.setattr(coordinator.resident_candidates, "plan", counted_plan)
+    planned = 0
     for index in range(17):
         result = coordinator.select_indexed_regret2_eviction(
             1,
@@ -531,11 +532,12 @@ def test_formal_two_expert_samples_reuse_until_takeover(monkeypatch) -> None:
             request_id=f"sample-{index}",
             legal=lambda _candidate: True,
         )
-        assert result is not None
-        if result[1] is not None:
+        if result is not None and result[1] is not None:
+            planned += 1
             assert coordinator.discard_regret2_selection(result[1])
 
     assert calls == {"lru": 17, "reuse_prefix": 2}
+    assert planned == 2
 
 
 def test_formal_two_expert_samples_gpu_reuse_plans() -> None:
@@ -549,8 +551,8 @@ def test_formal_two_expert_samples_gpu_reuse_plans() -> None:
         state.token_start = index * 16
     coordinator._state(keys[0]).reuse_count = 4
 
-    reasons = []
     planned = 0
+    native_fallbacks = 0
     for index in range(17):
         result = coordinator.select_regret2_eviction(
             keys,
@@ -558,13 +560,13 @@ def test_formal_two_expert_samples_gpu_reuse_plans() -> None:
             tier=Tier.GPU,
             request_id=f"gpu-sample-{index}",
         )
-        assert result is not None
-        reasons.append(result[2])
-        if result[1] is not None:
+        if result is None:
+            native_fallbacks += 1
+        elif result[1] is not None:
             planned += 1
             assert coordinator.discard_regret2_selection(result[1])
 
-    assert reasons.count("regret2_lru_sampled") == 15
+    assert native_fallbacks == 15
     assert planned == 2
 
 

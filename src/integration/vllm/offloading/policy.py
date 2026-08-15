@@ -2006,11 +2006,7 @@ class SAVERPolicyCoordinator:
                         f"{prefix}_total_us",
                         (now_ns - started_ns) / 1_000.0,
                     )
-                return (
-                    cast(tuple[OffloadKey, ...], lru.physical_keys),
-                    None,
-                    "regret2_lru_sampled",
-                )
+                return None
             else:
                 value = self.resident_candidates.plan(
                     tier_name, "reuse_prefix", required_units, legal
@@ -3023,13 +3019,7 @@ class SAVERPolicyCoordinator:
             if deterministic is not None:
                 reuse_admission_checked = sparse_base
                 if sparse_base and not self._reuse_planner_admitted(tier_name):
-                    return (
-                        tuple(
-                            key for group in lru_groups for key in group.keys
-                        ),
-                        None,
-                        "regret2_lru_sampled",
-                    )
+                    return None
                 copied_units = sum(
                     group.release_units
                     for group in deterministic
@@ -3059,11 +3049,7 @@ class SAVERPolicyCoordinator:
             and not reuse_admission_checked
             and not self._reuse_planner_admitted(tier_name)
         ):
-            return (
-                tuple(key for group in lru_groups for key in group.keys),
-                None,
-                "regret2_lru_sampled",
-            )
+            return None
         if value_groups is None:
             value_groups = self._take_regret2_groups(
                 sorted(groups, key=value_priority),
