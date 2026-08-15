@@ -2449,6 +2449,8 @@ class SAVERPolicyCoordinator:
         groups: tuple[_Regret2CandidateGroup, ...],
         tier: str,
     ) -> dict[bytes, tuple[float, int, int, int, int, int]] | None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.synchronize_physical_events()
         index = self.prefix_closure_index
         if self.prefix_closure_mode != "online" or index is None:
             return None
@@ -2493,6 +2495,8 @@ class SAVERPolicyCoordinator:
         required_units: int,
         candidates: tuple[ResidentCandidate, ...],
     ) -> ResidentCandidatePlan | None:
+        if self._prefix_closure is not None:
+            self._prefix_closure.synchronize_physical_events()
         index = self.prefix_closure_index
         if self.prefix_closure_mode != "online" or index is None:
             return None

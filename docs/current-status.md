@@ -478,3 +478,11 @@ telemetry 又对 `22340` 个候选重复查询并维护直方图，是与动作�
 
 当前唯一任务在 `prefix_closure_mode=online` 时停止 GPU candidate shadow telemetry；clean-chain 提交、tier readiness、
 实际 expected-closure 查询和策略动作完全保留，`shadow` 模式行为不变。复用同一冻结 LRU，只跑一次动作等价候选。
+
+直接关闭 online shadow telemetry 的固定点未保持动作等价：physical 降至 `395136/625536=63.17%`，mean TTFT
+降至 `995.93ms`。根因是 `record_gpu_decision()` 除统计外还隐式 drain worker deferred readiness；跳过后 closure
+查询使用陈旧 tier 状态。这是状态同步与 telemetry 所有权混杂的真实漏洞。
+
+当前唯一任务拆出轻量 `synchronize_physical_events()`，GPU/CPU/SSD expected-closure 查询前只 drain readiness，继续
+跳过 candidate shadow 扫描与直方图。目标是恢复 bounded-union 的动作/命中，同时保留已观察到的约 `274ms` TTFT
+下降；仍只运行一次同输入双专家。

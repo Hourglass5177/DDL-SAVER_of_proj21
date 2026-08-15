@@ -242,6 +242,9 @@ class PrefixClosureAdapter:
         for tier, key, ready, state in pending:
             self._apply_physical_event(tier, key, ready, state)
 
+    def synchronize_physical_events(self) -> None:
+        self._drain_deferred_events()
+
     def _apply_physical_event(
         self,
         tier: str,
