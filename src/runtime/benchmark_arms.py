@@ -125,13 +125,13 @@ class BenchmarkArm:
                 "v2",
                 "physical_hit_cost_v3",
                 4.5,
-                "online",
+                "off",
                 (),
                 False,
-                0.05,
-                "greedy",
-                ("lru", "reuse_prefix", "expected_recovery_cost"),
-                "shadow",
+                0.0,
+                "exact",
+                ("lru", "reuse_prefix", "scan_lru2"),
+                "off",
             ),
         }.get(self.arm_id)
         if signature != expected:
@@ -184,15 +184,13 @@ _ARMS = {
         regret2_selection_semantics="v2",
         regret2_loss_semantics="physical_hit_cost_v3",
         regret2_third_expert_prior=4.5,
-        expected_recovery_mode="online",
+        expected_recovery_mode="off",
         expected_recovery_direct_tiers=(),
         expected_recovery_direct_pareto=False,
-        expected_recovery_online_risk_budget=0.05,
-        expected_recovery_online_planner="greedy",
-        expert_roster=("lru", "reuse_prefix", "expected_recovery_cost"),
-        # Phase one observes prefix closure without changing actions.  This is
-        # promoted to online only after shadow correctness and advantage gates.
-        prefix_closure_mode="shadow",
+        expected_recovery_online_risk_budget=0.0,
+        expected_recovery_online_planner="exact",
+        expert_roster=("lru", "reuse_prefix", "scan_lru2"),
+        prefix_closure_mode="off",
     ),
 }
 
@@ -212,6 +210,7 @@ ARM_RUN_FIELDS = (
     "expected_recovery_direct_pareto",
     "expected_recovery_online_risk_budget",
     "expected_recovery_online_planner",
+    "expert_roster",
     "prefix_closure_mode",
 )
 

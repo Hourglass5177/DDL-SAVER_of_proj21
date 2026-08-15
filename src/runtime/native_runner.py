@@ -109,6 +109,7 @@ def _bind_formal_runtime_args(
     args.regret2_selection_semantics = arm.regret2_selection_semantics
     args.regret2_loss_semantics = arm.regret2_loss_semantics
     args.regret2_third_expert_prior = arm.regret2_third_expert_prior
+    args.expert_roster = list(arm.expert_roster)
     args.expected_recovery_mode = arm.expected_recovery_mode
     args.expected_recovery_direct_tiers = list(
         arm.expected_recovery_direct_tiers
@@ -168,6 +169,7 @@ def build_server_command(
         "regret2_selection_semantics": args.regret2_selection_semantics,
         "regret2_loss_semantics": args.regret2_loss_semantics,
         "regret2_third_expert_prior": float(args.regret2_third_expert_prior),
+        "regret2_experts": list(args.expert_roster),
         "regret2_hot_path_profiling": bool(args.regret2_hot_path_profiling),
         "expected_recovery_mode": str(args.expected_recovery_mode),
         "expected_recovery_direct_tiers": list(args.expected_recovery_direct_tiers),
@@ -1197,6 +1199,7 @@ def build_run_contract(
         "expected_recovery_direct_pareto",
         "expected_recovery_online_risk_budget",
         "expected_recovery_online_planner",
+        "expert_roster",
         "prefix_closure_mode",
     ):
         value = arm_contract[field]

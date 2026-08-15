@@ -16,9 +16,11 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ResidentValue:
+    access_count: int = 0
     reuse_count: int = 0
     request_seen_count: int = 0
     token_start: int = 0
+    previous_access_step: int = 0
     last_access_step: int = 0
 
 
@@ -115,12 +117,23 @@ class _ResidentGroup:
 
     def value(self) -> ResidentValue:
         return ResidentValue(
+            access_count=max(
+                (item.access_count for item in self.values.values()),
+                default=0,
+            ),
             reuse_count=sum(item.reuse_count for item in self.values.values()),
             request_seen_count=sum(
                 item.request_seen_count for item in self.values.values()
             ),
             token_start=max(
                 (item.token_start for item in self.values.values()),
+                default=0,
+            ),
+            previous_access_step=max(
+                (
+                    item.previous_access_step
+                    for item in self.values.values()
+                ),
                 default=0,
             ),
             last_access_step=max(
@@ -625,6 +638,43 @@ class ResidentCandidateIndex:
         if released != required_units:
             return None
         return ResidentCandidatePlan(str(expert), tuple(selected))
+
+    @staticmethod
+    def _scan_lru2_priority(
+        candidate: ResidentCandidate,
+    ) -> tuple[int, ...]:
+        if candidate.value.access_count <= 1:
+            return 0, candidate.lru_event
+        return (
+            1,
+            candidate.value.previous_access_step,
+            candidate.lru_event,
+        )
+
+    def scan_lru2_plan(
+        self,
+        lru: ResidentCandidatePlan,
+        reuse: ResidentCandidatePlan,
+        required_units: int,
+    ) -> ResidentCandidatePlan | None:
+        """Rank only the de-duplicated union of two complete base plans."""
+
+        if required_units == 0:
+            return ResidentCandidatePlan("scan_lru2", ())
+        candidates: dict[Hashable, ResidentCandidate] = {}
+        for candidate in (*lru.candidates, *reuse.candidates):
+            candidates.setdefault(candidate.logical_content_id, candidate)
+        ordered = sorted(candidates.values(), key=self._scan_lru2_priority)
+        selected: list[ResidentCandidate] = []
+        released = 0
+        for candidate in ordered:
+            if released + candidate.release_units > required_units:
+                continue
+            selected.append(candidate)
+            released += candidate.release_units
+            if released == required_units:
+                return ResidentCandidatePlan("scan_lru2", tuple(selected))
+        return None
 
     def recovery_plan(
         self,

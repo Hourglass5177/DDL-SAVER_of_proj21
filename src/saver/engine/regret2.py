@@ -19,16 +19,11 @@ REGRET2_EXPERTS = ("lru", "reuse_prefix")
 REGRET2_ETA = 0.5
 REGRET2_DECAY = 63.0 / 64.0
 REGRET2_PENDING_CAPACITY = 4096
-REGRET2_THIRD_EXPERT = "expected_recovery_cost"
 REGRET2_THIRD_EXPERT_PRIOR_MAX = 8.0
 _PAIRED_TAKEOVER_THRESHOLD = 1.0
 _BASE_V2_REUSE_OVER_LRU = "base_v2_reuse_over_lru"
-_ERC_ACTIVE_OVER_LRU = "erc_active_over_lru"
-_ERC_ACTIVE_OVER_REUSE = "erc_active_over_reuse"
-_FORMAL_EXPERT_RANK = {
-    expert: rank
-    for rank, expert in enumerate((*REGRET2_EXPERTS, REGRET2_THIRD_EXPERT))
-}
+_THIRD_ACTIVE_OVER_LRU = "third_active_over_lru"
+_THIRD_ACTIVE_OVER_REUSE = "third_active_over_reuse"
 
 _UNSET_COST = object()
 _SELECTION_SEMANTICS = ("v2", "legacy_v1", "legacy_only")
@@ -282,6 +277,18 @@ class Regret2Engine:
         self._expert_indices = {
             expert: index for index, expert in enumerate(self._experts)
         }
+        self._third_expert = (
+            next(
+                (
+                    expert
+                    for expert in self._experts
+                    if expert not in REGRET2_EXPERTS
+                ),
+                None,
+            )
+            if set(REGRET2_EXPERTS).issubset(self._experts)
+            else None
+        )
         self._all_experts = tuple(range(len(self._experts)))
         expert_count = len(self._experts)
         self._tiers = {
@@ -376,10 +383,10 @@ class Regret2Engine:
                 _BASE_V2_REUSE_OVER_LRU: 0.0,
                 **(
                     {
-                        _ERC_ACTIVE_OVER_LRU: -self._third_expert_prior,
-                        _ERC_ACTIVE_OVER_REUSE: -self._third_expert_prior,
+                        _THIRD_ACTIVE_OVER_LRU: -self._third_expert_prior,
+                        _THIRD_ACTIVE_OVER_REUSE: -self._third_expert_prior,
                     }
-                    if REGRET2_THIRD_EXPERT in self._expert_indices
+                    if self._third_expert is not None
                     else {}
                 ),
             }
@@ -406,35 +413,31 @@ class Regret2Engine:
     def applied_loss_semantic_counts(self) -> dict[str, int]:
         return dict(self._applied_loss_semantic_counts)
 
-    def expected_recovery_can_take_over(self, tier: str) -> bool:
+    def third_expert_can_take_over(self, tier: str) -> bool:
         if (
             self._selection_semantics != "v2"
-            or not self._uses_optional_recovery_expert()
+            or not self._uses_optional_third_expert()
         ):
             return False
         budgets = self._paired_advantages.get(tier.lower())
         if budgets is None:
             return False
         active_budget = (
-            _ERC_ACTIVE_OVER_REUSE
+            _THIRD_ACTIVE_OVER_REUSE
             if budgets[_BASE_V2_REUSE_OVER_LRU] > _PAIRED_TAKEOVER_THRESHOLD
-            else _ERC_ACTIVE_OVER_LRU
+            else _THIRD_ACTIVE_OVER_LRU
         )
         return budgets[active_budget] > _PAIRED_TAKEOVER_THRESHOLD
 
-    def _uses_optional_recovery_expert(self) -> bool:
-        return len(self._experts) == 3 and frozenset(self._experts) == {
-            *REGRET2_EXPERTS,
-            REGRET2_THIRD_EXPERT,
-        }
+    def _uses_optional_third_expert(self) -> bool:
+        return len(self._experts) == 3 and self._third_expert is not None
 
     def _uses_paired_advantage(self) -> bool:
-        return self._selection_semantics == "v2" and frozenset(
-            self._experts
-        ) in {
-            frozenset(REGRET2_EXPERTS),
-            frozenset((*REGRET2_EXPERTS, REGRET2_THIRD_EXPERT)),
-        }
+        return bool(
+            self._selection_semantics == "v2"
+            and set(REGRET2_EXPERTS).issubset(self._experts)
+            and len(self._experts) in {2, 3}
+        )
 
     def _normalized_plans(
         self, plans: tuple[Regret2Plan, ...]
@@ -490,7 +493,7 @@ class Regret2Engine:
         if (
             self._selection_semantics != "v2"
             or len(self._experts) != 3
-            or self._experts[expert] != REGRET2_THIRD_EXPERT
+            or self._experts[expert] != self._third_expert
         ):
             return 0.0
         return self._third_expert_prior * self.decay ** (
@@ -535,12 +538,12 @@ class Regret2Engine:
                 > _PAIRED_TAKEOVER_THRESHOLD
             ):
                 selected = reuse
-            third = self._expert_indices.get(REGRET2_THIRD_EXPERT)
+            third = self._expert_indices.get(self._third_expert)
             if third is not None and third in participants:
                 third_budget = budgets[
-                    _ERC_ACTIVE_OVER_REUSE
+                    _THIRD_ACTIVE_OVER_REUSE
                     if selected == reuse
-                    else _ERC_ACTIVE_OVER_LRU
+                    else _THIRD_ACTIVE_OVER_LRU
                 ]
                 if third_budget > _PAIRED_TAKEOVER_THRESHOLD:
                     selected = third
@@ -557,7 +560,11 @@ class Regret2Engine:
                 currents,
                 weights,
                 tuple(
-                    _FORMAL_EXPERT_RANK[self._experts[expert]]
+                    (
+                        REGRET2_EXPERTS.index(self._experts[expert])
+                        if self._experts[expert] in REGRET2_EXPERTS
+                        else len(REGRET2_EXPERTS)
+                    )
                     for expert in participants
                 )
                 if paired_selection
@@ -585,7 +592,7 @@ class Regret2Engine:
         if erc_shadow_plans is not None:
             normalized_shadow = self._normalized_plans(erc_shadow_plans)
             if (
-                not self._uses_optional_recovery_expert()
+                not self._uses_optional_third_expert()
                 or normalized_shadow is None
                 or len(normalized_shadow[0]) != 3
             ):
@@ -901,7 +908,7 @@ class Regret2Engine:
                 (
                     "recovery_cost_v2"
                     if self._loss_semantics == "physical_hit_cost_v3"
-                    and self._uses_optional_recovery_expert()
+                    and self._uses_optional_third_expert()
                     and frozenset(selected.participants)
                     == frozenset(
                         self._expert_indices[expert]
@@ -1638,12 +1645,12 @@ class Regret2Engine:
                 reuse,
                 "baseline_v2",
             )
-            erc = self._expert_indices.get(REGRET2_THIRD_EXPERT)
-            if erc is not None:
-                pair_specs[_ERC_ACTIVE_OVER_LRU] = (lru, erc, "active")
-                pair_specs[_ERC_ACTIVE_OVER_REUSE] = (
+            third = self._expert_indices.get(self._third_expert)
+            if third is not None:
+                pair_specs[_THIRD_ACTIVE_OVER_LRU] = (lru, third, "active")
+                pair_specs[_THIRD_ACTIVE_OVER_REUSE] = (
                     reuse,
-                    erc,
+                    third,
                     "active",
                 )
         for event, action in committed:
@@ -1653,8 +1660,8 @@ class Regret2Engine:
                     event.logical_content_id
                 ].experts
                 for pair_name in (
-                    _ERC_ACTIVE_OVER_LRU,
-                    _ERC_ACTIVE_OVER_REUSE,
+                    _THIRD_ACTIVE_OVER_LRU,
+                    _THIRD_ACTIVE_OVER_REUSE,
                 ):
                     if pair_name not in paired_deltas[tier_index]:
                         continue
@@ -2025,7 +2032,7 @@ class Regret2Engine:
         summary: dict[str, dict[str, Any]] = {}
         for tier, state in tiers.items():
             weights = self._weights(tier, tiers)
-            third_expert = self._expert_indices.get(REGRET2_THIRD_EXPERT)
+            third_expert = self._expert_indices.get(self._third_expert)
             effective_third_expert_penalty = (
                 self._effective_prior_penalty(state, third_expert)
                 if third_expert is not None
@@ -2194,7 +2201,7 @@ class Regret2Engine:
             **(
                 {"baseline_v2_censors": dict(self._baseline_v2_censors)}
                 if self._loss_semantics == "physical_hit_cost_v3"
-                and self._uses_optional_recovery_expert()
+                and self._uses_optional_third_expert()
                 else {}
             ),
             "censored_attributions": sum(self._censors.values()),

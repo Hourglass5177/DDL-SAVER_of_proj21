@@ -44,8 +44,8 @@ def _prefer_expected_recovery(
     budgets = coordinator.regret2_engine._paired_advantages[
         tier.name.lower()
     ]
-    budgets["erc_active_over_lru"] = 2.0
-    budgets["erc_active_over_reuse"] = 2.0
+    budgets["third_active_over_lru"] = 2.0
+    budgets["third_active_over_reuse"] = 2.0
 
 
 @pytest.mark.parametrize("tier", (Tier.GPU, Tier.CPU, Tier.SSD))
@@ -208,6 +208,28 @@ def test_third_expert_prior_reaches_spec_and_policy(monkeypatch) -> None:
     assert online.regret2_engine.state_summary()["tiers"]["gpu"][
         "weights_by_expert"
     ]["expected_recovery_cost"] == pytest.approx(math.exp(-2.25))
+
+
+def test_explicit_third_expert_roster_reaches_spec_and_policy(monkeypatch) -> None:
+    roster = ("lru", "reuse_prefix", "scan_lru2")
+    spec = _offloading_spec(
+        monkeypatch,
+        {
+            "policy_mode": "regret2",
+            "expected_recovery_mode": "off",
+            "regret2_experts": list(roster),
+        },
+    )
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="off",
+        regret2_experts=spec.regret2_experts,
+    )
+
+    assert spec.regret2_experts == roster
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["online_roster"] == roster
 
 
 def test_spec_validates_third_expert_prior(monkeypatch) -> None:

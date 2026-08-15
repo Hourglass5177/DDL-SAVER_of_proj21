@@ -38,7 +38,7 @@ python -m experiments.workload_generation \
 |---|---|
 | `lru` | Common last-copy LRU |
 | `regret2_two` | 原始二专家 Regret2 |
-| `regret2_three` | 三专家 SAVER candidate，含 `expected_recovery_cost`，受有界 GPU victim window 限制 |
+| `regret2_three` | 三专家 SAVER candidate，含 `scan_lru2` one-shot shield，受有界 GPU victim window 限制 |
 
 容量轴由 tier profile 注册，两个 profile 各 10 点：
 

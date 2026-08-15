@@ -11,8 +11,8 @@ _THREE_EXPERTS = (
     "expected_recovery_cost",
 )
 _BASE_V2 = "base_v2_reuse_over_lru"
-_ERC_ACTIVE_LRU = "erc_active_over_lru"
-_ERC_ACTIVE_REUSE = "erc_active_over_reuse"
+_THIRD_ACTIVE_LRU = "third_active_over_lru"
+_THIRD_ACTIVE_REUSE = "third_active_over_reuse"
 
 
 def _plan(
@@ -289,10 +289,10 @@ def test_erc_shadow_only_updates_erc_pairs_and_shadow_statistics() -> None:
     assert tier["clean_feedback_counts"] == (0, 0, 0)
     assert tier["feedback_updates"] == 0
     assert tier["paired_advantage_budget"][_BASE_V2] == 0.0
-    assert tier["paired_advantage_budget"][_ERC_ACTIVE_LRU] == (
+    assert tier["paired_advantage_budget"][_THIRD_ACTIVE_LRU] == (
         pytest.approx(-0.005)
     )
-    assert tier["paired_advantage_budget"][_ERC_ACTIVE_REUSE] == (
+    assert tier["paired_advantage_budget"][_THIRD_ACTIVE_REUSE] == (
         pytest.approx(-0.005)
     )
     assert summary["attribution_events"] == 0
@@ -354,7 +354,7 @@ def test_erc_shadow_abort_reset_and_feedback_rearm_clear_both_lanes() -> None:
     rearmed.finish_request("clean-feedback", commit_allowed=True)
     assert rearmed.state_summary()["tiers"]["gpu"][
         "paired_advantage_updates"
-    ][_ERC_ACTIVE_LRU] == 1
+    ][_THIRD_ACTIVE_LRU] == 1
 
     aborted = _v3_engine(experts=_THREE_EXPERTS)
     base, shadow = plans()
@@ -485,7 +485,7 @@ def test_provisional_shadow_does_not_block_clean_live_feedback() -> None:
     summary = engine.state_summary()
     assert summary["erc_shadow_feedback_pending"] == 0
     assert summary["tiers"]["gpu"]["paired_advantage_updates"][
-        _ERC_ACTIVE_LRU
+        _THIRD_ACTIVE_LRU
     ] == 1
 
 
@@ -581,12 +581,12 @@ def test_formal_v3_active_cost_and_v2_shadow_train_separate_budgets() -> None:
         {"lru": -0.02, "reuse_prefix": 0.0, "expected_recovery_cost": 0.0}
     )
     assert tier["paired_advantage_budget"] == pytest.approx(
-        {_BASE_V2: 0.4, _ERC_ACTIVE_LRU: 0.02, _ERC_ACTIVE_REUSE: 0.0}
+        {_BASE_V2: 0.4, _THIRD_ACTIVE_LRU: 0.02, _THIRD_ACTIVE_REUSE: 0.0}
     )
     assert tier["paired_advantage_updates"] == {
         _BASE_V2: 1,
-        _ERC_ACTIVE_LRU: 1,
-        _ERC_ACTIVE_REUSE: 0,
+        _THIRD_ACTIVE_LRU: 1,
+        _THIRD_ACTIVE_REUSE: 0,
     }
     assert summary["normalized_cost_emas"] == pytest.approx(
         {"cpu_primary": 0.02}
@@ -616,12 +616,12 @@ def test_pair_relevance_uses_candidate_experts_not_action_roster() -> None:
 
     tier = engine.state_summary()["tiers"]["gpu"]
     assert tier["paired_advantage_budget"] == pytest.approx(
-        {_BASE_V2: 0.0, _ERC_ACTIVE_LRU: -0.02, _ERC_ACTIVE_REUSE: -0.02}
+        {_BASE_V2: 0.0, _THIRD_ACTIVE_LRU: -0.02, _THIRD_ACTIVE_REUSE: -0.02}
     )
     assert tier["paired_advantage_updates"] == {
         _BASE_V2: 0,
-        _ERC_ACTIVE_LRU: 1,
-        _ERC_ACTIVE_REUSE: 1,
+        _THIRD_ACTIVE_LRU: 1,
+        _THIRD_ACTIVE_REUSE: 1,
     }
 
 
@@ -669,8 +669,8 @@ def test_sparse_subsets_update_only_pairs_with_both_plans() -> None:
     ]
     assert updates == {
         _BASE_V2: 0,
-        _ERC_ACTIVE_LRU: 1,
-        _ERC_ACTIVE_REUSE: 1,
+        _THIRD_ACTIVE_LRU: 1,
+        _THIRD_ACTIVE_REUSE: 1,
     }
 
 
@@ -913,7 +913,7 @@ def test_formal_v3_active_and_shadow_censors_are_independent() -> None:
     reset_summary = shadow_only.state_summary()
     assert reset_summary["tiers"]["gpu"][
         "paired_advantage_budget"
-    ] == {_BASE_V2: 0.0, _ERC_ACTIVE_LRU: 0.0, _ERC_ACTIVE_REUSE: 0.0}
+    ] == {_BASE_V2: 0.0, _THIRD_ACTIVE_LRU: 0.0, _THIRD_ACTIVE_REUSE: 0.0}
     assert reset_summary["baseline_v2_censors"] == {
         "missing_cost": 0,
         "missing_source": 0,

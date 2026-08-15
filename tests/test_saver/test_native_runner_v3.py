@@ -186,6 +186,7 @@ def test_server_command_receives_the_exact_registered_arm(
     assert extra["regret2_selection_semantics"] == arm.regret2_selection_semantics
     assert extra["regret2_loss_semantics"] == arm.regret2_loss_semantics
     assert extra["regret2_third_expert_prior"] == arm.regret2_third_expert_prior
+    assert extra["regret2_experts"] == list(arm.expert_roster)
     assert extra["expected_recovery_mode"] == arm.expected_recovery_mode
     assert extra["expected_recovery_online_risk_budget"] == (
         arm.expected_recovery_online_risk_budget
@@ -217,8 +218,9 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
 
     assert contract["benchmark_arm_id"] == "regret2_three"
     assert contract["run_profile"] == profile.as_dict()
-    assert contract["expected_recovery_mode"] == "online"
-    assert contract["prefix_closure_mode"] == "shadow"
+    assert contract["expert_roster"] == ["lru", "reuse_prefix", "scan_lru2"]
+    assert contract["expected_recovery_mode"] == "off"
+    assert contract["prefix_closure_mode"] == "off"
     assert "trace_path" not in contract
     assert "request_rate" not in contract
 

@@ -71,6 +71,12 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(
             self.extra_config.get("policy_mode", "chain")
         ).lower()
+        configured_regret2_experts = self.extra_config.get("regret2_experts")
+        self.regret2_experts = (
+            None
+            if configured_regret2_experts is None
+            else tuple(configured_regret2_experts)
+        )
         self.regret2_selection_semantics = str(
             self.extra_config.get("regret2_selection_semantics", "v2")
         ).lower()
@@ -421,6 +427,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             regret2_selection_semantics=self.regret2_selection_semantics,
             regret2_loss_semantics=self.regret2_loss_semantics,
             regret2_third_expert_prior=self.regret2_third_expert_prior,
+            regret2_experts=self.regret2_experts,
             regret2_hot_path_profiling=self.regret2_hot_path_profiling,
             expected_recovery_mode=self.expected_recovery_mode,
             expected_recovery_shadow=self.expected_recovery_shadow,

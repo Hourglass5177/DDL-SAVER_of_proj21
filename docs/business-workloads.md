@@ -30,7 +30,7 @@
 |---|---|
 | `lru` | Common last-copy LRU |
 | `regret2_two` | 原始二专家 Regret2：`lru` + `reuse_prefix`，selection v2、loss `recovery_cost_v2` |
-| `regret2_three` | 三专家 SAVER candidate：增加 `expected_recovery_cost`，selection v2、loss `physical_hit_cost_v3`、online risk contract |
+| `regret2_three` | 三专家 SAVER candidate：增加 `scan_lru2` one-shot shield，selection v2、loss `physical_hit_cost_v3` |
 
 每个场景、每个容量点都记录同一组五个 headline 指标，不跨场景平均：
 

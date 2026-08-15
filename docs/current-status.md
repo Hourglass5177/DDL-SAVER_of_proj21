@@ -11,8 +11,8 @@
   workload。
 - `lru`、`regret2_two`、`regret2_three` 由唯一 arm registry 定义；`native_profile` 提供公共 runtime profile，
   `native_runner` 不接受自由 policy、容量或 server 参数。
-- `regret2_three` 已注册 `expected_recovery_cost` 第三专家，并进入有界 GPU victim window；正式云端 8+2
-  性能矩阵尚未运行，当前不能宣称第三专家收益。
+- `regret2_three` 已将未晋级的 `expected_recovery_cost` 替换为 `scan_lru2`：它从现成 LRU/reuse 计划并集
+  识别 one-shot 扫描污染，不新增常驻队列或恢复规划器；正式云端 8+2 性能矩阵尚未运行。
 - 旧 `chain`、offline replay、competition runner 已废弃并从活跃实现删除；历史只保留在 Git。
 - `run_business_benchmark.py` 是唯一 8+2 matrix driver：按场景、10 点和三臂生成 plan，候选臂依赖同点 LRU，
   结果完成后生成 `scorecard.json`。
@@ -43,10 +43,9 @@
   解耦。只有全部 loaded key 都有无冲突的验证位置时才授予 `full_prefix`；位置缺失、重复冲突或不完整 batch
   均降为 `load_batch_only`。这同时覆盖多 KV-group、异步 pending→ready 重试和逆序 lookup，promotion scan/plan
   不得用派生顺序覆盖上游位置。
-- 三专家 Regret2 使用分层平滑仲裁：ERC gate 只决定基础二专家组与第三专家之间的份额，只有 gate 选择基础组时
-  才推进 LRU/reuse 内部轮转，避免可公度周期锁相和正权重专家饥饿；正式 roster 按专家名识别，顺序不影响语义。
-  ERC 未参与的 action 严格使用二专家 `recovery_cost_v2`，ERC 参与时才使用 `physical_hit_cost_v3`。每次 clean
-  feedback 显式报告 configured 与实际 `v2`/`v3`/`mixed` 计数，不能再把 fallback 反馈误标为 v3。
+- 三专家 Regret2 使用相对 LRU 的 paired advantage：第三专家在独立 shadow lane 学习，累计优势严格超过一个
+  完整动作损失单位后才接管；接管前不改变基础二专家选择、反馈或时序。正式 roster 按专家名识别，顺序不影响
+  语义；`scan_lru2` 使用 `physical_hit_cost_v3` 比较实际物理命中与恢复深度。
 
 ## 本地检查
 
@@ -247,3 +246,20 @@ baseline 同时不可构造。为验证“仅一个 baseline 合法时确定性�
 固定点始终没有实际选择，却持续让三专家 arm 低于冻结二专家。下一阶段以 `regret2_two` 为稳定学习基线，先设计
 一个动作可用率高、信号独立、无需重 planner/source maturity 的替换专家；当前 ERC 保留为实验实现但不晋级，
 不再围绕它追加 fixed-point 补丁。
+
+替换专家冲刺书面 Go：首个候选为 `scan_lru2`，目标是用倒数第二次真实访问时刻识别并优先淘汰 one-shot 扫描
+内容。它只从已成功构造的 LRU/reuse 完整计划并集生成等释放单位的第三计划；GPU 继续服从原生 victim window
+和 copied/unique last-copy 分区，CPU/SSD 不新增常驻队列，不依赖 fallback、source maturity 或恢复 planner。
+先完成动作合同与 shadow 隔离测试，再在冻结 LongDoc/WSS=576/n800 输入上做一次诊断 run；只有第三计划覆盖
+不少于 95% 的二专家可决策 action、strict-new 动作不少于 5%，且 live base 动作在接管前等价，才升级为一次
+正式固定点。正式点以冻结二专家 `65.14%` 连续物理复用为 baseline，最小继续收益为 `+1.0` 个百分点，吞吐
+退化不超过 3%，mean TTFT 退化不超过 20%，并须通过输出资格；任一动作前提失败即停止该专家，不调参数、不
+追加矩阵。固定点通过后才在 8 个业务场景中选择 LongDoc、RAG、Agent 各一个代表点做泛化验证；当前不运行
+完整容量轴。
+
+当前 checkout 已完成 `scan_lru2` 代码接入与一次主审。每个 physical member 只新增
+`previous_access_step`；CPU/SSD 只排序已生成的两个基础计划并集，GPU 只排序原生 ≤64 victim window 且保持
+copied/unique 配额。主审删除了针对架构外可变 group size 的子集和规划，并关闭正式 arm 中与该专家无关的
+prefix-closure shadow，避免额外状态分配和 A/B 混杂。聚焦策略、反馈、arm 与 runner 回归为
+`210 passed, 2 warnings`，Ruff、compileall、diff-check、受保护文件及禁用内容扫描通过。下一步提交并同步
+云端，只运行书面 Go 规定的冻结诊断点。

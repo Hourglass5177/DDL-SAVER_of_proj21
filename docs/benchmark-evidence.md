@@ -9,7 +9,7 @@
 arm ID 唯一决定 policy、专家名单、loss/selection semantics、recovery contract、risk budget 和
 prefix-closure 模式；runner 不接受自由覆盖。
 旧 `chain`、offline replay 与 competition runner 已废弃并从活跃实现删除，历史只保留在 Git。`regret2_three`
-虽已注册第三专家并进入有界 GPU victim window，正式云端 8+2 性能矩阵尚未运行，不能宣称收益。
+当前注册 `scan_lru2` 并进入有界 GPU victim window；正式云端 8+2 性能矩阵尚未运行，不能宣称收益。
 
 `native_runner` 只接受当前 `--help` 暴露的输入：模型、trace、可选 manifest/events、输出目录、
 `--arm`、`--logical-block-bytes`、可选 reference、网络/服务名、GPU 利用率、启动超时和 identity spill

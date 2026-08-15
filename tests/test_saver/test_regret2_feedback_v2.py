@@ -14,8 +14,8 @@ _THREE_EXPERTS = (
     "expected_recovery_cost",
 )
 _BASE_V2 = "base_v2_reuse_over_lru"
-_ERC_ACTIVE_LRU = "erc_active_over_lru"
-_ERC_ACTIVE_REUSE = "erc_active_over_reuse"
+_THIRD_ACTIVE_LRU = "third_active_over_lru"
+_THIRD_ACTIVE_REUSE = "third_active_over_reuse"
 
 
 def _plan(
@@ -836,14 +836,14 @@ def test_mixed_subsets_update_only_event_paired_advantages_once() -> None:
     assert tier["paired_advantage_budget"] == pytest.approx(
         {
             _BASE_V2: 0.8 * (63.0 / 64.0) + 0.4,
-            _ERC_ACTIVE_LRU: -2.0 * (63.0 / 64.0) + 0.01,
-            _ERC_ACTIVE_REUSE: -2.0 * (63.0 / 64.0) + 0.01,
+            _THIRD_ACTIVE_LRU: -2.0 * (63.0 / 64.0) + 0.01,
+            _THIRD_ACTIVE_REUSE: -2.0 * (63.0 / 64.0) + 0.01,
         }
     )
     assert tier["paired_advantage_updates"] == {
         _BASE_V2: 1,
-        _ERC_ACTIVE_LRU: 1,
-        _ERC_ACTIVE_REUSE: 1,
+        _THIRD_ACTIVE_LRU: 1,
+        _THIRD_ACTIVE_REUSE: 1,
     }
 
 
@@ -861,80 +861,78 @@ def test_third_expert_uses_only_budget_relative_to_selected_base() -> None:
     budgets.update(
         {
             _BASE_V2: 20.0,
-            _ERC_ACTIVE_LRU: 100.0,
-            _ERC_ACTIVE_REUSE: 1.0,
+            _THIRD_ACTIVE_LRU: 100.0,
+            _THIRD_ACTIVE_REUSE: 1.0,
         }
     )
     reuse = engine.select("gpu", "third-reuse", plans)
     assert reuse is not None and reuse.expert == "reuse_prefix"
     assert engine.discard(reuse.token)
 
-    budgets[_ERC_ACTIVE_REUSE] = 1.1
+    budgets[_THIRD_ACTIVE_REUSE] = 1.1
     ahead = engine.select("gpu", "third-ahead", plans)
     assert ahead is not None and ahead.expert == "expected_recovery_cost"
     assert engine.discard(ahead.token)
 
-    budgets.update({_BASE_V2: 0.0, _ERC_ACTIVE_LRU: 1.0})
+    budgets.update({_BASE_V2: 0.0, _THIRD_ACTIVE_LRU: 1.0})
     exact = engine.select("gpu", "third-exact", plans)
     assert exact is not None and exact.expert == "lru"
 
     assert engine.discard(exact.token)
-    budgets[_ERC_ACTIVE_LRU] = 1.1
+    budgets[_THIRD_ACTIVE_LRU] = 1.1
     lru_takeover = engine.select("gpu", "third-over-lru", plans)
     assert lru_takeover is not None
     assert lru_takeover.expert == "expected_recovery_cost"
 
 
-def test_expected_recovery_can_take_over_lru_base_without_mutation() -> None:
+def test_third_expert_can_take_over_lru_base_without_mutation() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     budgets = engine._paired_advantages["gpu"]
     budgets.update(
         {
             _BASE_V2: 1.0,
-            _ERC_ACTIVE_LRU: 1.1,
-            _ERC_ACTIVE_REUSE: 0.0,
+            _THIRD_ACTIVE_LRU: 1.1,
+            _THIRD_ACTIVE_REUSE: 0.0,
         }
     )
     before = dict(budgets)
 
-    assert engine.expected_recovery_can_take_over("gpu")
+    assert engine.third_expert_can_take_over("gpu")
     assert budgets == before
 
 
-def test_expected_recovery_can_take_over_reuse_base() -> None:
+def test_third_expert_can_take_over_reuse_base() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     engine._paired_advantages["cpu"].update(
         {
             _BASE_V2: 1.1,
-            _ERC_ACTIVE_LRU: 100.0,
-            _ERC_ACTIVE_REUSE: 1.1,
+            _THIRD_ACTIVE_LRU: 100.0,
+            _THIRD_ACTIVE_REUSE: 1.1,
         }
     )
 
-    assert engine.expected_recovery_can_take_over("cpu")
+    assert engine.third_expert_can_take_over("cpu")
 
 
 def test_expected_recovery_takeover_threshold_is_strict() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     budgets = engine._paired_advantages["ssd"]
-    budgets[_ERC_ACTIVE_LRU] = 1.0
-    assert not engine.expected_recovery_can_take_over("ssd")
+    budgets[_THIRD_ACTIVE_LRU] = 1.0
+    assert not engine.third_expert_can_take_over("ssd")
 
-    budgets[_ERC_ACTIVE_LRU] = 1.000001
-    assert engine.expected_recovery_can_take_over("ssd")
+    budgets[_THIRD_ACTIVE_LRU] = 1.000001
+    assert engine.third_expert_can_take_over("ssd")
 
 
-def test_expected_recovery_takeover_requires_formal_v2_three_expert_roster(
-) -> None:
-    engines = (
-        Regret2Engine(),
-        Regret2Engine(experts=("lru", "reuse_prefix", "other")),
-        Regret2Engine(selection_semantics="legacy_v1"),
-    )
+def test_third_takeover_uses_the_configured_expert_name() -> None:
+    generic = Regret2Engine(experts=("lru", "reuse_prefix", "other"))
+    generic._paired_advantages["gpu"][_THIRD_ACTIVE_LRU] = 1.1
 
-    assert all(
-        not engine.expected_recovery_can_take_over("gpu") for engine in engines
-    )
+    assert generic.third_expert_can_take_over("gpu")
+    assert not Regret2Engine().third_expert_can_take_over("gpu")
+    assert not Regret2Engine(
+        selection_semantics="legacy_v1"
+    ).third_expert_can_take_over("gpu")
 
 
 def test_reordered_named_roster_uses_the_same_paired_budget() -> None:
@@ -952,7 +950,7 @@ def test_reordered_named_roster_uses_the_same_paired_budget() -> None:
     )
     for index, engine in enumerate((canonical, reordered)):
         engine._paired_advantages["gpu"].update(
-            {_BASE_V2: 1.5, _ERC_ACTIVE_REUSE: 0.5}
+            {_BASE_V2: 1.5, _THIRD_ACTIVE_REUSE: 0.5}
         )
         decision = engine.select("gpu", f"reordered-{index}", plans)
         assert decision is not None and decision.expert == "reuse_prefix"
@@ -971,7 +969,7 @@ def test_named_two_expert_subsets_use_paired_only_with_lru() -> None:
         ),
     }
     engine._paired_advantages["gpu"].update(
-        {_BASE_V2: 2.0, _ERC_ACTIVE_LRU: 3.0, _ERC_ACTIVE_REUSE: 3.0}
+        {_BASE_V2: 2.0, _THIRD_ACTIVE_LRU: 3.0, _THIRD_ACTIVE_REUSE: 3.0}
     )
 
     lru_reuse = engine.select(
@@ -1137,8 +1135,8 @@ def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> Non
     assert aborted_tier["clean_feedback_counts"] == (0, 0, 0)
     assert aborted_tier["paired_advantage_budget"] == {
         _BASE_V2: 0.0,
-        _ERC_ACTIVE_LRU: -4.5,
-        _ERC_ACTIVE_REUSE: -4.5,
+        _THIRD_ACTIVE_LRU: -4.5,
+        _THIRD_ACTIVE_REUSE: -4.5,
     }
 
     censored = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
@@ -1156,8 +1154,8 @@ def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> Non
     assert censored_tier["clean_feedback_counts"] == (0, 0, 0)
     assert censored_tier["paired_advantage_updates"] == {
         _BASE_V2: 0,
-        _ERC_ACTIVE_LRU: 0,
-        _ERC_ACTIVE_REUSE: 0,
+        _THIRD_ACTIVE_LRU: 0,
+        _THIRD_ACTIVE_REUSE: 0,
     }
 
     absent = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
@@ -1182,8 +1180,8 @@ def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> Non
     absent_budgets = absent.state_summary()["tiers"]["gpu"][
         "paired_advantage_budget"
     ]
-    assert absent_budgets[_ERC_ACTIVE_LRU] == -4.5
-    assert absent_budgets[_ERC_ACTIVE_REUSE] == -4.5
+    assert absent_budgets[_THIRD_ACTIVE_LRU] == -4.5
+    assert absent_budgets[_THIRD_ACTIVE_REUSE] == -4.5
 
 
 def test_reset_preserves_third_expert_prior_and_clears_feedback_counts() -> None:
@@ -1217,8 +1215,8 @@ def test_reset_preserves_third_expert_prior_and_clears_feedback_counts() -> None
     ] == pytest.approx(4.5)
     assert summary["tiers"]["gpu"]["paired_advantage_budget"] == {
         _BASE_V2: 0.0,
-        _ERC_ACTIVE_LRU: -4.5,
-        _ERC_ACTIVE_REUSE: -4.5,
+        _THIRD_ACTIVE_LRU: -4.5,
+        _THIRD_ACTIVE_REUSE: -4.5,
     }
 
 
