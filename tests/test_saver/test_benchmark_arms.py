@@ -32,7 +32,7 @@ def test_registry_contains_exact_two_formal_arms() -> None:
         "lru",
         "reuse_prefix",
     )
-    assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "online"
+    assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "off"
 
 
 def test_shared_arm_registry_has_full_contracts() -> None:
