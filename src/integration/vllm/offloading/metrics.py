@@ -262,138 +262,6 @@ def _load_events(root: Path, run_id: str) -> tuple[list[dict[str, Any]], list[st
     return events, errors
 
 
-def _prefix_closure_shadow(events: list[dict[str, Any]]) -> dict[str, Any] | None:
-    candidates = [
-        event
-        for event in events
-        if event.get("event") == "prefix_closure_gpu_candidate"
-    ]
-    batches = [
-        event
-        for event in events
-        if event.get("event") == "prefix_closure_gpu_candidate_batch"
-    ]
-    actions = [
-        event
-        for event in events
-        if event.get("event") == "prefix_closure_gpu_action"
-    ]
-    commits = [
-        event
-        for event in events
-        if event.get("event") == "prefix_closure_commit"
-    ]
-    position_censors = [
-        event
-        for event in events
-        if event.get("event") == "prefix_closure_position_censored"
-    ]
-    generic_censors = [
-        event
-        for event in events
-        if event.get("event") == "prefix_closure_censored"
-    ]
-    if not (
-        candidates
-        or batches
-        or actions
-        or commits
-        or position_censors
-        or generic_censors
-    ):
-        return None
-
-    available = [event for event in candidates if event.get("available") is True]
-    censored_reasons: dict[str, int] = defaultdict(int)
-    for event in (*candidates, *batches, *position_censors, *generic_censors):
-        reason = event.get(
-            "censor_reason"
-            if event.get("event")
-            in {
-                "prefix_closure_gpu_candidate",
-                "prefix_closure_gpu_candidate_batch",
-            }
-            else "reason"
-        )
-        if reason:
-            censored_reasons[str(reason)] += 1
-
-    commit_failure_reasons: dict[str, int] = defaultdict(int)
-    for event in commits:
-        if event.get("success") is True:
-            continue
-        reason = event.get("reason")
-        if reason:
-            commit_failure_reasons[str(reason)] += 1
-
-    def valid_batch_candidate_count(event: dict[str, Any]) -> bool:
-        count = event.get("candidate_count")
-        return bool(
-            isinstance(count, int)
-            and not isinstance(count, bool)
-            and count >= 0
-        )
-
-    def batch_candidate_count(event: dict[str, Any]) -> int:
-        return (
-            int(event["candidate_count"])
-            if valid_batch_candidate_count(event)
-            else 0
-        )
-
-    successor_fields = (
-        "successor_groups",
-        "successor_tokens",
-        "successor_bytes",
-    )
-    distributions = {
-        field: _distribution(
-            [
-                float(event[field])
-                for event in available
-                if isinstance(event.get(field), (int, float))
-                and not isinstance(event.get(field), bool)
-            ]
-        )
-        for field in successor_fields
-    }
-    return {
-        "candidate_records": len(candidates),
-        "available_candidate_records": len(available),
-        "censored_candidate_records": len(candidates) - len(available),
-        "censored_batch_blocks": sum(
-            batch_candidate_count(event) for event in batches
-        ),
-        "position_censored_records": len(position_censors),
-        "generic_censored_records": len(generic_censors),
-        "censor_reasons": dict(censored_reasons),
-        "successor_distributions": distributions,
-        "actions": len(actions),
-        "selected_applied_mismatches": sum(
-            event.get("reason") == "selected_applied_mismatch"
-            for event in actions
-        ),
-        "commits": sum(event.get("success") is True for event in commits),
-        "commit_failures": sum(
-            event.get("success") is False for event in commits
-        ),
-        "malformed_commit_records": sum(
-            event.get("success") is not True
-            and event.get("success") is not False
-            for event in commits
-        ),
-        "commit_failure_reasons": dict(commit_failure_reasons),
-        "malformed_candidate_records": sum(
-            event.get("available") is not True
-            and event.get("available") is not False
-            for event in candidates
-        ),
-        "malformed_batch_records": sum(
-            not valid_batch_candidate_count(event) for event in batches
-        ),
-    }
-
-
 def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize completed GPU loads while preserving complete KV groups."""
     signatures: list[dict[str, Any]] = []
@@ -731,155 +599,6 @@ def _completed_active_kv_streaming(events: list[dict[str, Any]]) -> dict[str, An
     }
 
 
-def _erc_decision_funnel(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """Join opt-in ERC opportunities to exact application acknowledgements."""
-
-    def is_selected(event: dict[str, Any]) -> bool:
-        return event.get("strict_new") is True and (
-            event.get("selected_direct") is True
-            or event.get("selected_recovery") is True
-        )
-
-    def key(event: dict[str, Any]) -> tuple[str, int, str, int]:
-        return (
-            str(event.get("role") or "unknown"),
-            int(event.get("pid", 0) or 0),
-            str(event.get("segment_id") or "0"),
-            int(event.get("decision_id", 0) or 0),
-        )
-
-    opportunities: dict[tuple[str, int, str, int], dict[str, Any]] = {}
-    applied: dict[tuple[str, int, str, int], dict[str, Any]] = {}
-    duplicate_opportunities = 0
-    duplicate_applications = 0
-    for event in events:
-        name = event.get("event")
-        if name not in {"erc_decision_opportunity", "erc_decision_applied"}:
-            continue
-        decision_id = event.get("decision_id")
-        if isinstance(decision_id, bool) or not isinstance(decision_id, int) or decision_id < 1:
-            continue
-        event_key = key(event)
-        target = opportunities if name == "erc_decision_opportunity" else applied
-        if event_key in target:
-            if name == "erc_decision_opportunity":
-                duplicate_opportunities += 1
-            else:
-                duplicate_applications += 1
-            continue
-        target[event_key] = event
-
-    reasons: dict[str, int] = defaultdict(int)
-    selected = 0
-    eligible = 0
-    strict_new = 0
-    source_safe = 0
-    backing_safe = 0
-    for event in opportunities.values():
-        reasons[str(event.get("eligibility_reason") or "unknown")] += 1
-        selected += int(is_selected(event))
-        eligible += int(event.get("eligibility_reason") == "eligible")
-        strict_new += int(event.get("strict_new") is True)
-        source_safe += int(event.get("source_safe") is True)
-        backing_safe += int(event.get("backing_safe") is True)
-    risk_budget_records = []
-    risk_budget_fail_reasons: dict[str, int] = defaultdict(int)
-    risk_budget_cache_hits = 0
-    risk_budget_frontier_nodes = 0
-    risk_budget_frontier_max = 0
-    risk_budget_violations = 0
-    for event_key, event in sorted(opportunities.items()):
-        if "risk_budget_epsilon" not in event:
-            continue
-        frontier_nodes = int(event.get("frontier_nodes", 0) or 0)
-        cache_hit = event.get("cache_hit") is True
-        fail_reason = event.get("fail_reason")
-        budget = event.get("risk_budget")
-        risk = event.get("risk")
-        if (
-            isinstance(budget, (int, float))
-            and not isinstance(budget, bool)
-            and isinstance(risk, (int, float))
-            and not isinstance(risk, bool)
-            and risk > budget
-        ):
-            risk_budget_violations += 1
-        if fail_reason:
-            risk_budget_fail_reasons[str(fail_reason)] += 1
-        risk_budget_cache_hits += int(cache_hit)
-        risk_budget_frontier_nodes += frontier_nodes
-        risk_budget_frontier_max = max(
-            risk_budget_frontier_max, frontier_nodes
-        )
-        risk_budget_records.append(
-            {
-                "decision_id": event_key[3],
-                "request_id": str(event.get("request_id") or ""),
-                "tier": str(event.get("tier") or ""),
-                "epsilon": event.get("risk_budget_epsilon"),
-                "planner": str(event.get("planner") or "exact"),
-                "swaps": int(event.get("swaps", 0) or 0),
-                "evaluated_pairs": int(
-                    event.get("evaluated_pairs", 0) or 0
-                ),
-                "budget": budget,
-                "risk": risk,
-                "loss": event.get("loss"),
-                "frontier_nodes": frontier_nodes,
-                "online_frontier_nodes": int(
-                    event.get("online_frontier_nodes", 0) or 0
-                ),
-                "cache_hit": cache_hit,
-                "fail_reason": fail_reason,
-            }
-        )
-    selected_keys = {
-        event_key
-        for event_key, event in opportunities.items()
-        if event.get("application_join_required") is True
-        and is_selected(event)
-    }
-    joined = selected_keys & applied.keys()
-    exact_applied = sum(applied[event_key].get("success") is True for event_key in joined)
-    orphan_applications = len(set(applied) - set(opportunities))
-    missing_applications = len(selected_keys - set(applied))
-    valid = not (
-        duplicate_opportunities
-        or duplicate_applications
-        or orphan_applications
-        or missing_applications
-        or exact_applied != len(joined)
-    )
-    result = {
-        "available": bool(opportunities or applied),
-        "valid": valid,
-        "opportunities": len(opportunities),
-        "eligible": eligible,
-        "source_safe": source_safe,
-        "backing_safe": backing_safe,
-        "strict_new": strict_new,
-        "selected": selected,
-        "joined_applications": len(joined),
-        "exact_applied": exact_applied,
-        "eligibility_reasons": dict(reasons),
-        "duplicate_opportunities": duplicate_opportunities,
-        "duplicate_applications": duplicate_applications,
-        "orphan_applications": orphan_applications,
-        "missing_applications": missing_applications,
-    }
-    if risk_budget_records:
-        result["risk_budget"] = {
-            "opportunities": len(risk_budget_records),
-            "cache_hits": risk_budget_cache_hits,
-            "frontier_nodes_total": risk_budget_frontier_nodes,
-            "frontier_nodes_max": risk_budget_frontier_max,
-            "risk_violations": risk_budget_violations,
-            "fail_reasons": dict(risk_budget_fail_reasons),
-            "records": risk_budget_records,
-        }
-    return result
-
-
 def aggregate_metrics(
     root: str | Path,
     expected_run_id: str,
@@ -1093,8 +812,46 @@ def aggregate_metrics(
         )
     external = _completed_external_loads(events)
     active_kv_streaming = _completed_active_kv_streaming(events)
-    erc_decision_funnel = _erc_decision_funnel(events)
-    prefix_closure_shadow = _prefix_closure_shadow(events)
+    quiescence_events = [
+        event
+        for event in events
+        if event.get("event") == "native_run_quiescent"
+        and event.get("success") is True
+    ]
+    latest_quiescence = max(
+        quiescence_events,
+        key=lambda event: int(event.get("timestamp_ns", 0) or 0),
+        default=None,
+    )
+    prefix_closure_shadow = (
+        latest_quiescence.get("prefix_closure_shadow")
+        if latest_quiescence is not None
+        else None
+    )
+    erc_decision_funnel = (
+        latest_quiescence.get("erc_decision_funnel")
+        if latest_quiescence is not None
+        else None
+    )
+    if erc_decision_funnel is None:
+        erc_decision_funnel = {
+            "available": False,
+            "valid": True,
+            "opportunities": 0,
+            "eligible": 0,
+            "source_safe": 0,
+            "backing_safe": 0,
+            "strict_new": 0,
+            "selected": 0,
+            "application_join_required": 0,
+            "joined_applications": 0,
+            "exact_applied": 0,
+            "missing_applications": 0,
+            "eligibility_reasons": {},
+            "duplicate_opportunities": 0,
+            "duplicate_applications": 0,
+            "orphan_applications": 0,
+        }
     expected_recovery_events = [
         event
         for event in events
@@ -1146,12 +903,6 @@ def aggregate_metrics(
         for event in terminal_events
     ]
     terminal_counts = Counter(terminal_ids)
-    quiescence_events = [
-        event
-        for event in events
-        if event.get("event") == "native_run_quiescent"
-        and event.get("success") is True
-    ]
     summary = {
         "metrics_run_id": expected_run_id,
         "identity": identity,

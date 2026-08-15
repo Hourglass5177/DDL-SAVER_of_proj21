@@ -111,7 +111,14 @@ def test_native_quiescence_follows_async_transfer_drain() -> None:
     manager = SAVERTieringOffloadingManager.__new__(SAVERTieringOffloadingManager)
     metrics = _RecordingMetrics()
     manager._saver_metrics = metrics
-    manager._coordinator = SimpleNamespace(active_request_count=lambda: 0)
+    telemetry = {
+        "prefix_closure_shadow": {"candidate_records": 3},
+        "erc_decision_funnel": {"opportunities": 2},
+    }
+    manager._coordinator = SimpleNamespace(
+        active_request_count=lambda: 0,
+        native_run_telemetry_summary=lambda: telemetry,
+    )
     manager.primary_tier = SimpleNamespace(has_inflight_blocks=lambda: False)
     pending = {"jobs": 1}
     manager.secondary_tiers = (
@@ -135,6 +142,12 @@ def test_native_quiescence_follows_async_transfer_drain() -> None:
     assert [event for event, _fields in metrics.events] == [
         "native_run_quiescent"
     ]
+    assert metrics.named("native_run_quiescent")[0][
+        "prefix_closure_shadow"
+    ] == telemetry["prefix_closure_shadow"]
+    assert metrics.named("native_run_quiescent")[0][
+        "erc_decision_funnel"
+    ] == telemetry["erc_decision_funnel"]
 
 
 def test_vllm_scheduler_keeps_empty_steps_alive_for_connector_drain() -> None:
@@ -238,6 +251,10 @@ def test_terminal_connector_output_drain_emits_one_late_quiescence(
     manager._coordinator = SimpleNamespace(
         active_request_count=lambda: work["active_requests"],
         advance_step=lambda: None,
+        native_run_telemetry_summary=lambda: {
+            "prefix_closure_shadow": None,
+            "erc_decision_funnel": {"available": False},
+        },
     )
     manager.primary_tier = SimpleNamespace(
         has_inflight_blocks=lambda: bool(work["primary_inflight_blocks"]),

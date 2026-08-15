@@ -167,13 +167,15 @@ def test_only_clean_dense_complete_requests_commit() -> None:
     adapter.finish_request("gap", commit_allowed=True)
 
     assert adapter.index.chain_count == 1
-    commit_reasons = [
-        fields["reason"]
-        for event, fields in metrics.events
-        if event == "prefix_closure_commit"
-    ]
-    assert "aborted" in commit_reasons
-    assert "position_gap" in commit_reasons
+    summary = adapter.telemetry_summary()
+    assert summary is not None
+    assert summary["commits"] == 1
+    assert summary["commit_failures"] == 2
+    assert summary["commit_failure_reasons"] == {
+        "aborted": 1,
+        "position_gap": 1,
+    }
+    assert metrics.events == []
 
 
 def test_complete_physical_group_is_required_before_commit() -> None:
@@ -341,24 +343,20 @@ def test_candidate_shadow_is_censored_for_multi_group_and_unbounded_batch() -> N
         reason="candidate_window_exceeded",
     )
 
-    candidate_events = [
-        fields
-        for event, fields in metrics.events
-        if event == "prefix_closure_gpu_candidate"
-    ]
-    assert candidate_events
-    assert all(fields["available"] is False for fields in candidate_events)
-    assert all(fields["successor_groups"] is None for fields in candidate_events)
-    batches = [
-        fields
-        for event, fields in metrics.events
-        if event == "prefix_closure_gpu_candidate_batch"
-    ]
-    assert {fields["censor_reason"] for fields in batches} == {
-        "unsupported_group_geometry",
-        "candidate_window_exceeded",
+    summary = adapter.telemetry_summary()
+    assert summary is not None
+    assert summary["candidate_records"] == 4
+    assert summary["available_candidate_records"] == 0
+    assert summary["censored_candidate_records"] == 4
+    assert summary["censored_batch_blocks"] == 69
+    assert summary["censor_reasons"] == {
+        "unsupported_group_geometry": 5,
+        "candidate_window_exceeded": 1,
     }
-    assert all(fields["successor_groups"] is None for fields in batches)
+    assert summary["successor_distributions"]["successor_groups"][
+        "count"
+    ] == 0
+    assert metrics.events == []
 
 
 @pytest.mark.parametrize("policy_mode", ("lru", "chain", "regret2"))
@@ -437,13 +435,16 @@ def test_production_hook_shadow_is_live_state_and_action_equivalent(
     shadow.finish_request("seed", commit_allowed=True)
     assert _non_adapter_state(off) == _non_adapter_state(shadow)
 
-    action = next(
-        fields
-        for event, fields in metrics.events
-        if event == "prefix_closure_gpu_action"
+    summary = shadow.native_run_telemetry_summary()[
+        "prefix_closure_shadow"
+    ]
+    assert summary is not None
+    assert summary["actions"] == 1
+    assert summary["selected_applied_mismatches"] == 1
+    assert not any(
+        event.startswith("prefix_closure_")
+        for event, _fields in metrics.events
     )
-    assert action["reason"] == "selected_applied_mismatch"
-    assert action["success"] is False
     assert off._prefix_closure is None
 
 
@@ -457,12 +458,9 @@ def test_request_metadata_overflow_is_global_and_sticky_until_reset() -> None:
     adapter.complete_gpu_access("baseline", 1)
     adapter.finish_request("baseline", commit_allowed=True)
     adapter.record_gpu_decision("before", ((0, 1, anchor),), ())
-    before = [
-        fields
-        for event, fields in metrics.events
-        if event == "prefix_closure_gpu_candidate"
-    ][-1]
-    assert before["available"] is True
+    before = adapter.telemetry_summary()
+    assert before is not None
+    assert before["available_candidate_records"] == 1
     anchor_content = adapter.content_id(anchor)
     assert adapter.index.closure_externality(anchor_content, "gpu").available is True
 
@@ -473,13 +471,14 @@ def test_request_metadata_overflow_is_global_and_sticky_until_reset() -> None:
     assert adapter._request_metadata_count == 0
 
     adapter.record_gpu_decision("after-release", ((0, 2, anchor),), ())
-    after_release = [
-        fields
-        for event, fields in metrics.events
-        if event == "prefix_closure_gpu_candidate"
-    ][-1]
-    assert after_release["available"] is False
-    assert after_release["censor_reason"] == "request_metadata_capacity"
+    after_release = adapter.telemetry_summary()
+    assert after_release is not None
+    assert after_release["candidate_records"] == 2
+    assert after_release["available_candidate_records"] == 1
+    assert after_release["censored_candidate_records"] == 1
+    assert after_release["censor_reasons"][
+        "request_metadata_capacity"
+    ] >= 1
     assert adapter.index.closure_externality(anchor_content, "gpu").available is False
 
     adapter.reset()
@@ -488,13 +487,12 @@ def test_request_metadata_overflow_is_global_and_sticky_until_reset() -> None:
     adapter.complete_gpu_access("repopulate", 1)
     adapter.finish_request("repopulate", commit_allowed=True)
     adapter.record_gpu_decision("after-reset", ((0, 3, anchor),), ())
-    after_reset = [
-        fields
-        for event, fields in metrics.events
-        if event == "prefix_closure_gpu_candidate"
-    ][-1]
-    assert after_reset["available"] is True
+    after_reset = adapter.telemetry_summary()
+    assert after_reset is not None
+    assert after_reset["candidate_records"] == 3
+    assert after_reset["available_candidate_records"] == 2
     assert adapter.index.closure_externality(anchor_content, "gpu").available is True
+    assert metrics.events == []
 
 
 def test_policy_reset_has_only_adapter_owned_prefix_state() -> None:

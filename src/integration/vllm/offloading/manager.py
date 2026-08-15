@@ -1957,6 +1957,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             "native_run_quiescent",
             success=True,
             **work,
+            **self._coordinator.native_run_telemetry_summary(),
         )
         self._native_run_quiescent = True
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -540,6 +540,31 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_decisions: dict[
             tuple[str, str, tuple[bytes, ...]], int
         ] = {}
+        self._erc_decision_counts = {
+            "opportunities": 0,
+            "eligible": 0,
+            "source_safe": 0,
+            "backing_safe": 0,
+            "strict_new": 0,
+            "selected": 0,
+            "application_join_required": 0,
+            "joined_applications": 0,
+            "exact_applied": 0,
+            "missing_applications": 0,
+        }
+        self._erc_eligibility_reasons: Counter[str] = Counter()
+        self._erc_risk_budget = (
+            {
+                "opportunities": 0,
+                "cache_hits": 0,
+                "frontier_nodes_total": 0,
+                "frontier_nodes_max": 0,
+                "risk_violations": 0,
+                "fail_reasons": Counter(),
+            }
+            if self.expected_recovery_online_risk_budget > 0.0
+            else None
+        )
         self._expected_recovery_risk_plan_cache: dict[
             str, _RiskBudgetPlanCacheEntry
         ] = {}
@@ -1292,61 +1317,42 @@ class SAVERPolicyCoordinator:
         stats["selected_strict_new"] += int(
             selected_expected_recovery and strict_new
         )
-        risk_budget_fields: dict[str, Any] = {}
         if self.expected_recovery_online_risk_budget > 0.0:
-            details = dict(risk_budget_details or {})
-            if tier == "gpu":
-                details.setdefault(
-                    "fail_reason", "plan_unavailable"
-                )
-                details.setdefault("cache_hit", False)
-            risk_budget_fields = {
-                "risk_budget_epsilon": (
-                    self.expected_recovery_online_risk_budget
-                ),
-                "planner": details.get(
-                    "planner",
-                    "greedy_swap"
-                    if self.expected_recovery_online_planner == "greedy"
-                    else "exact",
-                ),
-                "swaps": int(details.get("swaps", 0) or 0),
-                "evaluated_pairs": int(
-                    details.get("evaluated_pairs", 0) or 0
-                ),
-                "risk_budget": details.get("budget"),
-                "risk": details.get("risk"),
-                "loss": details.get("loss"),
-                "frontier_nodes": details.get("frontier_nodes", 0),
-                "online_frontier_nodes": details.get(
-                    "online_frontier_nodes", 0
-                ),
-                "planner_candidate_nodes": details.get(
-                    "planner_candidate_nodes", 0
-                ),
-                "cache_hit": bool(details.get("cache_hit", False)),
-                "fail_reason": details.get("fail_reason"),
-                "lru_risk": details.get("lru_risk"),
-                "reuse_risk": details.get("reuse_risk"),
-                "lru_loss": details.get("lru_loss"),
-                "reuse_loss": details.get("reuse_loss"),
-                "risk_budget_partitions": details.get("partitions", ()),
-            }
+            details = risk_budget_details or {}
+            cache_hit = bool(details.get("cache_hit", False))
+            frontier_nodes = int(details.get("frontier_nodes", 0) or 0)
+            fail_reason = details.get(
+                "fail_reason",
+                "plan_unavailable" if tier == "gpu" else None,
+            )
             stats.setdefault("risk_budget_plans", 0)
             stats.setdefault("risk_budget_cache_hits", 0)
             stats.setdefault("risk_budget_frontier_nodes", 0)
             stats["risk_budget_plans"] += 1
-            stats["risk_budget_cache_hits"] += int(
-                risk_budget_fields["cache_hit"]
-            )
-            stats["risk_budget_frontier_nodes"] += int(
-                risk_budget_fields["frontier_nodes"] or 0
-            )
-            fail_reason = risk_budget_fields["fail_reason"]
+            stats["risk_budget_cache_hits"] += int(cache_hit)
+            stats["risk_budget_frontier_nodes"] += frontier_nodes
             if fail_reason:
                 fail_field = f"risk_budget_fail_{fail_reason}"
                 stats.setdefault(fail_field, 0)
                 stats[fail_field] += 1
+            risk_summary = cast(dict[str, Any], self._erc_risk_budget)
+            risk_summary["opportunities"] += 1
+            risk_summary["cache_hits"] += int(cache_hit)
+            risk_summary["frontier_nodes_total"] += frontier_nodes
+            risk_summary["frontier_nodes_max"] = max(
+                risk_summary["frontier_nodes_max"], frontier_nodes
+            )
+            budget = details.get("budget")
+            risk = details.get("risk")
+            risk_summary["risk_violations"] += int(
+                isinstance(budget, (int, float))
+                and not isinstance(budget, bool)
+                and isinstance(risk, (int, float))
+                and not isinstance(risk, bool)
+                and risk > budget
+            )
+            if fail_reason:
+                risk_summary["fail_reasons"][str(fail_reason)] += 1
         if pareto_eligible is not None:
             stats.setdefault("pareto_eligible", 0)
             stats.setdefault("pareto_rejected", 0)
@@ -1358,45 +1364,36 @@ class SAVERPolicyCoordinator:
                 stats[reason_field] += 1
         self._expected_recovery_decision_sequence += 1
         decision_id = self._expected_recovery_decision_sequence
-        if self.metrics is not None:
-            self.metrics.record(
-                "erc_decision_opportunity",
-                success=True,
-                decision_id=decision_id,
-                request_id=request_id,
-                tier=tier,
-                path=path,
-                mode=self.expected_recovery_mode,
-                available=available,
-                same_as_lru=same_as_lru,
-                same_as_reuse=same_as_reuse,
-                strict_new=strict_new,
-                selected_direct=selected_direct,
-                selected_recovery=selected_recovery,
-                recovery_participating=recovery_participating,
-                application_join_required=(
-                    selected_expected_recovery
-                    and self.expected_recovery_mode == "online"
-                    and tier == "gpu"
-                ),
-                online_ready=online_ready,
-                source_samples=self._expected_recovery_source_samples,
-                ssd_share_ewma=self._expected_recovery_ssd_share_ewma,
-                deep_guard_active=self._expected_recovery_deep_guard_active,
-                recovery_fallback_sources=fallback_sources,
-                source_safe=source_safe,
-                backing_safe=backing_safe,
-                eligibility_reason=eligibility_reason,
-                pareto_enabled=self.expected_recovery_direct_pareto,
-                pareto_eligible=pareto_eligible,
-                pareto_reason=pareto_reason,
-                pareto_scores=pareto_scores or {},
-                **risk_budget_fields,
-            )
+        selected_for_funnel = bool(
+            strict_new and selected_expected_recovery
+        )
+        application_join_required = bool(
+            selected_for_funnel
+            and self.expected_recovery_mode == "online"
+            and tier == "gpu"
+        )
+        self._erc_decision_counts["opportunities"] += 1
+        self._erc_decision_counts["eligible"] += int(
+            eligibility_reason == "eligible"
+        )
+        self._erc_decision_counts["source_safe"] += int(source_safe)
+        self._erc_decision_counts["backing_safe"] += int(backing_safe)
+        self._erc_decision_counts["strict_new"] += int(strict_new)
+        self._erc_decision_counts["selected"] += int(
+            selected_for_funnel
+        )
+        self._erc_decision_counts["application_join_required"] += int(
+            application_join_required
+        )
+        self._erc_eligibility_reasons[str(eligibility_reason)] += 1
         if selected_expected_recovery and tier == "gpu":
-            self._expected_recovery_pending_decisions[
-                (request_id, tier, recovery_ids)
-            ] = decision_id
+            pending_key = (request_id, tier, recovery_ids)
+            if (
+                pending_key in self._expected_recovery_pending_decisions
+                and self.expected_recovery_mode == "online"
+            ):
+                self._erc_decision_counts["missing_applications"] += 1
+            self._expected_recovery_pending_decisions[pending_key] = decision_id
         return decision_id
 
     def _observe_expected_recovery_source_mix(
@@ -3557,9 +3554,14 @@ class SAVERPolicyCoordinator:
             selected_content_ids = tuple(
                 group.content_id for group in selected_groups
             )
-            self._expected_recovery_pending_decisions.pop(
+            discarded_erc_decision = self._expected_recovery_pending_decisions.pop(
                 (request_id, "gpu", selected_content_ids), None
             )
+            if (
+                discarded_erc_decision is not None
+                and self.expected_recovery_mode == "online"
+            ):
+                self._erc_decision_counts["missing_applications"] += 1
             if self._prefix_closure is not None:
                 self._prefix_closure.record_gpu_decision(
                     request_id,
@@ -3640,21 +3642,13 @@ class SAVERPolicyCoordinator:
             decision_id = self._expected_recovery_pending_decisions.pop(
                 pending_key, None
             )
-            if decision_id is not None and self.metrics is not None:
-                self.metrics.record(
-                    "erc_decision_applied",
-                    success=exact_application,
-                    decision_id=decision_id,
-                    request_id=request_id,
-                    tier="gpu",
-                    selected_content_ids_hex=[
-                        content_id.hex() for content_id in selected_content_ids
-                    ],
-                    applied_content_ids_hex=[
-                        group.content_id.hex() for group in applied_groups
-                    ],
-                    selected_key_blocks=len(selected_keys),
-                    applied_key_blocks=len(applied_keys),
+            if (
+                decision_id is not None
+                and self.expected_recovery_mode == "online"
+            ):
+                self._erc_decision_counts["joined_applications"] += 1
+                self._erc_decision_counts["exact_applied"] += int(
+                    exact_application
                 )
         self.close_regret2_eviction(
             token,
@@ -4897,6 +4891,10 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_request_external_contents.clear()
         self._expected_recovery_pending_snapshots.clear()
         self._expected_recovery_plan_stats.clear()
+        if self.expected_recovery_mode == "online":
+            self._erc_decision_counts["missing_applications"] += len(
+                self._expected_recovery_pending_decisions
+            )
         self._expected_recovery_pending_decisions.clear()
         self._expected_recovery_risk_plan_cache.clear()
         self._expected_recovery_ssd_share_ewma = None
@@ -4916,6 +4914,48 @@ class SAVERPolicyCoordinator:
             self.eviction_engine.reset()
         if self.regret2_engine is not None:
             self.regret2_engine.reset()
+
+    def erc_decision_funnel_summary(self) -> dict[str, Any]:
+        counts = dict(self._erc_decision_counts)
+        if self.expected_recovery_mode == "online":
+            counts["missing_applications"] += len(
+                self._expected_recovery_pending_decisions
+            )
+        valid = bool(
+            counts["missing_applications"] == 0
+            and counts["exact_applied"]
+            == counts["joined_applications"]
+        )
+        summary: dict[str, Any] = {
+            "available": counts["opportunities"] > 0,
+            "valid": valid,
+            **counts,
+            "eligibility_reasons": dict(self._erc_eligibility_reasons),
+            "duplicate_opportunities": 0,
+            "duplicate_applications": 0,
+            "orphan_applications": 0,
+        }
+        if (
+            self._erc_risk_budget is not None
+            and self._erc_risk_budget["opportunities"] > 0
+        ):
+            summary["risk_budget"] = {
+                **self._erc_risk_budget,
+                "fail_reasons": dict(
+                    self._erc_risk_budget["fail_reasons"]
+                ),
+            }
+        return summary
+
+    def native_run_telemetry_summary(self) -> dict[str, Any]:
+        return {
+            "prefix_closure_shadow": (
+                self._prefix_closure.telemetry_summary()
+                if self._prefix_closure is not None
+                else None
+            ),
+            "erc_decision_funnel": self.erc_decision_funnel_summary(),
+        }
 
     def emit_feature_summary(self) -> None:
         if self.regret2_engine is None or self.metrics is None:

@@ -305,172 +305,70 @@ def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):
     }
 
 
-def test_prefix_closure_shadow_does_not_score_censored_candidates_as_zero(
-    tmp_path,
-):
+def test_prefix_closure_shadow_uses_latest_quiescent_summary(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "closure-shadow", "scheduler")
-    metrics.record(
-        "prefix_closure_gpu_candidate",
-        success=True,
-        available=True,
-        successor_groups=3,
-        successor_tokens=48,
-        successor_bytes=1200,
-        censor_reason=None,
-    )
-    metrics.record(
-        "prefix_closure_gpu_candidate",
-        success=True,
-        available=False,
-        successor_groups=None,
-        successor_tokens=None,
-        successor_bytes=None,
-        censor_reason="no_membership",
-    )
-    metrics.record(
-        "prefix_closure_gpu_candidate_batch",
-        success=True,
-        available=False,
-        candidate_count=65,
-        successor_groups=None,
-        successor_tokens=None,
-        successor_bytes=None,
-        censor_reason="candidate_window_exceeded",
-    )
-    metrics.record(
-        "prefix_closure_gpu_action",
-        success=False,
-        reason="selected_applied_mismatch",
-    )
-    metrics.record(
-        "prefix_closure_position_censored",
-        success=False,
-        reason="invalid_position",
-    )
-    metrics.record(
-        "prefix_closure_censored",
-        success=False,
-        reason="residency_metadata_capacity",
-    )
-    metrics.flush()
-
-    shadow = aggregate_metrics(tmp_path, "closure-shadow")[
-        "prefix_closure_shadow"
-    ]
-
-    assert shadow["available_candidate_records"] == 1
-    assert shadow["censored_candidate_records"] == 1
-    assert shadow["censored_batch_blocks"] == 65
-    assert shadow["position_censored_records"] == 1
-    assert shadow["generic_censored_records"] == 1
-    assert shadow["censor_reasons"] == {
-        "no_membership": 1,
-        "candidate_window_exceeded": 1,
-        "invalid_position": 1,
-        "residency_metadata_capacity": 1,
+    work = {
+        "active_requests": 0,
+        "transfer_jobs": 0,
+        "tier_pending_jobs": 0,
+        "primary_inflight_blocks": 0,
+        "promotion_work": 0,
     }
-    assert shadow["successor_distributions"]["successor_groups"] == {
-        "count": 1,
-        "mean": 3.0,
-        "p50": 3.0,
-        "p95": 3.0,
-        "p99": 3.0,
-        "max": 3.0,
+    first = {
+        "candidate_records": 1,
+        "available_candidate_records": 0,
     }
-    assert shadow["selected_applied_mismatches"] == 1
-
-
-def test_prefix_closure_position_censor_alone_is_present(tmp_path) -> None:
-    metrics = OffloadMetrics(str(tmp_path), "position-only", "scheduler")
-    metrics.record(
-        "prefix_closure_position_censored",
-        success=False,
-        reason="position_conflict",
-    )
-    metrics.flush()
-
-    shadow = aggregate_metrics(tmp_path, "position-only")[
-        "prefix_closure_shadow"
-    ]
-
-    assert shadow["position_censored_records"] == 1
-    assert shadow["generic_censored_records"] == 0
-    assert shadow["censor_reasons"] == {"position_conflict": 1}
-    assert shadow["successor_distributions"]["successor_groups"][
-        "count"
-    ] == 0
-
-
-def test_prefix_closure_generic_capacity_censor_alone_is_present(
-    tmp_path,
-) -> None:
-    metrics = OffloadMetrics(str(tmp_path), "capacity-only", "scheduler")
-    metrics.record(
-        "prefix_closure_censored",
-        success=False,
-        reason="residency_metadata_capacity",
-    )
-    metrics.flush()
-
-    shadow = aggregate_metrics(tmp_path, "capacity-only")[
-        "prefix_closure_shadow"
-    ]
-
-    assert shadow["position_censored_records"] == 0
-    assert shadow["generic_censored_records"] == 1
-    assert shadow["censor_reasons"] == {
-        "residency_metadata_capacity": 1
+    final = {
+        "candidate_records": 2,
+        "available_candidate_records": 1,
+        "censored_candidate_records": 1,
+        "censored_batch_blocks": 65,
+        "position_censored_records": 1,
+        "generic_censored_records": 1,
+        "censor_reasons": {
+            "no_membership": 1,
+            "candidate_window_exceeded": 1,
+            "invalid_position": 1,
+            "residency_metadata_capacity": 1,
+        },
+        "successor_distributions": {
+            "successor_groups": {
+                "count": 1,
+                "mean": 3.0,
+                "p50": 3.0,
+                "p95": 3.0,
+                "p99": 3.0,
+                "max": 3.0,
+            }
+        },
+        "actions": 1,
+        "selected_applied_mismatches": 1,
+        "commits": 1,
+        "commit_failures": 1,
+        "malformed_commit_records": 0,
+        "commit_failure_reasons": {"position_gap": 1},
+        "malformed_candidate_records": 0,
+        "malformed_batch_records": 0,
     }
-
-
-def test_prefix_closure_commit_failures_and_malformed_records_fail_closed(
-    tmp_path,
-) -> None:
-    metrics = OffloadMetrics(str(tmp_path), "closure-malformed", "scheduler")
     metrics.record(
-        "prefix_closure_commit",
-        success=False,
-        reason="position_gap",
-    )
-    metrics.record(
-        "prefix_closure_commit",
-        success="invalid",
-        reason="malformed_success",
-    )
-    metrics.record(
-        "prefix_closure_gpu_candidate",
+        "native_run_quiescent",
         success=True,
-        available="invalid",
-        successor_groups=999,
-        successor_tokens=999,
-        successor_bytes=999,
+        prefix_closure_shadow=first,
+        erc_decision_funnel=None,
+        **work,
     )
     metrics.record(
-        "prefix_closure_gpu_candidate_batch",
+        "native_run_quiescent",
         success=True,
-        available=False,
-        candidate_count="invalid",
-        censor_reason="malformed_count",
+        prefix_closure_shadow=final,
+        erc_decision_funnel=None,
+        **work,
     )
-    metrics.flush()
 
-    shadow = aggregate_metrics(tmp_path, "closure-malformed")[
-        "prefix_closure_shadow"
-    ]
+    summary = aggregate_metrics(tmp_path, "closure-shadow")
 
-    assert shadow["commits"] == 0
-    assert shadow["commit_failures"] == 1
-    assert shadow["malformed_commit_records"] == 1
-    assert shadow["commit_failure_reasons"] == {
-        "position_gap": 1,
-        "malformed_success": 1,
-    }
-    assert shadow["malformed_candidate_records"] == 1
-    assert shadow["malformed_batch_records"] == 1
-    assert shadow["censored_batch_blocks"] == 0
-    assert shadow["successor_distributions"]["successor_groups"][
-        "count"
-    ] == 0
+    assert summary["prefix_closure_shadow"] == final
+    assert "prefix_closure_gpu_candidate" not in summary["event_counts"]
 
 
 def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
@@ -582,67 +480,7 @@ def test_erc_decision_funnel_joins_direct_and_online_selected_actions_once(
     tmp_path,
 ):
     metrics = OffloadMetrics(str(tmp_path), "erc-funnel", "scheduler")
-    metrics.record(
-        "erc_decision_opportunity",
-        segment_id=0,
-        success=True,
-        decision_id=1,
-        eligibility_reason="eligible",
-        source_safe=True,
-        backing_safe=True,
-        strict_new=True,
-        selected_direct=True,
-        selected_recovery=False,
-        application_join_required=True,
-    )
-    metrics.record(
-        "erc_decision_applied",
-        segment_id=0,
-        success=True,
-        decision_id=1,
-    )
-    metrics.record(
-        "erc_decision_opportunity",
-        segment_id=0,
-        success=True,
-        decision_id=2,
-        eligibility_reason="eligible",
-        source_safe=True,
-        backing_safe=True,
-        strict_new=True,
-        selected_direct=False,
-        selected_recovery=True,
-        application_join_required=True,
-    )
-    metrics.record(
-        "erc_decision_applied",
-        segment_id=0,
-        success=True,
-        decision_id=2,
-    )
-    metrics.record(
-        "erc_decision_opportunity",
-        segment_id=0,
-        success=True,
-        decision_id=3,
-        eligibility_reason="eligible",
-        source_safe=True,
-        backing_safe=True,
-        strict_new=True,
-        selected_direct=True,
-        selected_recovery=True,
-        application_join_required=True,
-    )
-    metrics.record(
-        "erc_decision_applied",
-        segment_id=0,
-        success=True,
-        decision_id=3,
-    )
-
-    funnel = aggregate_metrics(tmp_path, "erc-funnel")["erc_decision_funnel"]
-
-    assert funnel == {
+    expected = {
         "available": True,
         "valid": True,
         "opportunities": 3,
@@ -651,6 +489,7 @@ def test_erc_decision_funnel_joins_direct_and_online_selected_actions_once(
         "backing_safe": 3,
         "strict_new": 3,
         "selected": 3,
+        "application_join_required": 3,
         "joined_applications": 3,
         "exact_applied": 3,
         "eligibility_reasons": {"eligible": 3},
@@ -659,20 +498,44 @@ def test_erc_decision_funnel_joins_direct_and_online_selected_actions_once(
         "orphan_applications": 0,
         "missing_applications": 0,
     }
+    metrics.record(
+        "native_run_quiescent",
+        success=True,
+        active_requests=0,
+        transfer_jobs=0,
+        tier_pending_jobs=0,
+        primary_inflight_blocks=0,
+        promotion_work=0,
+        prefix_closure_shadow=None,
+        erc_decision_funnel=expected,
+    )
+
+    funnel = aggregate_metrics(tmp_path, "erc-funnel")["erc_decision_funnel"]
+
+    assert funnel == expected
+    assert "erc_decision_opportunity" not in aggregate_metrics(
+        tmp_path, "erc-funnel"
+    )["event_counts"]
 
 
 def test_erc_decision_funnel_does_not_require_direct_cpu_join(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "erc-direct", "scheduler")
     metrics.record(
-        "erc_decision_opportunity",
-        segment_id=0,
+        "native_run_quiescent",
         success=True,
-        decision_id=1,
-        eligibility_reason="mode_not_online",
-        source_safe=True,
-        strict_new=True,
-        selected_direct=True,
-        application_join_required=False,
+        active_requests=0,
+        transfer_jobs=0,
+        tier_pending_jobs=0,
+        primary_inflight_blocks=0,
+        promotion_work=0,
+        prefix_closure_shadow=None,
+        erc_decision_funnel={
+            "selected": 1,
+            "application_join_required": 0,
+            "joined_applications": 0,
+            "missing_applications": 0,
+            "valid": True,
+        },
     )
 
     funnel = aggregate_metrics(tmp_path, "erc-direct")["erc_decision_funnel"]
@@ -686,21 +549,23 @@ def test_erc_decision_funnel_does_not_require_direct_cpu_join(tmp_path):
 def test_erc_decision_funnel_excludes_non_strict_selected_and_applied(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "erc-equivalent", "scheduler")
     metrics.record(
-        "erc_decision_opportunity",
-        segment_id=0,
+        "native_run_quiescent",
         success=True,
-        decision_id=1,
-        eligibility_reason="not_strict_new",
-        source_safe=True,
-        strict_new=False,
-        selected_direct=True,
-        application_join_required=True,
-    )
-    metrics.record(
-        "erc_decision_applied",
-        segment_id=0,
-        success=True,
-        decision_id=1,
+        active_requests=0,
+        transfer_jobs=0,
+        tier_pending_jobs=0,
+        primary_inflight_blocks=0,
+        promotion_work=0,
+        prefix_closure_shadow=None,
+        erc_decision_funnel={
+            "selected": 0,
+            "application_join_required": 0,
+            "joined_applications": 0,
+            "exact_applied": 0,
+            "missing_applications": 0,
+            "orphan_applications": 0,
+            "valid": True,
+        },
     )
 
     funnel = aggregate_metrics(tmp_path, "erc-equivalent")[
@@ -718,47 +583,28 @@ def test_erc_decision_funnel_excludes_non_strict_selected_and_applied(tmp_path):
 def test_erc_decision_funnel_reduces_online_risk_budget_fields(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "erc-risk-budget", "scheduler")
     metrics.record(
-        "erc_decision_opportunity",
-        segment_id=0,
+        "native_run_quiescent",
         success=True,
-        decision_id=1,
-        request_id="request-1",
-        tier="cpu",
-        eligibility_reason="eligible",
-        strict_new=True,
-        selected_direct=False,
-        application_join_required=False,
-        risk_budget_epsilon=0.05,
-        planner="greedy_swap",
-        swaps=2,
-        evaluated_pairs=11,
-        risk_budget=0.3,
-        risk=0.25,
-        loss=0.025,
-        frontier_nodes=7,
-        online_frontier_nodes=3,
-        cache_hit=True,
-        fail_reason=None,
-    )
-    metrics.record(
-        "erc_decision_opportunity",
-        segment_id=0,
-        success=True,
-        decision_id=2,
-        request_id="request-2",
-        tier="gpu",
-        eligibility_reason="not_strict_new",
-        strict_new=False,
-        selected_direct=False,
-        application_join_required=False,
-        risk_budget_epsilon=0.05,
-        risk_budget=None,
-        risk=None,
-        loss=None,
-        frontier_nodes=0,
-        online_frontier_nodes=0,
-        cache_hit=False,
-        fail_reason="gpu_p_only_last_copy_partition",
+        active_requests=0,
+        transfer_jobs=0,
+        tier_pending_jobs=0,
+        primary_inflight_blocks=0,
+        promotion_work=0,
+        prefix_closure_shadow=None,
+        erc_decision_funnel={
+            "available": True,
+            "valid": True,
+            "risk_budget": {
+                "opportunities": 2,
+                "cache_hits": 1,
+                "frontier_nodes_total": 7,
+                "frontier_nodes_max": 7,
+                "risk_violations": 0,
+                "fail_reasons": {
+                    "gpu_p_only_last_copy_partition": 1
+                },
+            },
+        },
     )
 
     funnel = aggregate_metrics(tmp_path, "erc-risk-budget")[
@@ -772,41 +618,8 @@ def test_erc_decision_funnel_reduces_online_risk_budget_fields(tmp_path):
         "frontier_nodes_max": 7,
         "risk_violations": 0,
         "fail_reasons": {"gpu_p_only_last_copy_partition": 1},
-        "records": [
-            {
-                "decision_id": 1,
-                "request_id": "request-1",
-                "tier": "cpu",
-                "epsilon": 0.05,
-                "planner": "greedy_swap",
-                "swaps": 2,
-                "evaluated_pairs": 11,
-                "budget": 0.3,
-                "risk": 0.25,
-                "loss": 0.025,
-                "frontier_nodes": 7,
-                "online_frontier_nodes": 3,
-                "cache_hit": True,
-                "fail_reason": None,
-            },
-            {
-                "decision_id": 2,
-                "request_id": "request-2",
-                "tier": "gpu",
-                "epsilon": 0.05,
-                "planner": "exact",
-                "swaps": 0,
-                "evaluated_pairs": 0,
-                "budget": None,
-                "risk": None,
-                "loss": None,
-                "frontier_nodes": 0,
-                "online_frontier_nodes": 0,
-                "cache_hit": False,
-                "fail_reason": "gpu_p_only_last_copy_partition",
-            },
-        ],
     }
+    assert "records" not in funnel["risk_budget"]
 
 
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):

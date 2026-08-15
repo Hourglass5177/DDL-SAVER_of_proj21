@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -81,11 +81,29 @@ class PrefixClosureAdapter:
         self._deferred_lock = threading.Lock()
         self._deferred_events: deque[tuple[str, OffloadKey, bool, str]] = deque()
         self._deferred_overflow = False
-        self._gpu_decision_sequence = 0
-        self._pending_gpu_decisions: dict[str, tuple[int, tuple[bytes, ...]]] = {}
+        self._pending_gpu_decisions: set[str] = set()
         self._gpu_access_staged: dict[
             str, OrderedDict[OffloadKey, int]
         ] = {}
+        self._telemetry_observations = 0
+        self._telemetry_counts = {
+            "candidate_records": 0,
+            "available_candidate_records": 0,
+            "censored_batch_blocks": 0,
+            "position_censored_records": 0,
+            "generic_censored_records": 0,
+            "actions": 0,
+            "selected_applied_mismatches": 0,
+            "commits": 0,
+            "commit_failures": 0,
+        }
+        self._censor_reasons: Counter[str] = Counter()
+        self._commit_failure_reasons: Counter[str] = Counter()
+        self._successor_histograms: dict[str, Counter[int]] = {
+            "successor_groups": Counter(),
+            "successor_tokens": Counter(),
+            "successor_bytes": Counter(),
+        }
 
     def _request_state(self, request_id: str) -> _RequestState | None:
         if self._request_metadata_unavailable_reason is not None:
@@ -98,13 +116,7 @@ class PrefixClosureAdapter:
             self._mark_request_metadata_unavailable(
                 "request_table_capacity"
             )
-            self._record(
-                "prefix_closure_position_censored",
-                success=False,
-                request_id=request_id,
-                source="request_lifecycle",
-                reason="request_table_capacity",
-            )
+            self._record_censor("request_table_capacity", position=True)
             return None
         request = _RequestState()
         self._requests[request_id] = request
@@ -118,14 +130,100 @@ class PrefixClosureAdapter:
         if self.metrics is not None:
             self.metrics.record(event, **fields)
 
+    def _record_censor(
+        self,
+        reason: str,
+        *,
+        position: bool = False,
+        generic: bool = False,
+    ) -> None:
+        self._telemetry_observations += 1
+        if position:
+            self._telemetry_counts["position_censored_records"] += 1
+        if generic:
+            self._telemetry_counts["generic_censored_records"] += 1
+        self._censor_reasons[str(reason)] += 1
+
+    def _record_commit(self, success: bool, reason: str) -> None:
+        self._telemetry_observations += 1
+        if success:
+            self._telemetry_counts["commits"] += 1
+            return
+        self._telemetry_counts["commit_failures"] += 1
+        if reason:
+            self._commit_failure_reasons[str(reason)] += 1
+
+    @staticmethod
+    def _distribution(histogram: Counter[int]) -> dict[str, float | int | None]:
+        count = sum(histogram.values())
+        if not count:
+            return {
+                "count": 0,
+                "mean": None,
+                "p50": None,
+                "p95": None,
+                "p99": None,
+                "max": None,
+            }
+        ordered = sorted(histogram.items())
+
+        def value_at(rank: int) -> float:
+            seen = 0
+            for value, frequency in ordered:
+                seen += frequency
+                if rank < seen:
+                    return float(value)
+            return float(ordered[-1][0])
+
+        def percentile(q: float) -> float:
+            position = (count - 1) * q
+            lower = int(position)
+            upper = min(lower + 1, count - 1)
+            lower_value = value_at(lower)
+            upper_value = value_at(upper)
+            return lower_value + (upper_value - lower_value) * (
+                position - lower
+            )
+
+        return {
+            "count": count,
+            "mean": sum(value * frequency for value, frequency in ordered)
+            / count,
+            "p50": percentile(0.50),
+            "p95": percentile(0.95),
+            "p99": percentile(0.99),
+            "max": float(ordered[-1][0]),
+        }
+
+    def telemetry_summary(self) -> dict[str, Any] | None:
+        if not self._telemetry_observations:
+            return None
+        candidate_records = self._telemetry_counts["candidate_records"]
+        available_records = self._telemetry_counts[
+            "available_candidate_records"
+        ]
+        return {
+            **self._telemetry_counts,
+            "censored_candidate_records": (
+                candidate_records - available_records
+            ),
+            "censor_reasons": dict(self._censor_reasons),
+            "successor_distributions": {
+                field: self._distribution(histogram)
+                for field, histogram in self._successor_histograms.items()
+            },
+            "malformed_commit_records": 0,
+            "commit_failure_reasons": dict(
+                self._commit_failure_reasons
+            ),
+            "malformed_candidate_records": 0,
+            "malformed_batch_records": 0,
+        }
+
     def _fail_tiers_unknown(self, reason: str) -> None:
         for tier in self.index.tiers:
             self.index.mark_tier_epoch_unknown(tier)
-        self._record(
-            "prefix_closure_censored",
-            success=False,
-            reason=reason,
-        )
+        self._record_censor(reason, generic=True)
 
     def _mark_request_metadata_unavailable(self, reason: str) -> None:
         if self._request_metadata_unavailable_reason is not None:
@@ -163,12 +261,7 @@ class PrefixClosureAdapter:
             return
         if not 0 <= group_index < self.expected_group_count:
             self.index.mark_tier_epoch_unknown(tier_name)
-            self._record(
-                "prefix_closure_censored",
-                success=False,
-                tier=tier_name,
-                reason="invalid_group_index",
-            )
+            self._record_censor("invalid_group_index", generic=True)
             return
 
         state_key = (tier_name, content_id)
@@ -301,13 +394,7 @@ class PrefixClosureAdapter:
                 self._request_metadata_count += 1
             group.group_indices.add(group_index)
         if request.censor_reason is not None:
-            self._record(
-                "prefix_closure_position_censored",
-                success=False,
-                request_id=request_id,
-                source=source,
-                reason=request.censor_reason,
-            )
+            self._record_censor(request.censor_reason, position=True)
 
     def observe_gpu_access(
         self,
@@ -367,13 +454,7 @@ class PrefixClosureAdapter:
             return
         if request.censor_reason is None:
             request.censor_reason = str(reason)
-            self._record(
-                "prefix_closure_position_censored",
-                success=False,
-                request_id=request_id,
-                source=source,
-                reason=request.censor_reason,
-            )
+            self._record_censor(request.censor_reason, position=True)
 
     def _replay_readiness(self, groups: Sequence[PrefixGroup]) -> None:
         expected_indices = set(range(self.expected_group_count))
@@ -411,12 +492,8 @@ class PrefixClosureAdapter:
             return
         self._request_metadata_count -= len(request.groups)
         if self._request_metadata_unavailable_reason is not None:
-            self._record(
-                "prefix_closure_commit",
-                success=False,
-                request_id=request_id,
-                reason=self._request_metadata_unavailable_reason,
-                committed_groups=0,
+            self._record_commit(
+                False, self._request_metadata_unavailable_reason
             )
             return
         if not commit_allowed:
@@ -426,24 +503,12 @@ class PrefixClosureAdapter:
                 committed=False,
                 request_id=request_id,
             )
-            self._record(
-                "prefix_closure_commit",
-                success=False,
-                request_id=request_id,
-                reason="aborted",
-                committed_groups=0,
-            )
+            self._record_commit(False, "aborted")
             return
         if not request.groups:
             return
         if request.censor_reason is not None:
-            self._record(
-                "prefix_closure_commit",
-                success=False,
-                request_id=request_id,
-                reason=request.censor_reason,
-                committed_groups=0,
-            )
+            self._record_commit(False, request.censor_reason)
             return
         ordered = sorted(request.groups.items(), key=lambda item: item[1].position)
         expected_indices = set(range(self.expected_group_count))
@@ -457,13 +522,7 @@ class PrefixClosureAdapter:
         else:
             reason = ""
         if reason:
-            self._record(
-                "prefix_closure_commit",
-                success=False,
-                request_id=request_id,
-                reason=reason,
-                committed_groups=0,
-            )
+            self._record_commit(False, reason)
             return
         groups = tuple(
             PrefixGroup(
@@ -484,14 +543,7 @@ class PrefixClosureAdapter:
         )
         if result.committed:
             self._replay_readiness(groups)
-        self._record(
-            "prefix_closure_commit",
-            success=result.committed,
-            request_id=request_id,
-            reason=result.reason,
-            committed_groups=result.committed_groups,
-            deduplicated=result.deduplicated,
-        )
+        self._record_commit(result.committed, result.reason)
 
     def abort_request_start(self, request_id: str) -> None:
         request = self._requests.pop(request_id, None)
@@ -524,43 +576,25 @@ class PrefixClosureAdapter:
         selected_keys: Sequence[OffloadKey],
     ) -> None:
         self._drain_deferred_events()
-        self._gpu_decision_sequence += 1
-        decision_id = self._gpu_decision_sequence
-        selected_contents = tuple(
-            dict.fromkeys(self.content_id(key) for key in selected_keys)
-        )
-        selected_set = set(selected_contents)
         if (
             request_id in self._pending_gpu_decisions
             or len(self._pending_gpu_decisions) < self.index.membership_capacity
         ):
-            self._pending_gpu_decisions[request_id] = (
-                decision_id,
-                selected_contents,
-            )
+            self._pending_gpu_decisions.add(request_id)
         else:
-            self._record(
-                "prefix_closure_censored",
-                success=False,
-                request_id=request_id,
-                reason="gpu_decision_table_capacity",
+            self._record_censor(
+                "gpu_decision_table_capacity",
+                generic=True,
             )
         geometry_supported = self.expected_group_count == 1
         if not geometry_supported:
-            self._record(
-                "prefix_closure_gpu_candidate_batch",
-                success=True,
-                request_id=request_id,
-                decision_id=decision_id,
-                candidate_count=sum(key is not None for _h, _b, key in candidates),
-                available=False,
-                successor_groups=None,
-                successor_tokens=None,
-                successor_bytes=None,
-                censor_reason="unsupported_group_geometry",
+            self._telemetry_observations += 1
+            self._telemetry_counts["censored_batch_blocks"] += sum(
+                key is not None for _handle, _block_id, key in candidates
             )
+            self._censor_reasons["unsupported_group_geometry"] += 1
         observed: set[bytes] = set()
-        for handle, block_id, key in candidates:
+        for _handle, _block_id, key in candidates:
             if key is None:
                 continue
             content_id = self.content_id(key)
@@ -574,40 +608,27 @@ class PrefixClosureAdapter:
                 else None
             )
             available = bool(externality is not None and externality.available)
-            self._record(
-                "prefix_closure_gpu_candidate",
-                success=True,
-                request_id=request_id,
-                decision_id=decision_id,
-                handle=int(handle),
-                block_id=int(block_id),
-                content_id_hex=content_id.hex(),
-                selected=content_id in selected_set,
-                available=available,
-                successor_groups=(
+            self._telemetry_observations += 1
+            self._telemetry_counts["candidate_records"] += 1
+            if available and externality is not None:
+                self._telemetry_counts["available_candidate_records"] += 1
+                self._successor_histograms["successor_groups"][
                     externality.successor_groups
-                    if available and externality is not None
-                    else None
-                ),
-                successor_tokens=(
+                ] += 1
+                self._successor_histograms["successor_tokens"][
                     externality.successor_tokens
-                    if available and externality is not None
-                    else None
-                ),
-                successor_bytes=(
+                ] += 1
+                self._successor_histograms["successor_bytes"][
                     externality.successor_bytes
-                    if available and externality is not None
-                    else None
-                ),
-                censor_reason=(
-                    None if available else self._request_metadata_unavailable_reason
-                    or (
-                        "unsupported_group_geometry"
-                        if externality is None
-                        else externality.reason
-                    )
-                ),
-            )
+                ] += 1
+            else:
+                reason = self._request_metadata_unavailable_reason or (
+                    "unsupported_group_geometry"
+                    if externality is None
+                    else externality.reason
+                )
+                if reason:
+                    self._censor_reasons[str(reason)] += 1
 
     def censor_gpu_candidates(
         self,
@@ -616,19 +637,11 @@ class PrefixClosureAdapter:
         candidate_count: int,
         reason: str,
     ) -> None:
-        self._gpu_decision_sequence += 1
-        self._record(
-            "prefix_closure_gpu_candidate_batch",
-            success=True,
-            request_id=request_id,
-            decision_id=self._gpu_decision_sequence,
-            candidate_count=int(candidate_count),
-            available=False,
-            successor_groups=None,
-            successor_tokens=None,
-            successor_bytes=None,
-            censor_reason=str(reason),
+        self._telemetry_observations += 1
+        self._telemetry_counts["censored_batch_blocks"] += int(
+            candidate_count
         )
+        self._censor_reasons[str(reason)] += 1
 
     def close_gpu_decision(
         self,
@@ -636,40 +649,14 @@ class PrefixClosureAdapter:
         selected_keys: Sequence[OffloadKey],
         applied_keys: Sequence[OffloadKey],
     ) -> None:
-        pending = self._pending_gpu_decisions.pop(request_id, None)
-        if pending is not None:
-            decision_id, prepared_contents = pending
-            selected_contents = tuple(
-                dict.fromkeys(self.content_id(key) for key in selected_keys)
-            )
-            applied_contents = tuple(
-                dict.fromkeys(self.content_id(key) for key in applied_keys)
-            )
-            self._record(
-                "prefix_closure_gpu_action",
-                success=(
-                    prepared_contents == selected_contents
-                    and tuple(selected_keys) == tuple(applied_keys)
-                ),
-                request_id=request_id,
-                decision_id=decision_id,
-                prepared_content_ids_hex=[
-                    content_id.hex() for content_id in prepared_contents
-                ],
-                selected_content_ids_hex=[
-                    content_id.hex() for content_id in selected_contents
-                ],
-                applied_content_ids_hex=[
-                    content_id.hex() for content_id in applied_contents
-                ],
-                selected_blocks=len(selected_keys),
-                applied_blocks=len(applied_keys),
-                reason=(
-                    "applied"
-                    if tuple(selected_keys) == tuple(applied_keys)
-                    else "selected_applied_mismatch"
-                ),
-            )
+        if request_id in self._pending_gpu_decisions:
+            self._pending_gpu_decisions.remove(request_id)
+            self._telemetry_observations += 1
+            self._telemetry_counts["actions"] += 1
+            if tuple(selected_keys) != tuple(applied_keys):
+                self._telemetry_counts[
+                    "selected_applied_mismatches"
+                ] += 1
 
     def reset(self) -> None:
         self.index.reset()
@@ -680,7 +667,6 @@ class PrefixClosureAdapter:
         self._request_metadata_unavailable_reason = None
         self._tier_states.clear()
         self._tier_epochs.update({"gpu": 0, "cpu": 0, "ssd": 0})
-        self._gpu_decision_sequence = 0
         self._pending_gpu_decisions.clear()
         self._gpu_access_staged.clear()
         with self._deferred_lock:

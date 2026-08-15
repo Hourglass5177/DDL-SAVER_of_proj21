@@ -474,8 +474,9 @@ def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
     assert stats["available"] == 1
     assert stats["same_as_lru"] == 1
     assert stats["strict_new"] == 0
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["recovery_participating"] is False
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["strict_new"] == 0
+    assert funnel["eligibility_reasons"] == {"not_strict_new": 1}
     assert coordinator.regret2_engine.state_summary()["tiers"]["cpu"][
         "selections"
     ] == (1, 0, 0)
@@ -511,9 +512,9 @@ def test_online_index_does_not_require_fallback_readiness() -> None:
     )]
     assert stats["available"] == 1
     assert stats["strict_new"] == 1
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["recovery_participating"] is True
-    assert opportunity["eligibility_reason"] == "eligible"
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["eligible"] == 1
+    assert funnel["eligibility_reasons"] == {"eligible": 1}
     summary = coordinator.regret2_engine.state_summary()
     assert summary["tiers"]["ssd"]["selections"] == (1, 0, 0)
 
@@ -601,10 +602,10 @@ def test_online_indexed_third_expert_returns_closable_token() -> None:
     )
     assert coordinator.regret2_engine is not None
     assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["selected_direct"] is False
-    assert opportunity["selected_recovery"] is True
-    assert opportunity["recovery_participating"] is True
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["opportunities"] == 3
+    assert funnel["selected"] == 1
+    assert funnel["application_join_required"] == 0
 
 
 def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
@@ -902,11 +903,13 @@ def test_direct_pareto_rejection_falls_back_to_two_experts(
     assert result[1] is not None
     assert result[2] == "regret2_indexed_expert"
     assert result[0] != (recovery_key,)
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["pareto_eligible"] is False
-    assert opportunity["pareto_reason"] == (
-        "expected_reuse_risk_regression"
-    )
+    stats = coordinator._expected_recovery_plan_stats[
+        ("cpu", "cpu_indexed")
+    ]
+    assert stats["pareto_rejected"] == 1
+    assert stats[
+        "pareto_reject_expected_reuse_risk_regression"
+    ] == 1
 
 
 @pytest.mark.parametrize(
@@ -1287,9 +1290,9 @@ def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
     assert result[0] == (cpu_backed,)
     assert result[2] == "regret2_expert"
     assert metrics.named("regret2_plan_selected")[-1]["expert"] == "lru"
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["selected_direct"] is False
-    assert opportunity["source_safe"] is False
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["selected"] == 0
+    assert funnel["source_safe"] == 0
 
 
 @pytest.mark.parametrize(
@@ -1343,19 +1346,24 @@ def test_online_equivalent_recovery_uses_two_expert_path_without_join(
         "lru",
         "reuse_prefix",
     }
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity[f"same_as_{'lru' if recovery_index == 0 else 'reuse'}"] is True
-    assert opportunity["strict_new"] is False
-    assert opportunity["eligibility_reason"] == "not_strict_new"
-    assert opportunity["selected_direct"] is False
-    assert opportunity["application_join_required"] is False
+    stats = coordinator._expected_recovery_plan_stats[("gpu", "gpu_native")]
+    assert stats[
+        f"same_as_{'lru' if recovery_index == 0 else 'reuse'}"
+    ] == 1
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["strict_new"] == 0
+    assert funnel["eligibility_reasons"] == {"not_strict_new": 1}
+    assert funnel["selected"] == 0
+    assert funnel["application_join_required"] == 0
     assert coordinator._expected_recovery_pending_decisions == {}
 
     selected = tuple((index, index, key) for index, key in enumerate(result[0]))
     coordinator.close_native_victims(
         f"same-as-{equivalent_expert}", result[1], selected, selected
     )
-    assert metrics.named("erc_decision_applied") == []
+    assert coordinator.erc_decision_funnel_summary()[
+        "joined_applications"
+    ] == 0
 
 
 def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> None:
@@ -1400,43 +1408,30 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
         (value,),
         (recovery,),
     ]
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["eligibility_reason"] == "eligible"
-    assert opportunity["same_as_lru"] is False
-    assert opportunity["same_as_reuse"] is False
-    assert opportunity["strict_new"] is True
-    assert opportunity["selected_direct"] is False
-    assert opportunity["selected_recovery"] is True
-    assert opportunity["recovery_participating"] is True
-    assert opportunity["application_join_required"] is True
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["eligibility_reasons"] == {"eligible": 3}
+    assert funnel["strict_new"] == 3
+    assert funnel["selected"] == 1
+    assert funnel["application_join_required"] == 1
+    assert funnel["missing_applications"] == 1
     assert coordinator._expected_recovery_pending_decisions == {
         (
             "online-gpu-2",
             "gpu",
             (coordinator.content_id(recovery),),
-        ): opportunity["decision_id"]
+        ): 3
     }
     selected = tuple((index, index, key) for index, key in enumerate(result[0]))
     coordinator.close_native_victims(
         "online-gpu-2", result[1], selected, selected
     )
     assert coordinator._expected_recovery_pending_decisions == {}
-    assert metrics.named("erc_decision_applied") == [
-        {
-            "success": True,
-            "decision_id": opportunity["decision_id"],
-            "request_id": "online-gpu-2",
-            "tier": "gpu",
-            "selected_content_ids_hex": [
-                coordinator.content_id(recovery).hex()
-            ],
-            "applied_content_ids_hex": [
-                coordinator.content_id(recovery).hex()
-            ],
-            "selected_key_blocks": 1,
-            "applied_key_blocks": 1,
-        }
-    ]
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["joined_applications"] == 1
+    assert funnel["exact_applied"] == 1
+    assert funnel["missing_applications"] == 0
+    assert funnel["valid"] is True
+    assert metrics.named("erc_decision_applied") == []
     assert coordinator.regret2_engine is not None
     assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
     assert coordinator.regret2_engine.finish_request(
@@ -1540,21 +1535,54 @@ def test_reset_does_not_reuse_erc_decision_ids() -> None:
         expected_recovery_mode="online",
         metrics=metrics,
     )
+    decision_ids = []
     for request_id in ("before-reset", "after-reset"):
-        coordinator._record_expected_recovery_plan_status(
-            request_id=request_id,
-            tier="gpu",
-            path="gpu_native",
-            available=False,
-            baseline_content_ids=(_key(80),),
+        decision_ids.append(
+            coordinator._record_expected_recovery_plan_status(
+                request_id=request_id,
+                tier="gpu",
+                path="gpu_native",
+                available=False,
+                baseline_content_ids=(_key(80),),
+            )
         )
         if request_id == "before-reset":
             coordinator.reset()
 
-    assert [
-        event["decision_id"]
-        for event in metrics.named("erc_decision_opportunity")
-    ] == [1, 2]
+    assert decision_ids == [1, 2]
+    assert coordinator.erc_decision_funnel_summary()["opportunities"] == 2
+    assert metrics.named("erc_decision_opportunity") == []
+
+
+def test_reset_preserves_missing_join_after_pending_is_removed() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+    )
+    coordinator._record_expected_recovery_plan_status(
+        request_id="pending-reset",
+        tier="gpu",
+        path="gpu_native",
+        available=True,
+        baseline_content_ids=(_key(81),),
+        reuse_content_ids=(_key(82),),
+        recovery_content_ids=(_key(83),),
+        recovery_fallback_sources=("cpu_primary",),
+        selected_recovery=True,
+        recovery_participating=True,
+    )
+
+    assert coordinator.erc_decision_funnel_summary()[
+        "missing_applications"
+    ] == 1
+    coordinator.reset()
+
+    assert coordinator._expected_recovery_pending_decisions == {}
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["application_join_required"] == 1
+    assert funnel["missing_applications"] == 1
+    assert funnel["valid"] is False
 
 
 def _seed_online_risk_budget_candidates(
@@ -1618,6 +1646,7 @@ def test_online_risk_budget_ignores_unavailable_baseline_retries() -> None:
     # Scheduler retries before a complete two-expert baseline exists are not
     # third-expert opportunities and must not put diagnostic JSON on the hot
     # path.
+    assert coordinator.erc_decision_funnel_summary()["opportunities"] == 0
     assert metrics.named("erc_decision_opportunity") == []
 
 
@@ -1665,18 +1694,17 @@ def test_online_risk_budget_third_expert_participates_and_closes(
     assert coordinator.close_regret2_eviction(
         results[-1][1], results[-1][0], results[-1][0]
     )
-    opportunities = metrics.named("erc_decision_opportunity")[-3:]
-    assert [event["cache_hit"] for event in opportunities] == [
-        False,
-        True,
-        True,
-    ]
-    assert all(
-        event["risk"] <= event["risk_budget"] for event in opportunities
-    )
-    assert opportunities[-1]["recovery_participating"] is True
-    assert opportunities[-1]["selected_recovery"] is True
-    assert opportunities[-1]["fail_reason"] is None
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["opportunities"] == 3
+    assert funnel["selected"] == 1
+    assert funnel["risk_budget"] == {
+        "opportunities": 3,
+        "cache_hits": 2,
+        "frontier_nodes_total": 6,
+        "frontier_nodes_max": 2,
+        "risk_violations": 0,
+        "fail_reasons": {},
+    }
 
 
 def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
@@ -1724,10 +1752,9 @@ def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
     coordinator.record_external_gpu_load_cost("cpu_primary", 10.0)
     select_and_discard()
     assert probes > after_resident_update
-    assert [
-        event["cache_hit"]
-        for event in metrics.named("erc_decision_opportunity")[-4:]
-    ] == [False, True, False, False]
+    assert coordinator.erc_decision_funnel_summary()["risk_budget"][
+        "cache_hits"
+    ] == 1
 
 
 def test_online_risk_budget_frontier_keeps_both_feasible_baselines(
@@ -1766,10 +1793,12 @@ def test_online_risk_budget_frontier_keeps_both_feasible_baselines(
     )
 
     assert result is not None
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["online_frontier_nodes"] == 1
-    assert opportunity["planner_candidate_nodes"] == 3
-    assert opportunity["fail_reason"] is None
+    diagnostics = coordinator._expected_recovery_risk_plan_cache[
+        "risk-budget-baseline-union"
+    ].diagnostics
+    assert diagnostics["online_frontier_nodes"] == 1
+    assert diagnostics["planner_candidate_nodes"] == 3
+    assert diagnostics.get("fail_reason") is None
     assert {
         coordinator.content_id(key) for key in (lru, recovery, reuse)
     } == {
@@ -1815,11 +1844,16 @@ def test_online_greedy_risk_budget_uses_bounded_frontier_and_diagnostics(
 
     assert result is not None
     assert bounds == [{"min_nodes": 16, "max_nodes": 32}]
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["planner"] == "greedy_swap"
-    assert opportunity["swaps"] >= 0
-    assert opportunity["evaluated_pairs"] >= 0
-    assert opportunity["risk"] <= opportunity["risk_budget"]
+    diagnostics = coordinator._expected_recovery_risk_plan_cache[
+        "risk-budget-greedy"
+    ].diagnostics
+    assert diagnostics["planner"] == "greedy_swap"
+    assert diagnostics["swaps"] >= 0
+    assert diagnostics["evaluated_pairs"] >= 0
+    assert diagnostics["risk"] <= diagnostics["budget"]
+    assert coordinator.erc_decision_funnel_summary()["risk_budget"][
+        "risk_violations"
+    ] == 0
 
 
 def test_online_zero_risk_budget_keeps_probability_only_fast_path(
@@ -1851,9 +1885,7 @@ def test_online_zero_risk_budget_keeps_probability_only_fast_path(
     )
 
     assert result is not None
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert "risk_budget" not in opportunity
-    assert "cache_hit" not in opportunity
+    assert "risk_budget" not in coordinator.erc_decision_funnel_summary()
 
 
 def test_online_risk_budget_gpu_third_expert_participates_and_closes() -> None:
@@ -1897,27 +1929,21 @@ def test_online_risk_budget_gpu_third_expert_participates_and_closes() -> None:
     ]
     result = results[-1]
     assert result[1] is not None
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["planner"] == "greedy_swap"
-    assert opportunity["cache_hit"] is False
-    assert opportunity["strict_new"] is True
-    assert opportunity["recovery_participating"] is True
-    assert opportunity["selected_recovery"] is True
-    assert opportunity["risk"] <= opportunity["risk_budget"]
-    assert opportunity["loss"] < min(
-        opportunity["lru_loss"], opportunity["reuse_loss"]
-    )
-    assert all(
-        partition["risk"] <= partition["budget"]
-        for partition in opportunity["risk_budget_partitions"]
-    )
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["strict_new"] == 3
+    assert funnel["selected"] == 1
+    assert funnel["application_join_required"] == 1
+    assert funnel["risk_budget"]["risk_violations"] == 0
 
     rows = tuple((index, index, key) for index, key in enumerate(result[0]))
     coordinator.close_native_victims(
         "risk-budget-gpu-2", result[1], rows, rows
     )
     assert coordinator._expected_recovery_pending_decisions == {}
-    assert metrics.named("erc_decision_applied")[-1]["success"] is True
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["joined_applications"] == 1
+    assert funnel["exact_applied"] == 1
+    assert funnel["missing_applications"] == 0
 
 
 def test_gpu_risk_budget_prepare_maps_third_plan_inside_bounded_window(
@@ -1972,11 +1998,11 @@ def test_gpu_risk_budget_prepare_maps_third_plan_inside_bounded_window(
         "bounded-gpu-2", token, selected, selected
     )
 
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["recovery_participating"] is True
-    assert opportunity["selected_recovery"] is True
-    assert opportunity["risk_budget_partitions"][0]["partition"] == "copied"
-    assert metrics.named("erc_decision_applied")[-1]["success"] is True
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["selected"] == 1
+    assert funnel["application_join_required"] == 1
+    assert funnel["joined_applications"] == 1
+    assert funnel["exact_applied"] == 1
 
 
 @pytest.mark.parametrize(
@@ -2037,10 +2063,11 @@ def test_gpu_risk_budget_untrusted_fallback_or_source_guard_uses_two_experts(
     )
 
     assert result is not None
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["recovery_participating"] is False
-    assert opportunity["selected_recovery"] is False
-    assert opportunity["fail_reason"] == expected_reason
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["selected"] == 0
+    assert funnel["risk_budget"]["fail_reasons"] == {
+        expected_reason: 1
+    }
     assert coordinator._expected_recovery_pending_decisions == {}
 
 
@@ -2104,9 +2131,11 @@ def test_gpu_risk_budget_does_not_borrow_last_copy_partition_quota() -> None:
     assert result is not None
     assert sum(key in copied for key in result[0]) == 2
     assert sum(key in unique for key in result[0]) == 1
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity["recovery_participating"] is False
-    assert opportunity["fail_reason"] == "unique_insufficient_cpu_ready"
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["selected"] == 0
+    assert funnel["risk_budget"]["fail_reasons"] == {
+        "unique_insufficient_cpu_ready": 1
+    }
 
 
 @pytest.mark.parametrize(
@@ -2263,10 +2292,13 @@ def test_gpu_risk_budget_equal_to_baseline_retains_two_expert_subset(
     )
 
     assert result is not None
-    opportunity = metrics.named("erc_decision_opportunity")[-1]
-    assert opportunity[f"same_as_{same_as}"] is True
-    assert opportunity["recovery_participating"] is False
-    assert opportunity["fail_reason"] == "not_strict_new"
+    stats = coordinator._expected_recovery_plan_stats[("gpu", "gpu_native")]
+    assert stats[f"same_as_{same_as}"] == 1
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["selected"] == 0
+    assert funnel["risk_budget"]["fail_reasons"] == {
+        "not_strict_new": 1
+    }
 
 
 def test_gpu_risk_budget_mismatch_discards_regret_and_erc_application() -> None:
@@ -2310,7 +2342,11 @@ def test_gpu_risk_budget_mismatch_discards_regret_and_erc_application() -> None:
     )
 
     assert coordinator._expected_recovery_pending_decisions == {}
-    assert metrics.named("erc_decision_applied")[-1]["success"] is False
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["joined_applications"] == 1
+    assert funnel["exact_applied"] == 0
+    assert funnel["missing_applications"] == 0
+    assert funnel["valid"] is False
     assert coordinator.regret2_engine is not None
     assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
     assert coordinator.regret2_engine.state_summary()["provisional_actions"] == 0
