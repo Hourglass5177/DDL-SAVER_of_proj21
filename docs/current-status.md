@@ -511,3 +511,16 @@ GPU/CPU/SSD 共 118 次正式学习选择全部为 LRU。该命中提升没有�
 的采样率方向。当前唯一任务是审计并适配队友 request-preemption 改动；它会改变两臂公共 scheduler 语义，必须在
 新输入合同上重跑同点 LRU 与二专家，检查是否能消除当前排队/TTFT 放大。随后转到含冷热、漂移、延迟返回的业务
 场景验证真实 reuse 接管；不再用无 reuse 接管的 LongDoc 单点宣称在线学习收益，也不继续微调采样间隔。
+
+队友 SQL request-preemption 已适配当前 vLLM hook：scheduler 保留全部队列、rollback、allocator 与 refcount
+副作用，策略只从同一原生 priority cohort 选择已完成 token 最少的可释放请求。首次云端启动暴露参数误传给 primary
+manager 的接线错误，现已移到 tiering manager；云端聚焦回归与原生启动通过。由于公共 scheduler 语义变化，已用
+逐字相同 requests/events 重跑两臂，不继承旧 LRU。
+
+SQL-LRU 为 `442096/625536=70.67%`、`6140.29 token/s`、mean TTFT `296.84ms`，发生 21 次抢断。完整
+Regret2 规划只有 LRU 动作，却产生 85 次抢断并降至 `64.59%/713.18ms`。稀疏机会原先仍显式返回 LRU victims，
+导致 SAVER override 与原生 LRU 执行路径不等价；现在 sleeping expert 的非采样机会返回 `None`，真正交还原生 LRU。
+native-yield 候选将抢断降至 32 次，吞吐 `6140.31 token/s`，mean TTFT `241.03ms`，但 22 次 CPU reuse 接管使
+physical 降至 `394144/625536=63.01%`。LongDoc 同点不再调阈值；当前唯一任务转到含冷热、漂移和延迟返回的正式
+业务场景，验证 CPU reuse 的反馈优势是否能转化为真实命中。若仍系统性误判，则冻结/替换该专家，而不是修改 workload
+标签或用跨场景平均掩盖 LongDoc 退化。
