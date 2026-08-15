@@ -2139,18 +2139,30 @@ class SAVERPolicyCoordinator:
             )
             else None
         )
+        online_recovery = bool(
+            self.expected_recovery_mode == "online"
+            and (
+                risk_budget_participating
+                if risk_budget_applies
+                else recovery_strict_new
+            )
+            and recovery_plan is not None
+        )
+        erc_live = bool(
+            online_recovery
+            and engine.expected_recovery_can_take_over(tier_name)
+        )
         active_plans = (
             (*base_plans, recovery_plan)
-            if (
-                self.expected_recovery_mode == "online"
-                and (
-                    risk_budget_participating
-                    if risk_budget_applies
-                    else recovery_strict_new
-                )
-                and recovery_plan is not None
-            )
+            if erc_live and recovery_plan is not None
             else base_plans
+        )
+        erc_shadow_plans = (
+            (*base_plans, recovery_plan)
+            if online_recovery
+            and not erc_live
+            and recovery_plan is not None
+            else None
         )
         experts_agree = all(
             frozenset(plan.logical_content_ids)
@@ -2199,8 +2211,14 @@ class SAVERPolicyCoordinator:
             )
         decision = (
             None
-            if experts_agree or direct_recovery
-            else engine.select(tier_name, request_id, active_plans)
+            if (experts_agree and erc_shadow_plans is None)
+            or direct_recovery
+            else engine.select(
+                tier_name,
+                request_id,
+                active_plans,
+                erc_shadow_plans=erc_shadow_plans,
+            )
         )
         selection_done_ns = time.perf_counter_ns() if profile is not None else 0
         if profile is not None:
@@ -2257,7 +2275,7 @@ class SAVERPolicyCoordinator:
                 and not experts_agree
                 and selected_expert == "expected_recovery_cost"
             ),
-            recovery_participating=len(active_plans) == 3,
+            recovery_participating=online_recovery,
             pareto_eligible=pareto_eligible,
             pareto_reason=pareto_reason,
             pareto_scores=pareto_scores,
@@ -2334,7 +2352,11 @@ class SAVERPolicyCoordinator:
             )
         return (
             cast(tuple[OffloadKey, ...], selected.physical_keys),
-            None if experts_agree or direct_recovery else decision.token,
+            (
+                None
+                if direct_recovery or decision is None
+                else decision.token
+            ),
             (
                 recovery_reason
                 if direct_recovery
@@ -3017,17 +3039,32 @@ class SAVERPolicyCoordinator:
                 for source in recovery_plan.fallback_sources
             )
         )
+        erc_live = bool(
+            online_recovery
+            and engine.expected_recovery_can_take_over(tier_name)
+        )
         active_plans = (
             (*base_plans, recovery_plan)
-            if online_recovery and recovery_plan is not None
+            if erc_live and recovery_plan is not None
             else base_plans
+        )
+        erc_shadow_plans = (
+            (*base_plans, recovery_plan)
+            if online_recovery
+            and not erc_live
+            and recovery_plan is not None
+            else None
         )
         experts_agree = all(
             frozenset(plan.logical_content_ids)
             == frozenset(active_plans[0].logical_content_ids)
             for plan in active_plans[1:]
         )
-        if experts_agree and not direct_recovery:
+        if (
+            experts_agree
+            and erc_shadow_plans is None
+            and not direct_recovery
+        ):
             self._record_expected_recovery_plan_status(
                 request_id=request_id,
                 tier=tier_name,
@@ -3141,6 +3178,7 @@ class SAVERPolicyCoordinator:
             tier_name,
             request_id,
             active_plans,
+            erc_shadow_plans=erc_shadow_plans,
         )
         if decision is None:
             return None
@@ -3172,7 +3210,8 @@ class SAVERPolicyCoordinator:
                 else ()
             ),
             selected_recovery=(
-                decision.expert == "expected_recovery_cost"
+                erc_live
+                and decision.expert == "expected_recovery_cost"
             ),
             recovery_participating=online_recovery,
             risk_budget_details=risk_budget_details,
@@ -3184,7 +3223,11 @@ class SAVERPolicyCoordinator:
                 path="gpu_native",
                 required_units=required_units,
                 plans=base_plans,
-                baseline_expert=decision.expert,
+                baseline_expert=(
+                    REGRET2_EXPERTS[0]
+                    if experts_agree
+                    else decision.expert
+                ),
                 selected_content_ids=tuple(decision.plan.logical_content_ids),
                 candidates=[
                     self._expected_recovery_candidate(
@@ -3212,7 +3255,7 @@ class SAVERPolicyCoordinator:
                     for group in groups
                 ],
             )
-        if self.metrics is not None:
+        if not experts_agree and self.metrics is not None:
             self.metrics.record(
                 "regret2_plan_selected",
                 success=True,
@@ -3637,6 +3680,25 @@ class SAVERPolicyCoordinator:
             and len(selected_handles) == len(native)
             and len(set(selected_handles)) == len(selected_handles)
         )
+        if (
+            mapping_valid
+            and selected_keys == cached_native
+            and self.regret2_engine is not None
+            and self.regret2_engine.has_erc_shadow(token)
+        ):
+            if self._prefix_closure is not None:
+                self._prefix_closure.record_gpu_decision(
+                    request_id,
+                    candidate_rows,
+                    cached_native,
+                )
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    "prepare_native_victims_total_us",
+                    (time.perf_counter_ns() - started_ns) / 1_000.0,
+                )
+            return token, None
         if not mapping_valid or selected_keys == cached_native:
             self.discard_regret2_selection(token)
             selected_content_ids = tuple(

@@ -207,3 +207,13 @@ admission 时按需读取 complete resident groups，保持原 priority、exact 
 1,955 次机会中仅 7 次实际评估、1 次 eligible、0 次选择。下一唯一根因是该 eligible shadow plan 仍进入 live
 Regret2 三计划事务并参与 candidate attribution/supersession；先隔离 shadow feedback 与 live base action，再重复
 固定点，不再调整 cadence 或 frontier。
+
+当前工作树已实现 ERC shadow/live 双通道：阈值前 live 始终只提交 LRU/reuse 两计划，稀疏三计划样本使用独立
+action、candidate index 与 event lane，但共享同一个 exact-applied 动作。shadow clean feedback 只更新
+ERC-vs-LRU/ERC-vs-reuse paired budget，不更新 live score、选择计数、base budget 和常规归因统计。主线审计先
+补上完整 base-plan 等价校验和 experts-agree shadow-only 闭合；独立审计随后发现两处 P1：provisional shadow event
+会整批阻塞同请求的 live feedback，且共享 pending capacity 可让 shadow-only 样本淘汰 live action；另有 shadow
+污染 live applied/published/feedback-delay 的 P2。三项均已改为 lane 独立提交、独立有界容量和独立序列/统计；
+shadow 容量不足仅丢弃样本。新增 committed-live/provisional-shadow 交错与容量 1 压力回归；独立复核确认三项
+缺陷闭合且 live feedback delay 与二专家等价，最终全仓为 `709 passed, 20 warnings`。下一步提交、同步云端，
+只重复同一 LongDoc/WSS=576/n800 三专家固定点。

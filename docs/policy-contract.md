@@ -34,6 +34,10 @@ clean/abort ledger，只评价不接管；`online` 只在成熟且非深层压�
 last-copy 或绕过 placement legality；`direct` 仅用于诊断。普通 CPU promotion 必须先选择全局 backing-safe
 完整组；实验性 destructive promotion 默认关闭，启用时也只能删除完整、未引用、未保护且 cold one-shot 的组。
 
+online 接管阈值前的 ERC 样本使用独立 shadow action、candidate index、event lane、容量和序列。它与 live
+二专家事务共享同一个 exact-applied 事实，但不得参与 live supersession，不得阻塞 live feedback，不得淘汰或
+占满 live ledger，也不得修改基础二专家 score、选择计数和 paired budget。shadow 容量不足时只丢弃该样本。
+
 策略不得使用 phase、scenario、tenant、未来访问、物理 slot ID 或 resident 全表扫描；不得直接修改
 payload、SSD catalog、ref count 或异步任务状态。
 

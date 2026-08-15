@@ -461,6 +461,63 @@ def test_new_same_tier_action_supersedes_old_content_reference() -> None:
     assert summary["attribution_events"] == 1
 
 
+def test_erc_shadow_third_only_does_not_supersede_live_reference() -> None:
+    engine = Regret2Engine(
+        experts=_THREE_EXPERTS,
+        loss_semantics="physical_hit_cost_v3",
+    )
+    old_live = (
+        _plan("lru", (b"shared", 1, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"old-other", 2, "recompute", 0.9)),
+    )
+    old = _select_and_close(engine, "old-action", old_live)
+    engine.finish_request("old-action", commit_allowed=True)
+
+    live = (
+        _plan("lru", (b"new-lru", 3, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"new-reuse", 4, "recompute", 0.9)),
+    )
+    shadow = live + (
+        _plan(
+            "expected_recovery_cost",
+            (b"shared", 1, "cpu_primary", 0.1),
+        ),
+    )
+    decision = engine.select(
+        "gpu",
+        "shadow-action",
+        live,
+        erc_shadow_plans=shadow,
+    )
+    assert decision is not None
+    assert engine.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    engine.finish_request("shadow-action", commit_allowed=True)
+
+    assert engine._candidate_index[b"shared"] == [old.token]
+    assert engine._erc_shadow_candidate_index[b"shared"] == [
+        decision.token
+    ]
+    assert engine.observe_access(
+        "feedback",
+        b"shared",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=1,
+        access_tier="gpu",
+    ) == 2
+    engine.finish_request("feedback", commit_allowed=True)
+
+    summary = engine.state_summary()
+    assert summary["attribution_events"] == 1
+    assert summary["tiers"]["gpu"]["scores_by_expert"]["lru"] == (
+        pytest.approx(-0.4)
+    )
+
+
 def test_feedback_aggregates_same_tier_events_before_one_decay() -> None:
     engine = Regret2Engine()
     plans = (

@@ -620,6 +620,7 @@ def test_online_indexed_third_expert_returns_closable_token() -> None:
         coordinator.mark_cpu_resident(key, True)
 
     results = []
+    shadow_lanes = []
     for ordinal in range(3):
         if ordinal == 2:
             _prefer_expected_recovery(coordinator, Tier.CPU)
@@ -631,6 +632,10 @@ def test_online_indexed_third_expert_returns_closable_token() -> None:
         )
         assert result is not None
         results.append(result)
+        assert coordinator.regret2_engine is not None
+        shadow_lanes.append(
+            coordinator.regret2_engine.has_erc_shadow(result[1])
+        )
         if ordinal < 2:
             assert coordinator.discard_regret2_selection(result[1])
 
@@ -640,6 +645,7 @@ def test_online_indexed_third_expert_returns_closable_token() -> None:
         (first,),
         (recovery,),
     ]
+    assert shadow_lanes == [True, True, False]
     assert selected[1] is not None
     assert selected[2] == "regret2_indexed_expert"
     assert coordinator.close_regret2_eviction(
@@ -1432,6 +1438,7 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
     coordinator._expected_recovery_source_samples = 48
 
     results = []
+    shadow_lanes = []
     for ordinal in range(3):
         if ordinal == 2:
             _prefer_expected_recovery(coordinator, Tier.GPU)
@@ -1443,6 +1450,10 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
         )
         assert result is not None
         results.append(result)
+        assert coordinator.regret2_engine is not None
+        shadow_lanes.append(
+            coordinator.regret2_engine.has_erc_shadow(result[1])
+        )
         if ordinal < 2:
             assert coordinator.discard_regret2_selection(result[1])
 
@@ -1455,6 +1466,7 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
         (first,),
         (recovery,),
     ]
+    assert shadow_lanes == [True, True, False]
     funnel = coordinator.erc_decision_funnel_summary()
     assert funnel["eligibility_reasons"] == {"eligible": 3}
     assert funnel["strict_new"] == 3
@@ -1500,6 +1512,59 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
         "scores_by_expert"
     ]
     assert scores["expected_recovery_cost"] == pytest.approx(-0.1)
+
+
+def test_gpu_native_base_agreement_preserves_shadow_token_and_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+    )
+    first, recovery = _key(73), _key(74)
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    coordinator._expected_recovery_source_samples = 48
+    for token_start, key in enumerate((first, recovery)):
+        state = coordinator._state(key)
+        state.token_start = (1 - token_start) * 16
+        state.last_access_step = token_start
+        coordinator.mark_cpu_resident(key, True)
+    recovery_content = coordinator.content_id(recovery)
+
+    def recovery_only(groups, *_args, **_kwargs):
+        return tuple(
+            group
+            for group in groups
+            if group.content_id == recovery_content
+        )
+
+    monkeypatch.setattr(
+        coordinator,
+        "_expected_recovery_group_plan",
+        recovery_only,
+    )
+    rows = ((0, 300, first), (1, 301, recovery))
+
+    token, alternate = coordinator.prepare_native_victims(
+        "native-agree-shadow", rows, (0,)
+    )
+
+    assert token is not None
+    assert alternate is None
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.has_erc_shadow(token)
+    assert coordinator.regret2_engine.state_summary()["arbitrations"] == 0
+    coordinator.close_native_victims(
+        "native-agree-shadow", token, rows[:1], rows[:1]
+    )
+    assert coordinator.regret2_engine.finish_request(
+        "native-agree-shadow", commit_allowed=True
+    ).published_decisions == 0
+    summary = coordinator.regret2_engine.state_summary()
+    assert summary["candidate_refs"] == 0
+    assert summary["erc_shadow_candidate_refs"] == 2
 
 
 def test_online_discard_closes_unapplied_selection_token() -> None:
@@ -2042,9 +2107,14 @@ def test_gpu_risk_budget_prepare_maps_third_plan_inside_bounded_window(
         ),
     )
 
-    assert coordinator.prepare_native_victims(
+    shadow_token, shadow_handles = coordinator.prepare_native_victims(
         "bounded-gpu-0", rows, (0, 1)
-    ) == (None, None)
+    )
+    assert shadow_token is not None
+    assert shadow_handles is None
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.has_erc_shadow(shadow_token)
+    assert coordinator.discard_regret2_selection(shadow_token)
     assert coordinator.prepare_native_victims(
         "bounded-gpu-1", rows, (0, 1)
     ) == (None, None)

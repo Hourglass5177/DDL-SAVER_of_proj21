@@ -51,7 +51,9 @@ promotion 默认关闭，显式启用时也只允许完整 cold one-shot 组，�
   clean/abort；chosen 使用事实恢复成本，未选计划使用动作时 fallback counterfactual。
 - `regret2_three`：在 `regret2_two` 上注册 `expected_recovery_cost` 第三专家；它只能在 vLLM 提供的有界
   GPU victim window 内参与 bounded 选择。`shadow` 使用完整事务 ledger 生成可审计的 paired loss；`online`
-  仅在 source maturity 与 deep-tier guard 通过后参与选择，并使用已有 physical reuse/seen/age。
+  仅在 source maturity 与 deep-tier guard 通过后参与选择，并使用已有 physical reuse/seen/age。接管阈值前的
+  稀疏 ERC 观察使用独立 shadow ledger；它只更新 ERC 相对基础专家的同语义优势，不能改变或延迟 live 二专家
+  决策与反馈。
 
 策略不扫描allocator resident全集，不修改ref count，不读取未来、phase或tenant标签；request identity只用于
 把同一请求内的选择、实际应用和clean反馈闭合。

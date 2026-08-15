@@ -180,6 +180,381 @@ def test_base_budget_timing_matches_two_and_three_expert_actions() -> None:
     assert selected == [("lru", "lru"), ("lru", "lru"), ("reuse_prefix",) * 2]
 
 
+def test_erc_shadow_keeps_two_expert_live_state_field_equivalent() -> None:
+    two = Regret2Engine()
+    three = _v3_engine(experts=_THREE_EXPERTS)
+    base = (
+        _plan("lru", (b"lru", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 1.0)),
+    )
+    shadow = base + (
+        _plan(
+            "expected_recovery_cost",
+            (b"erc", 1, 3, "cpu_primary", 0.1),
+        ),
+    )
+
+    two_decision = two.select("gpu", "two-action", base)
+    three_decision = three.select(
+        "gpu",
+        "three-action",
+        base,
+        erc_shadow_plans=shadow,
+    )
+    assert two_decision is not None
+    assert three_decision is not None
+    assert three_decision.expert == two_decision.expert
+    for engine, request_id, decision in (
+        (two, "two-action", two_decision),
+        (three, "three-action", three_decision),
+    ):
+        assert engine.close_applied(
+            decision.token,
+            decision.plan.logical_content_ids,
+            decision.plan.release_units,
+        )
+        engine.finish_request(request_id, commit_allowed=True)
+
+    assert set(three._candidate_index) == set(two._candidate_index)
+    assert three.state_summary()["candidate_refs"] == two.state_summary()[
+        "candidate_refs"
+    ]
+    assert three.state_summary()["erc_shadow_candidate_refs"] == 3
+
+    assert two.observe_access(
+        "two-feedback",
+        b"lru",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=1,
+    ) == 1
+    assert three.observe_access(
+        "three-feedback",
+        b"lru",
+        source="cpu_primary",
+        cost=0.4,
+        epoch=1,
+    ) == 2
+    two.finish_request("two-feedback", commit_allowed=True)
+    three.finish_request("three-feedback", commit_allowed=True)
+
+    two_tier = two.state_summary()["tiers"]["gpu"]
+    three_tier = three.state_summary()["tiers"]["gpu"]
+    for field in ("scores", "clean_feedback_counts", "selections"):
+        assert three_tier[field][:2] == pytest.approx(two_tier[field])
+    assert three_tier["paired_advantage_budget"][_BASE_V2] == (
+        pytest.approx(two_tier["paired_advantage_budget"][_BASE_V2])
+    )
+    assert set(three._candidate_index) == set(two._candidate_index)
+
+
+def test_erc_shadow_only_updates_erc_pairs_and_shadow_statistics() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    base = (
+        _plan("lru", (b"lru", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 1.0)),
+    )
+    shadow = base + (
+        _plan(
+            "expected_recovery_cost",
+            (b"erc", 1, 3, "cpu_primary", 0.1),
+        ),
+    )
+    decision = engine.select(
+        "gpu", "action", base, erc_shadow_plans=shadow
+    )
+    assert decision is not None
+    assert engine.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    engine.finish_request("action", commit_allowed=True)
+
+    assert engine.observe_access(
+        "feedback",
+        b"erc",
+        source="gpu_primary",
+        cost=0.0,
+        epoch=3,
+        access_tier="gpu",
+    ) == 1
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 0
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert tier["scores"] == (0.0, 0.0, 0.0)
+    assert tier["clean_feedback_counts"] == (0, 0, 0)
+    assert tier["feedback_updates"] == 0
+    assert tier["paired_advantage_budget"][_BASE_V2] == 0.0
+    assert tier["paired_advantage_budget"][_ERC_ACTIVE_LRU] == (
+        pytest.approx(-0.005)
+    )
+    assert tier["paired_advantage_budget"][_ERC_ACTIVE_REUSE] == (
+        pytest.approx(-0.005)
+    )
+    assert summary["attribution_events"] == 0
+    assert summary["applied_loss_semantic_counts"] == {
+        "recovery_cost_v2": 0,
+        "physical_hit_cost_v3": 0,
+    }
+    assert summary["feedback_pending"] == 0
+    assert summary["erc_shadow_feedback_pending"] == 0
+
+
+def test_erc_shadow_abort_reset_and_feedback_rearm_clear_both_lanes() -> None:
+    def plans():
+        base = (
+            _plan("lru", (b"lru", 1, 1, "cpu_primary", 0.2)),
+            _plan(
+                "reuse_prefix", (b"reuse", 1, 2, "recompute", 1.0)
+            ),
+        )
+        return base, base + (
+            _plan(
+                "expected_recovery_cost",
+                (b"erc", 1, 3, "cpu_primary", 0.1),
+            ),
+        )
+
+    rearmed = _v3_engine(experts=_THREE_EXPERTS)
+    base, shadow = plans()
+    decision = rearmed.select(
+        "gpu", "rearm-action", base, erc_shadow_plans=shadow
+    )
+    assert decision is not None
+    assert rearmed.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    rearmed.finish_request("rearm-action", commit_allowed=True)
+    assert rearmed.observe_access(
+        "aborted-feedback",
+        b"erc",
+        source="gpu_primary",
+        cost=0.0,
+        epoch=3,
+        access_tier="gpu",
+    ) == 1
+    rearmed.finish_request("aborted-feedback", commit_allowed=False)
+    assert rearmed.state_summary()[
+        "erc_shadow_feedback_aborts_rearmed"
+    ] == 1
+    assert rearmed.observe_access(
+        "clean-feedback",
+        b"erc",
+        source="gpu_primary",
+        cost=0.0,
+        epoch=3,
+        access_tier="gpu",
+    ) == 1
+    rearmed.finish_request("clean-feedback", commit_allowed=True)
+    assert rearmed.state_summary()["tiers"]["gpu"][
+        "paired_advantage_updates"
+    ][_ERC_ACTIVE_LRU] == 1
+
+    aborted = _v3_engine(experts=_THREE_EXPERTS)
+    base, shadow = plans()
+    decision = aborted.select(
+        "gpu", "aborted-action", base, erc_shadow_plans=shadow
+    )
+    assert decision is not None
+    assert aborted.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    aborted.finish_request("aborted-action", commit_allowed=False)
+    aborted_summary = aborted.state_summary()
+    assert aborted_summary["open_decisions"] == 0
+    assert aborted_summary["erc_shadow_open_decisions"] == 0
+    assert aborted_summary["candidate_refs"] == 0
+    assert aborted_summary["erc_shadow_candidate_refs"] == 0
+
+    reset = _v3_engine(experts=_THREE_EXPERTS)
+    base, shadow = plans()
+    decision = reset.select(
+        "gpu", "reset-action", base, erc_shadow_plans=shadow
+    )
+    assert decision is not None
+    assert reset.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    reset.reset()
+    reset_summary = reset.state_summary()
+    assert reset_summary["open_decisions"] == 0
+    assert reset_summary["erc_shadow_open_decisions"] == 0
+    assert reset_summary["candidate_refs"] == 0
+    assert reset_summary["erc_shadow_candidate_refs"] == 0
+
+
+def test_base_experts_agree_still_returns_closable_shadow_token() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    base = (
+        _plan("lru", (b"base", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"base", 1, 1, "cpu_primary", 0.2)),
+    )
+    shadow = base + (
+        _plan(
+            "expected_recovery_cost",
+            (b"erc", 1, 2, "cpu_primary", 0.1),
+        ),
+    )
+
+    decision = engine.select(
+        "gpu", "agree", base, erc_shadow_plans=shadow
+    )
+
+    assert decision is not None
+    assert decision.expert == "lru"
+    assert decision.plan.logical_content_ids == (b"base",)
+    assert decision.disagreement is False
+    assert engine.state_summary()["arbitrations"] == 0
+    assert engine.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    assert engine.finish_request(
+        "agree", commit_allowed=True
+    ).published_decisions == 0
+    summary = engine.state_summary()
+    assert summary["applied"] == 0
+    assert summary["erc_shadow_applied"] == 1
+    assert summary["candidate_refs"] == 0
+    assert summary["erc_shadow_candidate_refs"] == 2
+
+
+def test_provisional_shadow_does_not_block_clean_live_feedback() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    live = (
+        _plan("lru", (b"live", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, live, request_id="live-action")
+    base = (
+        _plan("lru", (b"shadow-base", 1, 3, "cpu_primary", 0.2)),
+        _plan(
+            "reuse_prefix",
+            (b"shadow-base", 1, 3, "cpu_primary", 0.2),
+        ),
+    )
+    shadow = base + (
+        _plan(
+            "expected_recovery_cost",
+            (b"shadow-erc", 1, 4, "recompute", 1.0),
+        ),
+    )
+    shadow_decision = engine.select(
+        "gpu", "shadow-action", base, erc_shadow_plans=shadow
+    )
+    assert shadow_decision is not None
+    assert engine.close_applied(
+        shadow_decision.token,
+        shadow_decision.plan.logical_content_ids,
+        shadow_decision.plan.release_units,
+    )
+
+    assert engine.observe_access(
+        "feedback", b"live", source="cpu_primary", cost=2.0, epoch=1
+    ) == 1
+    assert engine.observe_access(
+        "feedback",
+        b"shadow-base",
+        source="cpu_primary",
+        cost=1.0,
+        epoch=3,
+    ) == 1
+    assert engine.finish_request(
+        "feedback", commit_allowed=True
+    ).feedback_updates == 1
+    summary = engine.state_summary()
+    assert summary["tiers"]["gpu"]["paired_advantage_budget"][
+        _BASE_V2
+    ] == pytest.approx(2.0)
+    assert summary["erc_shadow_feedback_pending"] == 1
+
+    assert engine.finish_request(
+        "shadow-action", commit_allowed=True
+    ).published_decisions == 0
+    summary = engine.state_summary()
+    assert summary["erc_shadow_feedback_pending"] == 0
+    assert summary["tiers"]["gpu"]["paired_advantage_updates"][
+        _ERC_ACTIVE_LRU
+    ] == 1
+
+
+def test_shadow_capacity_never_evicts_or_blocks_live_lane() -> None:
+    engine = Regret2Engine(
+        pending_capacity=1,
+        loss_semantics="physical_hit_cost_v3",
+        experts=_THREE_EXPERTS,
+    )
+    live = (
+        _plan("lru", (b"live", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 1.0)),
+    )
+    _select_and_commit(engine, live, request_id="live-action")
+    assert engine.tracks(b"live")
+
+    base = (
+        _plan("lru", (b"base", 1, 3, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"base", 1, 3, "cpu_primary", 0.2)),
+    )
+    shadow = base + (
+        _plan(
+            "expected_recovery_cost",
+            (b"erc", 1, 4, "recompute", 1.0),
+        ),
+    )
+    decision = engine.select(
+        "gpu", "shadow-one", base, erc_shadow_plans=shadow
+    )
+    assert decision is not None
+    assert engine.tracks(b"live")
+    assert engine.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+
+    assert engine.select(
+        "gpu", "shadow-two", base, erc_shadow_plans=shadow
+    ) is None
+    summary = engine.state_summary()
+    assert summary["erc_shadow_capacity_censors"] == 1
+    assert summary["candidate_refs"] == 2
+    assert engine.tracks(b"live")
+
+
+def test_erc_shadow_requires_exact_live_base_plans() -> None:
+    engine = _v3_engine(experts=_THREE_EXPERTS)
+    base = (
+        _plan("lru", (b"lru", 1, 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"reuse", 1, 2, "recompute", 1.0)),
+    )
+    mismatched_shadow = (
+        _plan("lru", (b"different", 1, 1, "cpu_primary", 0.2)),
+        base[1],
+        _plan(
+            "expected_recovery_cost",
+            (b"erc", 1, 3, "cpu_primary", 0.1),
+        ),
+    )
+
+    assert engine.select(
+        "gpu",
+        "mismatched-shadow",
+        base,
+        erc_shadow_plans=mismatched_shadow,
+    ) is None
+
+
 def test_formal_v3_active_cost_and_v2_shadow_train_separate_budgets() -> None:
     engine = _v3_engine(experts=_THREE_EXPERTS)
     plans = (

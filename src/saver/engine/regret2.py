@@ -131,6 +131,8 @@ class _SelectedDecision:
     plans: tuple[Regret2Plan, ...]
     participants: tuple[int, ...]
     selected_expert: int
+    erc_shadow_plans: tuple[Regret2Plan, ...]
+    erc_shadow_participants: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -153,6 +155,7 @@ class _AppliedDecision:
     candidates: dict[bytes, _ActionCandidate]
     remaining: set[bytes]
     applied_seq: int
+    erc_shadow: bool = False
     committed: bool = False
     pending_events: int = 0
 
@@ -170,6 +173,7 @@ class _AttributionEvent:
     source: str
     mode: str
     observed_seq: int
+    erc_shadow: bool = False
     clean: bool = False
 
 
@@ -305,10 +309,17 @@ class Regret2Engine:
         self._selected: OrderedDict[int, _SelectedDecision] = OrderedDict()
         self._selected_by_request: dict[str, set[int]] = {}
         self._actions: OrderedDict[int, _AppliedDecision] = OrderedDict()
+        self._erc_shadow_actions: OrderedDict[
+            int, _AppliedDecision
+        ] = OrderedDict()
         self._actions_by_request: dict[str, set[int]] = {}
         self._candidate_index: dict[bytes, list[int]] = {}
+        self._erc_shadow_candidate_index: dict[bytes, list[int]] = {}
         self._feedback_by_request: dict[str, list[_AttributionEvent]] = {}
         self._events_by_action: dict[int, list[_AttributionEvent]] = {}
+        self._erc_shadow_events_by_action: dict[
+            int, list[_AttributionEvent]
+        ] = {}
         self._legacy_clean_requests: OrderedDict[str, None] = OrderedDict()
         self._legacy_pending_losses: dict[str, dict[str, list[float]]] = {}
         self._legacy_applied_by_request: dict[
@@ -323,6 +334,9 @@ class Regret2Engine:
         self._arbitrations = 0
         self._disagreements = 0
         self._applied = 0
+        self._erc_shadow_applied = 0
+        self._erc_shadow_sequence = 0
+        self._erc_shadow_capacity_censors = 0
         self._clean_commits = 0
         self._aborts = 0
         self._attribution_events = 0
@@ -347,6 +361,7 @@ class Regret2Engine:
         }
         self._terminal_capacity_evictions = 0
         self._feedback_aborts_rearmed = 0
+        self._erc_shadow_feedback_aborts_rearmed = 0
         self._feedback_delays: list[int] = []
         self._cost_emas: dict[str, float] = {}
         self._physical_miss_loss = 0.0
@@ -556,20 +571,66 @@ class Regret2Engine:
         self,
         tier: str,
         request_id: str,
-        plans: tuple[Regret2Plan, ...],
+        live_plans: tuple[Regret2Plan, ...],
+        *,
+        erc_shadow_plans: tuple[Regret2Plan, ...] | None = None,
     ) -> Regret2Decision | None:
         tier = str(tier).lower()
-        normalized = self._normalized_plans(plans)
+        normalized = self._normalized_plans(live_plans)
         if tier not in self._tiers or normalized is None:
             return None
         plans, participants = normalized
+        shadow_plans: tuple[Regret2Plan, ...] = ()
+        shadow_participants: tuple[int, ...] = ()
+        if erc_shadow_plans is not None:
+            normalized_shadow = self._normalized_plans(erc_shadow_plans)
+            if (
+                not self._uses_optional_recovery_expert()
+                or normalized_shadow is None
+                or len(normalized_shadow[0]) != 3
+            ):
+                return None
+            base_participants = {
+                self._expert_indices[expert] for expert in REGRET2_EXPERTS
+            }
+            if frozenset(participants) != frozenset(base_participants):
+                return None
+            shadow_plans, shadow_participants = normalized_shadow
+            live_by_expert = {plan.expert: plan for plan in plans}
+            shadow_by_expert = {
+                plan.expert: plan for plan in shadow_plans
+            }
+            if any(
+                shadow_by_expert[expert] != live_by_expert[expert]
+                for expert in REGRET2_EXPERTS
+            ):
+                return None
         first_content_ids = frozenset(plans[0].logical_content_ids)
-        if all(
-            frozenset(plan.logical_content_ids) == first_content_ids
+        live_disagreement = any(
+            frozenset(plan.logical_content_ids) != first_content_ids
             for plan in plans[1:]
-        ):
+        )
+        shadow_disagreement = bool(
+            shadow_plans
+            and any(
+                frozenset(plan.logical_content_ids) != first_content_ids
+                for plan in shadow_plans[1:]
+            )
+        )
+        if not live_disagreement and not shadow_disagreement:
             return None
-        if len(self._selected) + len(self._actions) >= self._pending_capacity:
+        live_selected = sum(
+            any(
+                frozenset(plan.logical_content_ids)
+                != frozenset(selected.plans[0].logical_content_ids)
+                for plan in selected.plans[1:]
+            )
+            for selected in self._selected.values()
+        )
+        if (
+            live_disagreement
+            and live_selected + len(self._actions) >= self._pending_capacity
+        ):
             expired = next(
                 (
                     token
@@ -583,7 +644,37 @@ class Regret2Engine:
                 return None
             self._remove_action(expired)
 
-        selected_expert = self._smooth_weighted_choice(tier, participants)
+        shadow_selected = sum(
+            bool(selected.erc_shadow_plans)
+            for selected in self._selected.values()
+        )
+        if (
+            shadow_plans
+            and shadow_selected + len(self._erc_shadow_actions)
+            >= self._pending_capacity
+        ):
+            expired_shadow = next(
+                (
+                    token
+                    for token, action in self._erc_shadow_actions.items()
+                    if action.committed and action.pending_events == 0
+                ),
+                None,
+            )
+            self._erc_shadow_capacity_censors += 1
+            if expired_shadow is None:
+                shadow_plans = ()
+                shadow_participants = ()
+            else:
+                self._remove_action(expired_shadow, erc_shadow=True)
+        if not live_disagreement and not shadow_plans:
+            return None
+
+        selected_expert = (
+            self._smooth_weighted_choice(tier, participants)
+            if live_disagreement
+            else self._expert_indices[REGRET2_EXPERTS[0]]
+        )
         self._next_token += 1
         token = self._next_token
         request_id = str(request_id)
@@ -593,15 +684,14 @@ class Regret2Engine:
             plans,
             participants,
             selected_expert,
+            shadow_plans,
+            shadow_participants,
         )
         self._selected[token] = selected
         self._selected_by_request.setdefault(request_id, set()).add(token)
-        disagreement = any(
-            frozenset(plan.logical_content_ids) != first_content_ids
-            for plan in plans[1:]
-        )
-        self._arbitrations += 1
-        self._disagreements += int(disagreement)
+        if live_disagreement:
+            self._arbitrations += 1
+            self._disagreements += 1
         chosen = next(
             plan
             for plan in plans
@@ -612,8 +702,16 @@ class Regret2Engine:
             tier,
             chosen.expert,
             chosen,
-            disagreement,
+            live_disagreement,
         )
+
+    def has_erc_shadow(self, token: int | None) -> bool:
+        if token is None:
+            return False
+        selected = self._selected.get(int(token))
+        if selected is not None:
+            return bool(selected.erc_shadow_plans)
+        return int(token) in self._erc_shadow_actions
 
     def _drop_selected(self, token: int) -> _SelectedDecision | None:
         selected = self._selected.pop(int(token), None)
@@ -678,33 +776,60 @@ class Regret2Engine:
             for content_id, values in staged.items()
         }
 
-    def _index_candidate(self, token: int, logical_content_id: bytes) -> None:
-        refs = self._candidate_index.setdefault(logical_content_id, [])
-        action = self._actions.get(token)
+    def _index_candidate(
+        self,
+        token: int,
+        logical_content_id: bytes,
+        *,
+        erc_shadow: bool = False,
+    ) -> None:
+        actions = self._erc_shadow_actions if erc_shadow else self._actions
+        candidate_index = (
+            self._erc_shadow_candidate_index
+            if erc_shadow
+            else self._candidate_index
+        )
+        refs = candidate_index.setdefault(logical_content_id, [])
+        action = actions.get(token)
         if action is not None:
             for prior_token in tuple(refs):
-                prior = self._actions.get(prior_token)
+                prior = actions.get(prior_token)
                 if prior is None or prior.tier != action.tier:
                     continue
                 if prior_token > token:
                     action.remaining.discard(logical_content_id)
-                    self._maybe_remove_action(token)
+                    self._maybe_remove_action(
+                        token, erc_shadow=erc_shadow
+                    )
                     return
                 prior.remaining.discard(logical_content_id)
-                self._maybe_remove_action(prior_token)
-            refs = self._candidate_index.setdefault(logical_content_id, [])
+                self._maybe_remove_action(
+                    prior_token, erc_shadow=erc_shadow
+                )
+            refs = candidate_index.setdefault(logical_content_id, [])
         if token not in refs:
             refs.append(token)
 
-    def _unindex_candidate(self, token: int, logical_content_id: bytes) -> None:
-        refs = self._candidate_index.get(logical_content_id)
+    def _unindex_candidate(
+        self,
+        token: int,
+        logical_content_id: bytes,
+        *,
+        erc_shadow: bool = False,
+    ) -> None:
+        candidate_index = (
+            self._erc_shadow_candidate_index
+            if erc_shadow
+            else self._candidate_index
+        )
+        refs = candidate_index.get(logical_content_id)
         if refs is None:
             return
         kept = [candidate_token for candidate_token in refs if candidate_token != token]
         if kept:
-            self._candidate_index[logical_content_id] = kept
+            candidate_index[logical_content_id] = kept
         else:
-            self._candidate_index.pop(logical_content_id, None)
+            candidate_index.pop(logical_content_id, None)
 
     def close_applied(
         self,
@@ -726,13 +851,20 @@ class Regret2Engine:
         ):
             return False
 
+        live_content_ids = frozenset(
+            selected.plans[0].logical_content_ids
+        )
+        live_disagreement = any(
+            frozenset(plan.logical_content_ids) != live_content_ids
+            for plan in selected.plans[1:]
+        )
         self._drop_selected(token)
-        self._sequence += 1
         terminal = self._terminal_requests.get(selected.request_id)
-        self._applied += 1
-        if terminal is False:
-            return True
         if self._selection_semantics == "legacy_only":
+            self._sequence += 1
+            self._applied += 1
+            if terminal is False:
+                return True
             action = _LegacyAppliedDecision(
                 selected.tier,
                 selected.plans,
@@ -746,35 +878,73 @@ class Regret2Engine:
                     selected.request_id, []
                 ).append((int(token), action))
             return True
-        candidates = self._action_candidates(selected.plans)
-        action = _AppliedDecision(
-            selected.request_id,
-            selected.tier,
-            selected.plans,
-            selected.participants,
-            selected.selected_expert,
-            (
-                "recovery_cost_v2"
-                if self._loss_semantics == "physical_hit_cost_v3"
-                and self._uses_optional_recovery_expert()
-                and frozenset(selected.participants)
-                == frozenset(
-                    self._expert_indices[expert]
-                    for expert in REGRET2_EXPERTS
+        live_applied_seq = self._sequence
+        if live_disagreement:
+            self._sequence += 1
+            live_applied_seq = self._sequence
+            self._applied += 1
+        shadow_applied_seq = self._erc_shadow_sequence
+        if selected.erc_shadow_plans:
+            self._erc_shadow_sequence += 1
+            shadow_applied_seq = self._erc_shadow_sequence
+            self._erc_shadow_applied += 1
+        if terminal is False:
+            return True
+        if live_disagreement:
+            candidates = self._action_candidates(selected.plans)
+            action = _AppliedDecision(
+                selected.request_id,
+                selected.tier,
+                selected.plans,
+                selected.participants,
+                selected.selected_expert,
+                (
+                    "recovery_cost_v2"
+                    if self._loss_semantics == "physical_hit_cost_v3"
+                    and self._uses_optional_recovery_expert()
+                    and frozenset(selected.participants)
+                    == frozenset(
+                        self._expert_indices[expert]
+                        for expert in REGRET2_EXPERTS
+                    )
+                    else self._loss_semantics
+                ),
+                candidates,
+                set(candidates),
+                live_applied_seq,
+                committed=terminal is True,
+            )
+            self._actions[int(token)] = action
+            self._actions_by_request.setdefault(
+                selected.request_id, set()
+            ).add(int(token))
+            for content_id in action.remaining:
+                self._index_candidate(int(token), content_id)
+        if selected.erc_shadow_plans:
+            shadow_candidates = self._action_candidates(
+                selected.erc_shadow_plans
+            )
+            shadow_action = _AppliedDecision(
+                selected.request_id,
+                selected.tier,
+                selected.erc_shadow_plans,
+                selected.erc_shadow_participants,
+                selected.selected_expert,
+                self._loss_semantics,
+                shadow_candidates,
+                set(shadow_candidates),
+                shadow_applied_seq,
+                erc_shadow=True,
+                committed=terminal is True,
+            )
+            self._erc_shadow_actions[int(token)] = shadow_action
+            self._actions_by_request.setdefault(
+                selected.request_id, set()
+            ).add(int(token))
+            for content_id in shadow_action.remaining:
+                self._index_candidate(
+                    int(token), content_id, erc_shadow=True
                 )
-                else self._loss_semantics
-            ),
-            candidates,
-            set(candidates),
-            self._sequence,
-            committed=terminal is True,
-        )
-        self._actions[int(token)] = action
-        self._actions_by_request.setdefault(selected.request_id, set()).add(
-            int(token)
-        )
-        for content_id in action.remaining:
-            self._index_candidate(int(token), content_id)
         return True
 
     def _remove_legacy_action(self, token: int) -> None:
@@ -824,38 +994,58 @@ class Regret2Engine:
             self._feedback_by_request.pop(event.request_id, None)
 
     def _remove_event_from_action(self, event: _AttributionEvent) -> None:
-        events = self._events_by_action.get(event.token)
+        events_by_action = (
+            self._erc_shadow_events_by_action
+            if event.erc_shadow
+            else self._events_by_action
+        )
+        events = events_by_action.get(event.token)
         if events is None:
             return
         kept = [candidate for candidate in events if candidate is not event]
         if kept:
-            self._events_by_action[event.token] = kept
+            events_by_action[event.token] = kept
         else:
-            self._events_by_action.pop(event.token, None)
+            events_by_action.pop(event.token, None)
 
-    def _remove_action(self, token: int) -> None:
-        action = self._actions.pop(int(token), None)
+    def _remove_action(self, token: int, *, erc_shadow: bool = False) -> None:
+        actions = self._erc_shadow_actions if erc_shadow else self._actions
+        events_by_action = (
+            self._erc_shadow_events_by_action
+            if erc_shadow
+            else self._events_by_action
+        )
+        action = actions.pop(int(token), None)
         if action is None:
             return
         for content_id in tuple(action.remaining):
-            self._unindex_candidate(int(token), content_id)
-        for event in tuple(self._events_by_action.pop(int(token), ())):
+            self._unindex_candidate(
+                int(token), content_id, erc_shadow=erc_shadow
+            )
+        for event in tuple(events_by_action.pop(int(token), ())):
             self._remove_event_from_request(event)
         request_tokens = self._actions_by_request.get(action.request_id)
-        if request_tokens is not None:
+        if (
+            request_tokens is not None
+            and int(token) not in self._actions
+            and int(token) not in self._erc_shadow_actions
+        ):
             request_tokens.discard(int(token))
             if not request_tokens:
                 self._actions_by_request.pop(action.request_id, None)
 
-    def _maybe_remove_action(self, token: int) -> None:
-        action = self._actions.get(int(token))
+    def _maybe_remove_action(
+        self, token: int, *, erc_shadow: bool = False
+    ) -> None:
+        actions = self._erc_shadow_actions if erc_shadow else self._actions
+        action = actions.get(int(token))
         if (
             action is not None
             and action.committed
             and not action.remaining
             and action.pending_events == 0
         ):
-            self._remove_action(int(token))
+            self._remove_action(int(token), erc_shadow=erc_shadow)
 
     @staticmethod
     def _epoch_matches(
@@ -1077,7 +1267,7 @@ class Regret2Engine:
             losses[expert] = share
         return tuple(losses), str(source), "legacy"
 
-    def _stage_access(
+    def _stage_access_lane(
         self,
         request_id: str,
         logical_content_id: bytes,
@@ -1087,21 +1277,35 @@ class Regret2Engine:
         epoch: int | None,
         access_tier: str | None,
         legacy: bool,
+        erc_shadow: bool,
     ) -> int:
         logical_content_id = bytes(logical_content_id)
-        tokens = tuple(self._candidate_index.pop(logical_content_id, ()))
+        actions = self._erc_shadow_actions if erc_shadow else self._actions
+        candidate_index = (
+            self._erc_shadow_candidate_index
+            if erc_shadow
+            else self._candidate_index
+        )
+        events_by_action = (
+            self._erc_shadow_events_by_action
+            if erc_shadow
+            else self._events_by_action
+        )
+        tokens = tuple(candidate_index.pop(logical_content_id, ()))
         staged = 0
         for token in tokens:
-            action = self._actions.get(token)
+            action = actions.get(token)
             if action is None or logical_content_id not in action.remaining:
                 continue
             if action.request_id == str(request_id):
-                self._index_candidate(token, logical_content_id)
+                self._index_candidate(
+                    token, logical_content_id, erc_shadow=erc_shadow
+                )
                 continue
             candidate = action.candidates[logical_content_id]
             legacy_result = None
             baseline_v2_result = None
-            if legacy:
+            if legacy and not erc_shadow:
                 legacy_attribution = self._legacy_losses(
                     action, candidate, source=source
                 )
@@ -1132,7 +1336,7 @@ class Regret2Engine:
                         access_tier=access_tier,
                     )
                 )
-                if self._uses_paired_advantage():
+                if self._uses_paired_advantage() and not erc_shadow:
                     if action.loss_semantics == "recovery_cost_v2":
                         baseline_v2_result = (
                             result
@@ -1148,13 +1352,18 @@ class Regret2Engine:
                             epoch=epoch,
                             access_tier=access_tier,
                         )
-                if self._selection_semantics in {"legacy_v1", "legacy_only"}:
+                if (
+                    not erc_shadow
+                    and self._selection_semantics
+                    in {"legacy_v1", "legacy_only"}
+                ):
                     legacy_result = self._legacy_losses(
                         action, candidate, source=source
                     )
 
             if isinstance(result, str):
-                self._censors[result] += 1
+                if not erc_shadow:
+                    self._censors[result] += 1
                 result = None
                 active_censored = True
             else:
@@ -1173,7 +1382,9 @@ class Regret2Engine:
                 and not active_censored
                 and not baseline_v2_censored
             ):
-                self._index_candidate(token, logical_content_id)
+                self._index_candidate(
+                    token, logical_content_id, erc_shadow=erc_shadow
+                )
                 continue
 
             action.remaining.remove(logical_content_id)
@@ -1182,7 +1393,9 @@ class Regret2Engine:
                 and baseline_v2_result is None
                 and legacy_result is None
             ):
-                self._maybe_remove_action(token)
+                self._maybe_remove_action(
+                    token, erc_shadow=erc_shadow
+                )
                 continue
 
             attribution = result or legacy_result or baseline_v2_result
@@ -1195,7 +1408,12 @@ class Regret2Engine:
                 mode = baseline_v2_result.mode
             else:
                 _, attributed_source, mode = attribution
-            self._sequence += 1
+            if erc_shadow:
+                self._erc_shadow_sequence += 1
+                observed_seq = self._erc_shadow_sequence
+            else:
+                self._sequence += 1
+                observed_seq = self._sequence
             event = _AttributionEvent(
                 str(request_id),
                 token,
@@ -1219,13 +1437,46 @@ class Regret2Engine:
                 legacy_result[0] if legacy_result is not None else None,
                 attributed_source,
                 mode,
-                self._sequence,
+                observed_seq,
+                erc_shadow=erc_shadow,
             )
             self._feedback_by_request.setdefault(str(request_id), []).append(event)
-            self._events_by_action.setdefault(token, []).append(event)
+            events_by_action.setdefault(token, []).append(event)
             action.pending_events += 1
             staged += 1
         return staged
+
+    def _stage_access(
+        self,
+        request_id: str,
+        logical_content_id: bytes,
+        *,
+        source: str,
+        cost: float | None,
+        epoch: int | None,
+        access_tier: str | None,
+        legacy: bool,
+    ) -> int:
+        staged = self._stage_access_lane(
+            request_id,
+            logical_content_id,
+            source=source,
+            cost=cost,
+            epoch=epoch,
+            access_tier=access_tier,
+            legacy=legacy,
+            erc_shadow=False,
+        )
+        return staged + self._stage_access_lane(
+            request_id,
+            logical_content_id,
+            source=source,
+            cost=cost,
+            epoch=epoch,
+            access_tier=access_tier,
+            legacy=False,
+            erc_shadow=True,
+        )
 
     def observe_access(
         self,
@@ -1252,7 +1503,11 @@ class Regret2Engine:
     def tracks(self, logical_content_id: bytes) -> bool:
         if self._selection_semantics == "legacy_only":
             return bytes(logical_content_id) in self._legacy_candidate_index
-        return bytes(logical_content_id) in self._candidate_index
+        content_id = bytes(logical_content_id)
+        return (
+            content_id in self._candidate_index
+            or content_id in self._erc_shadow_candidate_index
+        )
 
     def _observe_legacy_recall(
         self,
@@ -1351,7 +1606,11 @@ class Regret2Engine:
             return 0
         committed: list[tuple[_AttributionEvent, _AppliedDecision]] = []
         for event in events:
-            action = self._actions.get(event.token)
+            action = (
+                self._erc_shadow_actions.get(event.token)
+                if event.erc_shadow
+                else self._actions.get(event.token)
+            )
             if action is None or not action.committed or not event.clean:
                 return 0
             committed.append((event, action))
@@ -1389,6 +1648,30 @@ class Regret2Engine:
                 )
         for event, action in committed:
             tier_index = _TIER_DEPTH[action.tier]
+            if event.erc_shadow:
+                candidate_experts = action.candidates[
+                    event.logical_content_id
+                ].experts
+                for pair_name in (
+                    _ERC_ACTIVE_OVER_LRU,
+                    _ERC_ACTIVE_OVER_REUSE,
+                ):
+                    if pair_name not in paired_deltas[tier_index]:
+                        continue
+                    first, second, _channel = pair_specs[pair_name]
+                    if not {first, second}.issubset(action.participants):
+                        continue
+                    losses = event.active_losses
+                    if losses is None or not (
+                        first in candidate_experts
+                        or second in candidate_experts
+                    ):
+                        continue
+                    paired_deltas[tier_index][pair_name] += (
+                        losses[first] - losses[second]
+                    )
+                    paired_updates[tier_index].add(pair_name)
+                continue
             if event.active_losses is not None:
                 active_participants_by_tier[tier_index].update(
                     action.participants
@@ -1450,7 +1733,7 @@ class Regret2Engine:
 
         for event, action in committed:
             losses = event.active_losses or event.legacy_losses
-            if losses is not None:
+            if losses is not None and not event.erc_shadow:
                 self._attribution_events += 1
                 self._applied_loss_semantic_counts[action.loss_semantics] += 1
                 self._attribution_modes[event.mode] += 1
@@ -1478,8 +1761,21 @@ class Regret2Engine:
             action.pending_events -= 1
             self._remove_event_from_request(event)
             self._remove_event_from_action(event)
-            self._maybe_remove_action(event.token)
+            self._maybe_remove_action(
+                event.token, erc_shadow=event.erc_shadow
+            )
         return updates
+
+    def _commit_request_lane(
+        self, request_id: str, *, erc_shadow: bool
+    ) -> int:
+        return self._commit_events(
+            tuple(
+                event
+                for event in self._feedback_by_request.get(request_id, ())
+                if event.erc_shadow is erc_shadow
+            )
+        )
 
     def _drain_legacy_requests(self) -> None:
         while self._legacy_clean_requests:
@@ -1500,40 +1796,63 @@ class Regret2Engine:
             self._legacy_clean_requests.pop(request_id)
 
     def _commit_action(self, token: int) -> tuple[int, int]:
-        action = self._actions.get(int(token))
-        if action is None or action.committed:
+        live_published = int(token) in self._actions
+        actions = tuple(
+            action
+            for action in (
+                self._actions.get(int(token)),
+                self._erc_shadow_actions.get(int(token)),
+            )
+            if action is not None
+        )
+        if not actions or all(action.committed for action in actions):
             return 0, 0
-        action.committed = True
+        for action in actions:
+            action.committed = True
         clean_requests: list[str] = []
-        for event in self._events_by_action.get(int(token), ()):
+        action_events = (
+            *self._events_by_action.get(int(token), ()),
+            *self._erc_shadow_events_by_action.get(int(token), ()),
+        )
+        for event in action_events:
             if event.clean and event.request_id not in clean_requests:
                 clean_requests.append(event.request_id)
         updates = sum(
-            self._commit_events(
-                tuple(self._feedback_by_request.get(request_id, ()))
-            )
+            self._commit_request_lane(request_id, erc_shadow=erc_shadow)
             for request_id in clean_requests
+            for erc_shadow in (False, True)
         )
         self._maybe_remove_action(int(token))
-        return 1, updates
+        self._maybe_remove_action(int(token), erc_shadow=True)
+        return int(live_published), updates
 
     def _abort_feedback(self, request_id: str) -> None:
         events = tuple(self._feedback_by_request.pop(request_id, ()))
-        self._feedback_aborts_rearmed += len(events)
         for event in events:
-            action = self._actions.get(event.token)
+            if event.erc_shadow:
+                self._erc_shadow_feedback_aborts_rearmed += 1
+                action = self._erc_shadow_actions.get(event.token)
+            else:
+                self._feedback_aborts_rearmed += 1
+                action = self._actions.get(event.token)
             self._remove_event_from_action(event)
             if action is None:
                 continue
             action.pending_events -= 1
             action.remaining.add(event.logical_content_id)
-            self._index_candidate(event.token, event.logical_content_id)
+            self._index_candidate(
+                event.token,
+                event.logical_content_id,
+                erc_shadow=event.erc_shadow,
+            )
 
     def _clean_feedback(self, request_id: str) -> int:
         events = tuple(self._feedback_by_request.get(request_id, ()))
         for event in events:
             event.clean = True
-        return self._commit_events(events)
+        return self._commit_request_lane(
+            request_id, erc_shadow=False
+        ) + self._commit_request_lane(request_id, erc_shadow=True)
 
     def _finish_legacy_request(
         self, request_id: str, *, commit_allowed: bool
@@ -1632,18 +1951,23 @@ class Regret2Engine:
         else:
             clean_feedback_requests: list[str] = []
             for token in tuple(self._actions_by_request.get(request_id, ())):
-                for event in self._events_by_action.get(token, ()):
+                action_events = (
+                    *self._events_by_action.get(token, ()),
+                    *self._erc_shadow_events_by_action.get(token, ()),
+                )
+                for event in action_events:
                     if (
                         event.clean
                         and event.request_id not in clean_feedback_requests
                     ):
                         clean_feedback_requests.append(event.request_id)
                 self._remove_action(token)
+                self._remove_action(token, erc_shadow=True)
             for feedback_request_id in clean_feedback_requests:
-                updates += self._commit_events(
-                    tuple(
-                        self._feedback_by_request.get(feedback_request_id, ())
-                    )
+                updates += self._commit_request_lane(
+                    feedback_request_id, erc_shadow=False
+                ) + self._commit_request_lane(
+                    feedback_request_id, erc_shadow=True
                 )
             self._abort_feedback(request_id)
             for token in tuple(self._selected_by_request.get(request_id, ())):
@@ -1664,7 +1988,9 @@ class Regret2Engine:
                 for feedback in self._legacy_feedback_by_request.values()
             )
         else:
-            pending_actions = len(self._actions)
+            pending_actions = len(self._actions) + len(
+                self._erc_shadow_actions
+            )
             pending_feedback = sum(
                 len(events) for events in self._feedback_by_request.values()
             )
@@ -1771,7 +2097,22 @@ class Regret2Engine:
             open_decisions = len(self._actions)
             candidate_index = self._candidate_index
             pending_feedback = sum(
-                len(events) for events in self._feedback_by_request.values()
+                not event.erc_shadow
+                for events in self._feedback_by_request.values()
+                for event in events
+            )
+            erc_shadow_provisional_actions = sum(
+                not action.committed
+                for action in self._erc_shadow_actions.values()
+            )
+            erc_shadow_committed_actions = (
+                len(self._erc_shadow_actions)
+                - erc_shadow_provisional_actions
+            )
+            erc_shadow_pending_feedback = sum(
+                event.erc_shadow
+                for events in self._feedback_by_request.values()
+                for event in events
             )
         delay_count = len(self._feedback_delays)
         selection_tiers = self._tier_summary(self._selection_tiers)
@@ -1829,12 +2170,16 @@ class Regret2Engine:
             "arbitrations": self._arbitrations,
             "disagreements": self._disagreements,
             "applied": self._applied,
+            "erc_shadow_applied": self._erc_shadow_applied,
             "clean_commits": self._clean_commits,
             "aborts": self._aborts,
             "attribution_events": self._attribution_events,
             "attribution_modes": dict(self._attribution_modes),
             "attribution_sources": dict(self._attribution_sources),
             "feedback_aborts_rearmed": self._feedback_aborts_rearmed,
+            "erc_shadow_feedback_aborts_rearmed": (
+                self._erc_shadow_feedback_aborts_rearmed
+            ),
             "feedback_delay": {
                 "count": delay_count,
                 "mean": (
@@ -1854,6 +2199,9 @@ class Regret2Engine:
             ),
             "censored_attributions": sum(self._censors.values()),
             "capacity_censors": self._censors["capacity"],
+            "erc_shadow_capacity_censors": (
+                self._erc_shadow_capacity_censors
+            ),
             "reset_censors": self._censors["reset"],
             "terminal_capacity_evictions": self._terminal_capacity_evictions,
             "selected_pending": len(self._selected),
@@ -1866,6 +2214,39 @@ class Regret2Engine:
                 len(refs) for refs in candidate_index.values()
             ),
             "feedback_pending": pending_feedback,
+            "erc_shadow_provisional_actions": (
+                erc_shadow_provisional_actions
+                if self._selection_semantics != "legacy_only"
+                else 0
+            ),
+            "erc_shadow_committed_actions": (
+                erc_shadow_committed_actions
+                if self._selection_semantics != "legacy_only"
+                else 0
+            ),
+            "erc_shadow_open_decisions": (
+                len(self._erc_shadow_actions)
+                if self._selection_semantics != "legacy_only"
+                else 0
+            ),
+            "erc_shadow_candidate_index_entries": (
+                len(self._erc_shadow_candidate_index)
+                if self._selection_semantics != "legacy_only"
+                else 0
+            ),
+            "erc_shadow_candidate_refs": (
+                sum(
+                    len(refs)
+                    for refs in self._erc_shadow_candidate_index.values()
+                )
+                if self._selection_semantics != "legacy_only"
+                else 0
+            ),
+            "erc_shadow_feedback_pending": (
+                erc_shadow_pending_feedback
+                if self._selection_semantics != "legacy_only"
+                else 0
+            ),
         }
 
 
