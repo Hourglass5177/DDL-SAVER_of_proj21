@@ -166,3 +166,11 @@ output qualification 目标错位已确认为基准测量漏洞：预注册目�
 可用目标 170。现在预注册目标未观察到时直接返回 `probe_source_target_not_observed`，不再替换目标；资格汇总还会
 独立拒绝 probe run 与合同目标 ID 不一致。未预注册目标的通用探针仍可动态选择。相关 70 项 runner bridge 回归
 通过。`e54d6e4` 的输出失败因此仅是无效测量证据，其性能诊断仍不晋级；下一步单独削减 ERC planner 热路径。
+
+ERC planner 热路径已改为优势感知的稀疏影子采样：第三专家尚未具备 paired advantage 接管资格时，按 tier 在首个
+及每第 16 个机会运行完整 planner；一旦其严格越过当前 base 的接管阈值，立即恢复逐机会规划。LRU/reuse 的基础
+计划、反馈与动作不节流。新增摘要区分真实 planner invocation、shadow sample、takeover deferred 和 eligibility
+evaluation。独立审计确认选择阈值、tier、cache/reset 与反馈推进均无实质缺陷，并发现 deferred 曾被误记为
+`plan_unavailable`；现已改成独立原因，且不污染已评估计划的 available/strict-new 统计。相关 198 项回归通过。
+最终全仓复跑为 `699 passed, 20 warnings`。下一步提交并同步云端，仅重跑同一三专家固定点验证 planner 节点、
+dispatch、吞吐与输出资格。

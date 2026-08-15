@@ -391,6 +391,22 @@ class Regret2Engine:
     def applied_loss_semantic_counts(self) -> dict[str, int]:
         return dict(self._applied_loss_semantic_counts)
 
+    def expected_recovery_can_take_over(self, tier: str) -> bool:
+        if (
+            self._selection_semantics != "v2"
+            or not self._uses_optional_recovery_expert()
+        ):
+            return False
+        budgets = self._paired_advantages.get(tier.lower())
+        if budgets is None:
+            return False
+        active_budget = (
+            _ERC_ACTIVE_OVER_REUSE
+            if budgets[_BASE_V2_REUSE_OVER_LRU] > _PAIRED_TAKEOVER_THRESHOLD
+            else _ERC_ACTIVE_OVER_LRU
+        )
+        return budgets[active_budget] > _PAIRED_TAKEOVER_THRESHOLD
+
     def _uses_optional_recovery_expert(self) -> bool:
         return len(self._experts) == 3 and frozenset(self._experts) == {
             *REGRET2_EXPERTS,

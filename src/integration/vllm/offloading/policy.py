@@ -59,6 +59,7 @@ _ONLINE_REGRET2_EXPERTS = (*REGRET2_EXPERTS, "expected_recovery_cost")
 _EXPECTED_RECOVERY_DIRECT_TIERS = frozenset({"gpu", "cpu", "ssd"})
 _EXPECTED_RECOVERY_PARETO_ABS_TOL = 1e-12
 _EXPECTED_RECOVERY_PARETO_REL_TOL = 1e-9
+_EXPECTED_RECOVERY_SHADOW_SAMPLE_INTERVAL = 16
 
 
 @dataclass(frozen=True)
@@ -553,12 +554,17 @@ class SAVERPolicyCoordinator:
             "missing_applications": 0,
         }
         self._erc_eligibility_reasons: Counter[str] = Counter()
+        self._erc_shadow_sample_opportunities: Counter[str] = Counter()
         self._erc_risk_budget = (
             {
                 "opportunities": 0,
                 "cache_hits": 0,
                 "frontier_nodes_total": 0,
                 "frontier_nodes_max": 0,
+                "planner_invocations": 0,
+                "takeover_deferred": 0,
+                "shadow_samples": 0,
+                "eligibility_evaluated": 0,
                 "risk_violations": 0,
                 "fail_reasons": Counter(),
             }
@@ -1280,6 +1286,11 @@ class SAVERPolicyCoordinator:
                 recovery_content_ids=recovery_ids,
             )
         )
+        risk_details = risk_budget_details or {}
+        takeover_deferred = bool(
+            risk_details.get("fail_reason") == "takeover_deferred"
+            and not risk_details.get("eligibility_evaluated", False)
+        )
         source_safe = bool(fallback_sources) and all(
             source == "cpu_primary" for source in fallback_sources
         )
@@ -1294,6 +1305,8 @@ class SAVERPolicyCoordinator:
             eligibility_reason = "mode_not_online"
         elif tier == "gpu" and not online_ready:
             eligibility_reason = "source_guard_not_ready"
+        elif takeover_deferred:
+            eligibility_reason = "takeover_deferred"
         elif not available:
             eligibility_reason = "plan_unavailable"
         elif not strict_new:
@@ -1309,16 +1322,20 @@ class SAVERPolicyCoordinator:
                 selected_direct and eligibility_reason == "eligible"
             )
         selected_expected_recovery = selected_direct or selected_recovery
-        stats["plans"] += 1
-        stats["available"] += int(available)
-        stats["same_as_lru"] += int(same_as_lru)
-        stats["same_as_reuse"] += int(same_as_reuse)
-        stats["strict_new"] += int(strict_new)
-        stats["selected_strict_new"] += int(
-            selected_expected_recovery and strict_new
-        )
+        if takeover_deferred:
+            stats.setdefault("takeover_deferred", 0)
+            stats["takeover_deferred"] += 1
+        else:
+            stats["plans"] += 1
+            stats["available"] += int(available)
+            stats["same_as_lru"] += int(same_as_lru)
+            stats["same_as_reuse"] += int(same_as_reuse)
+            stats["strict_new"] += int(strict_new)
+            stats["selected_strict_new"] += int(
+                selected_expected_recovery and strict_new
+            )
         if self.expected_recovery_online_risk_budget > 0.0:
-            details = risk_budget_details or {}
+            details = risk_details
             cache_hit = bool(details.get("cache_hit", False))
             frontier_nodes = int(details.get("frontier_nodes", 0) or 0)
             fail_reason = details.get(
@@ -1341,6 +1358,19 @@ class SAVERPolicyCoordinator:
             risk_summary["frontier_nodes_total"] += frontier_nodes
             risk_summary["frontier_nodes_max"] = max(
                 risk_summary["frontier_nodes_max"], frontier_nodes
+            )
+            planner_invoked = bool(details.get("planner_invoked", False))
+            shadow_sample = bool(details.get("shadow_sample", False))
+            eligibility_evaluated = bool(
+                details.get("eligibility_evaluated", False)
+            )
+            risk_summary["planner_invocations"] += int(planner_invoked)
+            risk_summary["takeover_deferred"] += int(
+                fail_reason == "takeover_deferred"
+            )
+            risk_summary["shadow_samples"] += int(shadow_sample)
+            risk_summary["eligibility_evaluated"] += int(
+                eligibility_evaluated
             )
             budget = details.get("budget")
             risk = details.get("risk")
@@ -1879,6 +1909,24 @@ class SAVERPolicyCoordinator:
         )
         return recovery, fallback_cache, participating, diagnostics
 
+    def _expected_recovery_planner_admission(
+        self, tier: str
+    ) -> tuple[bool, bool]:
+        """Admit every actionable ERC plan and sparsely sample its shadow."""
+
+        engine = self.regret2_engine
+        if (
+            engine is not None
+            and engine.expected_recovery_can_take_over(tier)
+        ):
+            return True, False
+        opportunity = self._erc_shadow_sample_opportunities[tier]
+        self._erc_shadow_sample_opportunities[tier] += 1
+        sample = (
+            opportunity % _EXPECTED_RECOVERY_SHADOW_SAMPLE_INTERVAL == 0
+        )
+        return sample, sample
+
     def select_indexed_regret2_eviction(
         self,
         required_units: int,
@@ -1965,19 +2013,39 @@ class SAVERPolicyCoordinator:
         lru, value = indexed
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         if risk_budget_applies:
-            (
-                recovery,
-                fallback_cache,
-                risk_budget_participating,
-                risk_budget_details,
-            ) = self._online_risk_budget_plan(
-                tier=tier_name,
-                request_id=request_id,
-                required_units=required_units,
-                legal=legal,
-                lru=lru,
-                reuse=value,
+            planner_admitted, shadow_sample = (
+                self._expected_recovery_planner_admission(tier_name)
             )
+            if planner_admitted:
+                (
+                    recovery,
+                    fallback_cache,
+                    risk_budget_participating,
+                    risk_budget_details,
+                ) = self._online_risk_budget_plan(
+                    tier=tier_name,
+                    request_id=request_id,
+                    required_units=required_units,
+                    legal=legal,
+                    lru=lru,
+                    reuse=value,
+                )
+                risk_budget_details.update(
+                    planner_invoked=not risk_budget_details.get(
+                        "cache_hit", False
+                    ),
+                    shadow_sample=shadow_sample,
+                    eligibility_evaluated=True,
+                )
+            else:
+                risk_budget_details = {
+                    "epsilon": self.expected_recovery_online_risk_budget,
+                    "cache_hit": False,
+                    "fail_reason": "takeover_deferred",
+                    "planner_invoked": False,
+                    "shadow_sample": False,
+                    "eligibility_evaluated": False,
+                }
         base_experts_agree = frozenset(lru.logical_content_ids) == frozenset(
             value.logical_content_ids
         )
@@ -2796,22 +2864,43 @@ class SAVERPolicyCoordinator:
         )
         if recovery_enabled:
             if risk_budget_gpu_applies:
-                (
-                    recovery_groups,
-                    risk_budget_participating,
-                    risk_budget_details,
-                ) = self._gpu_online_risk_budget_group_plan(
-                    groups,
-                    required_units,
-                    lru_groups=lru_groups,
-                    reuse_groups=value_groups,
-                    copied_groups=copied_groups,
-                    copied_units=copied_units,
-                    unique_groups=unique_groups,
-                    unique_units=unique_units,
-                    request_id=request_id,
-                    fallback_cache=fallback_cache,
+                planner_admitted, shadow_sample = (
+                    self._expected_recovery_planner_admission(tier_name)
                 )
+                if planner_admitted:
+                    (
+                        recovery_groups,
+                        risk_budget_participating,
+                        risk_budget_details,
+                    ) = self._gpu_online_risk_budget_group_plan(
+                        groups,
+                        required_units,
+                        lru_groups=lru_groups,
+                        reuse_groups=value_groups,
+                        copied_groups=copied_groups,
+                        copied_units=copied_units,
+                        unique_groups=unique_groups,
+                        unique_units=unique_units,
+                        request_id=request_id,
+                        fallback_cache=fallback_cache,
+                    )
+                    risk_budget_details.update(
+                        planner_invoked=not risk_budget_details.get(
+                            "cache_hit", False
+                        ),
+                        shadow_sample=shadow_sample,
+                        eligibility_evaluated=True,
+                    )
+                else:
+                    risk_budget_details = {
+                        "epsilon": self.expected_recovery_online_risk_budget,
+                        "planner": "greedy_swap",
+                        "cache_hit": False,
+                        "fail_reason": "takeover_deferred",
+                        "planner_invoked": False,
+                        "shadow_sample": False,
+                        "eligibility_evaluated": False,
+                    }
             elif preserve_last_copy and copied_units is not None:
                 copied_recovery = self._expected_recovery_group_plan(
                     copied_groups,
@@ -4897,6 +4986,7 @@ class SAVERPolicyCoordinator:
             )
         self._expected_recovery_pending_decisions.clear()
         self._expected_recovery_risk_plan_cache.clear()
+        self._erc_shadow_sample_opportunities.clear()
         self._expected_recovery_ssd_share_ewma = None
         self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False

@@ -828,6 +828,58 @@ def test_third_expert_uses_only_budget_relative_to_selected_base() -> None:
     assert lru_takeover.expert == "expected_recovery_cost"
 
 
+def test_expected_recovery_can_take_over_lru_base_without_mutation() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    budgets = engine._paired_advantages["gpu"]
+    budgets.update(
+        {
+            _BASE_V2: 1.0,
+            _ERC_ACTIVE_LRU: 1.1,
+            _ERC_ACTIVE_REUSE: 0.0,
+        }
+    )
+    before = dict(budgets)
+
+    assert engine.expected_recovery_can_take_over("gpu")
+    assert budgets == before
+
+
+def test_expected_recovery_can_take_over_reuse_base() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    engine._paired_advantages["cpu"].update(
+        {
+            _BASE_V2: 1.1,
+            _ERC_ACTIVE_LRU: 100.0,
+            _ERC_ACTIVE_REUSE: 1.1,
+        }
+    )
+
+    assert engine.expected_recovery_can_take_over("cpu")
+
+
+def test_expected_recovery_takeover_threshold_is_strict() -> None:
+    engine = Regret2Engine(experts=_THREE_EXPERTS)
+    budgets = engine._paired_advantages["ssd"]
+    budgets[_ERC_ACTIVE_LRU] = 1.0
+    assert not engine.expected_recovery_can_take_over("ssd")
+
+    budgets[_ERC_ACTIVE_LRU] = 1.000001
+    assert engine.expected_recovery_can_take_over("ssd")
+
+
+def test_expected_recovery_takeover_requires_formal_v2_three_expert_roster(
+) -> None:
+    engines = (
+        Regret2Engine(),
+        Regret2Engine(experts=("lru", "reuse_prefix", "other")),
+        Regret2Engine(selection_semantics="legacy_v1"),
+    )
+
+    assert all(
+        not engine.expected_recovery_can_take_over("gpu") for engine in engines
+    )
+
+
 def test_reordered_named_roster_uses_the_same_paired_budget() -> None:
     canonical = Regret2Engine(experts=_THREE_EXPERTS)
     reordered = Regret2Engine(

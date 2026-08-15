@@ -48,6 +48,38 @@ def _prefer_expected_recovery(
     budgets["erc_active_over_reuse"] = 2.0
 
 
+@pytest.mark.parametrize("tier", (Tier.GPU, Tier.CPU, Tier.SSD))
+def test_erc_planner_samples_shadow_until_takeover_is_actionable(
+    tier: Tier,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+        regret2_third_expert_prior=4.5,
+    )
+
+    tier_name = tier.name.lower()
+    admissions = [
+        coordinator._expected_recovery_planner_admission(tier_name)
+        for _ in range(17)
+    ]
+
+    assert [index for index, value in enumerate(admissions) if value[0]] == [
+        0,
+        16,
+    ]
+    assert admissions[0] == (True, True)
+    assert admissions[1] == (False, False)
+
+    _prefer_expected_recovery(coordinator, tier)
+    assert coordinator._expected_recovery_planner_admission(tier_name) == (
+        True,
+        False,
+    )
+
+
 def _seed_indexed_candidates(
     coordinator: SAVERPolicyCoordinator,
     tier: Tier = Tier.CPU,
@@ -1706,7 +1738,7 @@ def test_online_risk_budget_third_expert_participates_and_closes(
             assert coordinator.discard_regret2_selection(result[1])
 
     assert [result[0] for result in results] == [(lru,), (lru,), (recovery,)]
-    assert len(probes) == 3
+    assert len(probes) == 5
     assert results[-1][1] is not None
     assert coordinator.close_regret2_eviction(
         results[-1][1], results[-1][0], results[-1][0]
@@ -1714,13 +1746,21 @@ def test_online_risk_budget_third_expert_participates_and_closes(
     funnel = coordinator.erc_decision_funnel_summary()
     assert funnel["opportunities"] == 3
     assert funnel["selected"] == 1
+    assert funnel["eligibility_reasons"] == {
+        "eligible": 2,
+        "takeover_deferred": 1,
+    }
     assert funnel["risk_budget"] == {
         "opportunities": 3,
-        "cache_hits": 2,
-        "frontier_nodes_total": 6,
+        "cache_hits": 1,
+        "frontier_nodes_total": 4,
         "frontier_nodes_max": 2,
+        "planner_invocations": 1,
+        "takeover_deferred": 1,
+        "shadow_samples": 1,
+        "eligibility_evaluated": 2,
         "risk_violations": 0,
-        "fail_reasons": {},
+        "fail_reasons": {"takeover_deferred": 1},
     }
 
 
@@ -1736,6 +1776,7 @@ def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
         metrics=metrics,
     )
     _lru, recovery, _reuse = _seed_online_risk_budget_candidates(coordinator)
+    _prefer_expected_recovery(coordinator, Tier.CPU)
     original_fallback = coordinator._fallback_snapshot
     probes = 0
 
@@ -1949,8 +1990,12 @@ def test_online_risk_budget_gpu_third_expert_participates_and_closes() -> None:
     result = results[-1]
     assert result[1] is not None
     funnel = coordinator.erc_decision_funnel_summary()
-    assert funnel["strict_new"] == 3
+    assert funnel["strict_new"] == 2
     assert funnel["selected"] == 1
+    assert funnel["eligibility_reasons"] == {
+        "eligible": 2,
+        "takeover_deferred": 1,
+    }
     assert funnel["application_join_required"] == 1
     assert funnel["risk_budget"]["risk_violations"] == 0
 
