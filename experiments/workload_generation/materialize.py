@@ -86,7 +86,9 @@ def _select_output_probe_request_id(
     score_phases: tuple[str, ...],
 ) -> str:
     score = set(score_phases)
-    for previous, target in reversed(tuple(pairwise(rows))):
+    best_request_id: str | None = None
+    best_lcp = 0
+    for previous, target in pairwise(rows):
         if target["score_window"] not in score:
             continue
         if (
@@ -100,8 +102,12 @@ def _select_output_probe_request_id(
         target_tokens = tokenizer.encode(
             str(target["prompt"]), add_special_tokens=False
         )
-        if _lcp(previous_tokens, target_tokens) >= block_tokens:
-            return str(target["request_id"])
+        lcp = _lcp(previous_tokens, target_tokens)
+        if lcp >= block_tokens and lcp > best_lcp:
+            best_request_id = str(target["request_id"])
+            best_lcp = lcp
+    if best_request_id is not None:
+        return best_request_id
     raise ValueError("reusable workload has no adjacent scored output probe")
 
 

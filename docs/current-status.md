@@ -538,3 +538,9 @@ overflow 的跃迁。随后暴露出旧合同将注册内容预算 576 强制等
 额外形成可重复历史块，实测为 582。现已把两者分离：注册轴继续控制同 trace 内容预算，manifest 记录 tokenizer
 实测可复用 blocks，scorecard 的容量绝对值和倍率使用后者。21 项 workload/matrix/scorecard 聚焦回归通过；
 下一步重新物化同一点，通过后运行新输入 SQL-LRU 与双专家，不重复已闭合的 LongDoc。
+
+首个 mixed SQL-LRU formal 800/800 请求和工件均完成，但 output probe 失败，因此尚不进入性能结论。预注册目标
+725 只因“最后一个相邻 pair 至少共享一块”被选中，实际 cached tokens 为 0；同一 w06 中 724、726、727 分别
+命中 336、1792、720 tokens，证明数据面并非无复用，而是探针选择偏向最晚的最弱 LCP。现改为在全部相邻 scored
+pairs 中选择物化 token LCP 最大的目标，仍是编译期固定目标，不做运行时替换。下一步重新物化和重跑 mixed LRU；
+输出资格通过前不启动双专家。
