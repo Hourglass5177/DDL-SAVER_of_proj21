@@ -235,14 +235,15 @@ TTFT `1826.7 ms`，mean dispatch lag `128.2 ms`。虽然 CPU time 从 `311.6s` �
 双通道为 `134/53`，冻结二专家为 `131/60`，而两次三专家均为 ERC `0 selected/0 applied`。先对账最早基础动作、
 CPU reserve failure、promotion flight 和 source-slot 闭合，不扩容量矩阵、不调 prior。
 
-逐事件对账已确认 `53 vs 60 applied` 没有 token 漏 close：two 为 CPU/SSD `58/2`，双通道 three 为 `44/9`；
-两边 selected-applied 差额都完全等于 GPU native-same-victim 主动 discard。首个真实差异是 three 的 req42
-source-slot 先 pin CPU victims，导致 req41 前台 store 无法同时构造 LRU/reuse baseline，旧接口遂整体返回
-`None`；two 的顺序相反，req41 成功应用 55-unit CPU LRU。req54 的恢复差异是该分叉的下游结果。
+对账确认 applied 差不是 token 漏 close，而是 req42 source-slot 先 pin CPU victims，使 req41 的 LRU/reuse
+baseline 同时不可构造。为验证“仅一个 baseline 合法时确定性执行”的鲁棒性候选，云端等价 commit `64386be`
+运行同一固定点；聚合计数实际只有 CPU `zero=11322、two=109` 和 SSD `two=7`，single-LRU/reuse 均为 0，
+证明候选没有命中真实路径。该 run 正式 scored physical 为 `354960/625536=56.74%`，吞吐
+`5140.58 token/s`，mean TTFT `5143.7 ms`，mean dispatch lag `10781.8 ms`，目标 727 output qualification
+也失败；ERC 仍为 `0 selected/0 applied`。候选已撤回，不保留无实际命中的接口和测试复杂化。
 
-当前工作树将 baseline planner 改为独立返回 0/1/2 个完整合法计划：2 个才仲裁，1 个确定性执行且 token 为
-`None`，0 个才失败；不放宽 complete-group、exact-unit、ref-count、protected 或 backing legality。另补
-online base-agree 且 ERC 不参与时的二专家等价快返。quiescent summary 只增加按 tier 的 zero/single-LRU/
-single-reuse/two 聚合计数，不写逐事件日志。代码 Agent 聚焦与摘要下游验证分别为 `99 passed` 和
-`77 passed`；主线重要代码审计通过，更广回归为 `218 passed, 20 warnings`，最终全仓为
-`714 passed, 20 warnings`。下一步提交、同步云端并做一次冻结点验证。
+当前结论不是否定在线学习，而是停止继续修补现有 `expected_recovery_cost` 在线第三专家：经过 feedback 语义、
+常驻 heap、planner cadence、shadow/live 隔离、prefix-closure 消融和 baseline legality 六条根因路径后，它在该
+固定点始终没有实际选择，却持续让三专家 arm 低于冻结二专家。下一阶段以 `regret2_two` 为稳定学习基线，先设计
+一个动作可用率高、信号独立、无需重 planner/source maturity 的替换专家；当前 ERC 保留为实验实现但不晋级，
+不再围绕它追加 fixed-point 补丁。

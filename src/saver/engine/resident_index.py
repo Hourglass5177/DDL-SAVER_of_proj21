@@ -765,12 +765,14 @@ class ResidentCandidateIndex:
         tier: str,
         required_units: int,
         legal: Callable[[ResidentCandidate], bool],
-    ) -> tuple[ResidentCandidatePlan, ...]:
-        plans = (
-            self.plan(tier, "lru", required_units, legal),
-            self.plan(tier, "reuse_prefix", required_units, legal),
-        )
-        return tuple(plan for plan in plans if plan is not None)
+    ) -> tuple[ResidentCandidatePlan, ResidentCandidatePlan] | None:
+        lru = self.plan(tier, "lru", required_units, legal)
+        if lru is None:
+            return None
+        value = self.plan(tier, "reuse_prefix", required_units, legal)
+        if value is None:
+            return None
+        return lru, value
 
     def clear(self) -> None:
         tiers = tuple(self._groups)
