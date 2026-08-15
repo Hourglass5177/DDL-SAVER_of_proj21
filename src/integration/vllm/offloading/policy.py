@@ -670,7 +670,10 @@ class SAVERPolicyCoordinator:
         candidate_count: int,
         reason: str,
     ) -> None:
-        if self._prefix_closure is not None:
+        if (
+            self.prefix_closure_mode == "shadow"
+            and self._prefix_closure is not None
+        ):
             self._prefix_closure.censor_gpu_candidates(
                 request_id,
                 candidate_count=candidate_count,
@@ -3768,7 +3771,10 @@ class SAVERPolicyCoordinator:
                 )
             return None, None
         if not self.victim_selection_enabled:
-            if self._prefix_closure is not None:
+            if (
+                self.prefix_closure_mode == "shadow"
+                and self._prefix_closure is not None
+            ):
                 self._prefix_closure.record_gpu_decision(
                     request_id,
                     candidate_rows,
@@ -3792,7 +3798,10 @@ class SAVERPolicyCoordinator:
                 (selection_done_ns - candidate_done_ns) / 1_000.0,
             )
         if result is None:
-            if self._prefix_closure is not None:
+            if (
+                self.prefix_closure_mode == "shadow"
+                and self._prefix_closure is not None
+            ):
                 self._prefix_closure.record_gpu_decision(
                     request_id,
                     candidate_rows,
@@ -3849,7 +3858,10 @@ class SAVERPolicyCoordinator:
             and self.regret2_engine is not None
             and self.regret2_engine.has_erc_shadow(token)
         ):
-            if self._prefix_closure is not None:
+            if (
+                self.prefix_closure_mode == "shadow"
+                and self._prefix_closure is not None
+            ):
                 self._prefix_closure.record_gpu_decision(
                     request_id,
                     candidate_rows,
@@ -3875,7 +3887,10 @@ class SAVERPolicyCoordinator:
                 and self.expected_recovery_mode == "online"
             ):
                 self._erc_decision_counts["missing_applications"] += 1
-            if self._prefix_closure is not None:
+            if (
+                self.prefix_closure_mode == "shadow"
+                and self._prefix_closure is not None
+            ):
                 self._prefix_closure.record_gpu_decision(
                     request_id,
                     candidate_rows,
@@ -3888,7 +3903,10 @@ class SAVERPolicyCoordinator:
                     (time.perf_counter_ns() - started_ns) / 1_000.0,
                 )
             return None, None
-        if self._prefix_closure is not None:
+        if (
+            self.prefix_closure_mode == "shadow"
+            and self._prefix_closure is not None
+        ):
             self._prefix_closure.record_gpu_decision(
                 request_id,
                 candidate_rows,
@@ -3916,7 +3934,10 @@ class SAVERPolicyCoordinator:
     ) -> None:
         selected_keys = tuple(key for _handle, _block_id, key in selected)
         applied_keys = tuple(key for _handle, _block_id, key in applied)
-        if self._prefix_closure is not None:
+        if (
+            self.prefix_closure_mode == "shadow"
+            and self._prefix_closure is not None
+        ):
             self._prefix_closure.close_gpu_decision(
                 request_id,
                 selected_keys,

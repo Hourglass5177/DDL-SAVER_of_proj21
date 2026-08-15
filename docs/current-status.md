@@ -470,3 +470,11 @@ CPU/SSD helper 在每次 scheduler 规划重试时 `snapshot_legal()` 全表扫�
 当前唯一任务保持 expected-closure 公式不变，把 CPU/SSD 精排候选域缩为已可行的 `LRU plan ∪ legacy value plan`，
 最多约两倍动作大小，删除全表扫描。目标是保留相对 LRU 至少 1 个百分点 physical 收益，同时显著收回 TTFT；仍只
 跑一次同输入双专家，不调参数。
+
+bounded-union fixed point 保留主收益但热路径仍未合格：`438832/625536=70.15%`，相对 LRU 高 `2.55` 个百分点；
+吞吐 `6115.69 token/s`，低 `0.40%`；mean TTFT 从全扫描版 `1539.61ms` 降至 `1269.79ms`，仍明显过高。
+dispatch lag 仅 `75.59ms`，主要延迟在 server 内。online prefix 策略已经查询 externality，但 GPU decision shadow
+telemetry 又对 `22340` 个候选重复查询并维护直方图，是与动作无关的纯重复热路径。
+
+当前唯一任务在 `prefix_closure_mode=online` 时停止 GPU candidate shadow telemetry；clean-chain 提交、tier readiness、
+实际 expected-closure 查询和策略动作完全保留，`shadow` 模式行为不变。复用同一冻结 LRU，只跑一次动作等价候选。
