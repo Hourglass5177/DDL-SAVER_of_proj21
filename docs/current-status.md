@@ -461,3 +461,12 @@ CPU/SSD resident 计划仍使用旧 position-first 排名，深层填满后重�
 
 当前唯一任务把同一 `reuse probability × effective closure tokens` 排名接入 CPU/SSD resident snapshot；任何候选
 externality 不完整时该次 value 计划等同 LRU。GPU、平滑仲裁、反馈、arm、输入均不变，只跑一次同输入双专家。
+
+跨层 expected-closure fixed point 首次实现显著主指标收益：`453936/625536=72.57%`，相对冻结 LRU `67.60%`
+提高 `4.96` 个百分点；吞吐 `6103.90 token/s`，仅低 `0.59%`，输出、tier pressure 和 barrier 全部有效。但 mean
+TTFT `1539.61ms` 明显不可接受。根因不是深层命中变多：external blocks 从 LRU `12174` 降到 `3872`；而是
+CPU/SSD helper 在每次 scheduler 规划重试时 `snapshot_legal()` 全表扫描并逐候选查询 closure，重引入已消除的热路径。
+
+当前唯一任务保持 expected-closure 公式不变，把 CPU/SSD 精排候选域缩为已可行的 `LRU plan ∪ legacy value plan`，
+最多约两倍动作大小，删除全表扫描。目标是保留相对 LRU 至少 1 个百分点 physical 收益，同时显著收回 TTFT；仍只
+跑一次同输入双专家，不调参数。

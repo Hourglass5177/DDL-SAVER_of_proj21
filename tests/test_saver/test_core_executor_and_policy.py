@@ -575,9 +575,7 @@ def test_gpu_regret2_reuse_priority_uses_expected_closure_loss() -> None:
     assert priorities[b"late"] < priorities[b"early"]
 
 
-def test_indexed_regret2_reuse_plan_uses_expected_closure_loss(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_indexed_regret2_reuse_plan_uses_expected_closure_loss() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
@@ -612,15 +610,7 @@ def test_indexed_regret2_reuse_plan_uses_expected_closure_loss(
             2,
         ),
     )
-    monkeypatch.setattr(
-        coordinator.resident_candidates,
-        "snapshot_legal",
-        lambda _tier, _legal: candidates,
-    )
-
-    plan = coordinator._indexed_closure_value_plan(
-        "cpu", 1, lambda _candidate: True
-    )
+    plan = coordinator._indexed_closure_value_plan("cpu", 1, candidates)
 
     assert plan is not None
     assert plan.logical_content_ids == (b"late",)

@@ -2021,7 +2021,9 @@ class SAVERPolicyCoordinator:
         lru, value = indexed
         if self.prefix_closure_mode == "online":
             value = self._indexed_closure_value_plan(
-                tier_name, required_units, legal
+                tier_name,
+                required_units,
+                (*lru.candidates, *value.candidates),
             ) or lru
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         if risk_budget_applies:
@@ -2486,7 +2488,7 @@ class SAVERPolicyCoordinator:
         self,
         tier: str,
         required_units: int,
-        legal: Callable[[ResidentCandidate], bool],
+        candidates: tuple[ResidentCandidate, ...],
     ) -> ResidentCandidatePlan | None:
         index = self.prefix_closure_index
         if self.prefix_closure_mode != "online" or index is None:
@@ -2500,7 +2502,10 @@ class SAVERPolicyCoordinator:
         ranked: list[
             tuple[tuple[float, int, int, int, int], ResidentCandidate]
         ] = []
-        for candidate in self.resident_candidates.snapshot_legal(tier, legal):
+        unique_candidates = {
+            candidate.logical_content_id: candidate for candidate in candidates
+        }
+        for candidate in unique_candidates.values():
             content_id = cast(bytes, candidate.logical_content_id)
             externality = index.closure_externality(content_id, tier)
             if not externality.available:
