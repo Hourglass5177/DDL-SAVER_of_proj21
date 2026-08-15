@@ -130,7 +130,7 @@ class BenchmarkArm:
                 False,
                 0.0,
                 "exact",
-                ("lru", "reuse_prefix", "scan_lru2"),
+                ("lru", "reuse_prefix", "scan_lru2_frontier"),
                 "off",
             ),
         }.get(self.arm_id)
@@ -189,7 +189,7 @@ _ARMS = {
         expected_recovery_direct_pareto=False,
         expected_recovery_online_risk_budget=0.0,
         expected_recovery_online_planner="exact",
-        expert_roster=("lru", "reuse_prefix", "scan_lru2"),
+        expert_roster=("lru", "reuse_prefix", "scan_lru2_frontier"),
         prefix_closure_mode="off",
     ),
 }

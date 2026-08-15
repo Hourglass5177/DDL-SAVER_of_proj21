@@ -11,8 +11,8 @@
   workload。
 - `lru`、`regret2_two`、`regret2_three` 由唯一 arm registry 定义；`native_profile` 提供公共 runtime profile，
   `native_runner` 不接受自由 policy、容量或 server 参数。
-- `regret2_three` 已将未晋级的 `expected_recovery_cost` 替换为 `scan_lru2`：它从现成 LRU/reuse 计划并集
-  识别 one-shot 扫描污染，不新增常驻队列或恢复规划器；正式云端 8+2 性能矩阵尚未运行。
+- `regret2_three` 当前候选为 `scan_lru2_frontier`：它从 GPU 原生有界窗口或 CPU/SSD 两个现有队列的有界
+  头部识别 one-shot 扫描污染，不新增常驻队列或恢复规划器；正式云端 8+2 性能矩阵尚未运行。
 - 旧 `chain`、offline replay、competition runner 已废弃并从活跃实现删除；历史只保留在 Git。
 - `run_business_benchmark.py` 是唯一 8+2 matrix driver：按场景、10 点和三臂生成 plan，候选臂依赖同点 LRU，
   结果完成后生成 `scorecard.json`。
@@ -45,7 +45,7 @@
   不得用派生顺序覆盖上游位置。
 - 三专家 Regret2 使用相对 LRU 的 paired advantage：第三专家在独立 shadow lane 学习，累计优势严格超过一个
   完整动作损失单位后才接管；接管前不改变基础二专家选择、反馈或时序。正式 roster 按专家名识别，顺序不影响
-  语义；`scan_lru2` 使用 `physical_hit_cost_v3` 比较实际物理命中与恢复深度。
+  语义；`scan_lru2_frontier` 使用 `physical_hit_cost_v3` 比较实际物理命中与恢复深度。
 
 ## 本地检查
 
@@ -263,3 +263,22 @@ copied/unique 配额。主审删除了针对架构外可变 group size 的子集
 prefix-closure shadow，避免额外状态分配和 A/B 混杂。聚焦策略、反馈、arm 与 runner 回归为
 `210 passed, 2 warnings`，Ruff、compileall、diff-check、受保护文件及禁用内容扫描通过。下一步提交并同步
 云端，只运行书面 Go 规定的冻结诊断点。
+
+云端冻结诊断已完成 800/800 请求，但 `scan_lru2` v1 按预注册动作阈值停止：CPU/GPU/SSD 的第三计划总覆盖
+`166/166=100%`，strict-new 仅 `1/166=0.60%`，其中 GPU 为 `0/148`，实际选择为 0。根因是第三计划只重排
+LRU/reuse 已选计划并集；真实 GPU action 中两个基础计划几乎同集，排序信号没有生成独立 victim set 的空间。
+该 run 吞吐 `6003.65 token/s`，mean TTFT `2587.6 ms`，但预注册目标未复用、output qualification 失败，
+scored physical 因 selected request 缺失而无效，不能作为收益。可再生的 528 MB SSD slab 已删除，失败结果、
+events、requests、资源采样和日志保留。
+
+下一结构候选为 `scan_lru2_frontier`，不是对 v1 调参：GPU 在完整原生 ≤64 victim window 内按 LRU-2 排序；
+CPU/SSD 从现有 LRU/value 两个队列各取最多 64 个头部 group，再与两个基础计划合并，不扫描 resident 全表、
+不新增常驻队列。仍保持 copied/unique last-copy 分区、精确释放和第三 shadow lane。先只做本地动作测试与同一
+冻结诊断；沿用 coverage≥95%、strict-new≥5% 和接管前 base 等价门槛。若动作门槛通过但 output/physical 仍
+不合格，停止扫描抗性第三专家，不再继续扩大 frontier，正式主线回到 `regret2_two` 并改查其他专家信号。
+
+当前 checkout 已实现 `scan_lru2_frontier`：CPU/SSD 每次只从两个现有 heap 各读取最多 64 个头节点，GPU 使用
+完整原生 victim window；基础计划始终并入 frontier，最终第三计划之外的候选不做 fallback 探测。旧 v1 正式
+名称、telemetry 与专属测试已删除。架构子 Agent 完成 `224 passed, 2 warnings` 的相关回归、8 项 frontier
+用例复跑及 Ruff/compileall/diff-check；主审确认读取上限、base inclusion、GPU 全窗口、last-copy 分区和惰性
+fallback 均符合书面设计。下一步只同步并运行同一冻结诊断。

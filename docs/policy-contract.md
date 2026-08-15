@@ -26,9 +26,9 @@ clean 才允许提交、abort 删除动作。其他 request 的完整 access 形
 request clean 提交、abort rearm。恢复成本相对 recompute 归一化，缺失成本和逻辑重计算世代失配只 censor，不写成零损失。
 CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给出的有界victim集合内排序。
 
-`regret2_three` 沿用上述合同并登记 `scan_lru2` 第三专家。它只从已成功形成的 LRU/reuse 完整计划并集生成
-等释放单位计划，用倒数第二次真实访问时刻优先淘汰 one-shot 扫描内容；CPU/SSD 不新增常驻队列，GPU 仍只在
-vLLM 提供的有界 victim window 内参与选择。该注册不等于性能收益，正式云端 8+2 矩阵尚未运行。
+`regret2_three` 沿用上述合同并登记 `scan_lru2_frontier` 第三专家。它从 GPU 原生窗口或 CPU/SSD 两个现有
+队列各最多 64 个头节点生成等释放单位计划，用倒数第二次真实访问时刻优先淘汰 one-shot 扫描内容；不新增
+常驻队列，GPU 仍不越出 vLLM 提供的有界 victim window。该注册不等于性能收益，正式云端 8+2 矩阵尚未运行。
 
 `expected_recovery_cost` 有 `shadow`、`plan_only`、`online`、`direct` 四种显式模式。`shadow` 保留完整
 clean/abort ledger，只评价不接管；`online` 只在成熟且非深层压力状态下参与 GPU 选择，并不得接管 CPU

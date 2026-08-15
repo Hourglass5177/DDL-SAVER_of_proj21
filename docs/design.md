@@ -49,8 +49,8 @@ promotion 默认关闭，显式启用时也只允许完整 cold one-shot 组，�
 - `regret2_two`：在每个 tier 让 LRU 与 reuse-prefix 专家竞争，只评价完整、释放单位相同且可立即终结的计划。
   当前代码使用事务性 cost-aware feedback-v2：exact applied 后即可观察其他请求的完整 access，动作与反馈请求分别
   clean/abort；chosen 使用事实恢复成本，未选计划使用动作时 fallback counterfactual。
-- `regret2_three`：在 `regret2_two` 上注册 `scan_lru2` 第三专家。它用倒数第二次真实访问时刻区分重复热点与
-  one-shot 扫描，只重排已形成的 LRU/reuse 计划并集；CPU/SSD 不新增常驻队列，GPU 不越出原生 victim window
+- `regret2_three`：在 `regret2_two` 上注册 `scan_lru2_frontier` 第三专家。它用倒数第二次真实访问时刻区分重复热点与
+  one-shot 扫描，只重排 GPU 原生窗口或 CPU/SSD 两个现有队列的有界头部；不新增常驻队列，GPU 不越出原生 victim window
   或 last-copy 分区。接管阈值前的观察使用独立 shadow ledger，只更新第三专家相对基础专家的同语义优势，
   不能改变或延迟 live 二专家决策与反馈。
 

@@ -108,7 +108,7 @@ last-copy、source-slot 和 Regret2 必须在 A/B 两侧保持一致；否则确
 
 - `lru`：共同 last-copy 数据面上的原生 LRU；
 - `regret2_two`：LRU 与 reuse-prefix 两专家的原 Regret2 基线；
-- `regret2_three`：在同一 Regret2 仲裁中加入 `scan_lru2`，使用
+- `regret2_three`：在同一 Regret2 仲裁中加入 `scan_lru2_frontier`，使用
   `physical_hit_cost_v3` 评价扫描污染保护的实际收益。
 
 Regret2 只在专家都能形成完整、可立即终结且释放单位相同的 group 计划时仲裁。resident index
@@ -118,8 +118,8 @@ store/load/recompute 成本和缓存压力；不读取未来访问、phase、ten
 
 事务反馈在 applied action、clean/abort、chosen/counterfactual/overlap 和实际恢复来源之间建立闭环；
 缺失成本、缺失来源和世代失配会被 censor，不会被写成零损失。第三专家用倒数第二次真实访问时刻
-保护重复访问内容、优先淘汰 one-shot 扫描；它只重排现成 LRU/reuse 计划并集，不新增常驻索引或恢复
-planner。GPU 路径被限制在 vLLM 给出的 victim window 内，并保留 last-copy 分区配额。第三专家先在
+保护重复访问内容、优先淘汰 one-shot 扫描；它只重排 GPU 原生窗口或 CPU/SSD 现有队列的有界头部，
+不新增常驻索引或恢复 planner。GPU 路径被限制在 vLLM 给出的 victim window 内，并保留 last-copy 分区配额。第三专家先在
 独立 shadow lane 累积相对基础专家的优势，超过接管阈值后才进入 live 仲裁。
 
 普通 CPU promotion 会先从全局 resident index 选择完整、即时合法且 backing-safe 的组；找不到时才进入

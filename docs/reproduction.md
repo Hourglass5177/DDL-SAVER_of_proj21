@@ -3,7 +3,7 @@
 正式链路固定为：注册 workload → business matrix driver → registry arm → common native profile →
 vLLM/SAVER → raw scorecard。运行前准备 Linux/CUDA、锁定的 vLLM 0.23.0、本地模型快照和仓库补丁。
 正式 arm 只有 `lru`、`regret2_two`、`regret2_three`；旧 `chain`、offline replay、competition runner 已废弃并
-从活跃实现删除，历史只查 Git。`regret2_three` 当前注册 `scan_lru2` 并保持有界 GPU victim window；正式云端
+从活跃实现删除，历史只查 Git。`regret2_three` 当前注册 `scan_lru2_frontier` 并保持有界 GPU victim window；正式云端
 8+2 性能矩阵尚未运行，不能把注册或本地检查写成收益。
 
 ## 物化 workload

@@ -211,7 +211,7 @@ def test_third_expert_prior_reaches_spec_and_policy(monkeypatch) -> None:
 
 
 def test_explicit_third_expert_roster_reaches_spec_and_policy(monkeypatch) -> None:
-    roster = ("lru", "reuse_prefix", "scan_lru2")
+    roster = ("lru", "reuse_prefix", "scan_lru2_frontier")
     spec = _offloading_spec(
         monkeypatch,
         {

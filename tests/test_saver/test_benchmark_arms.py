@@ -35,7 +35,7 @@ def test_registry_contains_exact_three_formal_arms() -> None:
     assert BENCHMARK_ARMS["regret2_three"].expert_roster == (
         "lru",
         "reuse_prefix",
-        "scan_lru2",
+        "scan_lru2_frontier",
     )
 
 
