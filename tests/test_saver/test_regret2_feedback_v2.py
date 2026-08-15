@@ -784,7 +784,7 @@ def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
     assert decision is not None and decision.expert == "reuse_prefix"
 
 
-def test_mixed_subsets_update_only_event_paired_advantages_once() -> None:
+def test_mixed_subsets_update_only_event_paired_advantages_once_per_action() -> None:
     engine = Regret2Engine(
         experts=_THREE_EXPERTS,
         loss_semantics="physical_hit_cost_v3",
@@ -835,16 +835,229 @@ def test_mixed_subsets_update_only_event_paired_advantages_once() -> None:
     tier = engine.state_summary()["tiers"]["gpu"]
     assert tier["paired_advantage_budget"] == pytest.approx(
         {
-            _BASE_V2: 0.8 * (63.0 / 64.0) + 0.4,
+            _BASE_V2: (0.8 * (63.0 / 64.0) + 0.4) * (63.0 / 64.0),
             _THIRD_ACTIVE_LRU: -2.0 * (63.0 / 64.0) + 0.01,
             _THIRD_ACTIVE_REUSE: -2.0 * (63.0 / 64.0) + 0.01,
         }
     )
     assert tier["paired_advantage_updates"] == {
-        _BASE_V2: 1,
+        _BASE_V2: 2,
         _THIRD_ACTIVE_LRU: 1,
         _THIRD_ACTIVE_REUSE: 1,
     }
+
+
+def test_paired_advantage_batch_matches_split_action_commits() -> None:
+    def run(*, batched: bool) -> Regret2Engine:
+        engine = Regret2Engine()
+        actions = (("first", 0.4, 1), ("second", 0.8, 2))
+        for name, cost, epoch in actions:
+            plans = (
+                _plan(
+                    "lru",
+                    (f"{name}-lru".encode(), epoch, "cpu_primary", cost),
+                ),
+                _plan(
+                    "reuse_prefix",
+                    (f"{name}-reuse".encode(), epoch + 2, "recompute", 0.8),
+                ),
+            )
+            _select_and_close(engine, f"{name}-action", plans)
+            engine.finish_request(f"{name}-action", commit_allowed=True)
+
+        event_order = tuple(reversed(actions))
+        feedback_groups = (
+            (event_order,)
+            if batched
+            else tuple((action,) for action in event_order)
+        )
+        for index, group in enumerate(feedback_groups):
+            request_id = f"feedback-{index}"
+            for name, cost, epoch in group:
+                assert engine.observe_access(
+                    request_id,
+                    f"{name}-lru".encode(),
+                    source="cpu_primary",
+                    cost=cost,
+                    epoch=epoch,
+                ) == 1
+            engine.finish_request(request_id, commit_allowed=True)
+        return engine
+
+    batched = run(batched=True)
+    split = run(batched=False)
+    batched_tier = batched.state_summary()["tiers"]["gpu"]
+    split_tier = split.state_summary()["tiers"]["gpu"]
+
+    assert batched_tier["paired_advantage_budget"] == pytest.approx(
+        {_BASE_V2: 1.19375}
+    )
+    assert batched_tier["paired_advantage_budget"] == pytest.approx(
+        split_tier["paired_advantage_budget"]
+    )
+    assert batched_tier["paired_advantage_updates"] == {
+        _BASE_V2: 2,
+    }
+    assert batched_tier["paired_advantage_updates"] == split_tier[
+        "paired_advantage_updates"
+    ]
+
+    next_plans = (
+        _plan("lru", (b"next-lru", 5, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"next-reuse", 6, "recompute", 0.8)),
+    )
+    batch_decision = batched.select("gpu", "batch-next", next_plans)
+    split_decision = split.select("gpu", "split-next", next_plans)
+    assert batch_decision is not None and split_decision is not None
+    assert batch_decision.expert == split_decision.expert == "reuse_prefix"
+
+
+def test_paired_advantage_same_action_candidates_match_split_feedback() -> None:
+    def run(*, batched: bool) -> Regret2Engine:
+        engine = Regret2Engine()
+        plans = (
+            _plan(
+                "lru",
+                (b"lru-first", 1, "cpu_primary", 0.4),
+                (b"lru-second", 2, "cpu_primary", 0.8),
+            ),
+            _plan(
+                "reuse_prefix",
+                (b"reuse-first", 3, "recompute", 0.8),
+                (b"reuse-second", 4, "recompute", 0.8),
+            ),
+        )
+        _select_and_close(engine, "action", plans)
+        engine.finish_request("action", commit_allowed=True)
+
+        candidates = ((b"lru-first", 0.4, 1), (b"lru-second", 0.8, 2))
+        feedback_groups = (
+            (candidates,)
+            if batched
+            else tuple((candidate,) for candidate in candidates)
+        )
+        for index, group in enumerate(feedback_groups):
+            request_id = f"feedback-{index}"
+            for content_id, cost, epoch in group:
+                assert engine.observe_access(
+                    request_id,
+                    content_id,
+                    source="cpu_primary",
+                    cost=cost,
+                    epoch=epoch,
+                ) == 1
+            engine.finish_request(request_id, commit_allowed=True)
+        return engine
+
+    batched = run(batched=True).state_summary()["tiers"]["gpu"]
+    split = run(batched=False).state_summary()["tiers"]["gpu"]
+
+    assert batched["paired_advantage_budget"] == pytest.approx(
+        {_BASE_V2: 0.6}
+    )
+    assert batched["paired_advantage_budget"] == pytest.approx(
+        split["paired_advantage_budget"]
+    )
+    assert batched["paired_advantage_updates"] == {_BASE_V2: 1}
+    assert batched["paired_advantage_updates"] == split[
+        "paired_advantage_updates"
+    ]
+
+
+def test_shadow_feedback_interleaving_preserves_live_base_action_clock() -> None:
+    def apply_base_action(
+        engine: Regret2Engine,
+        name: str,
+        cost: float,
+        epoch: int,
+    ) -> None:
+        plans = (
+            _plan(
+                "lru",
+                (f"{name}-lru".encode(), epoch, "cpu_primary", cost),
+            ),
+            _plan(
+                "reuse_prefix",
+                (f"{name}-reuse".encode(), epoch + 2, "recompute", 0.8),
+            ),
+        )
+        _select_and_close(engine, f"{name}-action", plans)
+        engine.finish_request(f"{name}-action", commit_allowed=True)
+
+    reference = Regret2Engine()
+    interleaved = Regret2Engine(
+        experts=_THREE_EXPERTS,
+        loss_semantics="physical_hit_cost_v3",
+    )
+    for engine in (reference, interleaved):
+        apply_base_action(engine, "first", 0.4, 1)
+
+    shadow_live = (
+        _plan("lru", (b"shadow-live-lru", 5, "cpu_primary", 0.2)),
+        _plan(
+            "reuse_prefix",
+            (b"shadow-live-reuse", 6, "recompute", 0.8),
+        ),
+    )
+    shadow_plans = shadow_live + (
+        _plan(
+            "expected_recovery_cost",
+            (b"shadow-third", 7, "cpu_primary", 0.1),
+        ),
+    )
+    shadow = interleaved.select(
+        "gpu",
+        "shadow-action",
+        shadow_live,
+        erc_shadow_plans=shadow_plans,
+    )
+    assert shadow is not None
+    assert interleaved.close_applied(
+        shadow.token,
+        shadow.plan.logical_content_ids,
+        shadow.plan.release_units,
+    )
+    interleaved.finish_request("shadow-action", commit_allowed=True)
+
+    for engine in (reference, interleaved):
+        apply_base_action(engine, "second", 0.8, 2)
+
+    for engine in (reference, interleaved):
+        assert engine.observe_access(
+            "second-feedback",
+            b"second-lru",
+            source="cpu_primary",
+            cost=0.8,
+            epoch=2,
+        ) == 1
+        engine.finish_request("second-feedback", commit_allowed=True)
+
+    assert interleaved.observe_access(
+        "shadow-feedback",
+        b"shadow-third",
+        source="cpu_primary",
+        cost=0.1,
+        epoch=7,
+        access_tier="gpu",
+    ) == 1
+    interleaved.finish_request("shadow-feedback", commit_allowed=True)
+
+    for engine in (reference, interleaved):
+        assert engine.observe_access(
+            "first-feedback",
+            b"first-lru",
+            source="cpu_primary",
+            cost=0.4,
+            epoch=1,
+        ) == 1
+        engine.finish_request("first-feedback", commit_allowed=True)
+
+    reference_tier = reference.state_summary()["tiers"]["gpu"]
+    interleaved_tier = interleaved.state_summary()["tiers"]["gpu"]
+    assert interleaved_tier["paired_advantage_budget"][_BASE_V2] == (
+        pytest.approx(reference_tier["paired_advantage_budget"][_BASE_V2])
+    )
+    assert interleaved_tier["paired_advantage_updates"][_BASE_V2] == 2
 
 
 def test_third_expert_uses_only_budget_relative_to_selected_base() -> None:

@@ -140,6 +140,14 @@ class _ActionCandidate:
 
 
 @dataclass
+class _PairedActionClock:
+    # Affine transform of already-ticked actions applied after this action.
+    suffix_scale: float = 1.0
+    suffix_offset: float = 0.0
+    ticked: bool = False
+
+
+@dataclass
 class _AppliedDecision:
     request_id: str
     tier: str
@@ -150,9 +158,13 @@ class _AppliedDecision:
     candidates: dict[bytes, _ActionCandidate]
     remaining: set[bytes]
     applied_seq: int
+    paired_applied_seq: int
     erc_shadow: bool = False
     committed: bool = False
     pending_events: int = 0
+    paired_clocks: dict[str, _PairedActionClock] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -313,6 +325,7 @@ class Regret2Engine:
             }
         self._next_token = 0
         self._sequence = 0
+        self._paired_applied_sequence = 0
         self._selected: OrderedDict[int, _SelectedDecision] = OrderedDict()
         self._selected_by_request: dict[str, set[int]] = {}
         self._actions: OrderedDict[int, _AppliedDecision] = OrderedDict()
@@ -438,6 +451,46 @@ class Regret2Engine:
             and set(REGRET2_EXPERTS).issubset(self._experts)
             and len(self._experts) in {2, 3}
         )
+
+    def _paired_specs(self) -> dict[str, tuple[int, int, str]]:
+        if not self._uses_paired_advantage():
+            return {}
+        lru = self._expert_indices[REGRET2_EXPERTS[0]]
+        reuse = self._expert_indices[REGRET2_EXPERTS[1]]
+        specs = {
+            _BASE_V2_REUSE_OVER_LRU: (lru, reuse, "baseline_v2"),
+        }
+        third = self._expert_indices.get(self._third_expert)
+        if third is not None:
+            specs[_THIRD_ACTIVE_OVER_LRU] = (lru, third, "active")
+            specs[_THIRD_ACTIVE_OVER_REUSE] = (
+                reuse,
+                third,
+                "active",
+            )
+        return specs
+
+    def _new_paired_action_clocks(
+        self,
+        participants: tuple[int, ...],
+        *,
+        erc_shadow: bool,
+    ) -> dict[str, _PairedActionClock]:
+        participant_set = set(participants)
+        return {
+            pair_name: _PairedActionClock()
+            for pair_name, (
+                first,
+                second,
+                _channel,
+            ) in self._paired_specs().items()
+            if {first, second}.issubset(participant_set)
+            and (
+                not erc_shadow
+                or pair_name
+                in {_THIRD_ACTIVE_OVER_LRU, _THIRD_ACTIVE_OVER_REUSE}
+            )
+        }
 
     def _normalized_plans(
         self, plans: tuple[Regret2Plan, ...]
@@ -895,6 +948,14 @@ class Regret2Engine:
             self._erc_shadow_sequence += 1
             shadow_applied_seq = self._erc_shadow_sequence
             self._erc_shadow_applied += 1
+        live_paired_applied_seq = self._paired_applied_sequence
+        if live_disagreement:
+            self._paired_applied_sequence += 1
+            live_paired_applied_seq = self._paired_applied_sequence
+        shadow_paired_applied_seq = self._paired_applied_sequence
+        if selected.erc_shadow_plans:
+            self._paired_applied_sequence += 1
+            shadow_paired_applied_seq = self._paired_applied_sequence
         if terminal is False:
             return True
         if live_disagreement:
@@ -919,7 +980,12 @@ class Regret2Engine:
                 candidates,
                 set(candidates),
                 live_applied_seq,
+                live_paired_applied_seq,
                 committed=terminal is True,
+            )
+            action.paired_clocks = self._new_paired_action_clocks(
+                action.participants,
+                erc_shadow=False,
             )
             self._actions[int(token)] = action
             self._actions_by_request.setdefault(
@@ -941,8 +1007,13 @@ class Regret2Engine:
                 shadow_candidates,
                 set(shadow_candidates),
                 shadow_applied_seq,
+                shadow_paired_applied_seq,
                 erc_shadow=True,
                 committed=terminal is True,
+            )
+            shadow_action.paired_clocks = self._new_paired_action_clocks(
+                shadow_action.participants,
+                erc_shadow=True,
             )
             self._erc_shadow_actions[int(token)] = shadow_action
             self._actions_by_request.setdefault(
@@ -1608,6 +1679,51 @@ class Regret2Engine:
             access_tier=access_tier,
         )
 
+    def _update_paired_action_clock(
+        self,
+        action: _AppliedDecision,
+        pair_name: str,
+        delta: float,
+    ) -> None:
+        clock = action.paired_clocks[pair_name]
+        propagated_delta = clock.suffix_scale * delta
+        earlier_clocks: list[_PairedActionClock] = []
+        for actions in (self._actions, self._erc_shadow_actions):
+            for earlier in actions.values():
+                if (
+                    earlier.tier == action.tier
+                    and earlier.paired_applied_seq
+                    < action.paired_applied_seq
+                    and pair_name in earlier.paired_clocks
+                ):
+                    earlier_clocks.append(earlier.paired_clocks[pair_name])
+
+        if clock.ticked:
+            self._paired_advantages[action.tier][pair_name] += (
+                propagated_delta
+            )
+            for earlier_clock in earlier_clocks:
+                earlier_clock.suffix_offset += propagated_delta
+            return
+
+        # Insert this action before its summarized suffix, regardless of which
+        # feedback request happened to commit first.
+        insertion_offset = (
+            (1.0 - self.decay) * clock.suffix_offset + propagated_delta
+        )
+        self._paired_advantages[action.tier][pair_name] = (
+            self.decay * self._paired_advantages[action.tier][pair_name]
+            + insertion_offset
+        )
+        self._paired_advantage_updates[action.tier][pair_name] += 1
+        clock.ticked = True
+        for earlier_clock in earlier_clocks:
+            earlier_clock.suffix_scale *= self.decay
+            earlier_clock.suffix_offset = (
+                self.decay * earlier_clock.suffix_offset
+                + insertion_offset
+            )
+
     def _commit_events(self, events: tuple[_AttributionEvent, ...]) -> int:
         if not events:
             return 0
@@ -1630,31 +1746,30 @@ class Regret2Engine:
         ]
         feedback_tier_updates = [False] * len(self._tiers)
         active_tier_updates = [False] * len(self._tiers)
-        paired_deltas = [
-            dict.fromkeys(self._paired_advantages[tier], 0.0)
-            for tier in self._tiers
-        ]
-        paired_updates = [set[str]() for _tier in self._tiers]
+        paired_actions: list[
+            dict[
+                tuple[bool, int],
+                tuple[_AppliedDecision, dict[str, float], set[str]],
+            ]
+        ] = [{} for _tier in self._tiers]
         paired_selection = self._uses_paired_advantage()
-        pair_specs: dict[str, tuple[int, int, str]] = {}
-        if paired_selection:
-            lru = self._expert_indices[REGRET2_EXPERTS[0]]
-            reuse = self._expert_indices[REGRET2_EXPERTS[1]]
-            pair_specs[_BASE_V2_REUSE_OVER_LRU] = (
-                lru,
-                reuse,
-                "baseline_v2",
-            )
-            third = self._expert_indices.get(self._third_expert)
-            if third is not None:
-                pair_specs[_THIRD_ACTIVE_OVER_LRU] = (lru, third, "active")
-                pair_specs[_THIRD_ACTIVE_OVER_REUSE] = (
-                    reuse,
-                    third,
-                    "active",
-                )
+        pair_specs = self._paired_specs()
         for event, action in committed:
             tier_index = _TIER_DEPTH[action.tier]
+            action_deltas: dict[str, float] = {}
+            action_updates: set[str] = set()
+            if paired_selection:
+                action_key = (event.erc_shadow, event.token)
+                action_entry = paired_actions[tier_index].setdefault(
+                    action_key,
+                    (
+                        action,
+                        dict.fromkeys(action.paired_clocks, 0.0),
+                        set(),
+                    ),
+                )
+                action_deltas = action_entry[1]
+                action_updates = action_entry[2]
             if event.erc_shadow:
                 candidate_experts = action.candidates[
                     event.logical_content_id
@@ -1663,7 +1778,7 @@ class Regret2Engine:
                     _THIRD_ACTIVE_OVER_LRU,
                     _THIRD_ACTIVE_OVER_REUSE,
                 ):
-                    if pair_name not in paired_deltas[tier_index]:
+                    if pair_name not in action_deltas:
                         continue
                     first, second, _channel = pair_specs[pair_name]
                     if not {first, second}.issubset(action.participants):
@@ -1674,10 +1789,10 @@ class Regret2Engine:
                         or second in candidate_experts
                     ):
                         continue
-                    paired_deltas[tier_index][pair_name] += (
+                    action_deltas[pair_name] += (
                         losses[first] - losses[second]
                     )
-                    paired_updates[tier_index].add(pair_name)
+                    action_updates.add(pair_name)
                 continue
             if event.active_losses is not None:
                 active_participants_by_tier[tier_index].update(
@@ -1691,7 +1806,7 @@ class Regret2Engine:
                 candidate_experts = action.candidates[
                     event.logical_content_id
                 ].experts
-                for pair_name in paired_deltas[tier_index]:
+                for pair_name in action_deltas:
                     first, second, channel = pair_specs[pair_name]
                     if not {first, second}.issubset(action.participants):
                         continue
@@ -1705,10 +1820,10 @@ class Regret2Engine:
                         or second in candidate_experts
                     ):
                         continue
-                    paired_deltas[tier_index][pair_name] += (
+                    action_deltas[pair_name] += (
                         losses[first] - losses[second]
                     )
-                    paired_updates[tier_index].add(pair_name)
+                    action_updates.add(pair_name)
             if event.legacy_losses is not None:
                 feedback_tier_updates[tier_index] = True
                 totals = self._legacy_pending_losses.setdefault(
@@ -1729,13 +1844,19 @@ class Regret2Engine:
                     )
                     state.clean_feedback_counts[expert] += 1
                 state.feedback_updates += 1
-            for pair_name in paired_updates[tier_index]:
-                self._paired_advantages[tier][pair_name] = (
-                    self.decay
-                    * self._paired_advantages[tier][pair_name]
-                    + paired_deltas[tier_index][pair_name]
-                )
-                self._paired_advantage_updates[tier][pair_name] += 1
+            for action, deltas, pair_updates in sorted(
+                paired_actions[tier_index].values(),
+                key=lambda action_entry: action_entry[
+                    0
+                ].paired_applied_seq,
+            ):
+                for pair_name in deltas:
+                    if pair_name in pair_updates:
+                        self._update_paired_action_clock(
+                            action,
+                            pair_name,
+                            deltas[pair_name],
+                        )
         updates = sum(feedback_tier_updates)
 
         for event, action in committed:

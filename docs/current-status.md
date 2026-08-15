@@ -382,3 +382,15 @@ result 与 scorecard 新增逐评分窗口的连续物理复用、总 token 吞�
 `8 passed`，runner/输出资格 `85 passed`，scorecard `10 passed`；受影响 Ruff、compileall 和 diff-check 通过。
 当前唯一任务进入 action-clock paired-feedback：本地实现与 106 项引擎聚焦回归已由实现 Agent 完成，主线先做一次
 关键代码审计，再提交 benchmark 检查点并运行冻结 LongDoc 双臂固定点。
+
+action-clock 首版经独立审计发现跨 feedback transaction 仍重复衰减，未提交、未上云。修复后的 action 在现有
+有界生命周期内保存 paired clock：首次贡献只产生一次衰减 tick，后续候选贡献直接累加；较老 action 的晚到反馈
+通过已摘要的后缀仿射变换插回实际 applied 顺序，不维护独立无界历史。两个红测分别覆盖相同 `second→first`
+事件顺序的 batch/split 和同 action 多候选跨请求，修复后预算与更新次数完全一致；live/shadow 交错不改变正式
+双专家 base budget。Regret2 三个聚焦文件 `108 passed, 2 warnings`，Ruff 和 diff-check 通过。
+
+当前唯一任务是把 benchmark 与 action-clock 两个检查点同步到云端，重新物化 LongDoc/WSS=576/context=8192/
+n800/pressure=1 的同一输入，并依次运行 LRU、`regret2_two`。旧 LRU 输入的 probe prompt 已变化，因此不继承旧
+数值。主要指标是 scored continuous physical reuse；继续条件为 action-clock 相对 LRU/旧双专家不出现超过
+0.5 个百分点的新增退化、吞吐不低于 LRU 的 97%，且输出、scored SSD promotion、event barrier 与 quiescence
+全部有效。若 action 扫描造成热路径退化，先用该 run 的 CPU/dispatch 证据定位，不进入前缀闭包候选。
