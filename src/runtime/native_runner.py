@@ -1085,6 +1085,10 @@ def select_output_probe_target(
             }
         if observed(configured_id):
             return {"target_request_id": configured_id}
+        return {
+            "target_request_id": configured_id,
+            "error": "probe_source_target_not_observed",
+        }
 
     for request in requests:
         request_id = str(request["request_id"])
@@ -1499,12 +1503,25 @@ def build_output_qualification(
         and probe_run.get("comparison_mode")
         == "measured_target_vs_inherited_gpu_reference"
     ):
-        return _build_inherited_output_qualification(
+        qualification = _build_inherited_output_qualification(
             manifest,
             probe_run,
             saver_metrics or {},
         )
+        configured_target = str(probe.get("target_request_id") or "")
+        measured_target = str(probe_run.get("target_request_id") or "")
+        if configured_target and measured_target != configured_target:
+            qualification["invalid_reasons"].append(
+                "probe_target_contract_mismatch"
+            )
+            qualification["valid"] = False
+        return qualification
     invalid_reasons: list[str] = []
+    if isinstance(probe_run, dict):
+        configured_target = str(probe.get("target_request_id") or "")
+        measured_target_id = str(probe_run.get("target_request_id") or "")
+        if configured_target and measured_target_id != configured_target:
+            invalid_reasons.append("probe_target_contract_mismatch")
     reference_rows = (
         probe_run.get("reference_rows", []) if isinstance(probe_run, dict) else []
     )

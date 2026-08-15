@@ -344,6 +344,43 @@ def test_capacity_relative_output_accepts_cold_prime_divergence() -> None:
     }
 
 
+def test_output_qualification_rejects_registered_target_substitution() -> None:
+    manifest = _capacity_relative_manifest()
+    manifest["output_probe"]["target_request_id"] = "registered-target"
+    probe_run = _capacity_probe_run()
+
+    qualification = build_output_qualification(
+        manifest,
+        probe_run,
+        _valid_external_load_telemetry(),
+    )
+
+    assert qualification["valid"] is False
+    assert "probe_target_contract_mismatch" in qualification["invalid_reasons"]
+
+
+def test_inherited_output_qualification_rejects_target_substitution() -> None:
+    manifest = {
+        "output_probe": {
+            "required": True,
+            "target_request_id": "registered-target",
+            "expected_source": "active_cpu_stream",
+        }
+    }
+    probe_run = {
+        "comparison_mode": "measured_target_vs_inherited_gpu_reference",
+        "target_request_id": "substituted-target",
+        "measured_target": {},
+        "reference_target": {},
+        "reference_physical_target": {},
+    }
+
+    qualification = build_output_qualification(manifest, probe_run, {})
+
+    assert qualification["valid"] is False
+    assert "probe_target_contract_mismatch" in qualification["invalid_reasons"]
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     (
@@ -1739,7 +1776,10 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
     results[2]["cached_tokens"] = 0
     assert select_output_probe_target(
         manifest, requests, results, metrics
-    ) == {"target_request_id": "selected"}
+    ) == {
+        "target_request_id": "repeat",
+        "error": "probe_source_target_not_observed",
+    }
 
     manifest["output_probe"]["target_request_id"] = "learn"
     assert select_output_probe_target(

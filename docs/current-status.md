@@ -150,3 +150,19 @@ pair 两端都实际提交计划时才允许更新，不再把缺席专家的零
 `paired_advantage_*` 与 `feedback_tiers`，不保留误导兼容别名。核心反馈、三专家在线规划与应用闭合测试为
 `159 passed, 2 warnings`，Ruff、compileall、diff-check、受保护文件和禁用内容扫描通过。下一步提交、同步云端并
 仅重跑三专家固定点。
+
+云端等价 commit `e54d6e4` 的三专家固定点完成 800/800 请求，但 runner 因 output qualification 不合格返回
+非零，不能进入正式结论。诊断值为：连续物理复用 `405600/625536=64.84%`，已经从跨语义修复前的 `59.84%`
+恢复到接近新二专家 `65.14%`；吞吐 `5773.45 token/s`、mean TTFT `3209.1 ms`、mean dispatch lag
+`1493.1 ms`。ERC 1,971 次机会中 27 次 eligible、实际选择仍为 0；1,861 次被 source guard 拦截。135 次学习
+选择中 13 次 CPU reuse。当前 output 合同声明目标请求 727，但结果实际比较请求 170，且 cold-prime 与 GPU
+reference 一致、与 measured target 不一致；先审计测量目标错位，不把该失败静默归因于策略。
+
+跨语义反馈污染已基本闭合，新的唯一性能瓶颈是：第三专家为了最终不可用的 ERC 候选在 scheduler 热路径执行了
+近两千次 readiness/fallback/risk 规划，造成显著排队并改变 base 动作时序。下一步并行闭合 output qualification
+目标错位和 ERC 热路径调用链，再选择最小结构改革；不重跑当前 commit，不扩容量轴。
+
+output qualification 目标错位已确认为基准测量漏洞：预注册目标 727 未观察到物理复用后，runner 曾静默改测首个
+可用目标 170。现在预注册目标未观察到时直接返回 `probe_source_target_not_observed`，不再替换目标；资格汇总还会
+独立拒绝 probe run 与合同目标 ID 不一致。未预注册目标的通用探针仍可动态选择。相关 70 项 runner bridge 回归
+通过。`e54d6e4` 的输出失败因此仅是无效测量证据，其性能诊断仍不晋级；下一步单独削减 ERC planner 热路径。
