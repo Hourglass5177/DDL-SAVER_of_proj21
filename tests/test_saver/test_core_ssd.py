@@ -26,6 +26,7 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_offload.base import ReqContext
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -37,6 +38,7 @@ from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManage
 from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_metrics
 from src.integration.vllm.offloading.policy import (
     PromotionSourceSlotOffer,
+    SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
 from src.integration.vllm.offloading.ssd_tier import SAVERSSDSecondaryTier
@@ -265,7 +267,7 @@ def test_waiting_allocation_failure_skips_only_queue_head_for_step() -> None:
     assert list(scheduler.running) == [schedulable]
 
 
-def test_store_admission_none_advances_cursor_without_job_or_warning(
+def test_store_admission_none_keeps_cursor_without_job_or_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     advances: list[int] = []
@@ -308,7 +310,7 @@ def test_store_admission_none_advances_cursor_without_job_or_warning(
 
     assert jobs == {}
     assert connector._jobs == {}
-    assert advances == [16]
+    assert advances == []
     assert "cannot store blocks" not in caplog.text
 
 
@@ -615,7 +617,7 @@ def test_last_copy_admission_uses_free_slot_and_skips_native_victim(
         assert tier.lookup(free_incoming, ReqContext("free-slot-published"))
         assert not tier.lookup(skipped_incoming, ReqContext("incoming-skipped"))
         state = coordinator._states[skipped_incoming]
-        assert state.ssd_backing_attempts == 0
+        assert state.ssd_backing_attempts == 1
         assert skipped_incoming not in coordinator._inflight_backing
         assert coordinator.ssd_is_ready(skipped_incoming) is False
         assert tier.stats()["pending_write_bytes"] == 0
@@ -685,7 +687,7 @@ def test_last_copy_admission_all_skip_is_success_without_payload_io(
         assert not tier.lookup(incoming, ReqContext("all-skip-incoming"))
         assert tier.stats()["pending_jobs"] == 0
         assert tier.stats()["pending_write_bytes"] == 0
-        assert coordinator._states[incoming].ssd_backing_attempts == 0
+        assert coordinator._states[incoming].ssd_backing_attempts == 1
         events = [
             json.loads(line)
             for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
@@ -699,6 +701,54 @@ def test_last_copy_admission_all_skip_is_success_without_payload_io(
         assert completion["attempted_blocks"] == 0
         assert completion["intentional_skipped_blocks"] == 1
         assert completion["attempted_key_ids"] == []
+    finally:
+        tier.shutdown()
+
+
+def test_intentional_last_copy_skip_exhausts_retry_before_cpu_eviction(
+    tmp_path,
+):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    victim, incoming = _key(79), _key(80)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+        backing_retry_limit=2,
+    )
+    policy = SAVERAdvisoryCachePolicy(1, coordinator)
+    incoming_block = BlockStatus(1)
+    incoming_block.ref_cnt = 0
+    policy.insert(incoming, incoming_block)
+    coordinator.request_urgent_backing((incoming,))
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=slot_size,
+        coordinator=coordinator,
+        last_copy_admission_enabled=True,
+    )
+    try:
+        tier.submit_store(_job(1, [victim], [0]))
+        assert _finished(tier, 1).success
+
+        tier.submit_store(_job(2, [incoming], [1]))
+        assert _finished(tier, 2).success
+        assert coordinator._states[incoming].ssd_backing_attempts == 1
+        assert coordinator.should_schedule_backing(incoming) is True
+        assert coordinator.can_evict_without_backing(incoming) is False
+        assert policy.evict(1, set()) is None
+
+        tier.submit_store(_job(3, [incoming], [1]))
+        assert _finished(tier, 3).success
+        assert coordinator._states[incoming].ssd_backing_attempts == 2
+        assert coordinator.should_schedule_backing(incoming) is False
+        assert coordinator.can_evict_without_backing(incoming) is True
+        assert policy.evict(1, set()) == [(incoming, incoming_block)]
+        assert tier.lookup(victim, ReqContext("last-copy-retained"))
+        assert not tier.lookup(incoming, ReqContext("backing-failed-open"))
     finally:
         tier.shutdown()
 

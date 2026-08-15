@@ -330,3 +330,17 @@ allocation 失败将队首移入本 step skipped queue 后继续；manager 在�
 只释放自己的 pin、reserved ref 和 consumer，flight reservation 仍由取消完成路径回收。新增三个行为点通过；
 manager 生命周期与 core SSD 两个聚焦文件合计 `93 passed`，Ruff、compileall、补丁正反应用检查、diff-check
 及受保护文件检查通过。下一步只提交、同步并执行上述唯一 LongDoc/LRU fixed point。
+
+云端等价 commit `a82ff61` 的唯一 LongDoc/LRU fixed point 已正式结束，但只通过活性验证，未取得性能候选
+资格：800/800 请求成功，运行时长从 `725.43s` 降至 `152.20s`，最大 dispatch lag 从 `597.35s` 降至
+`200.60ms`，`cannot store blocks` 从 `11,526` 次降至 0，最终五项 quiescence 为零；公平 waiting 扫描与
+schedule-end promotion timeout 因而保留。与此同时，无条件推进失败 store cursor 使连续物理复用从同点历史
+合格 LRU 的 `67.78%` 降至 `379200/625536=60.62%`，固定输出目标 727 也未再次复用，output qualification
+无效。该 run 不能作为正确性或收益结论，失败工件继续保留。
+
+当前唯一任务改为收窄 store fail-open：恢复 `prepare_store=None` 的后续 step 重试但不恢复逐 step warning；
+SSD last-copy 的 intentional skip 改为消耗现有 `ssd_backing_attempts`，达到既有 `backing_retry_limit=2` 后由
+现成的 `retry_exhausted` eviction safety 放行。不得增加新状态、门禁或通用重试器；waiting fairness 与主动
+promotion timeout 保持不变。聚焦状态测试通过后只重跑同一冻结 LongDoc/LRU 输入。继续条件为 800/800、无
+warning storm/600s plateau、目标 727 恢复可复用且 output qualification 有效、连续物理复用至少 `66.78%`、
+吞吐不低于历史 LRU 的 97%；否则停止并只审计剩余单一失败条件，不扩展 RAG、Agent 或二专家。
