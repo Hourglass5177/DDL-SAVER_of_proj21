@@ -660,7 +660,7 @@ def test_plan_tuple_order_is_not_used_as_the_global_expert_index() -> None:
     ).published_decisions == 1
 
 
-def test_paired_advantage_cold_start_and_equal_loss_share_exposure() -> None:
+def test_paired_advantage_cold_start_and_equal_loss_stay_on_lru() -> None:
     engine = Regret2Engine()
     plans = (
         _plan(
@@ -674,13 +674,10 @@ def test_paired_advantage_cold_start_and_equal_loss_share_exposure() -> None:
             (b"reuse-only", 3, "recompute", 0.8),
         ),
     )
-    cold_experts = []
     for index in range(4):
         decision = engine.select("gpu", f"cold-{index}", plans)
-        assert decision is not None
-        cold_experts.append(decision.expert)
+        assert decision is not None and decision.expert == "lru"
         assert engine.discard(decision.token)
-    assert cold_experts == ["lru", "reuse_prefix", "lru", "reuse_prefix"]
 
     _select_and_close(engine, "equal-action", plans)
     engine.finish_request("equal-action", commit_allowed=True)
@@ -701,34 +698,31 @@ def test_paired_advantage_cold_start_and_equal_loss_share_exposure() -> None:
         "enabled": True,
         "requires_lru_participant": True,
         "update": "decay*B+sum(loss_first-loss_second)",
-        "selection": "smooth_weighted",
+        "takeover_threshold": 1.0,
+        "strict_takeover": True,
         "sleeping_experts": True,
-        "eta": 0.5,
     }
     next_decision = engine.select("gpu", "equal-next", plans)
-    assert next_decision is not None
-    assert next_decision.expert == "reuse_prefix"
+    assert next_decision is not None and next_decision.expert == "lru"
 
 
-def test_paired_advantage_changes_share_without_starving_lru() -> None:
+def test_paired_advantage_takeover_threshold_is_strict() -> None:
     engine = Regret2Engine()
-    engine._paired_advantages["gpu"][_BASE_V2] = 2.0
     plans = (
         _plan("lru", (b"threshold-lru", 1, "cpu_primary", 0.2)),
         _plan("reuse_prefix", (b"threshold-reuse", 2, "recompute", 0.8)),
     )
-    selections = []
-    for index in range(100):
-        decision = engine.select("gpu", f"share-{index}", plans)
-        assert decision is not None
-        selections.append(decision.expert)
-        assert engine.discard(decision.token)
+    engine._paired_advantages["gpu"][_BASE_V2] = 1.0
+    exact = engine.select("gpu", "threshold-exact", plans)
+    assert exact is not None and exact.expert == "lru"
+    assert engine.discard(exact.token)
 
-    assert selections.count("reuse_prefix") > selections.count("lru")
-    assert selections.count("lru") > 0
+    engine._paired_advantages["gpu"][_BASE_V2] = 1.1
+    above = engine.select("gpu", "threshold-above", plans)
+    assert above is not None and above.expert == "reuse_prefix"
 
 
-def test_paired_advantage_smooth_share_tracks_drift() -> None:
+def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"drift-lru", 1, "cpu_primary", 0.2)),
@@ -867,7 +861,7 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
     split_tier = split.state_summary()["tiers"]["gpu"]
 
     assert batched_tier["paired_advantage_budget"] == pytest.approx(
-        {_BASE_V2: -0.40625}
+        {_BASE_V2: 1.19375}
     )
     assert batched_tier["paired_advantage_budget"] == pytest.approx(
         split_tier["paired_advantage_budget"]
