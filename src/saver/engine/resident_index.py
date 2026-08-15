@@ -1,9 +1,8 @@
-"""Incremental logical resident candidate index for tier policies.
+"""Logical resident candidate index for tier policies.
 
 The index stores opaque logical content and opaque physical keys.  It never
-stores allocator slots or block IDs.  Plans are read from global incremental
-priority queues, then cropped by caller-owned instantaneous legal state such
-as references and protected keys.  Expected-recovery indexing is opt-in.
+stores allocator slots or block IDs.  Expected-recovery indexing is opt-in;
+online-recovery candidates are ranked from resident groups on demand.
 """
 
 from __future__ import annotations
@@ -12,7 +11,6 @@ import heapq
 import math
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
-from itertools import islice
 from typing import Any
 
 
@@ -227,14 +225,13 @@ class _PriorityQueue:
 
 
 class ResidentCandidateIndex:
-    """Policy-owned, per-tier resident plans without resident table scans."""
+    """Policy-owned, per-tier resident candidate plans."""
 
     def __init__(
         self,
         tiers: Iterable[str] = ("cpu", "ssd"),
         *,
         enable_expected_recovery: bool = False,
-        enable_online_recovery: bool = False,
     ) -> None:
         tier_names = tuple(str(tier).lower() for tier in tiers)
         self._groups: dict[str, dict[Hashable, _ResidentGroup]] = {
@@ -250,12 +247,6 @@ class ResidentCandidateIndex:
         self._recovery_heaps: dict[str, _PriorityQueue] = (
             {tier: _PriorityQueue() for tier in tier_names}
             if self._expected_recovery_enabled
-            else {}
-        )
-        self._online_recovery_enabled = bool(enable_online_recovery)
-        self._online_recovery_heaps: dict[str, _PriorityQueue] = (
-            {tier: _PriorityQueue() for tier in tier_names}
-            if self._online_recovery_enabled
             else {}
         )
         self._event_sequence = 0
@@ -286,8 +277,6 @@ class ResidentCandidateIndex:
             self._value_heaps[tier] = _PriorityQueue()
             if self._expected_recovery_enabled:
                 self._recovery_heaps[tier] = _PriorityQueue()
-            if self._online_recovery_enabled:
-                self._online_recovery_heaps[tier] = _PriorityQueue()
         return tier
 
     @staticmethod
@@ -380,12 +369,6 @@ class ResidentCandidateIndex:
             self._value_priority(group),
             group.version,
         )
-        if self._online_recovery_enabled:
-            self._online_recovery_heaps[tier].set(
-                logical_content_id,
-                self._online_recovery_priority(logical_content_id, group),
-                group.version,
-            )
         self._publish_recovery_priority(tier, logical_content_id, group)
 
     def _publish_recovery_priority(
@@ -515,8 +498,6 @@ class ResidentCandidateIndex:
         if not group.complete:
             self._lru_heaps[tier].remove(logical_content_id)
             self._value_heaps[tier].remove(logical_content_id)
-            if self._online_recovery_enabled:
-                self._online_recovery_heaps[tier].remove(logical_content_id)
             if self._expected_recovery_enabled:
                 self._recovery_heaps[tier].remove(logical_content_id)
         return event
@@ -701,26 +682,17 @@ class ResidentCandidateIndex:
     ) -> ResidentCandidatePlan | None:
         """Return an online probability-first plan without fallback probes."""
 
-        if not self._online_recovery_enabled:
-            return None
         tier = self._tier(tier)
-        heap = self._online_recovery_heaps[tier]
         selected: list[ResidentCandidate] = []
         released = 0
-        for item in heap.iter_ordered():
+        groups = self._online_recovery_groups(tier)
+        for logical_content_id, group in heapq.nsmallest(
+            len(groups),
+            groups,
+            key=lambda item: self._online_recovery_priority(*item),
+        ):
             if released >= required_units:
                 break
-            logical_content_id = item[2]
-            version = item[1]
-            group = self._groups[tier].get(logical_content_id)
-            if (
-                group is None
-                or not group.complete
-                or group.version != version
-                or item[0]
-                != self._online_recovery_priority(logical_content_id, group)
-            ):
-                continue
             candidate = self._snapshot(tier, logical_content_id, group)
             if released + candidate.release_units > required_units:
                 continue
@@ -734,6 +706,15 @@ class ResidentCandidateIndex:
             "expected_recovery_cost", tuple(selected)
         )
 
+    def _online_recovery_groups(
+        self, tier: str
+    ) -> list[tuple[Hashable, _ResidentGroup]]:
+        return [
+            (logical_content_id, group)
+            for logical_content_id, group in self._groups[tier].items()
+            if group.complete
+        ]
+
     def online_recovery_frontier(
         self,
         tier: str,
@@ -745,14 +726,11 @@ class ResidentCandidateIndex:
     ) -> tuple[ResidentCandidate, ...]:
         """Return a bounded, non-mutating probability-first online frontier.
 
-        By default at most ``Q=min(N, max(24, 4*m+8), 64)`` heap nodes are
-        examined.  Callers can tighten both bounds for cheaper planners. ``N``
-        is the queue length and is available in O(1); the resident group table
-        is never iterated.
+        By default the first ``Q=min(N, max(24, 4*m+8), 64)`` complete groups
+        are selected by priority before caller-owned legal filtering.  Callers
+        can tighten both bounds for cheaper planners.
         """
 
-        if not self._online_recovery_enabled:
-            return ()
         if (
             isinstance(selection_count, bool)
             or not isinstance(selection_count, int)
@@ -766,23 +744,17 @@ class ResidentCandidateIndex:
         ):
             return ()
         tier = self._tier(tier)
-        heap = self._online_recovery_heaps[tier]
+        groups = self._online_recovery_groups(tier)
         limit = min(
-            len(heap), max(min_nodes, 4 * selection_count + 8), max_nodes
+            len(groups), max(min_nodes, 4 * selection_count + 8), max_nodes
         )
         candidates: list[ResidentCandidate] = []
-        for item in islice(heap.iter_ordered(), limit):
-            logical_content_id = item[2]
-            version = item[1]
-            group = self._groups[tier].get(logical_content_id)
-            if (
-                group is None
-                or not group.complete
-                or group.version != version
-                or item[0]
-                != self._online_recovery_priority(logical_content_id, group)
-            ):
-                continue
+        frontier = heapq.nsmallest(
+            limit,
+            groups,
+            key=lambda item: self._online_recovery_priority(*item),
+        )
+        for logical_content_id, group in frontier:
             candidate = self._snapshot(tier, logical_content_id, group)
             if legal(candidate):
                 candidates.append(candidate)
@@ -807,7 +779,6 @@ class ResidentCandidateIndex:
         self.__init__(
             tiers,
             enable_expected_recovery=self._expected_recovery_enabled,
-            enable_online_recovery=self._online_recovery_enabled,
         )
 
     def state_summary(self) -> dict[str, Any]:
@@ -833,11 +804,6 @@ class ResidentCandidateIndex:
             for tier, tier_summary in summary["tiers"].items():
                 tier_summary["recovery_queue_entries"] = len(
                     self._recovery_heaps[tier]
-                )
-        if self._online_recovery_enabled:
-            for tier, tier_summary in summary["tiers"].items():
-                tier_summary["online_recovery_queue_entries"] = len(
-                    self._online_recovery_heaps[tier]
                 )
         return summary
 

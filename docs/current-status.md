@@ -184,3 +184,15 @@ nodes `199`，较上一版 `3407` 降 `94.2%`；mean dispatch lag 从 `1493.1` �
 相对冻结二专家，三专家仍出现基础动作闭合差异：二专家/当前三专家 selection 为 `131/74`，applied 为 `60/47`；
 外部 CPU/SSD 恢复块为 `4416/6798` 对 `2926/5668`。因此剩余根因不是 planner 扫描量，而是第三 roster 的稀疏
 两计划事务、反馈/应用闭合或并发时序仍影响基础动作。下一步只做该调用链的单变量根因审计，不重复 run、不扩矩阵。
+
+进一步定位显示 physical gap 几乎完全等于 external promotion gap：二专家比当前三专家多完成 2,620 个外部恢复
+块，即 41,920 tokens；总 physical 差为 41,792 tokens，GPU-local 反而由三专家多 8 blocks。首次 cached-token
+分叉已发生在 warmup request 34，此时客户端 dispatch lag 仍低于 1 ms，说明后期 backlog 是放大结果而非首因。
+根因是三专家从 request 0 起在每次 resident publish/refresh/touch 上持续维护第三个 online-recovery heap，仅服务于
+最终 6 次 planner 读取；真实 access 还会同时 refresh 与 touch，使万级热路径发生额外 priority 聚合和 heap 更新。
+
+当前 checkout 已删除常驻 online-recovery heap、启用开关和摘要兼容字段。online plan/frontier 仅在稀疏 planner
+admission 时按需读取 complete resident groups，保持原 priority、exact units，并严格保持“先取 bounded Q、再 legal
+过滤”的动作空间。246 项 resident/online/feedback/manager/metrics 聚焦回归及最终全仓 `700 passed, 20 warnings`
+通过。该单变量不修 shadow plan 进入 live transaction 的次级语义泄漏；若冻结点 external gap 不恢复，下一步才
+隔离该事务，不同时改两项。

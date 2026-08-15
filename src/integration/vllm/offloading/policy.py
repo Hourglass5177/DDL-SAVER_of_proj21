@@ -582,7 +582,6 @@ class SAVERPolicyCoordinator:
             ("cpu", "ssd"),
             enable_expected_recovery=self.expected_recovery_mode
             in {"plan_only", "direct"},
-            enable_online_recovery=self.expected_recovery_mode == "online",
         )
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._cpu_blocks: dict[OffloadKey, BlockStatus] = {}

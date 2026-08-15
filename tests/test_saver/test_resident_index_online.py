@@ -6,8 +6,8 @@ from src.saver.engine.resident_index import (
 )
 
 
-def test_online_recovery_heap_tracks_publish_refresh_and_touch() -> None:
-    index = ResidentCandidateIndex(enable_online_recovery=True)
+def test_online_recovery_order_tracks_publish_refresh_touch_and_retire() -> None:
+    index = ResidentCandidateIndex()
     shared = ResidentValue(last_access_step=0)
     index.publish_member("cpu", "first", 0, "first-key", 1, shared)
     index.publish_member("cpu", "second", 0, "second-key", 1, shared)
@@ -37,9 +37,16 @@ def test_online_recovery_heap_tracks_publish_refresh_and_touch() -> None:
     assert refreshed is not None
     assert refreshed.logical_content_ids == ("first",)
 
+    index.retire_member("cpu", "first", 0, "first-key")
+    retired = index.online_recovery_plan(
+        "cpu", 1, lambda _candidate: True
+    )
+    assert retired is not None
+    assert retired.logical_content_ids == ("second",)
 
-def test_online_recovery_plan_is_probability_first_and_does_not_scan_groups() -> None:
-    index = ResidentCandidateIndex(enable_online_recovery=True)
+
+def test_online_recovery_plan_is_probability_first() -> None:
+    index = ResidentCandidateIndex()
     values = {
         "lower-risk-expensive": ResidentValue(
             reuse_count=0,
@@ -59,17 +66,6 @@ def test_online_recovery_plan_is_probability_first_and_does_not_scan_groups() ->
             "ssd", content_id, 0, f"{content_id}-key", 1, value
         )
 
-    class _NoResidentTableIteration(dict):
-        def __iter__(self):
-            raise AssertionError("online planning scanned resident groups")
-
-        def items(self):
-            raise AssertionError("online planning scanned resident groups")
-
-        def values(self):
-            raise AssertionError("online planning scanned resident groups")
-
-    index._groups["ssd"] = _NoResidentTableIteration(index._groups["ssd"])
     plan = index.online_recovery_plan(
         "ssd", 1, lambda _candidate: True
     )
@@ -79,41 +75,44 @@ def test_online_recovery_plan_is_probability_first_and_does_not_scan_groups() ->
     assert plan.logical_content_ids == ("lower-risk-expensive",)
 
 
-def test_online_recovery_index_is_opt_in_and_survives_clear() -> None:
-    disabled = ResidentCandidateIndex()
-    disabled.publish_member(
-        "cpu", "disabled", 0, "disabled-key", 1, ResidentValue()
+def test_online_recovery_plan_uses_full_order_and_exact_legal_units() -> None:
+    index = ResidentCandidateIndex()
+    shared = ResidentValue(last_access_step=0)
+    index.publish_member("cpu", "too-large", 0, "large-0", 2, shared)
+    index.publish_member("cpu", "too-large", 1, "large-1", 2, shared)
+    index.publish_member("cpu", "illegal", 0, "illegal-key", 1, shared)
+    index.publish_member("cpu", "selected", 0, "selected-key", 1, shared)
+
+    plan = index.online_recovery_plan(
+        "cpu",
+        1,
+        lambda candidate: candidate.logical_content_id != "illegal",
     )
-    assert disabled.online_recovery_plan(
-        "cpu", 1, lambda _candidate: True
-    ) is None
+
+    assert plan is not None
+    assert plan.release_units == 1
+    assert plan.logical_content_ids == ("selected",)
+
+
+def test_online_recovery_has_no_resident_queue_state_and_survives_clear() -> None:
+    index = ResidentCandidateIndex()
+    assert not hasattr(index, "_online_recovery_enabled")
+    assert not hasattr(index, "_online_recovery_heaps")
     assert "online_recovery_queue_entries" not in (
-        disabled.state_summary()["tiers"]["cpu"]
+        index.state_summary()["tiers"]["cpu"]
     )
 
-    enabled = ResidentCandidateIndex(enable_online_recovery=True)
-    enabled.publish_member(
-        "cpu", "enabled", 0, "enabled-key", 1, ResidentValue()
-    )
-    assert enabled.state_summary()["tiers"]["cpu"][
-        "online_recovery_queue_entries"
-    ] == 1
-
-    enabled.clear()
-
-    assert enabled.state_summary()["tiers"]["cpu"][
-        "online_recovery_queue_entries"
-    ] == 0
-    enabled.publish_member(
+    index.clear()
+    index.publish_member(
         "cpu", "after-clear", 0, "after-clear-key", 1, ResidentValue()
     )
-    assert enabled.online_recovery_plan(
+    assert index.online_recovery_plan(
         "cpu", 1, lambda _candidate: True
     ) is not None
 
 
-def test_online_recovery_frontier_is_bounded_and_does_not_scan_groups() -> None:
-    index = ResidentCandidateIndex(enable_online_recovery=True)
+def test_online_recovery_frontier_is_bounded_before_legal_filtering() -> None:
+    index = ResidentCandidateIndex()
     for ordinal in range(300):
         index.publish_member(
             "cpu",
@@ -124,17 +123,6 @@ def test_online_recovery_frontier_is_bounded_and_does_not_scan_groups() -> None:
             ResidentValue(last_access_step=ordinal),
         )
 
-    class _NoResidentTableIteration(dict):
-        def __iter__(self):
-            raise AssertionError("online frontier scanned resident groups")
-
-        def items(self):
-            raise AssertionError("online frontier scanned resident groups")
-
-        def values(self):
-            raise AssertionError("online frontier scanned resident groups")
-
-    index._groups["cpu"] = _NoResidentTableIteration(index._groups["cpu"])
     frontier = index.online_recovery_frontier(
         "cpu", 1, lambda _candidate: True
     )
@@ -155,3 +143,10 @@ def test_online_recovery_frontier_is_bounded_and_does_not_scan_groups() -> None:
 
     assert len(greedy_frontier) == 32
     assert len(exact_frontier) == 64
+
+    filtered = index.online_recovery_frontier(
+        "cpu",
+        1,
+        lambda candidate: candidate.logical_content_id == "content-24",
+    )
+    assert filtered == ()
