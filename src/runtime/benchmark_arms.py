@@ -119,20 +119,6 @@ class BenchmarkArm:
                 ("lru", "reuse_prefix"),
                 "off",
             ),
-            "regret2_three": (
-                "Three-expert SAVER candidate",
-                "regret2",
-                "v2",
-                "physical_hit_cost_v3",
-                4.5,
-                "off",
-                (),
-                False,
-                0.0,
-                "exact",
-                ("lru", "reuse_prefix", "scan_lru2_frontier"),
-                "off",
-            ),
         }.get(self.arm_id)
         if signature != expected:
             raise ValueError(
@@ -176,21 +162,6 @@ _ARMS = {
         expected_recovery_online_risk_budget=0.0,
         expected_recovery_online_planner="exact",
         expert_roster=("lru", "reuse_prefix"),
-    ),
-    "regret2_three": BenchmarkArm(
-        arm_id="regret2_three",
-        display_name="Three-expert SAVER candidate",
-        policy="regret2",
-        regret2_selection_semantics="v2",
-        regret2_loss_semantics="physical_hit_cost_v3",
-        regret2_third_expert_prior=4.5,
-        expected_recovery_mode="off",
-        expected_recovery_direct_tiers=(),
-        expected_recovery_direct_pareto=False,
-        expected_recovery_online_risk_budget=0.0,
-        expected_recovery_online_planner="exact",
-        expert_roster=("lru", "reuse_prefix", "scan_lru2_frontier"),
-        prefix_closure_mode="off",
     ),
 }
 

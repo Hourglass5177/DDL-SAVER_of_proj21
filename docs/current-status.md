@@ -9,12 +9,12 @@
   before/at/after 与 overflow。
 - `trace_request_count=160` 仅用于 smoke；`>=800` 才标记 `reportable`。正式 scorecard 只接受 reportable
   workload。
-- `lru`、`regret2_two`、`regret2_three` 由唯一 arm registry 定义；`native_profile` 提供公共 runtime profile，
+- `lru`、`regret2_two` 由唯一 arm registry 定义；`native_profile` 提供公共 runtime profile，
   `native_runner` 不接受自由 policy、容量或 server 参数。
-- `regret2_three` 当前候选为 `scan_lru2_frontier`：它从 GPU 原生有界窗口或 CPU/SSD 两个现有队列的有界
-  头部识别 one-shot 扫描污染，不新增常驻队列或恢复规划器；正式云端 8+2 性能矩阵尚未运行。
+- `expected_recovery_cost` 保留为未注册的实验实现；ERC、`scan_lru2` 与 `scan_lru2_frontier` 均未达到正式候选
+  条件，当前不存在第三正式 arm。新的第三专家只有在代表场景证明动作独立性和净收益后才重新注册。
 - 旧 `chain`、offline replay、competition runner 已废弃并从活跃实现删除；历史只保留在 Git。
-- `run_business_benchmark.py` 是唯一 8+2 matrix driver：按场景、10 点和三臂生成 plan，候选臂依赖同点 LRU，
+- `run_business_benchmark.py` 是唯一 8+2 matrix driver：按场景、10 点和两臂生成 plan，学习臂依赖同点 LRU，
   结果完成后生成 `scorecard.json`。
 - native 输入以 bytes 稳定读取并持久化到 `inputs/`；全部 request terminal 之后，还必须出现
   `native_run_quiescent`，且 active/transfer/tier pending/primary inflight/promotion 全为零，才冻结 `events/`；
@@ -43,9 +43,8 @@
   解耦。只有全部 loaded key 都有无冲突的验证位置时才授予 `full_prefix`；位置缺失、重复冲突或不完整 batch
   均降为 `load_batch_only`。这同时覆盖多 KV-group、异步 pending→ready 重试和逆序 lookup，promotion scan/plan
   不得用派生顺序覆盖上游位置。
-- 三专家 Regret2 使用相对 LRU 的 paired advantage：第三专家在独立 shadow lane 学习，累计优势严格超过一个
-  完整动作损失单位后才接管；接管前不改变基础二专家选择、反馈或时序。正式 roster 按专家名识别，顺序不影响
-  语义；`scan_lru2_frontier` 使用 `physical_hit_cost_v3` 比较实际物理命中与恢复深度。
+- Regret2 正式主线只包含 LRU 与 reuse-prefix 两个专家；相对 LRU 的 paired advantage、完整反馈事务和三级
+  last-copy 放置继续保留。第三专家 shadow lane 与 ERC paired budget 仍是实验能力，不进入正式矩阵。
 
 ## 本地检查
 
@@ -282,3 +281,28 @@ CPU/SSD 从现有 LRU/value 两个队列各取最多 64 个头部 group，再与
 名称、telemetry 与专属测试已删除。架构子 Agent 完成 `224 passed, 2 warnings` 的相关回归、8 项 frontier
 用例复跑及 Ruff/compileall/diff-check；主审确认读取上限、base inclusion、GPU 全窗口、last-copy 分区和惰性
 fallback 均符合书面设计。下一步只同步并运行同一冻结诊断。
+
+云端 `scan_lru2_frontier` 冻结诊断已合格完成 800/800 请求，但扫描抗性第三专家按停止条件正式 no-go。
+计划覆盖 `164/164=100%`，strict-new 仍仅 `1/164=0.61%`，GPU 为 `0/146`，实际选择为 0；扩大到完整
+原生 window 后仍与 LRU/reuse victim set 高度相关，排除了 v1“候选并集过窄”这一最后可修结构根因。
+该 run 的 output、event barrier 与 tier pressure 均合格，连续物理复用
+`350640/625536=56.05%`、吞吐 `5920.36 token/s`、mean TTFT `2535.0 ms`、外部 KV 加权访问延迟
+`949.7 us/block`；相对冻结二专家 physical 明显退化且第三专家从未接管，不能形成收益交换。
+
+当前唯一任务改为删除 `scan_lru2`/`scan_lru2_frontier` 活跃实现、测试、telemetry 和正式 arm，不保留兼容
+别名；`expected_recovery_cost` 仍仅作为历史实验代码，不恢复为正式候选。正式学习主线回到
+`regret2_two`。清理后先跑受影响 arm/matrix/runner/Regret2 回归并更新稳定文档，再从 8 个业务场景选择
+LongDoc、RAG、Agent 各一个固定点比较 LRU 与二专家，定位跨场景共同瓶颈；未来新专家必须使用与
+recency/frequency 不同的信号，不能再换一种 LRU-2/TinyLFU/SIEVE 排序继续试。
+
+上述清理已完成：删除失败 scan 专家的活跃实现、resident frontier、telemetry、正式 arm 和专属测试，净减少
+约千行；8+2 workload、10 点容量轴、五指标 scorecard 与 ERC 实验实现均保留。正式矩阵现为
+`10 scenarios × 10 points × 2 arms = 200 runs`。核心受影响回归 `248 passed, 2 warnings`，ERC/v3 与完整
+8+2 workload 补充回归 `134 passed, 2 warnings`，Ruff、compileall、runner help、diff-check 和受保护文件检查
+通过。
+
+当前唯一任务是从 LongDoc、RAG、Agent 三类中各选一个相同资源档的代表容量点，仅比较继承 LRU 与当前
+`regret2_two`。主要指标为连续物理复用率和跨请求有效前缀闭合，辅助观察吞吐、外部访问延迟和资源；目标不是
+立即形成正式矩阵结论，而是找出至少两个场景共同出现的动作或反馈瓶颈。若三个场景没有共同缺陷，则按场景分别
+保留证据，不强造统一修复；若出现共同缺陷，只对该单点结构做一次最便宜的候选验证，收益至少 `+1.0` 个命中
+百分点、吞吐退化不超过 `3%`，否则停止该方向。

@@ -22,7 +22,7 @@ from .scenario_scorecard import NativeResult
 
 MATRIX_PLAN_SCHEMA_VERSION = "saver.business-matrix-plan.v3"
 MATRIX_SCENARIOS = (*BUSINESS_SCENARIO_IDS, *BUSINESS_GUARDRAIL_IDS)
-MATRIX_ARMS = ("lru", "regret2_two", "regret2_three")
+MATRIX_ARMS = ("lru", "regret2_two")
 
 
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:

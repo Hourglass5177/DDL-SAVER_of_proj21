@@ -24,13 +24,12 @@
 
 ## 正式矩阵
 
-每个场景在同一组固定轴上都运行三臂：
+每个场景在同一组固定轴上都运行两臂：
 
 | arm ID | 注册合同 |
 |---|---|
 | `lru` | Common last-copy LRU |
 | `regret2_two` | 原始二专家 Regret2：`lru` + `reuse_prefix`，selection v2、loss `recovery_cost_v2` |
-| `regret2_three` | 三专家 SAVER candidate：增加 `scan_lru2_frontier` one-shot shield，selection v2、loss `physical_hit_cost_v3` |
 
 每个场景、每个容量点都记录同一组五个 headline 指标，不跨场景平均：
 
@@ -64,8 +63,8 @@
 - `pressure_intensity`：`0.5 / 1.0 / 2.0`。
 
 `160` 只用于 smoke 和退化诊断，不能进入正式 scorecard；`>=800` 才是 `reportable`。矩阵 driver 在一个
-固定轴组合内跑完所有场景、10 个容量点和三臂；默认顺序为 LRU、二专家、三专家，候选臂必须先有同点 LRU
-结果；完整矩阵在一个固定 tier/轴组合为 10 × 10 × 3 = 300 个 native run。
+固定轴组合内跑完所有场景、10 个容量点和两臂；默认顺序为 LRU、二专家，候选臂必须先有同点 LRU
+结果；完整矩阵在一个固定 tier/轴组合为 10 × 10 × 2 = 200 个 native run。
 
 全局 arrival offset、warmup/score/cooldown 窗口和 phase barrier 都属于 canonical manifest；窗口不能重置
 trace 时钟。只有 manifest 绑定的 score request IDs 进入 headline 物理指标。
@@ -100,6 +99,6 @@ python -m experiments.run_business_benchmark \
 ```
 
 `--catalog` 和 `--arm` 可重复以运行注册子集；省略时分别选择完整 8+2 与
-`lru/regret2_two/regret2_three`。输出根目录必须在仓库外。矩阵完成后才生成 `scorecard.json`；中断恢复必须
+`lru/regret2_two`。输出根目录必须在仓库外。矩阵完成后才生成 `scorecard.json`；中断恢复必须
 保留完整结果目录；恢复时直接核对场景、容量点、arm、profile 和完成状态。`--logical-block-bytes` 应替换为
 实际校准的单个完整逻辑 KV block 字节数。

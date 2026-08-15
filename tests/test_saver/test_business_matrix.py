@@ -24,7 +24,7 @@ from src.runtime.business_matrix import (
 _RUNTIME_CONTRACT = {"logical_block_bytes": 256, "git_commit": "fixture"}
 
 
-def test_full_registered_plan_is_exactly_ten_scenarios_by_ten_points_by_three_arms():
+def test_full_registered_plan_is_exactly_ten_scenarios_by_ten_points_by_two_arms():
     plan = build_business_matrix_plan(
         tier_profile_id="tier-b16-g160-c192-s224",
         context_limit=8192,
@@ -38,16 +38,16 @@ def test_full_registered_plan_is_exactly_ten_scenarios_by_ten_points_by_three_ar
     assert plan["reportable"] is True
     assert plan["complete_scorecard_matrix"] is True
     assert len(plan["working_set_sweep"]) == 10
-    assert len(plan["runs"]) == 10 * 10 * 3
+    assert len(plan["runs"]) == 10 * 10 * 2
     assert len(
         {
             (run["scenario_id"], run["point_id"], run["arm_id"])
             for run in plan["runs"]
         }
     ) == len(plan["runs"])
-    first_three = plan["runs"][:3]
-    assert [run["arm_id"] for run in first_three] == list(MATRIX_ARMS)
-    assert len({run["point_id"] for run in first_three}) == 1
+    first_two = plan["runs"][:2]
+    assert [run["arm_id"] for run in first_two] == list(MATRIX_ARMS)
+    assert len({run["point_id"] for run in first_two}) == 1
 
 
 def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
@@ -59,7 +59,7 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
             pressure_intensity=1.0,
             runtime_contract=_RUNTIME_CONTRACT,
             scenario_ids=("longdoc",),
-            arm_ids=("regret2_three",),
+            arm_ids=("regret2_two",),
         )
     with pytest.raises(ValueError, match="LRU first"):
         build_business_matrix_plan(
@@ -69,7 +69,7 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
             pressure_intensity=1.0,
             runtime_contract=_RUNTIME_CONTRACT,
             scenario_ids=("longdoc",),
-            arm_ids=("regret2_three", "lru"),
+            arm_ids=("regret2_two", "lru"),
         )
 
     plan = build_business_matrix_plan(
@@ -79,14 +79,14 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
         pressure_intensity=1.0,
         runtime_contract=_RUNTIME_CONTRACT,
         scenario_ids=("longdoc",),
-        arm_ids=("lru", "regret2_three"),
+        arm_ids=("lru", "regret2_two"),
     )
     assert plan["reportable"] is False
     assert plan["complete_scorecard_matrix"] is False
     assert len(plan["runs"]) == 20
 
 
-def test_single_working_set_point_keeps_three_arms_but_is_not_a_scorecard():
+def test_single_working_set_point_keeps_two_arms_but_is_not_a_scorecard():
     plan = build_business_matrix_plan(
         tier_profile_id="tier-b16-g160-c192-s224",
         context_limit=8192,
@@ -99,7 +99,7 @@ def test_single_working_set_point_keeps_three_arms_but_is_not_a_scorecard():
     assert plan["working_set_sweep"] == [160]
     assert plan["arm_order"] == list(MATRIX_ARMS)
     assert plan["complete_scorecard_matrix"] is False
-    assert len(plan["runs"]) == len(MATRIX_SCENARIOS) * 3
+    assert len(plan["runs"]) == len(MATRIX_SCENARIOS) * 2
 
 
 def test_working_set_point_must_be_registered_for_the_tier():
@@ -196,12 +196,12 @@ def test_native_command_exposes_only_registered_runtime_controls(tmp_path: Path)
         manifest_path=tmp_path / "manifest.json",
         event_path=tmp_path / "events.jsonl",
         output_dir=tmp_path / "result",
-        arm_id="regret2_three",
+        arm_id="regret2_two",
         reference_result=tmp_path / "lru" / "result.json",
     )
 
     assert command[1:3] == ["-m", "src.runtime.native_runner"]
-    assert command[command.index("--arm") + 1] == "regret2_three"
+    assert command[command.index("--arm") + 1] == "regret2_two"
     assert "--reference-result" in command
     assert "--policy" not in command
     assert "--request-rate" not in command

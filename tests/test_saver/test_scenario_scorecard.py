@@ -24,7 +24,7 @@ from src.runtime.scenario_scorecard import (
 from src.runtime.system_metrics import summarize_resource_samples
 
 _SWEEP = (144, 160, 176, 336, 352, 368, 560, 576, 592, 704)
-_ARMS = ("lru", "regret2_two", "regret2_three")
+_ARMS = ("lru", "regret2_two")
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -509,14 +509,11 @@ def complete_matrix(tmp_path_factory) -> list[NativeResult]:
                 throughput = {
                     "lru": 100.0,
                     "regret2_two": 90.0,
-                    "regret2_three": 110.0,
                 }[arm_id]
                 latency = (
                     None
                     if scenario == "guardrail-seeded-no-reuse"
-                    else {"lru": 10.0, "regret2_two": 11.0, "regret2_three": 9.0}[
-                        arm_id
-                    ]
+                    else {"lru": 10.0, "regret2_two": 11.0}[arm_id]
                 )
                 specs.append(
                     _native_run(
@@ -546,20 +543,18 @@ def test_complete_scorecard_reports_five_metrics_per_scenario_without_averaging(
     assert capacity["absolute"] == {
         "lru": 704,
         "regret2_two": 576,
-        "regret2_three": 704,
     }
-    assert capacity["vs_lru_factor"]["regret2_three"] == 1.0
-    assert capacity["vs_regret2_two_factor"]["regret2_three"] == pytest.approx(
-        704 / 576
+    assert capacity["vs_lru_factor"]["regret2_two"] == pytest.approx(
+        576 / 704
     )
     point = group["points"][0]
-    assert point["cache_hit_rate"]["absolute"]["regret2_three"] == 1.0
+    assert point["cache_hit_rate"]["absolute"]["regret2_two"] == 1.0
     assert point["total_token_throughput"]["vs_lru_relative"][
-        "regret2_three"
-    ] == pytest.approx(0.10)
+        "regret2_two"
+    ] == pytest.approx(-0.10)
     assert point["external_kv_access_latency"]["absolute"][
-        "regret2_three"
-    ] == 9.0
+        "regret2_two"
+    ] == 11.0
     assert point["resource_usage"]["rss_peak_bytes"]["absolute"]["lru"] == 1024
 
     no_reuse = scorecard["scenarios"]["guardrail-seeded-no-reuse"]["groups"][0]

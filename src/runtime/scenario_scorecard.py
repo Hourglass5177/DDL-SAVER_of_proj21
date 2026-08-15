@@ -30,7 +30,7 @@ from .benchmark_arms import (
 from .system_metrics import summarize_resource_samples
 
 SCORECARD_SCHEMA_VERSION = "saver.business-scenario-scorecard.v3"
-STRATEGIES = ("lru", "regret2_two", "regret2_three")
+STRATEGIES = ("lru", "regret2_two")
 EXPECTED_SCENARIOS = (*BUSINESS_SCENARIO_IDS, *BUSINESS_GUARDRAIL_IDS)
 
 # Pre-registered capacity qualification.  The primary objective is continuous
@@ -736,7 +736,7 @@ def _metric_comparison(
 
 def _assert_same_point(arms: Mapping[str, _Run]) -> None:
     if set(arms) != set(STRATEGIES):
-        raise ValueError("every native point requires exactly three registered arms")
+        raise ValueError("every native point requires exactly two registered arms")
     runs = [arms[arm] for arm in STRATEGIES]
     reference = runs[0]
     for run in runs[1:]:
@@ -752,7 +752,7 @@ def _assert_same_point(arms: Mapping[str, _Run]) -> None:
             or run.result.get("tokenized_trace_measurement")
             != reference.result.get("tokenized_trace_measurement")
         ):
-            raise ValueError("three native arms do not share one point identity")
+            raise ValueError("two native arms do not share one point identity")
 
 
 def _sweep_values(run: _Run) -> tuple[int, ...]:

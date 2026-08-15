@@ -96,14 +96,14 @@ def test_formal_cli_accepts_only_registered_arm_and_common_profile_fields(tmp_pa
         "--logical-block-bytes",
         "256",
     ]
-    args = parse_args([*base, "--arm", "regret2_three"])
-    assert args.arm == "regret2_three"
+    args = parse_args([*base, "--arm", "regret2_two"])
+    assert args.arm == "regret2_two"
     assert args.logical_block_bytes == 256
 
     with pytest.raises(SystemExit):
         parse_args([*base, "--policy", "regret2"])
     with pytest.raises(SystemExit):
-        parse_args([*base, "--arm", "regret2_three", "--server-arg=--enforce-eager"])
+        parse_args([*base, "--arm", "regret2_two", "--server-arg=--enforce-eager"])
 
 
 def test_registered_geometry_converts_exact_logical_blocks_to_bytes():
@@ -160,7 +160,7 @@ def test_registered_profiles_fit_real_requests_not_the_model_ceiling(
     )
 
 
-@pytest.mark.parametrize("arm_id", ["lru", "regret2_two", "regret2_three"])
+@pytest.mark.parametrize("arm_id", ["lru", "regret2_two"])
 def test_server_command_receives_the_exact_registered_arm(
     tmp_path: Path,
     arm_id: str,
@@ -200,7 +200,7 @@ def test_server_command_receives_the_exact_registered_arm(
 
 
 def test_run_contract_binds_arm_profile_and_workload_without_paths():
-    arm = arm_by_id("regret2_three")
+    arm = arm_by_id("regret2_two")
     profile = _profile()
     manifest = _manifest()
     snapshot = argparse.Namespace(
@@ -216,13 +216,9 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
         manifest=manifest,
     )
 
-    assert contract["benchmark_arm_id"] == "regret2_three"
+    assert contract["benchmark_arm_id"] == "regret2_two"
     assert contract["run_profile"] == profile.as_dict()
-    assert contract["expert_roster"] == [
-        "lru",
-        "reuse_prefix",
-        "scan_lru2_frontier",
-    ]
+    assert contract["expert_roster"] == ["lru", "reuse_prefix"]
     assert contract["expected_recovery_mode"] == "off"
     assert contract["prefix_closure_mode"] == "off"
     assert "trace_path" not in contract

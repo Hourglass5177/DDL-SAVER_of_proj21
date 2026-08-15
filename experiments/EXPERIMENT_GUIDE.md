@@ -7,7 +7,7 @@ business_*.py 注册表 → canonical materialize → run_business_benchmark
 → native_runner → vLLM/SAVER → scenario scorecard
 ```
 
-正式 arm 只有 `lru`、`regret2_two`、`regret2_three`。旧 `chain`、offline replay、competition runner 已废弃并从
+正式 arm 只有 `lru`、`regret2_two`。旧 `chain`、offline replay、competition runner 已废弃并从
 活跃实现删除，历史只保留在 Git。
 
 ## 1. 注册 workload 与矩阵
@@ -32,13 +32,12 @@ python -m experiments.workload_generation \
   --output-dir tmp/workloads
 ```
 
-正式矩阵固定以下三臂：
+正式矩阵固定以下两臂：
 
 | ID | 注册语义 |
 |---|---|
 | `lru` | Common last-copy LRU |
 | `regret2_two` | 原始二专家 Regret2 |
-| `regret2_three` | 三专家 SAVER candidate，含 `scan_lru2_frontier` one-shot shield，受有界 GPU victim window 限制 |
 
 容量轴由 tier profile 注册，两个 profile 各 10 点：
 
@@ -46,9 +45,7 @@ python -m experiments.workload_generation \
 - `tier-b16-g512-c1024-s2048`：`480, 512, 544, 1472, 1536, 1600, 3456, 3584, 3712, 3840`。
 
 `trace_request_count=160` 只用于 smoke；`800/1600/2400/3000` 才可 report。完整 8+2 scorecard 还要求
-所有场景、所有 10 点和三臂均完成。
-
-第三专家已注册进入有界 GPU victim window；正式云端 8+2 性能矩阵尚未运行，不能据此宣称收益。
+所有场景、所有 10 点和两臂均完成。
 
 ## 2. 规划、运行与单点入口
 
@@ -66,9 +63,9 @@ python -m experiments.run_business_benchmark \
   --plan-only
 ```
 
-确认 plan 后去掉 `--plan-only` 执行。默认 `--catalog all` 和全部三臂；`--catalog`、`--arm` 可重复选择
+确认 plan 后去掉 `--plan-only` 执行。默认 `--catalog all` 和全部两臂；`--catalog`、`--arm` 可重复选择
 注册子集。`--output-root` 必须在仓库外；driver 要求源码树干净，并把未完成 attempt 放在自有 scratch 中。
-完整矩阵在一个固定 tier/轴组合执行 300 个 native run；`--logical-block-bytes` 必须换成实际校准值。
+完整矩阵在一个固定 tier/轴组合执行 200 个 native run；`--logical-block-bytes` 必须换成实际校准值。
 当前文档只定义复现入口和证据门槛，不代表矩阵已有性能结果。
 
 单点 native runner 的真实参数是：
@@ -86,7 +83,7 @@ python -m src.runtime.native_runner \
 
 runner 只从 `--arm` 查 registry，并从 manifest/模型/仓库/环境/SSD 构造 common profile。不存在自由
 `--policy`、容量、request rate、server argument 或专家参数；候选只把 `--arm` 改为
-`regret2_two` 或 `regret2_three`，矩阵 driver 负责先验证同点 LRU。
+`regret2_two`，矩阵 driver 负责先验证同点 LRU。
 
 ## 3. 五指标 scorecard
 
@@ -116,7 +113,7 @@ samples 重算 throughput、physical、外部 KV latency 与 resources。恢复�
 ## 5. active-KV +1
 
 active-KV 是独立的单请求 +1 赛道，不进入 8+2 catalog 或 business scorecard。其 workload、输出 oracle、
-scratch geometry 和资格应单独记录；不得把 active-KV 的上下文扩展或额外资源与三臂策略结果相乘。
+scratch geometry 和资格应单独记录；不得把 active-KV 的上下文扩展或额外资源与两臂策略结果相乘。
 business common profile 固定关闭 active-KV streaming。
 
 ## 6. 发布前本地检查

@@ -2,9 +2,8 @@
 
 正式链路固定为：注册 workload → business matrix driver → registry arm → common native profile →
 vLLM/SAVER → raw scorecard。运行前准备 Linux/CUDA、锁定的 vLLM 0.23.0、本地模型快照和仓库补丁。
-正式 arm 只有 `lru`、`regret2_two`、`regret2_three`；旧 `chain`、offline replay、competition runner 已废弃并
-从活跃实现删除，历史只查 Git。`regret2_three` 当前注册 `scan_lru2_frontier` 并保持有界 GPU victim window；正式云端
-8+2 性能矩阵尚未运行，不能把注册或本地检查写成收益。
+正式 arm 只有 `lru`、`regret2_two`；旧 `chain`、offline replay、competition runner 已废弃并
+从活跃实现删除，历史只查 Git。
 
 ## 物化 workload
 
@@ -56,11 +55,11 @@ python -m experiments.run_business_benchmark \
   --logical-block-bytes 1048576
 ```
 
-`--catalog`、`--arm` 可重复选择注册子集；省略时分别为完整 8+2 与 `lru`、`regret2_two`、
-`regret2_three`。`--max-runs` 只限制本次执行量，不能把不完整矩阵当作 scorecard。正式 scorecard 要求
-10 个容量点、三臂和全部 8+2 场景，且 `--trace-request-count >= 800`。
+`--catalog`、`--arm` 可重复选择注册子集；省略时分别为完整 8+2 与 `lru`、`regret2_two`。
+`--max-runs` 只限制本次执行量，不能把不完整矩阵当作 scorecard。正式 scorecard 要求
+10 个容量点、两臂和全部 8+2 场景，且 `--trace-request-count >= 800`。
 
-相同点只允许 arm 改变。三臂的完整参数来自 registry，不能通过命令行改 policy、专家、recovery、GPU/CPU/SSD
+相同点只允许 arm 改变。两臂的完整参数来自 registry，不能通过命令行改 policy、专家、recovery、GPU/CPU/SSD
 容量或任意 server argument。`native_runner --help` 的实际单点命令为：
 
 ```bash
@@ -108,7 +107,7 @@ completion 即使直接令现有计数归零，也由 one-shot latch 强制执�
 
 active-KV 是独立的单请求赛道，不是 8+2 的第 11 个场景。它使用独立 workload、容量/输出 oracle 和资格
 记录；不能把 active-KV 的上下文倍数、额外 GPU scratch 或输出结果乘入 business matrix，也不能把它归因于
-`regret2_two`/`regret2_three`。本 business runner 的 common profile 固定 `active_kv_streaming=false`；
+`regret2_two`。本 business runner 的 common profile 固定 `active_kv_streaming=false`；
 active-KV 复现应沿其专用注册入口执行。
 
 ## 本地检查

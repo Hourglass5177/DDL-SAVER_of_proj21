@@ -1,6 +1,6 @@
 # 策略接口
 
-正式 arm 只有 `lru`、`regret2_two`、`regret2_three`。旧 `chain`、offline replay 与 competition runner
+正式 arm 只有 `lru`、`regret2_two`。旧 `chain`、offline replay 与 competition runner
 已废弃并从活跃实现删除；历史只通过 Git 追溯。
 
 策略输入只包含当前可见事实：vLLM 不透明内容键、完整 KV group、逻辑 prefix 位置、LRU 顺序、
@@ -26,16 +26,13 @@ clean 才允许提交、abort 删除动作。其他 request 的完整 access 形
 request clean 提交、abort rearm。恢复成本相对 recompute 归一化，缺失成本和逻辑重计算世代失配只 censor，不写成零损失。
 CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给出的有界victim集合内排序。
 
-`regret2_three` 沿用上述合同并登记 `scan_lru2_frontier` 第三专家。它从 GPU 原生窗口或 CPU/SSD 两个现有
-队列各最多 64 个头节点生成等释放单位计划，用倒数第二次真实访问时刻优先淘汰 one-shot 扫描内容；不新增
-常驻队列，GPU 仍不越出 vLLM 提供的有界 victim window。该注册不等于性能收益，正式云端 8+2 矩阵尚未运行。
-
 `expected_recovery_cost` 有 `shadow`、`plan_only`、`online`、`direct` 四种显式模式。`shadow` 保留完整
 clean/abort ledger，只评价不接管；`online` 只在成熟且非深层压力状态下参与 GPU 选择，并不得接管 CPU
-last-copy 或绕过 placement legality；`direct` 仅用于诊断。普通 CPU promotion 必须先选择全局 backing-safe
-完整组；实验性 destructive promotion 默认关闭，启用时也只能删除完整、未引用、未保护且 cold one-shot 的组。
+last-copy 或绕过 placement legality；`direct` 仅用于诊断。该实现只保留为实验路径，不属于正式 registry arm。
+普通 CPU promotion 必须先选择全局 backing-safe 完整组；实验性 destructive promotion 默认关闭，启用时也
+只能删除完整、未引用、未保护且 cold one-shot 的组。
 
-第三专家接管阈值前的样本使用独立 shadow action、candidate index、event lane、容量和序列。它与 live
+实验 ERC 接管阈值前的样本使用独立 shadow action、candidate index、event lane、容量和序列。它与 live
 二专家事务共享同一个 exact-applied 事实，但不得参与 live supersession，不得阻塞 live feedback，不得淘汰或
 占满 live ledger，也不得修改基础二专家 score、选择计数和 paired budget。shadow 容量不足时只丢弃该样本。
 
@@ -44,9 +41,9 @@ payload、SSD catalog、ref count 或异步任务状态。
 
 默认 prefix-closure `off` 时，`lru` 不注册 GPU APC hook。显式 `shadow` 可为三种模式注册
 adapter-only observation/readiness 回调，但这些回调不得调用 `begin_request/_observe_order/touch` 等 live
-feedback，也不得改变 admission、victim、placement takeover 或专家状态。`regret2_two` 与 `regret2_three` 仅在
+feedback，也不得改变 admission、victim、placement takeover 或专家状态。`regret2_two` 仅在
 `expected_kv_groups == 1`时注册锁定vLLM补丁提供的 live admission/victim hook；hybrid模型保持原生
-victim路径，且 `regret2_three` 的第三专家仍受有界 victim window 限制。vLLM仍拥有 allocator、ref count 与 slot 生命周期，策略仅在原生候选集合内选择
+victim路径。vLLM仍拥有 allocator、ref count 与 slot 生命周期，策略仅在原生候选集合内选择
 keep/demote/drop并接收实际应用结果。
 
 prefix-closure index 只提交 clean、逻辑位置从 0 连续、KV group 完整的请求。ready 状态必须来自物理完成

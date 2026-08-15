@@ -104,12 +104,10 @@ last-copy、source-slot 和 Regret2 必须在 A/B 两侧保持一致；否则确
 
 ### 3.2 Regret2：每层在线残差学习
 
-正式业务矩阵只接受代码注册的三个 arm，不能用自由参数拼出同名策略：
+正式业务矩阵只接受代码注册的两个 arm，不能用自由参数拼出同名策略：
 
 - `lru`：共同 last-copy 数据面上的原生 LRU；
-- `regret2_two`：LRU 与 reuse-prefix 两专家的原 Regret2 基线；
-- `regret2_three`：在同一 Regret2 仲裁中加入 `scan_lru2_frontier`，使用
-  `physical_hit_cost_v3` 评价扫描污染保护的实际收益。
+- `regret2_two`：LRU 与 reuse-prefix 两专家的 Regret2 学习主线。
 
 Regret2 只在专家都能形成完整、可立即终结且释放单位相同的 group 计划时仲裁。resident index
 只记录逻辑内容、完整 group、tier 和价值/LRU 顺序，不拥有物理 slot 或 block ID。策略输入只来自
@@ -117,10 +115,8 @@ Regret2 只在专家都能形成完整、可立即终结且释放单位相同的
 store/load/recompute 成本和缓存压力；不读取未来访问、phase、tenant 或 allocator resident 全表。
 
 事务反馈在 applied action、clean/abort、chosen/counterfactual/overlap 和实际恢复来源之间建立闭环；
-缺失成本、缺失来源和世代失配会被 censor，不会被写成零损失。第三专家用倒数第二次真实访问时刻
-保护重复访问内容、优先淘汰 one-shot 扫描；它只重排 GPU 原生窗口或 CPU/SSD 现有队列的有界头部，
-不新增常驻索引或恢复 planner。GPU 路径被限制在 vLLM 给出的 victim window 内，并保留 last-copy 分区配额。第三专家先在
-独立 shadow lane 累积相对基础专家的优势，超过接管阈值后才进入 live 仲裁。
+缺失成本、缺失来源和世代失配会被 censor，不会被写成零损失。GPU 路径被限制在 vLLM 给出的
+victim window 内，并保留 last-copy 分区配额。
 
 普通 CPU promotion 会先从全局 resident index 选择完整、即时合法且 backing-safe 的组；找不到时才进入
 source-slot exchange。实验性 destructive promotion 默认关闭，即使显式启用也只能删除 cold one-shot
@@ -225,11 +221,9 @@ reference 输出一致。
 | service-qualified working set | lower bound `>=378/132 = 2.863636x` | 已通过服务 goodput 的下界；更大的 C576 `>=4.363636x` 未通过绝对 goodput，不能写成服务能力 |
 | active-KV | 固定 footprint 下完整 parent-chain 从 159 页扩到 287 页，lower bound `>=1.805031x` | active-KV 数据面下界；GPU oracle 的额外资源不计入候选，也不与策略收益相乘 |
 | feedback-v2 离线语义 | 两个开发 trace 的 attribution coverage 为 `99.774%/100%`，censor 为 `0.226%/0%`；v2/v1 physical 主指标均持平 | 反馈闭环质量证据，不是在线性能提升 |
-| 全局安全 promotion | long 两专家 physical 从 `48,672` 提高到 `51,760`，`+6.34%` | backing-safe 全局候选收益，不是第三专家增量 |
-| ERC scan-drift shadow | paired loss `0.08413`，比最佳现有专家 `0.10583` 低 `20.50%`；287 个 strict-new action | 第三专家反馈优势；coverage/censor 尚为 `92.06%/7.94%` |
-| 轻量 ERC online | long `+16 tokens`，scan-drift `+0 tokens`；两者吞吐/TTFT 护栏通过 | 已基本非退化但无显著 physical 晋级，保持显式实验模式 |
+| 全局安全 promotion | long 两专家 physical 从 `48,672` 提高到 `51,760`，`+6.34%` | backing-safe 全局候选收益，不是 Regret2 增量 |
 
-上述冻结结果所在的历史 Release 曾记录 `446 passed`。当前 business-workload v3、三 arm 注册、
+上述冻结结果所在的历史 Release 曾记录 `446 passed`。当前 business-workload v3、两 arm 注册、
 事件屏障和 raw scorecard 使用新的测试基线，实时通过数以[当前状态](docs/current-status.md)和本次
 提交 CI 为准；单元测试通过仍不等于真实服务性能收益。
 
@@ -237,11 +231,10 @@ reference 输出一致。
 
 当前没有证据支持以下表述：
 
-- ERC online 已产生显著命中提升，或已经成为默认策略；
 - active-KV、FP8、last-copy 与 Regret2 可以合并成一个倍率；
 - 多模型、多 GPU/TP/PP、多 KV group、统一官方 benchmark 或任意最大上下文已经验证；
 - 初赛版本的 Ghost+FTRL、旧八维评分、旧压缩预设或 packed/LMCache-derived MLT 仍是当前默认路径；
-- 新 8+2 矩阵代码已经实现，就能推断其云端 native 五指标已经完成或第三专家已经显著胜出。
+- 新 8+2 矩阵代码已经实现，就能推断其云端 native 五指标已经完成。
 
 ## 6. 复现入口
 
@@ -298,7 +291,7 @@ python -m experiments.run_business_benchmark \
   --plan-only
 ```
 
-移除 `--plan-only` 后按 `LRU -> regret2_two -> regret2_three` 执行。运行要求源码工作树干净、结果根
+移除 `--plan-only` 后按 `LRU -> regret2_two` 执行。运行要求源码工作树干净、结果根
 位于仓库之外并保留至少 8 GiB 安全余量。中断后重复同一命令会根据明确的场景、容量点、arm 与
 结果状态续跑；缺失工件、失败结果或直接字段不一致会立即失败，
 不会被当成“尚未完成”。调试时可加 `--catalog longdoc --arm lru --max-runs 1`，但子集和 160-request

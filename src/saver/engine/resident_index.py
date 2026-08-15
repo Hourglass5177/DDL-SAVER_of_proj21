@@ -11,17 +11,14 @@ import heapq
 import math
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
-from itertools import islice
 from typing import Any
 
 
 @dataclass(frozen=True)
 class ResidentValue:
-    access_count: int = 0
     reuse_count: int = 0
     request_seen_count: int = 0
     token_start: int = 0
-    previous_access_step: int = 0
     last_access_step: int = 0
 
 
@@ -118,23 +115,12 @@ class _ResidentGroup:
 
     def value(self) -> ResidentValue:
         return ResidentValue(
-            access_count=max(
-                (item.access_count for item in self.values.values()),
-                default=0,
-            ),
             reuse_count=sum(item.reuse_count for item in self.values.values()),
             request_seen_count=sum(
                 item.request_seen_count for item in self.values.values()
             ),
             token_start=max(
                 (item.token_start for item in self.values.values()),
-                default=0,
-            ),
-            previous_access_step=max(
-                (
-                    item.previous_access_step
-                    for item in self.values.values()
-                ),
                 default=0,
             ),
             last_access_step=max(
@@ -639,101 +625,6 @@ class ResidentCandidateIndex:
         if released != required_units:
             return None
         return ResidentCandidatePlan(str(expert), tuple(selected))
-
-    def bounded_plan_heads(
-        self,
-        tier: str,
-        legal: Callable[[ResidentCandidate], bool],
-        limit: int,
-    ) -> tuple[
-        tuple[ResidentCandidate, ...],
-        tuple[ResidentCandidate, ...],
-    ]:
-        """Read bounded legal heads from the two resident plan queues."""
-
-        tier = str(tier).lower()
-        groups = self._groups.get(tier)
-        if groups is None:
-            return (), ()
-        heads: list[tuple[ResidentCandidate, ...]] = []
-        for expert, heap in (
-            ("lru", self._lru_heaps[tier]),
-            ("reuse_prefix", self._value_heaps[tier]),
-        ):
-            candidates: list[ResidentCandidate] = []
-            for item in islice(heap.iter_ordered(), limit):
-                logical_content_id = item[2]
-                group = groups.get(logical_content_id)
-                if (
-                    group is None
-                    or not group.complete
-                    or group.version != item[1]
-                ):
-                    continue
-                expected_priority: Any = (
-                    group.lru_event
-                    if expert == "lru"
-                    else self._value_priority(group)
-                )
-                if item[0] != expected_priority:
-                    continue
-                candidate = self._snapshot(tier, logical_content_id, group)
-                if legal(candidate):
-                    candidates.append(candidate)
-            heads.append(tuple(candidates))
-        return heads[0], heads[1]
-
-    @staticmethod
-    def _scan_lru2_frontier_priority(
-        candidate: ResidentCandidate,
-    ) -> tuple[int, ...]:
-        if candidate.value.access_count <= 1:
-            return 0, candidate.lru_event
-        return (
-            1,
-            candidate.value.previous_access_step,
-            candidate.lru_event,
-        )
-
-    def scan_lru2_frontier_plan(
-        self,
-        tier: str,
-        lru: ResidentCandidatePlan,
-        reuse: ResidentCandidatePlan,
-        required_units: int,
-        legal: Callable[[ResidentCandidate], bool],
-        frontier_limit: int,
-    ) -> ResidentCandidatePlan | None:
-        """Rank bounded queue heads plus both complete base plans."""
-
-        if required_units == 0:
-            return ResidentCandidatePlan("scan_lru2_frontier", ())
-        lru_head, reuse_head = self.bounded_plan_heads(
-            tier, legal, frontier_limit
-        )
-        candidates: dict[Hashable, ResidentCandidate] = {}
-        for candidate in (
-            *lru.candidates,
-            *reuse.candidates,
-            *lru_head,
-            *reuse_head,
-        ):
-            candidates.setdefault(candidate.logical_content_id, candidate)
-        ordered = sorted(
-            candidates.values(), key=self._scan_lru2_frontier_priority
-        )
-        selected: list[ResidentCandidate] = []
-        released = 0
-        for candidate in ordered:
-            if released + candidate.release_units > required_units:
-                continue
-            selected.append(candidate)
-            released += candidate.release_units
-            if released == required_units:
-                return ResidentCandidatePlan(
-                    "scan_lru2_frontier", tuple(selected)
-                )
-        return None
 
     def recovery_plan(
         self,

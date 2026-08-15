@@ -5,11 +5,10 @@
 
 ## 注册对象与唯一入口
 
-正式套件固定为 8+2 场景、10 点容量轴和三个 registry arm：`lru`、`regret2_two`、`regret2_three`。
+正式套件固定为 8+2 场景、10 点容量轴和两个 registry arm：`lru`、`regret2_two`。
 arm ID 唯一决定 policy、专家名单、loss/selection semantics、recovery contract、risk budget 和
 prefix-closure 模式；runner 不接受自由覆盖。
-旧 `chain`、offline replay 与 competition runner 已废弃并从活跃实现删除，历史只保留在 Git。`regret2_three`
-当前注册 `scan_lru2_frontier` 并进入有界 GPU victim window；正式云端 8+2 性能矩阵尚未运行，不能宣称收益。
+旧 `chain`、offline replay 与 competition runner 已废弃并从活跃实现删除，历史只保留在 Git。
 
 `native_runner` 只接受当前 `--help` 暴露的输入：模型、trace、可选 manifest/events、输出目录、
 `--arm`、`--logical-block-bytes`、可选 reference、网络/服务名、GPU 利用率、启动超时和 identity spill
@@ -17,7 +16,7 @@ prefix-closure 模式；runner 不接受自由覆盖。
 `--server-arg`。
 
 `native_profile` 从注册 manifest、模型内容、仓库源码、vLLM、环境、SSD mount 和公共服务参数构造一个
-common profile；runner 只把 registry arm 与该 profile 绑定到同一次执行。三臂比较的 trace、tokenizer、
+common profile；runner 只把 registry arm 与该 profile 绑定到同一次执行。两臂比较的 trace、tokenizer、
 arrival、geometry、服务配置、资源采样和 client contract 必须逐字段相同。
 
 ## 输入 bytes 与注册重生成

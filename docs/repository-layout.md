@@ -8,8 +8,8 @@
 | `src/runtime/native_profile.py` | 从注册 workload/模型/环境构造和复核 common runtime profile |
 | `src/runtime/registered_workload.py` | 代码重生成注册 point，并绑定 trace/manifest/event identity |
 | `src/runtime/native_inputs.py` | 输入 snapshot、注册 workload 与直接对象比较 |
-| `src/runtime/benchmark_arms.py` | `lru`、`regret2_two`、`regret2_three` 的唯一 arm registry |
-| `src/runtime/business_matrix.py` | 8+2 × 10 点 × 三臂计划与直接字段 resume |
+| `src/runtime/benchmark_arms.py` | `lru`、`regret2_two` 的唯一 arm registry |
+| `src/runtime/business_matrix.py` | 8+2 × 10 点 × 两臂计划与直接字段 resume |
 | `src/runtime/scenario_scorecard.py` | 逐场景五指标 scorecard、连续容量边界与 raw recomputation |
 | `src/runtime/native_diagnostics.py` | 单次 native run 的延迟与 GPU hook 辅助诊断 |
 | `src/runtime/workload_identity.py` | tokenizer/APC/data-plane 精确身份与高基数落盘聚合 |

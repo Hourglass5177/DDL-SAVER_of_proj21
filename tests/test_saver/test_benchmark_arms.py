@@ -25,17 +25,12 @@ def _bound_contract(arm_id: str) -> dict[str, object]:
     }
 
 
-def test_registry_contains_exact_three_formal_arms() -> None:
-    assert tuple(BENCHMARK_ARMS) == ("lru", "regret2_two", "regret2_three")
+def test_registry_contains_exact_two_formal_arms() -> None:
+    assert tuple(BENCHMARK_ARMS) == ("lru", "regret2_two")
     assert BENCHMARK_ARMS["lru"].expert_roster == ()
     assert BENCHMARK_ARMS["regret2_two"].expert_roster == (
         "lru",
         "reuse_prefix",
-    )
-    assert BENCHMARK_ARMS["regret2_three"].expert_roster == (
-        "lru",
-        "reuse_prefix",
-        "scan_lru2_frontier",
     )
 
 
@@ -58,15 +53,13 @@ def test_bound_arm_accepts_only_exact_native_fields(arm_id: str) -> None:
 
     tampered = copy.deepcopy(contract)
     tampered["regret2_loss_semantics"] = "physical_hit_cost_v3"
-    if arm_id == "regret2_three":
-        tampered["regret2_loss_semantics"] = "recovery_cost_v2"
     with pytest.raises(ValueError, match="arm field mismatch"):
         validate_bound_arm(arm_id, tampered)
 
 
-def test_nominal_two_expert_cannot_inherit_three_expert_result() -> None:
+def test_two_expert_arm_cannot_inherit_lru_result() -> None:
     with pytest.raises(ValueError, match="arm ID mismatch"):
-        validate_bound_arm("regret2_two", _bound_contract("regret2_three"))
+        validate_bound_arm("regret2_two", _bound_contract("lru"))
 
 
 def test_arm_contract_fields_are_compared_directly() -> None:
@@ -82,9 +75,9 @@ def test_arm_contract_fields_are_compared_directly() -> None:
     (
         ("lru", {"regret2_loss_semantics": "physical_hit_cost_v3"}),
         ("regret2_two", {"expected_recovery_online_planner": "greedy"}),
-        ("regret2_three", {"regret2_third_expert_prior": 0.01}),
-        ("regret2_three", {"expected_recovery_online_risk_budget": 0.20}),
-        ("regret2_three", {"prefix_closure_mode": "shadow"}),
+        ("regret2_two", {"regret2_third_expert_prior": 0.01}),
+        ("regret2_two", {"expected_recovery_online_risk_budget": 0.20}),
+        ("regret2_two", {"prefix_closure_mode": "shadow"}),
     ),
 )
 def test_arm_id_has_one_unique_registered_contract(

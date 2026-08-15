@@ -2367,7 +2367,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--arm",
-        choices=("lru", "regret2_two", "regret2_three"),
+        choices=("lru", "regret2_two"),
         required=True,
         help="select one exact registry-owned benchmark arm",
     )

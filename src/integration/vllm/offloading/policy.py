@@ -56,8 +56,6 @@ _EXPECTED_RECOVERY_ACTIVE_MODES = frozenset(
     {"plan_only", "online", "direct"}
 )
 _ONLINE_REGRET2_EXPERTS = (*REGRET2_EXPERTS, "expected_recovery_cost")
-_SCAN_LRU2_FRONTIER_EXPERT = "scan_lru2_frontier"
-_SCAN_LRU2_FRONTIER_SIZE = 64
 _EXPECTED_RECOVERY_DIRECT_TIERS = frozenset({"gpu", "cpu", "ssd"})
 _EXPECTED_RECOVERY_PARETO_ABS_TOL = 1e-12
 _EXPECTED_RECOVERY_PARETO_REL_TOL = 1e-9
@@ -114,7 +112,6 @@ class _SignalState:
     token_count: int = 0
     access_count: int = 0
     reuse_count: int = 0
-    previous_access_step: int = 0
     last_access_step: int = 0
     logical_position_known: bool = False
     request_positions: dict[str, int] = field(default_factory=dict)
@@ -546,9 +543,6 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_plan_stats: dict[
             tuple[str, str], dict[str, int]
         ] = {}
-        self._scan_lru2_frontier_plan_stats: dict[
-            tuple[str, str], dict[str, int]
-        ] = {}
         self._expected_recovery_decision_sequence = 0
         self._expected_recovery_pending_decisions: dict[
             tuple[str, str, tuple[bytes, ...]], int
@@ -798,11 +792,6 @@ class SAVERPolicyCoordinator:
     def prefix_closure_tracking_enabled(self) -> bool:
         return self.prefix_closure_enabled
 
-    def _scan_lru2_frontier_enabled(self) -> bool:
-        return frozenset(self.regret2_experts) == frozenset(
-            (*REGRET2_EXPERTS, _SCAN_LRU2_FRONTIER_EXPERT)
-        )
-
     def _complete_regret2_groups(
         self, keys: Iterable[OffloadKey]
     ) -> tuple[_Regret2CandidateGroup, ...]:
@@ -832,13 +821,11 @@ class SAVERPolicyCoordinator:
     def _resident_value(self, key: OffloadKey) -> ResidentValue:
         state = self._state(key)
         return ResidentValue(
-            access_count=state.access_count,
             reuse_count=state.reuse_count,
             request_seen_count=(
                 state.finished_owners + len(state.active_requests)
             ),
             token_start=state.token_start,
-            previous_access_step=state.previous_access_step,
             last_access_step=state.last_access_step,
         )
 
@@ -1945,165 +1932,6 @@ class SAVERPolicyCoordinator:
         )
         return sample, sample
 
-    def _record_scan_lru2_frontier_plan_status(
-        self,
-        *,
-        tier: str,
-        path: str,
-        lru_content_ids: Iterable[bytes],
-        reuse_content_ids: Iterable[bytes],
-        scan_content_ids: Iterable[bytes] | None,
-        selected: bool = False,
-    ) -> None:
-        stats = self._scan_lru2_frontier_plan_stats.setdefault(
-            (tier, path),
-            {
-                "opportunities": 0,
-                "available": 0,
-                "strict_new": 0,
-                "selected": 0,
-            },
-        )
-        stats["opportunities"] += 1
-        available = scan_content_ids is not None
-        stats["available"] += int(available)
-        if available:
-            _same_lru, _same_reuse, strict_new = (
-                self._expected_recovery_plan_relationship(
-                    available=True,
-                    baseline_content_ids=lru_content_ids,
-                    reuse_content_ids=reuse_content_ids,
-                    recovery_content_ids=cast(
-                        Iterable[bytes], scan_content_ids
-                    ),
-                )
-            )
-            stats["strict_new"] += int(strict_new)
-        stats["selected"] += int(selected)
-
-    def _select_indexed_scan_lru2_frontier(
-        self,
-        *,
-        tier: str,
-        request_id: str,
-        required_units: int,
-        lru: ResidentCandidatePlan,
-        reuse: ResidentCandidatePlan,
-        legal: Callable[[ResidentCandidate], bool],
-    ) -> tuple[tuple[OffloadKey, ...], int | None, str] | None:
-        engine = cast(Regret2Engine, self.regret2_engine)
-        scan = self.resident_candidates.scan_lru2_frontier_plan(
-            tier,
-            lru,
-            reuse,
-            required_units,
-            legal,
-            _SCAN_LRU2_FRONTIER_SIZE,
-        )
-        if scan is None:
-            self._record_scan_lru2_frontier_plan_status(
-                tier=tier,
-                path=f"{tier}_indexed",
-                lru_content_ids=cast(tuple[bytes, ...], lru.logical_content_ids),
-                reuse_content_ids=cast(
-                    tuple[bytes, ...], reuse.logical_content_ids
-                ),
-                scan_content_ids=None,
-            )
-            return None
-
-        if (
-            frozenset(lru.logical_content_ids)
-            == frozenset(reuse.logical_content_ids)
-            == frozenset(scan.logical_content_ids)
-        ):
-            self._record_scan_lru2_frontier_plan_status(
-                tier=tier,
-                path=f"{tier}_indexed",
-                lru_content_ids=cast(tuple[bytes, ...], lru.logical_content_ids),
-                reuse_content_ids=cast(
-                    tuple[bytes, ...], reuse.logical_content_ids
-                ),
-                scan_content_ids=cast(
-                    tuple[bytes, ...], scan.logical_content_ids
-                ),
-            )
-            return (
-                cast(tuple[OffloadKey, ...], lru.physical_keys),
-                None,
-                "regret2_experts_agree",
-            )
-
-        fallback_cache: dict[bytes, tuple[str, float | None]] = {}
-
-        def regret_plan(plan: ResidentCandidatePlan) -> Regret2Plan:
-            return self._regret2_plan(
-                plan.expert,
-                tier,
-                request_id,
-                (
-                    (
-                        cast(bytes, candidate.logical_content_id),
-                        cast(tuple[OffloadKey, ...], candidate.physical_keys),
-                        candidate.release_units,
-                        self._content_epochs.get(
-                            cast(bytes, candidate.logical_content_id)
-                        ),
-                    )
-                    for candidate in plan.candidates
-                ),
-                fallback_cache,
-            )
-
-        base_plans = (regret_plan(lru), regret_plan(reuse))
-        scan_plan = regret_plan(scan)
-        all_plans = (*base_plans, scan_plan)
-        third_live = engine.third_expert_can_take_over(tier)
-        decision = engine.select(
-            tier,
-            request_id,
-            all_plans if third_live else base_plans,
-            erc_shadow_plans=None if third_live else all_plans,
-        )
-        if decision is None:
-            return None
-        plans_by_expert = {
-            lru.expert: lru,
-            reuse.expert: reuse,
-            scan.expert: scan,
-        }
-        selected = plans_by_expert[decision.expert]
-        selected_scan = (
-            third_live
-            and decision.expert == _SCAN_LRU2_FRONTIER_EXPERT
-        )
-        self._record_scan_lru2_frontier_plan_status(
-            tier=tier,
-            path=f"{tier}_indexed",
-            lru_content_ids=cast(tuple[bytes, ...], lru.logical_content_ids),
-            reuse_content_ids=cast(
-                tuple[bytes, ...], reuse.logical_content_ids
-            ),
-            scan_content_ids=cast(tuple[bytes, ...], scan.logical_content_ids),
-            selected=selected_scan,
-        )
-        if self.metrics is not None:
-            self.metrics.record(
-                "regret2_plan_selected",
-                success=True,
-                request_id=request_id,
-                tier=tier,
-                expert=decision.expert,
-                release_units=selected.release_units,
-                disagreement=True,
-                candidate_source="resident_index",
-            )
-        return (
-            cast(tuple[OffloadKey, ...], selected.physical_keys),
-            decision.token,
-            "regret2_indexed_expert",
-        )
-
     def select_indexed_regret2_eviction(
         self,
         required_units: int,
@@ -2188,15 +2016,6 @@ class SAVERPolicyCoordinator:
                 )
             return None
         lru, value = indexed
-        if self._scan_lru2_frontier_enabled():
-            return self._select_indexed_scan_lru2_frontier(
-                tier=tier_name,
-                request_id=request_id,
-                required_units=required_units,
-                lru=lru,
-                reuse=value,
-                legal=legal,
-            )
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         if risk_budget_applies:
             planner_admitted, shadow_sample = (
@@ -2612,194 +2431,6 @@ class SAVERPolicyCoordinator:
             max(state.last_access_step for state in states),
             group.lru_order,
         )
-
-    def _scan_lru2_frontier_group_priority(
-        self, group: _Regret2CandidateGroup
-    ) -> tuple[int, ...]:
-        states = [self._state(key) for key in group.keys]
-        if max(state.access_count for state in states) <= 1:
-            return 0, group.lru_order
-        return (
-            1,
-            max(state.previous_access_step for state in states),
-            group.lru_order,
-        )
-
-    def _scan_lru2_frontier_group_plan(
-        self,
-        frontier: tuple[_Regret2CandidateGroup, ...],
-        lru: tuple[_Regret2CandidateGroup, ...],
-        reuse: tuple[_Regret2CandidateGroup, ...],
-        required_units: int,
-    ) -> tuple[_Regret2CandidateGroup, ...] | None:
-        if required_units == 0:
-            return ()
-        candidates: dict[bytes, _Regret2CandidateGroup] = {}
-        for group in (*lru, *reuse, *frontier):
-            candidates.setdefault(group.content_id, group)
-        ordered = sorted(
-            candidates.values(), key=self._scan_lru2_frontier_group_priority
-        )
-        selected: list[_Regret2CandidateGroup] = []
-        released = 0
-        for group in ordered:
-            if released + group.release_units > required_units:
-                continue
-            selected.append(group)
-            released += group.release_units
-            if released == required_units:
-                return tuple(selected)
-        return None
-
-    def _select_gpu_scan_lru2_frontier(
-        self,
-        *,
-        groups: tuple[_Regret2CandidateGroup, ...],
-        lru_groups: tuple[_Regret2CandidateGroup, ...],
-        reuse_groups: tuple[_Regret2CandidateGroup, ...],
-        copied_groups: tuple[_Regret2CandidateGroup, ...],
-        copied_units: int | None,
-        unique_groups: tuple[_Regret2CandidateGroup, ...],
-        unique_units: int | None,
-        request_id: str,
-        required_units: int,
-    ) -> tuple[tuple[OffloadKey, ...], int | None, str] | None:
-        if copied_units is None:
-            scan_groups = self._scan_lru2_frontier_group_plan(
-                groups, lru_groups, reuse_groups, required_units
-            )
-        else:
-            copied_ids = {group.content_id for group in copied_groups}
-            unique_ids = {group.content_id for group in unique_groups}
-            copied_scan = self._scan_lru2_frontier_group_plan(
-                copied_groups,
-                tuple(
-                    group
-                    for group in lru_groups
-                    if group.content_id in copied_ids
-                ),
-                tuple(
-                    group
-                    for group in reuse_groups
-                    if group.content_id in copied_ids
-                ),
-                copied_units,
-            )
-            unique_scan = self._scan_lru2_frontier_group_plan(
-                unique_groups,
-                tuple(
-                    group
-                    for group in lru_groups
-                    if group.content_id in unique_ids
-                ),
-                tuple(
-                    group
-                    for group in reuse_groups
-                    if group.content_id in unique_ids
-                ),
-                cast(int, unique_units),
-            )
-            scan_groups = (
-                None
-                if copied_scan is None or unique_scan is None
-                else (*copied_scan, *unique_scan)
-            )
-
-        lru_ids = tuple(group.content_id for group in lru_groups)
-        reuse_ids = tuple(group.content_id for group in reuse_groups)
-        if scan_groups is None:
-            self._record_scan_lru2_frontier_plan_status(
-                tier="gpu",
-                path="gpu_native",
-                lru_content_ids=lru_ids,
-                reuse_content_ids=reuse_ids,
-                scan_content_ids=None,
-            )
-            return None
-
-        scan_ids = tuple(group.content_id for group in scan_groups)
-        if frozenset(lru_ids) == frozenset(reuse_ids) == frozenset(scan_ids):
-            self._record_scan_lru2_frontier_plan_status(
-                tier="gpu",
-                path="gpu_native",
-                lru_content_ids=lru_ids,
-                reuse_content_ids=reuse_ids,
-                scan_content_ids=scan_ids,
-            )
-            return (
-                tuple(key for group in lru_groups for key in group.keys),
-                None,
-                "regret2_experts_agree",
-            )
-
-        fallback_cache: dict[bytes, tuple[str, float | None]] = {}
-
-        def regret_plan(
-            expert: str,
-            plan_groups: tuple[_Regret2CandidateGroup, ...],
-        ) -> Regret2Plan:
-            return self._regret2_plan(
-                expert,
-                "gpu",
-                request_id,
-                (
-                    (
-                        group.content_id,
-                        group.keys,
-                        group.release_units,
-                        self._content_epochs.get(group.content_id),
-                    )
-                    for group in plan_groups
-                ),
-                fallback_cache,
-            )
-
-        base_plans = (
-            regret_plan(REGRET2_EXPERTS[0], lru_groups),
-            regret_plan(REGRET2_EXPERTS[1], reuse_groups),
-        )
-        scan_plan = regret_plan(_SCAN_LRU2_FRONTIER_EXPERT, scan_groups)
-        all_plans = (*base_plans, scan_plan)
-        engine = cast(Regret2Engine, self.regret2_engine)
-        third_live = engine.third_expert_can_take_over("gpu")
-        decision = engine.select(
-            "gpu",
-            request_id,
-            all_plans if third_live else base_plans,
-            erc_shadow_plans=None if third_live else all_plans,
-        )
-        if decision is None:
-            return None
-        selected_groups = {group.content_id: group for group in groups}
-        selected = tuple(
-            key
-            for content_id in decision.plan.logical_content_ids
-            for key in selected_groups[content_id].keys
-        )
-        selected_scan = (
-            third_live
-            and decision.expert == _SCAN_LRU2_FRONTIER_EXPERT
-        )
-        self._record_scan_lru2_frontier_plan_status(
-            tier="gpu",
-            path="gpu_native",
-            lru_content_ids=lru_ids,
-            reuse_content_ids=reuse_ids,
-            scan_content_ids=scan_ids,
-            selected=selected_scan,
-        )
-        if self.metrics is not None:
-            self.metrics.record(
-                "regret2_plan_selected",
-                success=True,
-                request_id=request_id,
-                tier="gpu",
-                expert=decision.expert,
-                release_units=required_units,
-                disagreement=True,
-                candidate_source="native_window",
-            )
-        return selected, decision.token, "regret2_native_expert"
 
     def _expected_recovery_group_plan(
         self,
@@ -3239,18 +2870,6 @@ class SAVERPolicyCoordinator:
             )
         if value_groups is None:
             return None
-        if self._scan_lru2_frontier_enabled():
-            return self._select_gpu_scan_lru2_frontier(
-                groups=groups,
-                lru_groups=lru_groups,
-                reuse_groups=value_groups,
-                copied_groups=copied_groups,
-                copied_units=copied_units,
-                unique_groups=unique_groups,
-                unique_units=unique_units,
-                request_id=request_id,
-                required_units=required_units,
-            )
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         recovery_groups: tuple[_Regret2CandidateGroup, ...] | None = None
         risk_budget_gpu_applies = bool(
@@ -4628,7 +4247,6 @@ class SAVERPolicyCoordinator:
             if req_id is None:
                 state.reuse_count += int(state.access_count > 0)
                 state.access_count += 1
-                state.previous_access_step = state.last_access_step
                 state.last_access_step = self._step
                 continue
             ready = self._ready_keys.setdefault(req_id, set())
@@ -4638,7 +4256,6 @@ class SAVERPolicyCoordinator:
             content = self.content_id(key)
             reused = state.access_count > 0
             state.access_count += 1
-            state.previous_access_step = state.last_access_step
             state.last_access_step = self._step
             self._request_reused.setdefault(req_id, {})[content] = (
                 self._request_reused.setdefault(req_id, {}).get(content, False)
@@ -5430,7 +5047,6 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_request_external_contents.clear()
         self._expected_recovery_pending_snapshots.clear()
         self._expected_recovery_plan_stats.clear()
-        self._scan_lru2_frontier_plan_stats.clear()
         if self.expected_recovery_mode == "online":
             self._erc_decision_counts["missing_applications"] += len(
                 self._expected_recovery_pending_decisions
@@ -5496,12 +5112,6 @@ class SAVERPolicyCoordinator:
                 else None
             ),
             "erc_decision_funnel": self.erc_decision_funnel_summary(),
-            "scan_lru2_frontier_plans": {
-                f"{tier}:{path}": dict(stats)
-                for (tier, path), stats in sorted(
-                    self._scan_lru2_frontier_plan_stats.items()
-                )
-            },
         }
 
     def emit_feature_summary(self) -> None:
@@ -5523,12 +5133,6 @@ class SAVERPolicyCoordinator:
                 f"{tier}:{path}": dict(stats)
                 for (tier, path), stats in sorted(
                     self._expected_recovery_plan_stats.items()
-                )
-            },
-            scan_lru2_frontier_plans={
-                f"{tier}:{path}": dict(stats)
-                for (tier, path), stats in sorted(
-                    self._scan_lru2_frontier_plan_stats.items()
                 )
             },
             observed_cost_us={

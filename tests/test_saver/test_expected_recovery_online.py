@@ -210,8 +210,8 @@ def test_third_expert_prior_reaches_spec_and_policy(monkeypatch) -> None:
     ]["expected_recovery_cost"] == pytest.approx(math.exp(-2.25))
 
 
-def test_explicit_third_expert_roster_reaches_spec_and_policy(monkeypatch) -> None:
-    roster = ("lru", "reuse_prefix", "scan_lru2_frontier")
+def test_expected_recovery_roster_reaches_spec_and_policy(monkeypatch) -> None:
+    roster = ("lru", "reuse_prefix", "expected_recovery_cost")
     spec = _offloading_spec(
         monkeypatch,
         {
