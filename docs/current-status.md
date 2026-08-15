@@ -196,3 +196,14 @@ admission 时按需读取 complete resident groups，保持原 priority、exact 
 过滤”的动作空间。246 项 resident/online/feedback/manager/metrics 聚焦回归及最终全仓 `700 passed, 20 warnings`
 通过。该单变量不修 shadow plan 进入 live transaction 的次级语义泄漏；若冻结点 external gap 不恢复，下一步才
 隔离该事务，不同时改两项。
+
+云端等价 commit `e5d73df` 的单变量固定点确认常驻 heap 是主因。连续物理复用从 `58.46%` 恢复至 `64.63%`，
+相对冻结二专家 `65.14%` 仅低 `0.79%`；external recovery 从 8,594 恢复至 11,519 blocks，已超过二专家
+11,214 blocks；吞吐升至 `6134.20 token/s`，相对二专家高 `0.58%`；mean dispatch lag 从 `488.9` 降至
+`24.1 ms`。首次 cached-token 分叉由 warmup request 34 后移至 51，符合可证伪预测。
+
+该候选仍不晋级：mean TTFT `864.6 ms`，相对二专家 `652.3 ms` 高 `32.5%`；外部块分布为 CPU/SSD
+`2330/9189`，较二专家 `4416/6798` 明显更深；预注册目标 727 仍未复用，output qualification 正确失败。ERC
+1,955 次机会中仅 7 次实际评估、1 次 eligible、0 次选择。下一唯一根因是该 eligible shadow plan 仍进入 live
+Regret2 三计划事务并参与 candidate attribution/supersession；先隔离 shadow feedback 与 live base action，再重复
+固定点，不再调整 cadence 或 frontier。
