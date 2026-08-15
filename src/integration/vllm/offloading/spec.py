@@ -463,9 +463,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_dir=metrics_dir,
             metrics_run_id=metrics_run_id,
             coordinator=coordinator,
-            request_preemption_policy=create_request_preemption_policy(
-                self.request_preemption_policy
-            ),
         )
         last_copy_enabled = bool(self.ssd_last_copy_admission)
         secondary = []
@@ -528,6 +525,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                 self.promotion_destructive_threshold_blocks
             ),
             coordinator=coordinator,
+            request_preemption_policy=create_request_preemption_policy(
+                self.request_preemption_policy
+            ),
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "
