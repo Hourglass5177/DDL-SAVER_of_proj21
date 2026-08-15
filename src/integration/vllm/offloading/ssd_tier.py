@@ -1803,9 +1803,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     }
                     for key_id, key in pending.keys.items():
                         if key_id in intentional_skipped:
-                            self._coordinator.mark_ssd_skipped(
-                                key, reason="intentional_last_copy"
-                            )
                             continue
                         if key_id in resident_key_ids:
                             self._coordinator.mark_ssd_result(

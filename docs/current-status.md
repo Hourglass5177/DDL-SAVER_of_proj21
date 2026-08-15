@@ -344,3 +344,16 @@ SSD last-copy 的 intentional skip 改为消耗现有 `ssd_backing_attempts`，�
 promotion timeout 保持不变。聚焦状态测试通过后只重跑同一冻结 LongDoc/LRU 输入。继续条件为 800/800、无
 warning storm/600s plateau、目标 727 恢复可复用且 output qualification 有效、连续物理复用至少 `66.78%`、
 吞吐不低于历史 LRU 的 97%；否则停止并只审计剩余单一失败条件，不扩展 RAG、Agent 或二专家。
+
+云端等价 commit `fc9a1b9` 使用上一 run 的冻结输入完成上述 fixed point，native runner 退出 0：800/800、
+`152.19s`、`6140.13 token/s`、mean TTFT `147.80ms`、output/tier pressure/event barrier 均有效，warning 为 0；
+但连续物理复用进一步降至 `330624/625536=52.85%`，因此 bounded-attempt 候选不保留。事件对账说明这不是
+吞吐波动：相对无条件 fail-open，CPU store 从 693 激增至 24,639 blocks，SSD backing submission 从 10,936
+降至 1,783 blocks。intentional last-copy skip 是放置仲裁结果，不是瞬态写失败；把它计入失败预算会在两次后
+将高复用 CPU 副本变成 `retry_exhausted`，造成 CPU churn 和有效前缀损失。
+
+下一项仍限定为同一根因的最小消融：intentional skip 恢复原语义（不增加 backing attempt），store `None` 保持
+静默跨 step 重试；只保留已独立证明有效的 waiting fairness 与 schedule-end promotion timeout。该点用于判断原
+790/800 是否主要由队首阻塞和超时计划共同造成，而不是继续设计新重试状态机。聚焦测试后仍只复跑冻结
+LongDoc/LRU；资格和停止条件沿用上一段。若再次出现 600s plateau，则停止该实现方向，转为审计 last-copy
+放置本身，不继续堆叠 retry/gate。
