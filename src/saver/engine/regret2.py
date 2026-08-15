@@ -3,8 +3,8 @@
 The engine owns logical policy state only.  Callers generate legal complete
 plans, execute them, and report exact terminal application.  No allocator slot
 or physical block identifier enters this module.  The default online roster
-preserves the original two-expert policy; feedback-v2 may opt into a third
-expert and may submit any two/three-expert subset of that fixed roster.
+uses the formal LRU/reuse experts; feedback-v2 may opt into a third expert and
+may submit any two/three-expert subset of that fixed roster.
 """
 
 from __future__ import annotations
@@ -21,6 +21,11 @@ REGRET2_DECAY = 63.0 / 64.0
 REGRET2_PENDING_CAPACITY = 4096
 REGRET2_THIRD_EXPERT = "expected_recovery_cost"
 REGRET2_THIRD_EXPERT_PRIOR_MAX = 8.0
+_PAIRED_TAKEOVER_THRESHOLD = 1.0
+_FORMAL_EXPERT_RANK = {
+    expert: rank
+    for rank, expert in enumerate((*REGRET2_EXPERTS, REGRET2_THIRD_EXPERT))
+}
 
 _UNSET_COST = object()
 _SELECTION_SEMANTICS = ("v2", "legacy_v1", "legacy_only")
@@ -342,6 +347,22 @@ class Regret2Engine:
             "recovery_cost_v2": 0,
             "physical_hit_cost_v3": 0,
         }
+        paired_initial = {}
+        if self._uses_paired_lru_advantage():
+            paired_initial = {
+                REGRET2_EXPERTS[1]: 0.0,
+                **(
+                    {REGRET2_THIRD_EXPERT: -self._third_expert_prior}
+                    if REGRET2_THIRD_EXPERT in self._expert_indices
+                    else {}
+                ),
+            }
+        self._paired_advantages = {
+            tier: dict(paired_initial) for tier in self._tiers
+        }
+        self._paired_advantage_updates = {
+            tier: dict.fromkeys(paired_initial, 0) for tier in self._tiers
+        }
 
     @property
     def cost_feedback_enabled(self) -> bool:
@@ -363,6 +384,14 @@ class Regret2Engine:
         return len(self._experts) == 3 and frozenset(self._experts) == {
             *REGRET2_EXPERTS,
             REGRET2_THIRD_EXPERT,
+        }
+
+    def _uses_paired_lru_advantage(self) -> bool:
+        return self._selection_semantics == "v2" and frozenset(
+            self._experts
+        ) in {
+            frozenset(REGRET2_EXPERTS),
+            frozenset((*REGRET2_EXPERTS, REGRET2_THIRD_EXPERT)),
         }
 
     def _normalized_plans(
@@ -448,65 +477,34 @@ class Regret2Engine:
         self, tier: str, participants: tuple[int, ...]
     ) -> int:
         state = self._selection_tiers[tier]
-        weights = self._weights(tier, participants=participants)
-        hierarchical_roster = (
-            self._selection_semantics == "v2"
-            and self._uses_optional_recovery_expert()
+        paired_selection = self._uses_paired_lru_advantage()
+        lru = (
+            self._expert_indices[REGRET2_EXPERTS[0]]
+            if paired_selection
+            else None
         )
-        baseline = (
-            (
-                self._expert_indices[REGRET2_EXPERTS[0]],
-                self._expert_indices[REGRET2_EXPERTS[1]],
-            )
-            if hierarchical_roster
-            else ()
-        )
-        baseline_only = (
-            hierarchical_roster
-            and len(participants) == len(baseline)
-            and frozenset(participants) == frozenset(baseline)
-        )
-        if hierarchical_roster and (
-            baseline_only or participants == self._all_experts
-        ):
-            if participants == self._all_experts:
-                third = self._expert_indices[REGRET2_THIRD_EXPERT]
-                gate_position = self._advance_smooth_currents(
-                    state.third_gate_currents,
-                    (
-                        sum(
-                            weights[participants.index(expert)]
-                            for expert in baseline
-                        ),
-                        weights[participants.index(third)],
-                    ),
-                    (0, 1),
-                )
-                if gate_position == 1:
+        if lru is not None and lru in participants:
+            budgets = self._paired_advantages[tier]
+            reuse = self._expert_indices[REGRET2_EXPERTS[1]]
+            selected = lru
+            base_budget = 0.0
+            if (
+                reuse in participants
+                and budgets[REGRET2_EXPERTS[1]]
+                > _PAIRED_TAKEOVER_THRESHOLD
+            ):
+                selected = reuse
+                base_budget = budgets[REGRET2_EXPERTS[1]]
+            third = self._expert_indices.get(REGRET2_THIRD_EXPERT)
+            if third is not None and third in participants:
+                third_budget = budgets[REGRET2_THIRD_EXPERT]
+                if (
+                    third_budget > _PAIRED_TAKEOVER_THRESHOLD
+                    and third_budget > base_budget
+                ):
                     selected = third
-                else:
-                    base_weights = tuple(
-                        self._weights(tier, participants=baseline)
-                    )
-                    base_currents = state.subset_currents.setdefault(
-                        baseline, [0.0] * len(baseline)
-                    )
-                    base_position = self._advance_smooth_currents(
-                        base_currents, base_weights, (0, 1)
-                    )
-                    selected = baseline[base_position]
-            else:
-                base_weights = tuple(
-                    self._weights(tier, participants=baseline)
-                )
-                base_currents = state.subset_currents.setdefault(
-                    baseline, [0.0] * len(baseline)
-                )
-                base_position = self._advance_smooth_currents(
-                    base_currents, base_weights, (0, 1)
-                )
-                selected = baseline[base_position]
         else:
+            weights = self._weights(tier, participants=participants)
             currents = (
                 state.currents
                 if participants == self._all_experts
@@ -515,7 +513,14 @@ class Regret2Engine:
                 )
             )
             selected_position = self._advance_smooth_currents(
-                currents, weights, participants
+                currents,
+                weights,
+                tuple(
+                    _FORMAL_EXPERT_RANK[self._experts[expert]]
+                    for expert in participants
+                )
+                if paired_selection
+                else participants,
             )
             selected = participants[selected_position]
         state.selections[selected] += 1
@@ -1293,6 +1298,12 @@ class Regret2Engine:
         ]
         feedback_tier_updates = [False] * len(self._tiers)
         v2_tier_updates = [False] * len(self._tiers)
+        paired_deltas = [
+            dict.fromkeys(self._paired_advantages[tier], 0.0)
+            for tier in self._tiers
+        ]
+        paired_updates = [set[str]() for _tier in self._tiers]
+        lru = self._expert_indices.get(REGRET2_EXPERTS[0])
         for event, action in committed:
             tier_index = _TIER_DEPTH[action.tier]
             feedback_tier_updates[tier_index] = True
@@ -1304,6 +1315,17 @@ class Regret2Engine:
                 for expert, loss in enumerate(event.v2_losses):
                     v2_losses_by_tier[tier_index][expert] += loss
                 v2_tier_updates[tier_index] = True
+                if self._uses_paired_lru_advantage() and lru in (
+                    event.v2_participants
+                ):
+                    for expert_name in paired_deltas[tier_index]:
+                        expert = self._expert_indices[expert_name]
+                        if expert in event.v2_participants:
+                            paired_deltas[tier_index][expert_name] += (
+                                event.v2_losses[lru]
+                                - event.v2_losses[expert]
+                            )
+                            paired_updates[tier_index].add(expert_name)
             if event.legacy_losses is not None:
                 totals = self._legacy_pending_losses.setdefault(
                     event.request_id, {}
@@ -1321,6 +1343,13 @@ class Regret2Engine:
                 loss = v2_losses_by_tier[tier_index][expert]
                 state.scores[expert] = state.scores[expert] * self.decay - loss
                 state.clean_feedback_counts[expert] += 1
+            for expert_name in paired_updates[tier_index]:
+                self._paired_advantages[tier][expert_name] = (
+                    self.decay
+                    * self._paired_advantages[tier][expert_name]
+                    + paired_deltas[tier_index][expert_name]
+                )
+                self._paired_advantage_updates[tier][expert_name] += 1
             state.feedback_updates += 1
         updates = sum(feedback_tier_updates)
 
@@ -1611,6 +1640,12 @@ class Regret2Engine:
                     for participants, currents in smooth_currents
                 ),
                 "feedback_updates": state.feedback_updates,
+                "paired_lru_advantage_budget": dict(
+                    self._paired_advantages[tier]
+                ),
+                "paired_lru_advantage_updates": dict(
+                    self._paired_advantage_updates[tier]
+                ),
             }
         return summary
 
@@ -1657,6 +1692,14 @@ class Regret2Engine:
             "eta": self.eta,
             "decay": self.decay,
             "third_expert_prior": self._third_expert_prior,
+            "paired_lru_advantage_rule": {
+                "enabled": self._uses_paired_lru_advantage(),
+                "requires_lru_participant": True,
+                "update": "decay*B+sum(loss_lru-loss_expert)",
+                "takeover_threshold": _PAIRED_TAKEOVER_THRESHOLD,
+                "strict_takeover": True,
+                "sleeping_experts": True,
+            },
             "experts": self._experts,
             "online_roster": self._experts,
             "feedback_semantics": (

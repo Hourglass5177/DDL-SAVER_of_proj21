@@ -109,3 +109,24 @@ LRU/二专家/三专家为 `67.78%/60.44%/62.89%`；三专家相对二专家提�
 CPU time 相对二专家增加 `14.9%`，process write bytes 增加 `53.7%`。当前唯一任务是把这些不参与动作的逐条
 遥测改为已有 quiescence 事件中的紧凑累计摘要，保持 selection/application 严格等价，然后只重复一次该固定点
 判断 TTFT 与吞吐回归中有多少来自热路径记账。单点 WSS 仍不构成有效上下文扩展倍数。
+
+commit `f103343`（云端等价 `86a055a`）已完成上述遥测改革：删除逐候选/逐机会 JSONL，prefix/ERC 只在最终
+quiescence 输出紧凑摘要；170 项本地与云端聚焦回归及独立审计通过。唯一三专家 Candidate 重复的连续物理复用
+升至 `66.87%`，但总吞吐降至 `5717.78 token/s`、mean TTFT 升至 `3370.2 ms`，mean dispatch lag 为
+`1251.2 ms`，因此延迟/吞吐 guardrail 不合格。该 run 的 ERC 实际选择为 0，不能把命中提升归因于第三专家。
+
+动作统计表明真正结构瓶颈在 Regret2 的持续探索：二专家/旧三专家/最新三专家的学习选择分别为
+`333/205/123` 次；干预越少，命中越接近 LRU。下一步不再优化遥测，也不扩容量轴，而是在已有反事实完整反馈上
+加入相对 LRU 的保守接管：替代专家只有形成可信累计优势时才偏离 LRU，漂移后仍能通过衰减反馈重新接管。先用
+动作固定测试证明无优势时退回 LRU、有优势时仍可选择 reuse/ERC，再跑同一 LongDoc 固定点。
+
+当前 checkout 已实现 Paired LRU Advantage：每个 tier 只从 LRU 与替代专家共同参与的 clean 反事实事件累计
+`loss_lru-loss_expert`，每个 clean request 最多衰减更新一次；reuse 的累计优势严格超过一个完整动作损失单位
+`1` 才接管，ERC 还必须严格优于当前基础选择。ERC 缺席时不衰减其预算，reset 恢复 reuse=`0`、ERC=`-prior`；
+正式 roster 重排及无 LRU sparse subset 仍按专家名保持等价，legacy/custom roster 保持原行为。旧的冷启动强制
+轮转测试已改为先保持 LRU、再注入已学习预算验证 planner/application 闭合，不再为落后探索语义做兼容。
+
+核心反馈、在线 ERC 与应用闭合测试为 `152 passed, 2 warnings`；改动前的同轮 Release 全仓为
+`682 passed, 20 warnings`。独立审计发现并闭合了无 LRU sparse subset 使用 roster 数组索引打破平局的问题；
+审计其余结论无实质缺陷。下一步只运行修复后的聚焦测试和静态检查，随后提交、同步云端并在冻结输入上依次跑
+新的二专家和三专家；LRU 直接继承 `67.78%`、`6139.84 token/s`、mean TTFT `191.2 ms` 的合格结果。

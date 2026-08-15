@@ -37,6 +37,15 @@ def _key(content: int, group: int = 0) -> bytes:
     return bytes([content]) * 16 + group.to_bytes(4, "big")
 
 
+def _prefer_expected_recovery(
+    coordinator: SAVERPolicyCoordinator, tier: Tier
+) -> None:
+    assert coordinator.regret2_engine is not None
+    coordinator.regret2_engine._paired_advantages[tier.name.lower()][
+        "expected_recovery_cost"
+    ] = 2.0
+
+
 def _seed_indexed_candidates(
     coordinator: SAVERPolicyCoordinator,
     tier: Tier = Tier.CPU,
@@ -578,6 +587,8 @@ def test_online_indexed_third_expert_returns_closable_token() -> None:
 
     results = []
     for ordinal in range(3):
+        if ordinal == 2:
+            _prefer_expected_recovery(coordinator, Tier.CPU)
         result = coordinator.select_indexed_regret2_eviction(
             1,
             tier=Tier.CPU,
@@ -592,7 +603,7 @@ def test_online_indexed_third_expert_returns_closable_token() -> None:
     selected = results[-1]
     assert [result[0] for result in results] == [
         (first,),
-        (value,),
+        (first,),
         (recovery,),
     ]
     assert selected[1] is not None
@@ -1388,6 +1399,8 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
 
     results = []
     for ordinal in range(3):
+        if ordinal == 2:
+            _prefer_expected_recovery(coordinator, Tier.GPU)
         result = coordinator.select_regret2_eviction(
             (first, recovery, value),
             1,
@@ -1405,7 +1418,7 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
     assert result[2] == "regret2_expert"
     assert [item[0] for item in results] == [
         (first,),
-        (value,),
+        (first,),
         (recovery,),
     ]
     funnel = coordinator.erc_decision_funnel_summary()
@@ -1663,7 +1676,7 @@ def test_online_risk_budget_third_expert_participates_and_closes(
         expected_recovery_online_risk_budget=0.05,
         metrics=metrics,
     )
-    lru, recovery, reuse = _seed_online_risk_budget_candidates(
+    lru, recovery, _reuse = _seed_online_risk_budget_candidates(
         coordinator, tier
     )
     original_fallback = coordinator._fallback_snapshot
@@ -1677,6 +1690,8 @@ def test_online_risk_budget_third_expert_participates_and_closes(
 
     results = []
     for ordinal in range(3):
+        if ordinal == 2:
+            _prefer_expected_recovery(coordinator, tier)
         result = coordinator.select_indexed_regret2_eviction(
             1,
             tier=tier,
@@ -1688,7 +1703,7 @@ def test_online_risk_budget_third_expert_participates_and_closes(
         if ordinal < 2:
             assert coordinator.discard_regret2_selection(result[1])
 
-    assert [result[0] for result in results] == [(lru,), (reuse,), (recovery,)]
+    assert [result[0] for result in results] == [(lru,), (lru,), (recovery,)]
     assert len(probes) == 3
     assert results[-1][1] is not None
     assert coordinator.close_regret2_eviction(
@@ -1910,6 +1925,8 @@ def test_online_risk_budget_gpu_third_expert_participates_and_closes() -> None:
 
     results = []
     for ordinal in range(3):
+        if ordinal == 2:
+            _prefer_expected_recovery(coordinator, Tier.GPU)
         result = coordinator.select_regret2_eviction(
             keys,
             2,
@@ -1924,7 +1941,7 @@ def test_online_risk_budget_gpu_third_expert_participates_and_closes() -> None:
     recovery = (keys[1], keys[2])
     assert [set(result[0]) for result in results] == [
         {keys[0], keys[1]},
-        {keys[3], keys[4]},
+        {keys[0], keys[1]},
         set(recovery),
     ]
     result = results[-1]
@@ -1981,13 +1998,11 @@ def test_gpu_risk_budget_prepare_maps_third_plan_inside_bounded_window(
     assert coordinator.prepare_native_victims(
         "bounded-gpu-0", rows, (0, 1)
     ) == (None, None)
-    second_token, second_handles = coordinator.prepare_native_victims(
+    assert coordinator.prepare_native_victims(
         "bounded-gpu-1", rows, (0, 1)
-    )
-    assert second_token is not None
-    assert second_handles == (3, 4)
-    assert coordinator.discard_regret2_selection(second_token)
+    ) == (None, None)
 
+    _prefer_expected_recovery(coordinator, Tier.GPU)
     token, handles = coordinator.prepare_native_victims(
         "bounded-gpu-2", rows, (0, 1)
     )
@@ -2322,6 +2337,8 @@ def test_gpu_risk_budget_mismatch_discards_regret_and_erc_application() -> None:
     )
     result = None
     for ordinal in range(3):
+        if ordinal == 2:
+            _prefer_expected_recovery(coordinator, Tier.GPU)
         result = coordinator.select_regret2_eviction(
             keys,
             2,
