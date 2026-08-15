@@ -525,6 +525,119 @@ def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
     ] == (1, 0, 0)
 
 
+def test_indexed_single_legal_expert_falls_back_without_planner_or_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+        expected_recovery_online_risk_budget=0.05,
+    )
+    lru = _pareto_plan("lru", 4, reuse=0, seen=0, last_serial=0, cost=1.0)
+    reuse = _pareto_plan(
+        "reuse_prefix", 5, reuse=0, seen=0, last_serial=0, cost=1.0
+    )
+
+    def baseline_plans(tier, *_args, **_kwargs):
+        return {
+            "cpu": (lru,),
+            "ssd": (reuse,),
+            "gpu": (),
+        }[tier]
+
+    def unexpected_call(*_args, **_kwargs):
+        raise AssertionError("single or zero baseline must not invoke a planner")
+
+    monkeypatch.setattr(
+        coordinator.resident_candidates, "plans", baseline_plans
+    )
+    monkeypatch.setattr(
+        coordinator.resident_candidates,
+        "online_recovery_plan",
+        unexpected_call,
+    )
+    monkeypatch.setattr(
+        coordinator, "_online_risk_budget_plan", unexpected_call
+    )
+    assert coordinator.regret2_engine is not None
+    monkeypatch.setattr(coordinator.regret2_engine, "select", unexpected_call)
+
+    lru_result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="single-lru",
+        legal=lambda _candidate: True,
+    )
+    reuse_result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.SSD,
+        request_id="single-reuse",
+        legal=lambda _candidate: True,
+    )
+    zero_result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.GPU,
+        request_id="zero-baseline",
+        legal=lambda _candidate: True,
+    )
+
+    assert lru_result == (
+        lru.physical_keys,
+        None,
+        "regret2_single_legal_expert",
+    )
+    assert reuse_result == (
+        reuse.physical_keys,
+        None,
+        "regret2_single_legal_expert",
+    )
+    assert zero_result is None
+    assert coordinator.erc_decision_funnel_summary()["baseline_plans"] == {
+        "cpu": {"single_lru": 1},
+        "gpu": {"zero": 1},
+        "ssd": {"single_reuse_prefix": 1},
+    }
+    state = coordinator.regret2_engine.state_summary()
+    assert state["selected_pending"] == 0
+    assert state["provisional_actions"] == 0
+
+
+def test_online_agreeing_baselines_without_erc_fast_return(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        expected_recovery_mode="online",
+    )
+    key = _key(6)
+    coordinator.mark_cpu_resident(key, True)
+
+    def unexpected_call(*_args, **_kwargs):
+        raise AssertionError("agreeing baselines must not build a transaction")
+
+    monkeypatch.setattr(coordinator, "_regret2_plan", unexpected_call)
+    assert coordinator.regret2_engine is not None
+    monkeypatch.setattr(coordinator.regret2_engine, "select", unexpected_call)
+
+    result = coordinator.select_indexed_regret2_eviction(
+        1,
+        tier=Tier.CPU,
+        request_id="agree-no-erc",
+        legal=lambda _candidate: True,
+    )
+
+    assert result == ((key,), None, "regret2_experts_agree")
+    funnel = coordinator.erc_decision_funnel_summary()
+    assert funnel["opportunities"] == 1
+    assert funnel["eligibility_reasons"] == {"not_strict_new": 1}
+    assert funnel["baseline_plans"] == {"cpu": {"two": 1}}
+    state = coordinator.regret2_engine.state_summary()
+    assert state["selected_pending"] == 0
+    assert state["provisional_actions"] == 0
+
+
 def test_online_index_does_not_require_fallback_readiness() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(

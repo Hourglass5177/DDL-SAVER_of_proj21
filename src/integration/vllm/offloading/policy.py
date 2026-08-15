@@ -555,6 +555,9 @@ class SAVERPolicyCoordinator:
         }
         self._erc_eligibility_reasons: Counter[str] = Counter()
         self._erc_shadow_sample_opportunities: Counter[str] = Counter()
+        self._regret2_baseline_plan_counts: Counter[
+            tuple[str, str]
+        ] = Counter()
         self._erc_risk_budget = (
             {
                 "opportunities": 0,
@@ -1964,14 +1967,6 @@ class SAVERPolicyCoordinator:
                 required_units,
                 legal,
             )
-            if (
-                indexed is not None
-                and self.expected_recovery_mode == "online"
-                and not risk_budget_applies
-            ):
-                recovery = self.resident_candidates.online_recovery_plan(
-                    tier_name, required_units, legal
-                )
         else:
             with lock:
                 indexed = self.resident_candidates.plans(
@@ -1979,7 +1974,7 @@ class SAVERPolicyCoordinator:
                     required_units,
                     legal,
                 )
-                if indexed is not None:
+                if len(indexed) == 2:
                     recovery = self.resident_candidates.recovery_plan(
                         tier_name, required_units, legal
                     )
@@ -1995,21 +1990,37 @@ class SAVERPolicyCoordinator:
                 f"{prefix}_candidate_plan_us",
                 (indexed_done_ns - started_ns) / 1_000.0,
             )
-        if indexed is None:
-            # A failed two-expert baseline is not a third-expert decision
-            # opportunity.  CPU pressure can retry this path thousands of
-            # times before enough legal groups exist; emitting a structured
-            # event for every retry previously put diagnostic JSON work back
-            # on the scheduler hot path.  Keep the same fail-closed return and
-            # only profile it when explicit hot-path profiling is enabled.
+        baseline_shape = (
+            "zero"
+            if not indexed
+            else f"single_{indexed[0].expert}"
+            if len(indexed) == 1
+            else "two"
+        )
+        self._regret2_baseline_plan_counts[(tier_name, baseline_shape)] += 1
+        if len(indexed) < 2:
             if profile is not None:
                 _accumulate_hot_path(
                     profile,
                     f"{prefix}_total_us",
                     (indexed_done_ns - started_ns) / 1_000.0,
                 )
-            return None
+            if not indexed:
+                return None
+            return (
+                cast(tuple[OffloadKey, ...], indexed[0].physical_keys),
+                None,
+                "regret2_single_legal_expert",
+            )
         lru, value = indexed
+        if (
+            lock is None
+            and self.expected_recovery_mode == "online"
+            and not risk_budget_applies
+        ):
+            recovery = self.resident_candidates.online_recovery_plan(
+                tier_name, required_units, legal
+            )
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         if risk_budget_applies:
             planner_admitted, shadow_sample = (
@@ -2048,6 +2059,53 @@ class SAVERPolicyCoordinator:
         base_experts_agree = frozenset(lru.logical_content_ids) == frozenset(
             value.logical_content_ids
         )
+        recovery_strict_new = False
+        if recovery is not None:
+            _, _, recovery_strict_new = (
+                self._expected_recovery_plan_relationship(
+                    available=True,
+                    baseline_content_ids=lru.logical_content_ids,
+                    reuse_content_ids=value.logical_content_ids,
+                    recovery_content_ids=recovery.logical_content_ids,
+                )
+            )
+        online_recovery = bool(
+            self.expected_recovery_mode == "online"
+            and (
+                risk_budget_participating
+                if risk_budget_applies
+                else recovery_strict_new
+            )
+        )
+        if (
+            base_experts_agree
+            and self.expected_recovery_mode == "online"
+            and not online_recovery
+        ):
+            self._record_expected_recovery_plan_status(
+                request_id=request_id,
+                tier=tier_name,
+                path=f"{tier_name}_indexed",
+                available=recovery is not None,
+                baseline_content_ids=lru.logical_content_ids,
+                reuse_content_ids=value.logical_content_ids,
+                recovery_content_ids=(
+                    recovery.logical_content_ids if recovery is not None else ()
+                ),
+                recovery_participating=False,
+                risk_budget_details=risk_budget_details,
+            )
+            if profile is not None:
+                _accumulate_hot_path(
+                    profile,
+                    f"{prefix}_total_us",
+                    (time.perf_counter_ns() - started_ns) / 1_000.0,
+                )
+            return (
+                cast(tuple[OffloadKey, ...], lru.physical_keys),
+                None,
+                "regret2_experts_agree",
+            )
         if (
             base_experts_agree
             and not self.expected_recovery_shadow
@@ -2100,16 +2158,6 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             ),
         )
-        recovery_strict_new = False
-        if recovery is not None:
-            _, _, recovery_strict_new = (
-                self._expected_recovery_plan_relationship(
-                    available=True,
-                    baseline_content_ids=lru.logical_content_ids,
-                    reuse_content_ids=value.logical_content_ids,
-                    recovery_content_ids=recovery.logical_content_ids,
-                )
-            )
         recovery_plan = (
             self._regret2_plan(
                 "expected_recovery_cost",
@@ -2139,15 +2187,7 @@ class SAVERPolicyCoordinator:
             )
             else None
         )
-        online_recovery = bool(
-            self.expected_recovery_mode == "online"
-            and (
-                risk_budget_participating
-                if risk_budget_applies
-                else recovery_strict_new
-            )
-            and recovery_plan is not None
-        )
+        online_recovery = bool(online_recovery and recovery_plan is not None)
         erc_live = bool(
             online_recovery
             and engine.expected_recovery_can_take_over(tier_name)
@@ -5085,6 +5125,21 @@ class SAVERPolicyCoordinator:
             "duplicate_opportunities": 0,
             "duplicate_applications": 0,
             "orphan_applications": 0,
+            "baseline_plans": {
+                tier: {
+                    shape: count
+                    for (item_tier, shape), count in sorted(
+                        self._regret2_baseline_plan_counts.items()
+                    )
+                    if item_tier == tier
+                }
+                for tier in sorted(
+                    {
+                        item_tier
+                        for item_tier, _shape in self._regret2_baseline_plan_counts
+                    }
+                )
+            },
         }
         if (
             self._erc_risk_budget is not None

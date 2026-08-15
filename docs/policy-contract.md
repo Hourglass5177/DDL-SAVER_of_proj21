@@ -26,6 +26,10 @@ clean 才允许提交、abort 删除动作。其他 request 的完整 access 形
 request clean 提交、abort rearm。恢复成本相对 recompute 归一化，缺失成本和逻辑重计算世代失配只 censor，不写成零损失。
 CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给出的有界victim集合内排序。
 
+LRU 与 reuse-prefix 两个 baseline 都能形成完整、exact-unit、当前合法计划时才进入 Regret2 仲裁。若并发
+source-slot/promotion pin 使其中一个暂不可行，但另一个仍完整合法，则确定性执行唯一合法计划且不创建学习 token；
+只有两个都不可行时才返回无计划。该 fallback 不放宽 ref-count、protected、backing 或完整 group legality。
+
 `regret2_three` 沿用上述合同并登记 `expected_recovery_cost` 第三专家；第三专家只能在 vLLM 提供的有界 GPU
 victim window 内参与选择。该注册不等于性能收益，正式云端 8+2 矩阵尚未运行。
 

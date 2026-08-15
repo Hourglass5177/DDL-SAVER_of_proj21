@@ -234,3 +234,15 @@ TTFT `1826.7 ms`，mean dispatch lag `128.2 ms`。虽然 CPU time 从 `311.6s` �
 下一根因路径转向 base action 与 promotion/recovery 事务：prefix-off run 的 selection/applied 为 `200/65`，
 双通道为 `134/53`，冻结二专家为 `131/60`，而两次三专家均为 ERC `0 selected/0 applied`。先对账最早基础动作、
 CPU reserve failure、promotion flight 和 source-slot 闭合，不扩容量矩阵、不调 prior。
+
+逐事件对账已确认 `53 vs 60 applied` 没有 token 漏 close：two 为 CPU/SSD `58/2`，双通道 three 为 `44/9`；
+两边 selected-applied 差额都完全等于 GPU native-same-victim 主动 discard。首个真实差异是 three 的 req42
+source-slot 先 pin CPU victims，导致 req41 前台 store 无法同时构造 LRU/reuse baseline，旧接口遂整体返回
+`None`；two 的顺序相反，req41 成功应用 55-unit CPU LRU。req54 的恢复差异是该分叉的下游结果。
+
+当前工作树将 baseline planner 改为独立返回 0/1/2 个完整合法计划：2 个才仲裁，1 个确定性执行且 token 为
+`None`，0 个才失败；不放宽 complete-group、exact-unit、ref-count、protected 或 backing legality。另补
+online base-agree 且 ERC 不参与时的二专家等价快返。quiescent summary 只增加按 tier 的 zero/single-LRU/
+single-reuse/two 聚合计数，不写逐事件日志。代码 Agent 聚焦与摘要下游验证分别为 `99 passed` 和
+`77 passed`；主线重要代码审计通过，更广回归为 `218 passed, 20 warnings`，最终全仓为
+`714 passed, 20 warnings`。下一步提交、同步云端并做一次冻结点验证。

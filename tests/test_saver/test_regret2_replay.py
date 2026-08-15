@@ -286,18 +286,48 @@ def test_resident_index_snapshot_legal_is_complete_filtered_repeatable_and_read_
     assert plans_after == plans_before
 
 
-def test_resident_index_skips_value_plan_when_lru_is_impossible(monkeypatch):
+@pytest.mark.parametrize(
+    ("publish_order", "reuse_counts", "expected_experts"),
+    (
+        (("wide", "narrow"), {"wide": 10, "narrow": 0}, ("lru",)),
+        (
+            ("narrow", "wide"),
+            {"wide": 0, "narrow": 10},
+            ("reuse_prefix",),
+        ),
+        (("narrow", "wide"), {"wide": 10, "narrow": 0}, ()),
+        (
+            ("wide", "narrow"),
+            {"wide": 0, "narrow": 10},
+            ("lru", "reuse_prefix"),
+        ),
+    ),
+)
+def test_resident_index_returns_each_complete_legal_baseline_plan(
+    publish_order,
+    reuse_counts,
+    expected_experts,
+):
     index = ResidentCandidateIndex()
-    calls = []
+    for content_id in publish_order:
+        group_count = 2 if content_id == "wide" else 1
+        for group_index in range(group_count):
+            index.publish_member(
+                "cpu",
+                content_id,
+                group_index,
+                f"{content_id}-{group_index}",
+                group_count,
+                ResidentValue(reuse_count=reuse_counts[content_id]),
+            )
 
-    def plan(tier, expert, required_units, legal):
-        del tier, required_units, legal
-        calls.append(expert)
+    plans = index.plans("cpu", 2, lambda _candidate: True)
 
-    monkeypatch.setattr(index, "plan", plan)
-
-    assert index.plans("cpu", 1, lambda _candidate: True) is None
-    assert calls == ["lru"]
+    assert tuple(plan.expert for plan in plans) == expected_experts
+    for plan in plans:
+        assert plan.logical_content_ids == ("wide",)
+        assert plan.physical_keys == ("wide-0", "wide-1")
+        assert plan.release_units == 2
 
 
 def _expected_recovery_snapshot(candidate, *, clean_serial=64):
