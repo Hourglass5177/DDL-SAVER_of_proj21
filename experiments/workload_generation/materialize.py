@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -75,6 +76,33 @@ def _lcp(left: list[int], right: list[int]) -> int:
             break
         count += 1
     return count
+
+
+def _select_output_probe_request_id(
+    rows: list[dict[str, Any]],
+    tokenizer: TokenizerLike,
+    *,
+    block_tokens: int,
+    score_phases: tuple[str, ...],
+) -> str:
+    score = set(score_phases)
+    for previous, target in reversed(tuple(pairwise(rows))):
+        if target["score_window"] not in score:
+            continue
+        if (
+            previous["namespace"] != target["namespace"]
+            or previous["model_route"] != target["model_route"]
+        ):
+            continue
+        previous_tokens = tokenizer.encode(
+            str(previous["prompt"]), add_special_tokens=False
+        )
+        target_tokens = tokenizer.encode(
+            str(target["prompt"]), add_special_tokens=False
+        )
+        if _lcp(previous_tokens, target_tokens) >= block_tokens:
+            return str(target["request_id"])
+    raise ValueError("reusable workload has no adjacent scored output probe")
 
 
 class _PrefixTrieIndex:
@@ -342,16 +370,6 @@ def materialize_canonical_rows(
                     suffix = boundary
                     prompt_tokens = len(prompt_ids)
                     break
-        elif request.request_id == point.output_probe_request_id:
-            anchor = (
-                " A"
-                if len(tokenizer.encode(" A", add_special_tokens=False)) == 1
-                else "A"
-            )
-            suffix = anchor * suffix_tokens
-            prompt_tokens = len(
-                tokenizer.encode(prefix + suffix, add_special_tokens=False)
-            )
         else:
             suffix_seed = _semantic_seed(request.prompt_segments) or (
                 f"Request {request.request_id} asks for the next deterministic action. "
@@ -759,6 +777,16 @@ def build_canonical_manifest(
             "window_rebase_allowed": False,
         }
     )
+    output_probe_request_id = (
+        _select_output_probe_request_id(
+            rows,
+            tokenizer,
+            block_tokens=point.block_tokens,
+            score_phases=point.score_phases,
+        )
+        if point.output_probe
+        else None
+    )
     manifest = {
         "schema_version": BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION,
         "trace_schema_version": BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION,
@@ -804,7 +832,7 @@ def build_canonical_manifest(
                 else "measured_target_vs_same_boundary_gpu_reference"
             ),
             "score_phases": list(point.score_phases),
-            "target_request_id": point.output_probe_request_id,
+            "target_request_id": output_probe_request_id,
             "expected_source": point.output_probe_expected_source,
         },
         "resource_pool": resource_pool,

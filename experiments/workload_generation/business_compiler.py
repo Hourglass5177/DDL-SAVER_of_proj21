@@ -422,10 +422,6 @@ def build_business_workload(
     stable_expected = (
         selection.working_set_blocks if any(node.stable for node in graph.nodes) else 0
     )
-    probe = next(
-        request for request, access in reversed(tuple(zip(requests, graph.requests, strict=True)))
-        if graph.node_map()[access.leaf_key].stable and request.score_window in windows.score_windows
-    ) if stable_expected else requests[-1]
     point = WorkloadPointSpec(
         point_id=_point_id(entry, selection),
         role=entry.role,
@@ -444,7 +440,6 @@ def build_business_workload(
         ),
         score_phases=windows.score_windows,
         output_probe=bool(stable_expected),
-        output_probe_request_id=probe.request_id if stable_expected else None,
         output_probe_expected_source="any_reused" if stable_expected else None,
         trace_kind=BUSINESS_WORKLOAD_FAMILY,
         session_count=len(template.tenant_identities),

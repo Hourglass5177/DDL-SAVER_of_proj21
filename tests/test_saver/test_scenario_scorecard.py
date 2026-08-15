@@ -124,6 +124,7 @@ def _native_run(
             "prompt_tokens": 40,
             "output_tokens": 10,
             "cached_tokens": 0,
+            "slo_ttft_s": 0.01,
             "started": 0.0,
             "finished": duration / 2,
         },
@@ -134,6 +135,7 @@ def _native_run(
             "prompt_tokens": 40,
             "output_tokens": 10,
             "cached_tokens": cached_tokens,
+            "slo_ttft_s": 0.01,
             "started": 0.0,
             "finished": duration,
         },
@@ -314,6 +316,9 @@ def _native_run(
     scored = select_physical_prefix_reuse(
         physical, ("score",), window_id="all-scored-windows"
     )
+    window_physical = select_physical_prefix_reuse(
+        physical, ("score",), window_id="w01"
+    )
     latency = build_native_external_kv_access_latency(
         input_rows, saver, request_ids=("score",)
     )
@@ -457,6 +462,21 @@ def _native_run(
         "physical_prefix_reuse": physical,
         "scored_physical_prefix_reuse": scored,
         "scored_external_kv_access_latency_us": latency,
+        "scored_windows": {
+            "w01": {
+                "request_ids": ["score"],
+                "requests": {
+                    "total": 1,
+                    "successful": 1,
+                    "failed": 0,
+                    "duration_s": duration,
+                    "total_token_throughput": 50 / duration,
+                    "mean_ttft_ms": 10.0,
+                },
+                "physical_prefix_reuse": window_physical,
+                "external_kv_access_latency_us": latency,
+            }
+        },
         "output_qualification": {"required": False, "valid": True},
         "resources": summarize_resource_samples(
             _resource_samples(), interval_s=1.0
@@ -555,6 +575,12 @@ def test_complete_scorecard_reports_five_metrics_per_scenario_without_averaging(
     assert point["external_kv_access_latency"]["absolute"][
         "regret2_two"
     ] == 11.0
+    trajectory = point["adaptation_trajectory"]["w01"]
+    assert trajectory["cache_hit_rate"]["absolute"]["regret2_two"] == 1.0
+    assert trajectory["total_token_throughput"]["vs_lru_relative"][
+        "regret2_two"
+    ] == pytest.approx(-0.10)
+    assert trajectory["mean_ttft"]["absolute"]["lru"] == 10.0
     assert point["resource_usage"]["rss_peak_bytes"]["absolute"]["lru"] == 1024
 
     no_reuse = scorecard["scenarios"]["guardrail-seeded-no-reuse"]["groups"][0]

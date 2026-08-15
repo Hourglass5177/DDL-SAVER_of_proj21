@@ -476,7 +476,7 @@ _TEMPLATE_ROWS = (
         "Route chat, retrieval, tool, and repository work while preserving each subgraph's dependency rules.",
         "One resource pool receives changing deterministic proportions and bursts from several production task families.",
         "Execute the current family-specific operation without flattening its history, evidence order, or rollback state.",
-        "explicit", "tenant-burst-delayed-branch",
+        "fanout", "tenant-burst-delayed-branch",
     ),
 )
 BUSINESS_TEMPLATE_REGISTRY: Mapping[str, BusinessTemplateSpec] = MappingProxyType(

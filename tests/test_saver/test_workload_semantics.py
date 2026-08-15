@@ -6,7 +6,10 @@ from time import perf_counter
 
 import pytest
 
-from experiments.workload_generation.business_catalog import BUSINESS_WORKLOAD_CATALOG
+from experiments.workload_generation.business_catalog import (
+    BUSINESS_SCENARIO_IDS,
+    BUSINESS_WORKLOAD_CATALOG,
+)
 from experiments.workload_generation.business_compiler import build_business_workload
 from experiments.workload_generation.materialize import (
     build_canonical_manifest,
@@ -104,6 +107,49 @@ def test_trie_lcp_matches_independent_exhaustive_oracle(catalog_id):
         first_block = tuple(token_ids[index][: point.block_tokens])
         owner = first_block_owner.setdefault(first_block, row["content_path"][0])
         assert owner == row["content_path"][0]
+
+
+@pytest.mark.parametrize(
+    "catalog_id", (*BUSINESS_SCENARIO_IDS, "guardrail-symmetric")
+)
+def test_output_probe_is_an_adjacent_materialized_scored_reuse(catalog_id):
+    tokenizer = _CharacterTokenizer()
+    point = build_business_workload(
+        catalog_id,
+        trace_request_count=800,
+        context_limit=8192,
+        working_set_blocks=576,
+    )
+    rows = materialize_canonical_rows(point, tokenizer)
+    manifest = build_canonical_manifest(point, rows, tokenizer)
+    probe = manifest["output_probe"]
+    target_index = next(
+        index
+        for index, row in enumerate(rows)
+        if row["request_id"] == probe["target_request_id"]
+    )
+    assert target_index > 0
+    previous = rows[target_index - 1]
+    target = rows[target_index]
+    assert target["score_window"] in point.score_phases
+    assert previous["namespace"] == target["namespace"]
+    assert previous["model_route"] == target["model_route"]
+    assert _lcp(
+        tokenizer.encode(previous["prompt"]),
+        tokenizer.encode(target["prompt"]),
+    ) >= point.block_tokens
+
+
+def test_no_reuse_guard_has_no_output_reuse_probe():
+    tokenizer = _CharacterTokenizer()
+    point = build_business_workload(
+        "guardrail-seeded-no-reuse", trace_request_count=160
+    )
+    rows = materialize_canonical_rows(point, tokenizer)
+    probe = build_canonical_manifest(point, rows, tokenizer)["output_probe"]
+
+    assert probe["required"] is False
+    assert probe["target_request_id"] is None
 
 
 def test_root_isolation_hash_rejects_a_complete_cross_root_block_collision():

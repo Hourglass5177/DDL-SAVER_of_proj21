@@ -399,6 +399,71 @@ def _verify_derived_metrics(
     )
     if recomputed_latency != payload.get("scored_external_kv_access_latency_us"):
         raise ValueError("native scored external latency is not reproducible")
+    scored_windows = payload.get("scored_windows")
+    if not isinstance(scored_windows, Mapping):
+        raise TypeError("native scored-window metrics are missing")
+    request_by_id = {str(row["request_id"]): row for row in request_rows}
+    for window_id, window_request_ids in ids_by_window.items():
+        if roles.get(window_id) != "score":
+            continue
+        window = scored_windows.get(window_id)
+        if not isinstance(window, Mapping) or window.get("request_ids") != window_request_ids:
+            raise ValueError("native scored-window request IDs differ")
+        window_rows = [request_by_id[str(request_id)] for request_id in window_request_ids]
+        successful_rows = [row for row in window_rows if row.get("success") is True]
+        duration = max(
+            max(float(row["finished"]) for row in window_rows)
+            - min(float(row["started"]) for row in window_rows),
+            1e-9,
+        )
+        total_tokens = sum(
+            int(row["prompt_tokens"]) + int(row["output_tokens"])
+            for row in successful_rows
+        )
+        request_metrics = window.get("requests")
+        expected_requests = {
+            "total": len(window_rows),
+            "successful": len(successful_rows),
+            "failed": len(window_rows) - len(successful_rows),
+            "duration_s": duration,
+            "total_token_throughput": total_tokens / duration,
+            "mean_ttft_ms": (
+                1000.0
+                * sum(float(row["slo_ttft_s"]) for row in successful_rows)
+                / len(successful_rows)
+                if successful_rows
+                else None
+            ),
+        }
+        if not isinstance(request_metrics, Mapping) or any(
+            not (
+                math.isclose(
+                    float(request_metrics.get(field)),
+                    float(expected),
+                    rel_tol=1e-12,
+                    abs_tol=1e-12,
+                )
+                if isinstance(expected, float)
+                else request_metrics.get(field) == expected
+            )
+            for field, expected in expected_requests.items()
+        ):
+            raise ValueError("native scored-window request metrics are not reproducible")
+        window_ids = tuple(map(str, window_request_ids))
+        if window.get("physical_prefix_reuse") != select_physical_prefix_reuse(
+            recomputed_full_physical,
+            window_ids,
+            window_id=str(window_id),
+        ):
+            raise ValueError("native scored-window physical metric is not reproducible")
+        if window.get("external_kv_access_latency_us") != (
+            build_native_external_kv_access_latency(
+                input_rows,
+                recomputed_saver,
+                request_ids=window_ids,
+            )
+        ):
+            raise ValueError("native scored-window external latency is not reproducible")
 
     resource_interval = _nested(payload, ("run_profile", "resource_sample_interval_s"))
     if not _finite_number(resource_interval) or float(resource_interval) <= 0.0:
@@ -610,6 +675,74 @@ def _resource_values(run: _Run) -> dict[str, float | int | None]:
         for name, path in _RESOURCE_PATHS.items()
         for value in (_nested(resources, path),)
     }
+
+
+def _adaptation_trajectory(
+    arms: Mapping[str, _Run],
+) -> dict[str, dict[str, Any]]:
+    windows_by_arm = {
+        arm: arms[arm].result["scored_windows"] for arm in STRATEGIES
+    }
+    window_ids = tuple(windows_by_arm["lru"])
+    if any(tuple(windows_by_arm[arm]) != window_ids for arm in STRATEGIES):
+        raise ValueError("two native arms do not share scored windows")
+    result: dict[str, dict[str, Any]] = {}
+    for window_id in window_ids:
+        hit = {
+            arm: _nested(
+                windows_by_arm[arm][window_id],
+                ("physical_prefix_reuse", "continuous_reuse_rate"),
+            )
+            for arm in STRATEGIES
+        }
+        throughput = {
+            arm: _nested(
+                windows_by_arm[arm][window_id],
+                ("requests", "total_token_throughput"),
+            )
+            for arm in STRATEGIES
+        }
+        ttft = {
+            arm: _nested(
+                windows_by_arm[arm][window_id],
+                ("requests", "mean_ttft_ms"),
+            )
+            for arm in STRATEGIES
+        }
+        latency = {
+            arm: _nested(
+                windows_by_arm[arm][window_id],
+                (
+                    "external_kv_access_latency_us",
+                    "physical_key_block_weighted_mean",
+                ),
+            )
+            for arm in STRATEGIES
+        }
+        result[window_id] = {
+            "cache_hit_rate": _metric_comparison(
+                hit,
+                direction="higher_is_better",
+                unit="continuous_physical_prefix_fraction",
+                percentage_points=True,
+            ),
+            "total_token_throughput": _metric_comparison(
+                throughput,
+                direction="higher_is_better",
+                unit="tokens_per_second",
+            ),
+            "mean_ttft": _metric_comparison(
+                ttft,
+                direction="lower_is_better",
+                unit="milliseconds",
+            ),
+            "external_kv_access_latency": _metric_comparison(
+                latency,
+                direction="lower_is_better",
+                unit="microseconds_per_physical_key_block",
+            ),
+        }
+    return result
 
 
 def _point_qualification(
@@ -834,6 +967,7 @@ def _group_scorecard(
                     direction="lower_is_better",
                     unit="microseconds_per_physical_key_block",
                 ),
+                "adaptation_trajectory": _adaptation_trajectory(arms),
                 "resource_usage": {
                     name: _metric_comparison(
                         {arm: resource_values[arm][name] for arm in STRATEGIES},

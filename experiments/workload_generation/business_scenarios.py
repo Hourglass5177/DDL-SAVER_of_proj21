@@ -131,7 +131,7 @@ def _multi_doc_rag(windows: WindowContractSpec, template: BusinessTemplateSpec) 
                 "Evaluate the query-specific passage as cold evidence and avoid merging it with unsupported corpus facts.",
                 document_order="cold-only", retrieval_temperature="cold",
             ))
-        leaves = tuple(leaf for leaf, _ in orders) + auxiliary
+        leaves = (orders[0][0],) + tuple(leaf for leaf, _ in orders) + auxiliary
         graph.fill(
             window_index,
             leaves,
@@ -398,9 +398,9 @@ def _coding_agent(windows: WindowContractSpec, template: BusinessTemplateSpec) -
                     request = ScenarioRequest(**{**request.__dict__, "parent_index": last[repo]})
                 last[repo] = graph.request(request)
         current_stage = schedule[window_index][-1] if schedule[window_index] else "test-pass"
-        leaves = tuple(
-            f"repo-{repo}-{current_stage}"
-            for repo in range(repositories)
+        leaves = (
+            f"repo-0-{current_stage}",
+            *(f"repo-{repo}-{current_stage}" for repo in range(repositories)),
         )
         graph.fill(
             window_index,

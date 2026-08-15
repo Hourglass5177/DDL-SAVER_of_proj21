@@ -357,3 +357,28 @@ warning storm/600s plateau、目标 727 恢复可复用且 output qualification 
 790/800 是否主要由队首阻塞和超时计划共同造成，而不是继续设计新重试状态机。聚焦测试后仍只复跑冻结
 LongDoc/LRU；资格和停止条件沿用上一段。若再次出现 600s plateau，则停止该实现方向，转为审计 last-copy
 放置本身，不继续堆叠 retry/gate。
+
+恢复原始 intentional last-copy 语义后的最终固定点已经闭合：800/800 请求成功，运行时长
+`152.19s`，总 token 吞吐 `6140.36 token/s`，mean TTFT `201.67ms`，连续物理复用
+`425088/625536=67.96%`，最终五项 quiescence 为零，未再出现 600s plateau。由此确认 waiting 公平扫描、
+schedule-end promotion timeout 和原始 last-copy 放置可以共同保留。native runner 的唯一非零退出原因是静态
+输出探针继续选择请求 727，而该请求在本次正常成为冷失效；这不是数据面错误，也不能继续靠重跑解决。
+
+当前唯一任务改为先修正式 benchmark：输出探针必须在编译期选择紧邻的、实际具有完整可复用 token 前缀的
+scored 请求；八个可复用业务场景逐一验证，No-reuse 不伪造复用探针。同时核实 CPU/SSD 压力点在评分窗口内
+真实完成外部恢复，并在 scorecard 输出逐窗口适应轨迹。该修复完成后冻结 LongDoc/WSS=576/n800 输入，只比较
+LRU 与 `regret2_two`，开始双专家 action-clock paired-feedback 单变量冲刺。继续条件为反馈结果不再依赖事务批次
+形状、连续物理复用不低于当前双专家 0.5 个百分点以上、吞吐不低于 97%；否则只定位该语义修复的确切根因。
+第三专家已正式放弃，不再运行三专家固定点；相关实验实现将在双专家候选冻结后统一删除。
+
+benchmark 修复已在本地完成。输出探针目标现在由真实 tokenizer 物化后的相邻完整 token 前缀决定；八个业务场景
+和对称护栏的 n800/WSS=576 点均存在合格目标，No-reuse 不生成探针。多文档 RAG 与代码 Agent 的热点连续访问、
+混合生产的 12ms fanout 已成为真实请求顺序和到达时间。tier pressure 只接受 scored request 的完整外部恢复，
+CPU 点要求 CPU source，SSD/overflow 点要求 SSD promotion；warmup/cooldown 不再替评分窗口满足资格。native
+result 与 scorecard 新增逐评分窗口的连续物理复用、总 token 吞吐、mean TTFT 和外部 KV 访问延迟，并从原始请求
+和正式事件复算。
+
+相关证据为：场景/物化/注册 workload `48 passed`，n800 静态探针 `10 passed`，burst 与 scored tier pressure
+`8 passed`，runner/输出资格 `85 passed`，scorecard `10 passed`；受影响 Ruff、compileall 和 diff-check 通过。
+当前唯一任务进入 action-clock paired-feedback：本地实现与 106 项引擎聚焦回归已由实现 Agent 完成，主线先做一次
+关键代码审计，再提交 benchmark 检查点并运行冻结 LongDoc 双臂固定点。

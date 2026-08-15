@@ -87,7 +87,6 @@ class WorkloadPointSpec:
     tier_capacity: TierCapacitySpec | None = None
     score_phases: tuple[str, ...] = ()
     output_probe: bool = False
-    output_probe_request_id: str | None = None
     output_probe_expected_source: str | None = None
     trace_kind: str = "canonical"
     session_count: int | None = None
@@ -242,8 +241,6 @@ class WorkloadPointSpec:
         phases = {request.phase for request in self.requests}
         if not set(self.score_phases).issubset(phases):
             raise ValueError("score phases must name workload phases")
-        if self.output_probe_request_id not in {None, *request_ids}:
-            raise ValueError("output probe target must name a workload request")
         if self.session_count is not None and self.session_count <= 0:
             raise ValueError("workload session count must be positive")
         if self.epoch_count is not None and self.epoch_count <= 0:

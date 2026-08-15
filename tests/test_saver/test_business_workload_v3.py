@@ -288,6 +288,26 @@ def test_mixed_production_is_a_real_remap_of_multiturn_rag_tool_and_repository()
     assert all(parent.session_id == child.session_id for parent, child in dependency_edges)
 
 
+@pytest.mark.parametrize("catalog_id", ["long-chat", "tool-agent", "mixed-production"])
+def test_burst_scenarios_materialize_real_w02_arrival_cohorts(catalog_id):
+    point = build_business_workload(
+        catalog_id,
+        trace_request_count=800,
+        context_limit=8192,
+        working_set_blocks=576,
+    )
+    offsets = [
+        request.timestamp
+        for request in point.requests
+        if request.score_window == "w02"
+    ]
+
+    assert any(
+        offsets[index + 5] - offsets[index] <= 60.0
+        for index in range(len(offsets) - 5)
+    )
+
+
 @pytest.mark.parametrize("catalog_id", ["multi-turn-rag", "long-chat"])
 def test_paused_sessions_resume_exact_leaf_after_two_empty_windows(catalog_id):
     point = build_business_workload(catalog_id, trace_request_count=160)

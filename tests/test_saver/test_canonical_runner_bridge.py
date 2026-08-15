@@ -1820,12 +1820,15 @@ def test_tier_pressure_requires_geometry_and_cpu_to_ssd_store_path():
             },
             "tier_store_path": {"cpu_ssd_overlap_key_blocks": 2},
         },
+        {"recall-one"},
     )
     assert valid is not None and valid["valid"] is True
     assert valid["ssd_recall_request_ids"] == []
     assert valid["observed_request_ids_by_phase"] == {"recall": []}
 
-    invalid = evaluate_tier_pressure_qualification(manifest, requests, {})
+    invalid = evaluate_tier_pressure_qualification(
+        manifest, requests, {}, {"recall-one"}
+    )
     assert invalid is not None and invalid["valid"] is False
     assert invalid["invalid_reasons"] == [
         "cache_geometry_not_observed",
@@ -1876,6 +1879,7 @@ def test_tier_pressure_requires_only_the_store_path_reached_by_the_point(
             },
             "tier_store_path": store_path,
         },
+        {"score-one"},
     )
 
     assert qualification is not None
@@ -1890,7 +1894,7 @@ def test_tier_pressure_requires_only_the_store_path_reached_by_the_point(
 
 @pytest.mark.parametrize(
     ("source", "expected_valid"),
-    ((None, False), ("cpu_primary", True), ("ssd_promotion", True)),
+    ((None, False), ("cpu_primary", False), ("ssd_promotion", True)),
 )
 def test_tier_pressure_recall_requires_completed_external_load(
     source: str | None,
@@ -1932,14 +1936,15 @@ def test_tier_pressure_recall_requires_completed_external_load(
                 "completed_request_signatures": signatures,
             },
         },
+        {"recall-one"},
     )
 
     assert qualification is not None
     assert qualification["valid"] is expected_valid
     assert qualification["completed_external_recall_request_ids"] == (
-        [] if source is None else ["recall-one"]
+        ["recall-one"] if source == "ssd_promotion" else []
     )
-    if source is None:
+    if source != "ssd_promotion":
         assert qualification["invalid_reasons"] == [
             "recall_completed_external_load_not_observed"
         ]
@@ -1979,9 +1984,57 @@ def test_tier_pressure_uses_contract_phase_names_for_external_recall() -> None:
                 ],
             },
         },
+        {"child"},
     )
     assert qualification is not None and qualification["valid"] is True
     assert qualification["completed_external_recall_request_ids"] == ["child"]
+
+
+def test_tier_pressure_ignores_unscored_external_recall() -> None:
+    manifest = {
+        "resource_pool": {
+            "tier_pressure_contract": {
+                "capacity_blocks": {"gpu": 160, "cpu": 192, "ssd": 224},
+                "expected_zone_by_phase": {"warmup": "ssd", "score": "ssd"},
+                "physical_qualification": {
+                    "recall_requires_completed_external_load": True,
+                },
+            }
+        }
+    }
+    qualification = evaluate_tier_pressure_qualification(
+        manifest,
+        [
+            {"request_id": "warmup-one", "phase": "warmup"},
+            {"request_id": "score-one", "phase": "score"},
+        ],
+        {
+            "event_successes": {
+                "cpu_store_complete": 1,
+                "ssd_store_complete": 1,
+            },
+            "cache_geometry": {
+                "valid": True,
+                "gpu_logical_blocks": 160,
+                "cpu_logical_blocks": 192,
+                "ssd_logical_blocks": 224,
+            },
+            "tier_store_path": {"cpu_ssd_overlap_key_blocks": 1},
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("warmup-one", [(0, "ssd_promotion")])
+                ],
+            },
+        },
+        {"score-one"},
+    )
+
+    assert qualification is not None and qualification["valid"] is False
+    assert qualification["completed_external_recall_request_ids"] == []
+    assert qualification["invalid_reasons"] == [
+        "recall_completed_external_load_not_observed"
+    ]
 
 
 def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():

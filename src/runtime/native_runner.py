@@ -1212,6 +1212,7 @@ def evaluate_tier_pressure_qualification(
     manifest: dict[str, Any],
     requests: list[dict[str, Any]],
     saver_metrics: dict[str, Any],
+    scored_request_ids: set[str],
 ) -> dict[str, Any] | None:
     contract = manifest.get("resource_pool", {}).get("tier_pressure_contract")
     if not isinstance(contract, dict):
@@ -1233,7 +1234,7 @@ def evaluate_tier_pressure_qualification(
     expected_sources = {
         str(phase): (
             "ssd_promotion"
-            if zone == "ssd"
+            if zone in {"ssd", "overflow"}
             else "cpu_primary"
             if zone == "cpu"
             else None
@@ -1277,21 +1278,19 @@ def evaluate_tier_pressure_qualification(
         )
         if request_id is None:
             continue
+        if request_id not in scored_request_ids:
+            continue
         key_sources = signature.get("key_sources", [])
         phase = phase_by_id[request_id]
         # completed_request_signatures already contains only successful,
         # complete physical KV-group loads from the metrics reducer.
-        if phase in expected_sources:
-            completed_external_recall_ids.add(request_id)
         expected = expected_sources.get(phase)
-        if phase in expected_sources and (
-            expected is None
-            or any(
-                isinstance(source, dict) and source.get("source") == expected
-                for source in key_sources
-            )
+        if expected is not None and any(
+            isinstance(source, dict) and source.get("source") == expected
+            for source in key_sources
         ):
             observed_by_phase[phase].add(request_id)
+            completed_external_recall_ids.add(request_id)
     ssd_recall_ids = sorted(
         request_id
         for phase, request_ids in observed_by_phase.items()
@@ -2188,6 +2187,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         manifest,
         metric_requests,
         measured_saver_metrics,
+        scored_request_ids,
     )
     raw = {
         "cached_tokens": [row["cached_tokens"] for row in results],
@@ -2213,8 +2213,40 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     scored_windows: dict[str, Any] = {}
     for window_id, request_ids in scored_ids_by_window.items():
+        window_request_ids = set(request_ids)
+        window_rows = [
+            row for row in results if row["request_id"] in window_request_ids
+        ]
+        successful_window_rows = [
+            row for row in window_rows if row["success"]
+        ]
+        window_duration = max(
+            max(row["finished"] for row in window_rows)
+            - min(row["started"] for row in window_rows),
+            1e-9,
+        )
+        window_total_tokens = sum(
+            row["prompt_tokens"] + row["output_tokens"]
+            for row in successful_window_rows
+        )
         scored_windows[window_id] = {
             "request_ids": list(request_ids),
+            "requests": {
+                "total": len(window_rows),
+                "successful": len(successful_window_rows),
+                "failed": len(window_rows) - len(successful_window_rows),
+                "duration_s": window_duration,
+                "total_token_throughput": (
+                    window_total_tokens / window_duration
+                ),
+                "mean_ttft_ms": (
+                    1000.0
+                    * sum(row["slo_ttft_s"] for row in successful_window_rows)
+                    / len(successful_window_rows)
+                    if successful_window_rows
+                    else None
+                ),
+            },
             "physical_prefix_reuse": select_physical_prefix_reuse(
                 physical,
                 request_ids,
