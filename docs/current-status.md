@@ -431,3 +431,15 @@ reuse 动作造成，位置优先的 counterfactual 已让预算停止错误接�
 反馈优势能连续改变份额且无优势时不会永久偏离 LRU；再复用冻结 LRU 只跑一次双专家。继续条件为至少发生真实
 reuse 接管、总物理复用高于冻结 LRU 1 个百分点或呈现逐窗口明确增长，吞吐不低于 97%；若命中改善但 TTFT 仍高，
 再做已定位的 resident 规划热路径合并。
+
+smooth-selection fixed point 已闭合且不保留为最终候选：真实接管为 CPU `48`、GPU `41`、SSD `7` 次，说明暴露
+恢复成功；但 scored physical 仅 `408384/625536=65.29%`，相对冻结 LRU 低 `2.31` 个百分点，吞吐
+`6139.28 token/s` 基本持平，mean TTFT `762.03ms`。逐请求对账发现多次从 LRU 的完整 `1152-token` 前缀变为
+首块缺口。结构审查进一步确认 CPU/SSD resident-index 已采用 position-first closure 排名，而 GPU
+`_regret2_value_priority` 仍先按 reuse/owner 排序，平滑接管重新暴露了这条旧语义。
+
+当前唯一任务为 GPU closure-ranking 单点修复：只把 GPU reuse 计划改为 position-first，再按 reuse、owner、recency
+排序，与 CPU/SSD 语义一致；平滑仲裁、反馈、数据面、输入和冻结 LRU 均不变。聚焦测试证明高复用的后缀仍排在低
+复用的早前缀之前被驱逐，然后只跑一次同输入双专家。继续条件仍为真实 reuse 接管且 scored physical 相对 LRU
+至少提高 1 个百分点或逐窗口出现可信学习增长，吞吐不低于 97%；否则停止该固定点并直接检查第二专家是否需要
+按 root 内边际闭包价值重构，而不再调整平滑参数。

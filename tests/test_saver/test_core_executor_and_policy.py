@@ -10,6 +10,7 @@ from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 
 from src.integration.vllm.offloading.io_executor import DualPriorityBlockExecutor
 from src.integration.vllm.offloading.policy import (
+    _Regret2CandidateGroup,
     PromotionSourceSlotOffer,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
@@ -544,6 +545,25 @@ def test_regret2_promotion_uses_global_indexed_safe_candidate() -> None:
     assert all(key in policy.blocks for key in unsafe)
     assert policy.pop_promotion_source_slot_offer() is None
     assert policy.pop_eviction_shortfall() is None
+
+
+def test_gpu_regret2_reuse_priority_preserves_earlier_prefix() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    early, late = _key(240), _key(241)
+    coordinator._state(early).token_start = 16
+    coordinator._state(late).token_start = 160
+    coordinator._state(late).reuse_count = 9
+    groups = (
+        _Regret2CandidateGroup(b"early", (early,), 1, 1),
+        _Regret2CandidateGroup(b"late", (late,), 1, 2),
+    )
+
+    ranked = sorted(groups, key=coordinator._regret2_value_priority)
+
+    assert [group.content_id for group in ranked] == [b"late", b"early"]
 
 
 def test_destructive_promotion_rejects_when_no_cold_one_shot_plan(

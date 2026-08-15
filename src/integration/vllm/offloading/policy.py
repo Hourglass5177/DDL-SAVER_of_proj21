@@ -2428,9 +2428,9 @@ class SAVERPolicyCoordinator:
     ) -> tuple[int, int, int, int, int]:
         states = [self._state(key) for key in group.keys]
         return (
+            -max(state.token_start for state in states),
             sum(state.reuse_count for state in states),
             sum(state.finished_owners for state in states),
-            -max(state.token_start for state in states),
             max(state.last_access_step for state in states),
             group.lru_order,
         )
