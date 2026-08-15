@@ -174,3 +174,13 @@ evaluation。独立审计确认选择阈值、tier、cache/reset 与反馈推进
 `plan_unavailable`；现已改成独立原因，且不污染已评估计划的 available/strict-new 统计。相关 198 项回归通过。
 最终全仓复跑为 `699 passed, 20 warnings`。下一步提交并同步云端，仅重跑同一三专家固定点验证 planner 节点、
 dispatch、吞吐与输出资格。
+
+云端等价 commit `ef11403` 的冻结三专家固定点完成。热路径目标达成：完整 planner invocation 为 6，frontier
+nodes `199`，较上一版 `3407` 降 `94.2%`；mean dispatch lag 从 `1493.1` 降至 `488.9 ms`，吞吐从
+`5773.45` 升至 `5891.36 token/s`。但该候选不晋级：连续物理复用从 `64.84%` 降至 `58.46%`，mean TTFT
+仍为 `3050.9 ms`，且预注册目标 727 确实未观察到复用，output qualification 按新合同正确失败。ERC 的 1,862
+次机会中 1,774 次 source-guard、82 次 takeover-deferred、6 次实际评估、2 次 eligible、0 次选择。
+
+相对冻结二专家，三专家仍出现基础动作闭合差异：二专家/当前三专家 selection 为 `131/74`，applied 为 `60/47`；
+外部 CPU/SSD 恢复块为 `4416/6798` 对 `2926/5668`。因此剩余根因不是 planner 扫描量，而是第三 roster 的稀疏
+两计划事务、反馈/应用闭合或并发时序仍影响基础动作。下一步只做该调用链的单变量根因审计，不重复 run、不扩矩阵。
