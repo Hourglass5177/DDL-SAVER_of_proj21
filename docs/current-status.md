@@ -306,3 +306,27 @@ recency/frequency 不同的信号，不能再换一种 LRU-2/TinyLFU/SIEVE 排�
 立即形成正式矩阵结论，而是找出至少两个场景共同出现的动作或反馈瓶颈。若三个场景没有共同缺陷，则按场景分别
 保留证据，不强造统一修复；若出现共同缺陷，只对该单点结构做一次最便宜的候选验证，收益至少 `+1.0` 个命中
 百分点、吞吐退化不超过 `3%`，否则停止该方向。
+
+代表点冻结为 LongDoc、multi-turn RAG、tool Agent 的共同
+`tier-b16-g160-c192-s224/WSS=576/context=8192/n=800/pressure=1`，两臂共 6 runs。首个 LongDoc/LRU 在当前
+云端等价 commit `d97c0a6` 未通过正确性资格，driver 已停止后续矩阵且未自动重试：790/800 成功，10 个 warmup
+请求在无首 token 的情况下达到 600s 客户端超时，运行时长 `725.43s`、最大 dispatch lag `597.35s`。800 个
+HTTP 请求均到达服务端，最终 transfer、tier pending、primary inflight 和 promotion 状态全部归零，因此不是
+持续 transfer deadlock。
+
+根因由事件与调用链共同闭合：CPU/SSD 满载时同一批 best-effort store 失败后不推进 cursor，累计产生
+`11,526` 次 `cannot store blocks` 和大量无净进展 deferred backing；waiting 队首 GPU allocation 失败直接
+停止扫描，挡住已完成 external load、可运行并释放 GPU 的后续请求；promotion stall timeout 又只在 lookup
+检查，使一个 30s 计划实际持有约 600s。当前性能冲刺书面 Go 是一次组合活性修复：store 失败 fail-open 并推进
+本批 cursor、删除逐 step warning；waiting allocation 失败时仅将该请求放入本 step skipped queue 并继续；
+`on_schedule_end()` 主动执行现有 promotion stall fallback。不得改变 allocator 所有权或 SSD last-copy。
+只重跑同一 LongDoc/LRU 固定点；必须达到 800/800、无 600s plateau、promotion plan 最大寿命不超过
+`30s + 1 step`、最终五项 quiescence 为零且 SSD-only last-copy 未被普通 store 覆盖。任一条件失败则停止并
+审计该失败，不运行二专家或另外两个场景。
+
+组合活性修复已实现并完成主审：锁定 vLLM patch 在 store `None` 时只推进本批 cursor、不创建 job；waiting
+allocation 失败将队首移入本 step skipped queue 后继续；manager 在每个 schedule-end 对 promotion plan 副本
+执行现有 timeout。主审确认失败 store 没有 allocator slot/ref 需要回滚，skip 不会在同 step 重试，stale plan
+只释放自己的 pin、reserved ref 和 consumer，flight reservation 仍由取消完成路径回收。新增三个行为点通过；
+manager 生命周期与 core SSD 两个聚焦文件合计 `93 passed`，Ruff、compileall、补丁正反应用检查、diff-check
+及受保护文件检查通过。下一步只提交、同步并执行上述唯一 LongDoc/LRU fixed point。

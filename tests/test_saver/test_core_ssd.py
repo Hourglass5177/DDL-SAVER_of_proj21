@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -16,11 +17,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
     TransferJobStatus,
 )
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.request_queue import (
+    SchedulingPolicy,
+    create_request_queue,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request
 
 import src.integration.vllm.offloading.metrics as metrics_module
 from src.integration.vllm.offloading import ssd_tier as ssd_module
@@ -167,6 +175,143 @@ def test_vllm_scheduler_keeps_empty_steps_alive_for_connector_drain() -> None:
     assert scheduler.has_unfinished_requests() is False
 
 
+def test_waiting_allocation_failure_skips_only_queue_head_for_step() -> None:
+    empty_blocks = KVCacheBlocks(([],))
+    allocation_calls: list[str] = []
+
+    class KVCacheManager:
+        empty_kv_cache_blocks = empty_blocks
+
+        def new_step_starts(self) -> None:
+            return None
+
+        def get_computed_blocks(self, _request):
+            return empty_blocks, 0
+
+        def allocate_slots(self, request, *_args, **_kwargs):
+            allocation_calls.append(request.request_id)
+            return None if request.request_id == "blocked-head" else empty_blocks
+
+        def get_blocks(self, _request_id):
+            return empty_blocks
+
+        def get_num_common_prefix_blocks(self, _request_id):
+            return [0]
+
+    blocked = Request(
+        "blocked-head",
+        [1, 2],
+        SamplingParams(max_tokens=1),
+        None,
+    )
+    schedulable = Request(
+        "schedulable-next",
+        [3, 4],
+        SamplingParams(max_tokens=1),
+        None,
+    )
+    blocked.prefill_stats = None
+    schedulable.prefill_stats = None
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.current_step = 0
+    scheduler.max_num_scheduled_tokens = 4
+    scheduler.max_num_running_reqs = 2
+    scheduler.max_num_encoder_input_tokens = 0
+    scheduler._pause_state = PauseState.UNPAUSED
+    scheduler.scheduler_config = SimpleNamespace(
+        long_prefill_token_threshold=0,
+        enable_chunked_prefill=True,
+        async_scheduling=False,
+    )
+    scheduler.kv_cache_manager = KVCacheManager()
+    scheduler.policy = SchedulingPolicy.FCFS
+    scheduler.waiting = create_request_queue(scheduler.policy)
+    scheduler.skipped_waiting = create_request_queue(scheduler.policy)
+    scheduler.waiting.add_request(blocked)
+    scheduler.waiting.add_request(schedulable)
+    scheduler.running = []
+    scheduler.requests = {
+        blocked.request_id: blocked,
+        schedulable.request_id: schedulable,
+    }
+    scheduler.lora_config = None
+    scheduler.connector = None
+    scheduler.connector_prefix_cache_stats = None
+    scheduler.ec_connector = None
+    scheduler.need_mamba_block_aligned_split = False
+    scheduler.is_encoder_decoder = False
+    scheduler.use_eagle = False
+    scheduler.num_lookahead_tokens = 0
+    scheduler.scheduler_reserve_full_isl = False
+    scheduler.log_stats = False
+    scheduler._inflight_prefills = set()
+    scheduler.kv_cache_config = SimpleNamespace(kv_cache_groups=(object(),))
+    scheduler.use_v2_model_runner = False
+    scheduler.use_pp = False
+    scheduler.prev_step_scheduled_req_ids = set()
+    scheduler.needs_kv_cache_zeroing = False
+    scheduler.finished_req_ids = set()
+    scheduler.encoder_cache_manager = SimpleNamespace(
+        get_freed_mm_hashes=lambda: set(),
+    )
+    scheduler.enable_return_routed_experts = False
+
+    output = scheduler.schedule()
+
+    assert allocation_calls == ["blocked-head", "schedulable-next"]
+    assert output.num_scheduled_tokens == {"schedulable-next": 2}
+    assert list(scheduler.skipped_waiting) == [blocked]
+    assert list(scheduler.running) == [schedulable]
+
+
+def test_store_admission_none_advances_cursor_without_job_or_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    advances: list[int] = []
+    group_state = SimpleNamespace(
+        next_stored_block_idx=0,
+        offload_keys=[_key(103)],
+        block_ids=[7],
+    )
+    req_status = SimpleNamespace(
+        req=SimpleNamespace(
+            num_computed_tokens=0,
+            num_tokens=16,
+            num_prompt_tokens=16,
+        ),
+        req_context=ReqContext("best-effort-store"),
+        max_offload_tokens=None,
+        group_states=(group_state,),
+        advance_stored_idx=lambda tokens: advances.append(tokens),
+    )
+    connector = object.__new__(OffloadingConnectorScheduler)
+    connector.config = SimpleNamespace(
+        block_size_factor=1,
+        offload_prompt_only=False,
+        kv_group_configs=(
+            SimpleNamespace(
+                offloaded_block_size=16,
+                alignment_block_count=None,
+                sliding_window_size_in_blocks=None,
+            ),
+        ),
+    )
+    connector.manager = SimpleNamespace(prepare_store=lambda _keys, _context: None)
+    connector._req_status = {"best-effort-store": req_status}
+    connector._jobs = {}
+    caplog.set_level(logging.WARNING)
+
+    jobs = connector._build_store_jobs(
+        SimpleNamespace(num_scheduled_tokens={"best-effort-store": 16})
+    )
+
+    assert jobs == {}
+    assert connector._jobs == {}
+    assert advances == [16]
+    assert "cannot store blocks" not in caplog.text
+
+
 def test_final_cpu_completion_forces_one_post_completion_drain_step() -> None:
     trace: list[str] = []
     manager = SimpleNamespace(
@@ -266,7 +411,10 @@ def test_terminal_connector_output_drain_emits_one_late_quiescence(
         ),
     )
     manager._transfer_jobs = {42: object()}
-    manager._promotion_plans = {"terminal": object()}
+    manager._promotion_plans = {
+        "terminal": SimpleNamespace(last_progress_ns=time.monotonic_ns())
+    }
+    manager._promotion_stall_timeout_ns = 30_000_000_000
     manager._promotion_scans = {}
     manager._promotion_job_tokens = {}
     manager._promotion_key_jobs = {}

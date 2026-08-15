@@ -898,6 +898,49 @@ def test_stalled_promotion_fails_open(monkeypatch):
     _assert_empty(manager)
 
 
+def test_schedule_end_expires_stale_promotion_and_releases_plan_resources(
+    monkeypatch,
+):
+    ready_key = _key(42)
+    ssd_key = _key(43)
+    primary, tier = _Primary(2), _Secondary([ssd_key])
+    primary.state[ready_key] = True
+    manager = _manager(primary, tier)
+    manager._promotion_stall_timeout_ns = 10
+
+    assert manager._reserve_scan(
+        _scan("schedule-end-stale", [ready_key, ssd_key]),
+        now_ns=100,
+    )
+    job_id = next(iter(manager._promotion_job_tokens))
+    token = manager._promotion_job_tokens[job_id]
+    assert primary.pins[ready_key] == 1
+    assert manager._promotion_reserved_refs == {ready_key: 1, ssd_key: 2}
+    assert token.consumers == {"schedule-end-stale"}
+
+    monkeypatch.setattr(offloading_manager.time, "monotonic_ns", lambda: 111)
+    manager._finalize_promotion_scans = lambda: None
+    manager._flush_pending_promotions = lambda: None
+    tier.on_schedule_end = lambda: None
+    manager._submit_deferred_backing = lambda: None
+    manager._flush_external_lookup_summary = lambda: None
+    manager._coordinator.advance_step = lambda: None
+    manager._maybe_record_native_run_quiescence = lambda: None
+
+    manager.on_schedule_end()
+
+    assert manager._promotion_plans == {}
+    assert "schedule-end-stale" in manager._promotion_bypass
+    assert primary.pins[ready_key] == 0
+    assert manager._promotion_reserved_refs == {ssd_key: 1}
+    assert token.consumers == set()
+    assert tier.canceled == [job_id]
+
+    tier.finish(False)
+    manager._process_finished_jobs()
+    _assert_empty(manager)
+
+
 @pytest.mark.parametrize("success", [True, False])
 def test_same_key_shared_flight_submits_once(success):
     key = _key(5)

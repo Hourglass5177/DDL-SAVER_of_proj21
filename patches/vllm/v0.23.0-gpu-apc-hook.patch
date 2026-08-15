@@ -241,6 +241,15 @@ index 6ee827f..aed51ac 100644
          num_locally_computed_tokens = req_status.num_locally_computed_tokens
          num_cached_tokens = num_locally_computed_tokens + num_external_tokens
 
+@@ -794,7 +892,7 @@ class OffloadingConnectorScheduler:
+             store_output = self.manager.prepare_store(
+                 new_offload_keys, req_status.req_context
+             )
+             if store_output is None:
+-                logger.warning("Request %s: cannot store blocks", req_id)
++                req_status.advance_stored_idx(num_offloadable_tokens)
+                 continue
+
 @@ -897,8 +1009,8 @@ class OffloadingConnectorScheduler:
      def build_connector_meta(
          self, scheduler_output: SchedulerOutput
@@ -2062,6 +2071,17 @@ index 889232c..5195ea9 100644
                          assert num_computed_tokens <= request.num_prompt_tokens
                          request.prefill_stats.set(
                              num_prompt_tokens=request.num_prompt_tokens,
+@@ -779,7 +789,9 @@ class Scheduler(SchedulerInterface):
+                     # manager
+                     if request.has_encoder_inputs:
+                         self.encoder_cache_manager.free(request)
+-                    break
++                    request_queue.pop_request()
++                    step_skipped_waiting.prepend_request(request)
++                    continue
+
+                 # KVTransfer: the connector uses this info to determine
+                 # if a load is needed. Note that
 @@ -793,6 +803,7 @@ class Scheduler(SchedulerInterface):
                      if (
                          self.connector_prefix_cache_stats is not None

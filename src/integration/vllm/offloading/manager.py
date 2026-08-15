@@ -1963,6 +1963,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def on_schedule_end(self) -> None:
         self._maybe_process_finished_jobs()
+        now_ns = time.monotonic_ns()
+        for req_id, plan in tuple(self._promotion_plans.items()):
+            if now_ns - plan.last_progress_ns >= self._promotion_stall_timeout_ns:
+                self._fail_promotion_plan(req_id, "stall_fallback")
         self._finalize_promotion_scans()
         self._processed_jobs_this_step = False
         self._flush_pending_promotions()
