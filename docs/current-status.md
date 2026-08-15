@@ -1,4 +1,4 @@
-# DDL-SAVER 当前状态（2026-08-15）
+# DDL-SAVER 当前状态（2026-08-16）
 
 本页记录当前 checkout 已实现的合同、本地检查和用于下一步决策的阶段性云端证据；单点诊断不写成正式收益。
 
@@ -492,3 +492,22 @@ query-before-sync fixed point 继续证明时序所有权错误：physical `63.0
 
 当前唯一任务把 lightweight sync 精确放回原五个 decision-complete 调用点：shadow 模式仍完整记录，online 模式只在
 相同时序 drain，不做候选统计。删除 helper 查询前 sync；目标为恢复 bounded-union 动作并保留 no-shadow 热路径收益。
+
+decision-complete 轻量同步未恢复动作语义：physical `414752/625536=66.30%`、mean TTFT `1118.20ms`，相对
+bounded-union 的 `70.15%/1269.79ms` 只是延迟下降、命中丢失。去掉候选扫描改变了真实调度时序，因此 bounded
+结果中的一部分命中收益来自策略记账形成的节流，不能作为在线学习收益。
+
+双专家随后恢复严格 paired-advantage 接管：预算严格超过一个完整动作损失才允许 reuse，否则选择 LRU；漂移后
+预算回落即可退回。保留 online closure 时固定点达到 `452080/625536=72.27%`，但 mean TTFT `1853.49ms`，且
+GPU/CPU/SSD 共 118 次正式学习选择全部为 LRU。该命中提升没有来自 reuse 动作，确认是 closure 记账改变并发时序
+的测量假象。正式 `regret2_two` 已关闭 online closure，不删除底层已实现能力。
+
+关闭 closure 后的完整双专家规划为 `431760/625536=69.02%`、`6140.23 token/s`、mean TTFT `1232.79ms`；
+只有 11 次 CPU reuse。对尚未达到接管阈值的 CPU/SSD 规划采用每 tier 首次及每第 16 次反事实采样后，结果为
+`428592/625536=68.52%`、`6135.73 token/s`、mean TTFT `922.18ms`，相对冻结 LRU 分别为 `+0.91` 个百分点、
+`-0.07%` 和 `+362.8%`。GPU 同样稀疏会进一步降至 `66.30%`，已撤回；当前保留 CPU/SSD 稀疏、GPU 完整规划。
+
+已完成且不重做：action-clock、request closure、expected-closure 与 telemetry/sync 消融，以及当前 LongDoc/WSS=576
+的采样率方向。当前唯一任务是审计并适配队友 request-preemption 改动；它会改变两臂公共 scheduler 语义，必须在
+新输入合同上重跑同点 LRU 与二专家，检查是否能消除当前排队/TTFT 放大。随后转到含冷热、漂移、延迟返回的业务
+场景验证真实 reuse 接管；不再用无 reuse 接管的 LongDoc 单点宣称在线学习收益，也不继续微调采样间隔。
