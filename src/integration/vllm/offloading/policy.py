@@ -2986,11 +2986,6 @@ class SAVERPolicyCoordinator:
         unique_groups: tuple[_Regret2CandidateGroup, ...] = ()
         copied_units: int | None = None
         unique_units: int | None = None
-        sparse_base = bool(
-            self.expected_recovery_mode == "off"
-            and self.prefix_closure_mode == "off"
-        )
-        reuse_admission_checked = False
         if preserve_last_copy:
 
             def has_other_copy(key: OffloadKey) -> bool:
@@ -3021,15 +3016,6 @@ class SAVERPolicyCoordinator:
                     "last_copy_duplicate_first",
                 )
             if deterministic is not None:
-                reuse_admission_checked = sparse_base
-                if sparse_base and not self._reuse_planner_admitted(tier_name):
-                    return (
-                        tuple(
-                            key for group in lru_groups for key in group.keys
-                        ),
-                        None,
-                        "regret2_lru_sampled",
-                    )
                 copied_units = sum(
                     group.release_units
                     for group in deterministic
@@ -3054,16 +3040,6 @@ class SAVERPolicyCoordinator:
                         return None
                     value_parts.extend(unique_value)
                 value_groups = tuple(value_parts)
-        if (
-            sparse_base
-            and not reuse_admission_checked
-            and not self._reuse_planner_admitted(tier_name)
-        ):
-            return (
-                tuple(key for group in lru_groups for key in group.keys),
-                None,
-                "regret2_lru_sampled",
-            )
         if value_groups is None:
             value_groups = self._take_regret2_groups(
                 sorted(groups, key=value_priority),

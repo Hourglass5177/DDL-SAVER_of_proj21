@@ -538,36 +538,6 @@ def test_formal_two_expert_samples_reuse_until_takeover(monkeypatch) -> None:
     assert calls == {"lru": 17, "reuse_prefix": 2}
 
 
-def test_formal_two_expert_samples_gpu_reuse_plans() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    keys = (_key(10), _key(11), _key(12))
-    for index, key in enumerate(keys):
-        state = coordinator._state(key)
-        state.token_start = index * 16
-    coordinator._state(keys[0]).reuse_count = 4
-
-    reasons = []
-    planned = 0
-    for index in range(17):
-        result = coordinator.select_regret2_eviction(
-            keys,
-            1,
-            tier=Tier.GPU,
-            request_id=f"gpu-sample-{index}",
-        )
-        assert result is not None
-        reasons.append(result[2])
-        if result[1] is not None:
-            planned += 1
-            assert coordinator.discard_regret2_selection(result[1])
-
-    assert reasons.count("regret2_lru_sampled") == 15
-    assert planned == 2
-
-
 def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
