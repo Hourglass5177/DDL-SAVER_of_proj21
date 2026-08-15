@@ -224,8 +224,13 @@ SSD promotion 恢复 1,152 tokens，输出与 reference 一致。但性能不晋
 相对冻结二专家分别为 `-1.81` 个百分点、`-1.19%`、`+149.0%` 和 `+771.9%`。ERC 2,020 次机会中只规划
 7 次、2 次 eligible、0 次选择/应用，因此退化不能归因于第三专家接管。
 
-事件时序定位到最早真实动作分叉在 request 41，恢复分叉在 request 54，大规模 dispatch backlog 到 request 80
-才出现；backlog 是放大器，不是首因。正式三专家 arm 独有的 prefix-closure shadow 从 request 0 起执行约
-348k 次 lookup、23.5k 次候选 closure 查询和 800 次 chain replay，而 ERC planner 仅 7 次/218 frontier nodes。
-下一严格单变量是将正式 arm 的 `prefix_closure_mode` 从 `shadow` 改为 `off`；prefix-closure 仍保留为显式诊断，
-不删除实现。该改动不触碰 ERC 双通道、prior、cadence、risk budget、反馈或三级数据面，只重复一次冻结固定点。
+事件时序显示最早真实动作分叉在 request 41、恢复分叉在 request 54、大规模 dispatch backlog 到 request 80
+才出现。prefix-closure shadow 是从 request 0 起的最大三专家专属观察路径，因此做了唯一一次正式 arm `shadow→off`
+消融；新 manifest 已重新物化并确认 requests/events 与冻结输入逐字一致。云端等价 commit `da09cee` 仍通过
+800/800 与目标 727 output 资格，但 physical 降至 `378096/625536=60.44%`，吞吐 `6027.26 token/s`，mean
+TTFT `1826.7 ms`，mean dispatch lag `128.2 ms`。虽然 CPU time 从 `311.6s` 降至 `302.6s`、写盘从
+`3.709GB` 降至 `3.366GB`，主指标全部未恢复，故该候选已撤回，正式 arm 保持 prefix-closure shadow。
+
+下一根因路径转向 base action 与 promotion/recovery 事务：prefix-off run 的 selection/applied 为 `200/65`，
+双通道为 `134/53`，冻结二专家为 `131/60`，而两次三专家均为 ERC `0 selected/0 applied`。先对账最早基础动作、
+CPU reserve failure、promotion flight 和 source-slot 闭合，不扩容量矩阵、不调 prior。

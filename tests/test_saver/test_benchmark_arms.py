@@ -82,7 +82,7 @@ def test_arm_contract_fields_are_compared_directly() -> None:
         ("regret2_two", {"expected_recovery_online_planner": "greedy"}),
         ("regret2_three", {"regret2_third_expert_prior": 0.01}),
         ("regret2_three", {"expected_recovery_online_risk_budget": 0.20}),
-        ("regret2_three", {"prefix_closure_mode": "shadow"}),
+        ("regret2_three", {"prefix_closure_mode": "off"}),
     ),
 )
 def test_arm_id_has_one_unique_registered_contract(

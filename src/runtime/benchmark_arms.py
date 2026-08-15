@@ -131,7 +131,7 @@ class BenchmarkArm:
                 0.05,
                 "greedy",
                 ("lru", "reuse_prefix", "expected_recovery_cost"),
-                "off",
+                "shadow",
             ),
         }.get(self.arm_id)
         if signature != expected:
@@ -190,10 +190,9 @@ _ARMS = {
         expected_recovery_online_risk_budget=0.05,
         expected_recovery_online_planner="greedy",
         expert_roster=("lru", "reuse_prefix", "expected_recovery_cost"),
-        # Prefix-closure observation remains an explicit diagnostic mode.  It
-        # is not part of the formal arm because its scheduler-side callbacks
-        # perturb live action timing despite having no selection authority.
-        prefix_closure_mode="off",
+        # Phase one observes prefix closure without changing actions.  This is
+        # promoted to online only after shadow correctness and advantage gates.
+        prefix_closure_mode="shadow",
     ),
 }
 
