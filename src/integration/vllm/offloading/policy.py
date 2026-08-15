@@ -326,9 +326,9 @@ class SAVERPolicyCoordinator:
         self.expected_kv_groups = max(1, int(expected_kv_groups))
         self.max_entries = max(1, int(max_entries))
         self.prefix_closure_mode = str(prefix_closure_mode).lower()
-        if self.prefix_closure_mode not in {"off", "shadow"}:
-            raise ValueError("prefix_closure_mode must be off or shadow")
-        self.prefix_closure_enabled = self.prefix_closure_mode == "shadow"
+        if self.prefix_closure_mode not in {"off", "shadow", "online"}:
+            raise ValueError("prefix_closure_mode must be off, shadow or online")
+        self.prefix_closure_enabled = self.prefix_closure_mode != "off"
         if self.prefix_closure_enabled:
             if (
                 isinstance(logical_group_bytes, bool)
@@ -2428,12 +2428,55 @@ class SAVERPolicyCoordinator:
     ) -> tuple[int, int, int, int, int]:
         states = [self._state(key) for key in group.keys]
         return (
-            -max(state.token_start for state in states),
             sum(state.reuse_count for state in states),
             sum(state.finished_owners for state in states),
+            -max(state.token_start for state in states),
             max(state.last_access_step for state in states),
             group.lru_order,
         )
+
+    def _regret2_closure_priorities(
+        self,
+        groups: tuple[_Regret2CandidateGroup, ...],
+        tier: str,
+    ) -> dict[bytes, tuple[float, int, int, int, int, int]] | None:
+        index = self.prefix_closure_index
+        if self.prefix_closure_mode != "online" or index is None:
+            return None
+
+        def has_other_copy(key: OffloadKey) -> bool:
+            if tier == "gpu":
+                return self.cpu_is_ready(key) or self.ssd_is_ready(key)
+            if tier == "cpu":
+                return self.gpu_is_ready(key) or self.ssd_is_ready(key)
+            return self.gpu_is_ready(key) or self.cpu_is_ready(key)
+
+        priorities: dict[
+            bytes, tuple[float, int, int, int, int, int]
+        ] = {}
+        for group in groups:
+            externality = index.closure_externality(group.content_id, tier)
+            if not externality.available:
+                return None
+            states = [self._state(key) for key in group.keys]
+            reuse_count = max(state.reuse_count for state in states)
+            owner_count = max(state.finished_owners for state in states)
+            direct_tokens = (
+                0
+                if all(has_other_copy(key) for key in group.keys)
+                else self.block_tokens
+            )
+            effective_tokens = direct_tokens + externality.successor_tokens
+            reuse_probability = (reuse_count + 1.0) / (owner_count + 2.0)
+            priorities[group.content_id] = (
+                reuse_probability * effective_tokens,
+                effective_tokens,
+                reuse_count,
+                owner_count,
+                max(state.last_access_step for state in states),
+                group.lru_order,
+            )
+        return priorities
 
     def _expected_recovery_group_plan(
         self,
@@ -2808,6 +2851,17 @@ class SAVERPolicyCoordinator:
             return None
 
         value_groups: tuple[_Regret2CandidateGroup, ...] | None = None
+        closure_priorities = self._regret2_closure_priorities(
+            groups, tier_name
+        )
+        if self.prefix_closure_mode == "online" and closure_priorities is None:
+            value_groups = lru_groups
+
+        def value_priority(group: _Regret2CandidateGroup) -> tuple[Any, ...]:
+            if closure_priorities is not None:
+                return closure_priorities[group.content_id]
+            return self._regret2_value_priority(group)
+
         copied_groups: tuple[_Regret2CandidateGroup, ...] = ()
         unique_groups: tuple[_Regret2CandidateGroup, ...] = ()
         copied_units: int | None = None
@@ -2851,7 +2905,7 @@ class SAVERPolicyCoordinator:
                 value_parts: list[_Regret2CandidateGroup] = []
                 if copied_units:
                     copied_value = self._take_regret2_groups(
-                        sorted(copied_groups, key=self._regret2_value_priority),
+                        sorted(copied_groups, key=value_priority),
                         copied_units,
                     )
                     if copied_value is None:
@@ -2859,7 +2913,7 @@ class SAVERPolicyCoordinator:
                     value_parts.extend(copied_value)
                 if unique_units:
                     unique_value = self._take_regret2_groups(
-                        sorted(unique_groups, key=self._regret2_value_priority),
+                        sorted(unique_groups, key=value_priority),
                         unique_units,
                     )
                     if unique_value is None:
@@ -2868,7 +2922,7 @@ class SAVERPolicyCoordinator:
                 value_groups = tuple(value_parts)
         if value_groups is None:
             value_groups = self._take_regret2_groups(
-                sorted(groups, key=self._regret2_value_priority),
+                sorted(groups, key=value_priority),
                 required_units,
             )
         if value_groups is None:

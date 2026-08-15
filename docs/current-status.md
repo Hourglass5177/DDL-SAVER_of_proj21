@@ -443,3 +443,12 @@ smooth-selection fixed point 已闭合且不保留为最终候选：真实接管
 复用的早前缀之前被驱逐，然后只跑一次同输入双专家。继续条件仍为真实 reuse 接管且 scored physical 相对 LRU
 至少提高 1 个百分点或逐窗口出现可信学习增长，吞吐不低于 97%；否则停止该固定点并直接检查第二专家是否需要
 按 root 内边际闭包价值重构，而不再调整平滑参数。
+
+GPU global position-first fixed point 证伪并撤回：scored physical 降至 `397344/625536=63.52%`，吞吐
+`6119.62 token/s`，mean TTFT `633.99ms`。它减少了位置缺口的恢复延迟，却错误地把所有冷 root 的早块置于热
+root 后缀之上；位置不能作为跨 root 的无限优先级。
+
+当前唯一任务改为 expected prefix-closure value：正式双专家启用已有的 bounded committed-prefix index，第二专家
+按 `在线复用概率 ×（失去的当前物理块 token + 依赖该块的连续后继 token）` 排序；已有其他 tier 完整副本时当前
+块损失为零。索引尚无完整 clean-chain 证据时该次计划与 LRU 一致，证据成熟后才产生不同动作。该结构不增加第三
+专家和自由参数，直接对齐跨请求有效上下文目标。聚焦测试后仍只复用同一冻结 LRU 跑一次；继续条件沿用上一固定点。

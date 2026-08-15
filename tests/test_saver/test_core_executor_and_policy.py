@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -547,23 +548,30 @@ def test_regret2_promotion_uses_global_indexed_safe_candidate() -> None:
     assert policy.pop_eviction_shortfall() is None
 
 
-def test_gpu_regret2_reuse_priority_preserves_earlier_prefix() -> None:
+def test_gpu_regret2_reuse_priority_uses_expected_closure_loss() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
     )
     early, late = _key(240), _key(241)
-    coordinator._state(early).token_start = 16
-    coordinator._state(late).token_start = 160
+    coordinator.prefix_closure_mode = "online"
+    coordinator.prefix_closure_index = SimpleNamespace(
+        closure_externality=lambda content_id, _tier: SimpleNamespace(
+            available=True,
+            successor_tokens=160 if content_id == b"early" else 0,
+        )
+    )
     coordinator._state(late).reuse_count = 9
+    coordinator._state(late).finished_owners = 9
     groups = (
         _Regret2CandidateGroup(b"early", (early,), 1, 1),
         _Regret2CandidateGroup(b"late", (late,), 1, 2),
     )
 
-    ranked = sorted(groups, key=coordinator._regret2_value_priority)
+    priorities = coordinator._regret2_closure_priorities(groups, "gpu")
 
-    assert [group.content_id for group in ranked] == [b"late", b"early"]
+    assert priorities is not None
+    assert priorities[b"late"] < priorities[b"early"]
 
 
 def test_destructive_promotion_rejects_when_no_cold_one_shot_plan(

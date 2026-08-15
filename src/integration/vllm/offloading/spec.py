@@ -45,8 +45,8 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.prefix_closure_mode = str(
             self.extra_config.get("prefix_closure_mode", "off")
         ).lower()
-        if self.prefix_closure_mode not in {"off", "shadow"}:
-            raise ValueError("prefix_closure_mode must be off or shadow")
+        if self.prefix_closure_mode not in {"off", "shadow", "online"}:
+            raise ValueError("prefix_closure_mode must be off, shadow or online")
         if self.active_kv_streaming and self.active_kv_scratch_blocks != 64:
             raise ValueError("active_kv_scratch_blocks must be 64")
         if self.num_blocks < 1:
