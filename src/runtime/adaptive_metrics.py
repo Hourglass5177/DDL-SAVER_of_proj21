@@ -501,11 +501,20 @@ def build_native_physical_prefix_reuse(
                 )
         positions = {int(item["logical_position"]) for item in merged_pairs}
         initial_external_tokens = len(positions) * block_tokens
-        api_cached = (
-            initial_gpu_tokens_by_offset[offset] + initial_external_tokens
-            if offset in initial_gpu_tokens_by_offset
-            else int(cached[offset] or 0)
-        )
+        if offset in initial_gpu_tokens_by_offset:
+            recorded_gpu_tokens = initial_gpu_tokens_by_offset[offset]
+            external_prefix_base = min(positions) * block_tokens
+            if recorded_gpu_tokens > external_prefix_base:
+                return _unavailable("initial_gpu_prefix_overlaps_external")
+            # vLLM may revisit the connector after discovering a later
+            # GPU-local APC prefix during the same initial prefill.  The
+            # external positions are then the authoritative prefix boundary;
+            # the terminal snapshot remains useful for requests with no
+            # external recovery.
+            initial_gpu_tokens_by_offset[offset] = external_prefix_base
+            api_cached = external_prefix_base + initial_external_tokens
+        else:
+            api_cached = int(cached[offset] or 0)
         cached[offset] = api_cached
         if api_cached < 0 or api_cached % block_tokens:
             return _unavailable("api_cached_tokens_geometry_invalid")

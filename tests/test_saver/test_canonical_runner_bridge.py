@@ -2168,6 +2168,44 @@ def test_physical_prefix_keeps_initial_attribution_across_overlapping_recovery(
     assert metric["per_request"][0]["external_tokens"] == 16
 
 
+def test_external_positions_complete_a_stale_initial_gpu_snapshot() -> None:
+    requests = [
+        {
+            "request_id": "late-gpu-prefix",
+            "prompt_tokens": 95,
+            "output_tokens": 2,
+            "block_tokens": 16,
+            "eligible_reuse_tokens": 80,
+            "phase": "recall",
+        }
+    ]
+    raw = {
+        "cached_tokens": [80],
+        "errors": [""],
+        "input_lens": [95],
+        "output_lens": [2],
+    }
+    saver = {
+        "initial_gpu_prefix_blocks": {"late-gpu-prefix": 0},
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [
+                _signature(
+                    "late-gpu-prefix",
+                    [(3, "cpu_primary"), (4, "cpu_primary")],
+                )
+            ],
+        },
+    }
+
+    metric = build_native_physical_prefix_reuse(raw, requests, saver)
+
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 80
+    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 48
+    assert metric["per_request"][0]["external_tokens"] == 32
+
+
 @pytest.mark.parametrize("fault", ["negative", "group_index", "mixed_source"])
 def test_post_preemption_recovery_is_strictly_validated(fault: str) -> None:
     signature = _signature(

@@ -567,3 +567,11 @@ GPU-local + 首次 external；post-preemption external 仍严格排除。先直�
 既有 `native_request_terminal` 事件，不增加事件条数；reducer 统一使用首次 GPU-local + 首次 external。7 项终态、
 lookup、chunk/preemption physical 聚焦回归通过。旧 raw 不含所有首次值，无法继续离线闭合；下一步执行一次新代码
 LRU 原生命令，physical/output/tier/barrier 全通过后立即运行同输入双专家。
+
+新代码 LRU `lru-v4` 已完成 800/800，请求输出、tier pressure、event barrier 与外部访问延迟有效，但 physical
+仍被 11 个请求的首次边界拒绝。原始工件精确显示：这些请求的 external full-prefix 位置均为 `60..89`，最终
+API cached 为 90 blocks，而 terminal 保存的是 connector 在同次 initial prefill 更早一次 lookup 观察到的
+`0` 或 `25` blocks。也就是说外部逻辑位置已经提供了后续发现的权威 GPU prefix base，首观察快照只是陈旧下界。
+reducer 现以 initial external 的最小 full-prefix 位置补全该边界；无 external 的请求仍使用 terminal 快照，
+external 与已记录 GPU prefix 重叠则拒绝。4 项 physical 聚焦回归通过。下一步在已有 `lru-v4` 原始工件上离线
+重算；通过后提交同步，并复用该合格 LRU，只运行同输入 `regret2_two`。
