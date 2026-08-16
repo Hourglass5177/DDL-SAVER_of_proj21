@@ -658,3 +658,16 @@ LRU。每个情境报告该锚点的连续物理复用率、总 token 吞吐、�
 跨请求有效上下文只标记该点通过/失败，完整扩展倍数仍须后续 10 点容量轴。某个 arm 不合格时保留原始
 工件并继续下一情境，不自动重试。停止条件是 8 个情境各获得一组可解释的 LRU/Regret2 证据，随后据此
 决定冻结、替换或保留第二专家，不在本轮调参数或修改 workload。
+
+首次矩阵 LongDoc 暴露正式双专家的跨层 fallback 回归：LRU/Regret2 连续物理复用为
+`58.59%/38.42%`，请求抢断为 `25/91`，Regret2 output probe 同时失败。根因不是 reuse 专家大量接管，
+而是 sleeping expert 的 `None` 在 coordinator 表示交还 LRU，却被 CPU caller 当成驱逐失败、被 SSD caller
+当成槽位预留失败；GPU 原生 LRU 同动作还会丢弃反馈 token，导致学习饥饿。集中调用链审计另外确认正式
+GPU 路径错误保留了已撤回的 1/16 稀疏规划，SSD sleeping fallback 也可能使用与 catalog 原生顺序不同的
+resident-index LRU。
+
+当前 checkout 已统一修复：CPU `None` 走既有 LRU eviction；SSD 先从当前 catalog 构造公共 LRU victims，
+只有专家实际返回计划时覆盖；GPU 同动作保留 token 并由原生 close hook 完成真实反馈；GPU 恢复每次机会
+完整规划，CPU/SSD 继续 1/16 稀疏采样。三层行为、GPU hook、反馈 v2/v3 与 arm 合同聚焦回归为
+`247 passed, 20 warnings`。下一步提交并同步云端，在全新结果根重跑 LongDoc 两臂；若 Regret2 correctness
+合格且不再出现资源失败型回归，再自动继续其余七个业务情境。

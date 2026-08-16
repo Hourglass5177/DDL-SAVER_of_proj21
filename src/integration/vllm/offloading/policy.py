@@ -2995,6 +2995,7 @@ class SAVERPolicyCoordinator:
         sparse_base = bool(
             self.expected_recovery_mode == "off"
             and self.prefix_closure_mode != "online"
+            and tier_name in {"cpu", "ssd"}
         )
         reuse_admission_checked = False
         if preserve_last_copy:
@@ -3911,8 +3912,7 @@ class SAVERPolicyCoordinator:
         if (
             mapping_valid
             and selected_keys == cached_native
-            and self.regret2_engine is not None
-            and self.regret2_engine.has_erc_shadow(token)
+            and token is not None
         ):
             if self._prefix_closure is not None:
                 self._prefix_closure.record_gpu_decision(
@@ -5694,12 +5694,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     )
                 )
             if destructive_promotion and indexed_cold_last_copy is None:
-                return None
-            if (
-                indexed_regret2 is None
-                and indexed_cold_last_copy is None
-                and not promotion
-            ):
                 return None
         physical_window = (
             ()

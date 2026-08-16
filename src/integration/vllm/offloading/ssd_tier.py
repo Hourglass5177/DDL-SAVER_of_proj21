@@ -350,38 +350,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             self._coordinator is not None
             and self._coordinator.regret2_engine is not None
         )
-        if regret2_active:
-
-            def resident_legal(candidate: Any) -> bool:
-                return all(
-                    (key_id := _key_text(key)) in self._catalog
-                    and key_id not in protected
-                    and key_id not in self._active_key_refs
-                    for key in candidate.physical_keys
-                )
-
-            lru_plan = self._coordinator.resident_candidates.plan(
-                "ssd",
-                "lru",
-                needed,
-                resident_legal,
-            )
-            if lru_plan is None:
-                return None
-            victims: list[tuple[str, int]] = [
-                (_key_text(key), self._catalog[_key_text(key)].slot)
-                for key in lru_plan.physical_keys
-            ]
-        else:
-            victims = []
-            for key_id, entry in self._catalog.items():
-                if key_id in protected or key_id in self._active_key_refs:
-                    continue
-                victims.append((key_id, entry.slot))
-                if len(victims) == needed:
-                    break
-            if len(victims) != needed:
-                return None
+        victims: list[tuple[str, int]] = []
+        for key_id, entry in self._catalog.items():
+            if key_id in protected or key_id in self._active_key_refs:
+                continue
+            victims.append((key_id, entry.slot))
+            if len(victims) == needed:
+                break
+        if len(victims) != needed:
+            return None
 
         intentional_skip_positions: set[int] = set()
         incoming_duplicate_present = False
@@ -465,14 +442,13 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 request_id=request_id,
                 legal=legal,
             )
-            if selected is None:
-                return None
-            selected_keys, regret2_token, _reason = selected
-            victims = tuple(
-                (_key_text(key), self._catalog[_key_text(key)].slot)
-                for key in selected_keys
-            )
-            regret2_selected_keys = tuple(selected_keys)
+            if selected is not None:
+                selected_keys, regret2_token, _reason = selected
+                victims = tuple(
+                    (_key_text(key), self._catalog[_key_text(key)].slot)
+                    for key in selected_keys
+                )
+                regret2_selected_keys = tuple(selected_keys)
         return _StoreReservationPlan(
             rows,
             free_count,

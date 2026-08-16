@@ -839,6 +839,41 @@ def test_regret2_commits_actual_ssd_eviction_before_store_terminal(
         tier.shutdown()
 
 
+def test_sleeping_regret2_expert_yields_to_ssd_lru(tmp_path, monkeypatch):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    oldest, newest, incoming = _key(91), _key(92), _key(93)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [oldest, newest], [0, 1]))
+        assert _finished(tier, 1).success
+        coordinator.touch_resident("ssd", (oldest,))
+        monkeypatch.setattr(
+            coordinator,
+            "select_indexed_regret2_eviction",
+            lambda *_args, **_kwargs: None,
+        )
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        assert _finished(tier, 2).success
+
+        assert not tier.lookup(oldest, ReqContext("oldest-evicted"))
+        assert tier.lookup(newest, ReqContext("newest-retained"))
+        assert tier.lookup(incoming, ReqContext("incoming-published"))
+    finally:
+        tier.shutdown()
+
+
 def test_ssd_expected_recovery_closes_agree_selection_with_none_token(
     tmp_path,
 ):

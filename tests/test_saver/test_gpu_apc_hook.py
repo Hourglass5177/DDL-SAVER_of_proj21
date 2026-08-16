@@ -368,6 +368,34 @@ def test_policy_logical_native_equivalence_preserves_blank_order_without_token(
     assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
 
 
+def test_gpu_native_lru_application_keeps_regret2_feedback_token() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    first, second, tail = _key(78), _key(79), _key(80)
+    coordinator._state(first).reuse_count = 8
+    rows = (
+        (0, 200, first),
+        (1, 201, second),
+        (2, 202, tail),
+    )
+
+    token, alternate = coordinator.prepare_native_victims(
+        "native-lru-feedback", rows, (0,)
+    )
+
+    assert token is not None
+    assert alternate is None
+    coordinator.close_native_victims(
+        "native-lru-feedback", token, rows[:1], rows[:1]
+    )
+    assert coordinator.regret2_engine is not None
+    summary = coordinator.regret2_engine.state_summary()
+    assert summary["selected_pending"] == 0
+    assert summary["applied"] == 1
+
+
 @pytest.mark.parametrize(
     ("epsilon", "cpu_ready"),
     ((0.0, True), (0.05, False)),

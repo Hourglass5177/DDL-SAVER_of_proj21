@@ -651,6 +651,30 @@ def test_destructive_promotion_rejects_when_no_cold_one_shot_plan(
     assert tuple(policy.blocks) == victims
 
 
+def test_sleeping_regret2_expert_yields_to_cpu_lru(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    oldest, newest = _key(254), _key(255)
+    policy.insert(oldest, _block(0))
+    policy.insert(newest, _block(1))
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        lambda *_args, **_kwargs: None,
+    )
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [oldest]
+    assert tuple(policy.blocks) == (newest,)
+
+
 def test_destructive_promotion_selects_cold_one_shot_before_reused_group() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
