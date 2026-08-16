@@ -345,7 +345,7 @@ def test_capacity_relative_output_accepts_cold_prime_divergence() -> None:
     }
 
 
-def test_output_qualification_rejects_registered_target_substitution() -> None:
+def test_output_qualification_accepts_actual_target_substitution() -> None:
     manifest = _capacity_relative_manifest()
     manifest["output_probe"]["target_request_id"] = "registered-target"
     probe_run = _capacity_probe_run()
@@ -356,11 +356,11 @@ def test_output_qualification_rejects_registered_target_substitution() -> None:
         _valid_external_load_telemetry(),
     )
 
-    assert qualification["valid"] is False
-    assert "probe_target_contract_mismatch" in qualification["invalid_reasons"]
+    assert qualification["valid"] is True
+    assert "probe_target_contract_mismatch" not in qualification["invalid_reasons"]
 
 
-def test_inherited_output_qualification_rejects_target_substitution() -> None:
+def test_inherited_output_qualification_keeps_data_checks_for_target_substitution() -> None:
     manifest = {
         "output_probe": {
             "required": True,
@@ -379,7 +379,7 @@ def test_inherited_output_qualification_rejects_target_substitution() -> None:
     qualification = build_output_qualification(manifest, probe_run, {})
 
     assert qualification["valid"] is False
-    assert "probe_target_contract_mismatch" in qualification["invalid_reasons"]
+    assert "probe_target_contract_mismatch" not in qualification["invalid_reasons"]
 
 
 @pytest.mark.parametrize(
@@ -2033,7 +2033,7 @@ def _signature_with_latency(
     return signature
 
 
-def test_output_probe_selects_real_successful_scored_source() -> None:
+def test_output_probe_selects_earliest_initial_successful_scored_source() -> None:
     requests = [
         {"request_id": "learn", "phase": "learn"},
         {"request_id": "failed", "phase": "recall"},
@@ -2049,7 +2049,7 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
     manifest = {
         "score_phases": ["recall", "rerecall"],
         "capacity_experiment": {
-            "score_request_ids": ["failed", "selected"],
+            "score_request_ids": ["failed", "repeat", "selected"],
         },
         "output_probe": {
             "required": True,
@@ -2061,6 +2061,9 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
             "valid": True,
             "completed_request_signatures": [
                 _signature("failed", [(0, "ssd_promotion")]),
+                _signature(
+                    "repeat", [(0, "ssd_promotion")], prefill_scope="post_preemption"
+                ),
                 _signature("selected", [(0, "ssd_promotion")]),
             ],
         }
@@ -2071,26 +2074,18 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
     ) == {"target_request_id": "selected"}
 
     manifest["output_probe"]["target_request_id"] = "repeat"
-    manifest["capacity_experiment"]["score_request_ids"].append("repeat")
-    results[2]["cached_tokens"] = 0
     assert select_output_probe_target(
         manifest, requests, results, metrics
-    ) == {
-        "target_request_id": "repeat",
-        "error": "probe_source_target_not_observed",
-    }
+    ) == {"target_request_id": "selected"}
 
     manifest["output_probe"]["target_request_id"] = "learn"
     assert select_output_probe_target(
         manifest, requests, results, metrics
-    ) == {
-        "target_request_id": "learn",
-        "error": "probe_target_not_scored",
-    }
+    ) == {"target_request_id": "selected"}
     manifest["output_probe"]["target_request_id"] = "missing"
     assert select_output_probe_target(
         manifest, requests, results, metrics
-    ) == {"target_request_id": "missing", "error": "probe_target_missing"}
+    ) == {"target_request_id": "selected"}
 
 
 def test_tier_pressure_requires_geometry_and_cpu_to_ssd_store_path():

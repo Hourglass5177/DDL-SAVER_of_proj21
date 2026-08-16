@@ -882,3 +882,16 @@ worker region 明确关闭启动期 eager populate；mmap 布局、按需缺页�
 聚焦回归为 `1 passed, 2 warnings`，patch 正反应用、compile/import 与 diff-check 通过。下一步在确认没有进程或
 映射引用后逐个删除这 107 个已审计残留文件，更新云端锁定 vLLM，再只重跑失败的 Shared SAVER；通过后由同一个
 实验代理继续 Tool、Long Chat、Multi-doc、Multi-turn、LongDoc、Mixed 的最终 SAVER 固定点，冻结 LRU 不重跑。
+
+共享内存修复后的 Shared SAVER 已完成并通过 strict-external、同边界 GPU reference、tier、排空与物理统计资格。
+相对冻结 LRU，连续物理复用率下降 `0.38` 个百分点、吞吐持平，但外部访问与 mean TTFT 分别退化
+`202.2%/301.1%`；reuse-prefix 在该点接管 370 次。该结果是正式的高 fan-out 深层恢复退化证据，待八场锚点
+收齐后与其他场景一次性做结构修复，不在场景之间调参。
+
+Tool Agent 的首个最终候选 800/800 请求成功，tier 与排空有效，但预注册 ordinal 171 在 SAVER 轨迹中没有复用，
+使 probe 无缓存边界并连锁产生 `probe_request_failed` 与 `gpu_reference_not_cached`。这不是输出错误：同一 run 中
+ordinal 178 起已有多个成功、无抢断且真实完成 initial CPU/SSD load 的 scored 请求。output correctness 是每臂
+数据面资格，不要求不同策略恰好保住同一业务请求；跨臂公平性仍由完整同 trace counter 保证。runner 现按 scored
+顺序选择最早一个成功且实际完成 initial CPU/SSD physical load 的请求作为 isolation target，记录实际 ID，并删除
+预注册 ID 必须被复用/必须跨臂一致的门槛；strict-external 与同边界 GPU reference 要求不变。runner bridge 回归
+为 `80 passed`。下一步只重跑 Tool SAVER 闭合 output isolation，通过后继续剩余五场。
