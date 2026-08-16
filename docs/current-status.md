@@ -642,3 +642,10 @@ LRU `+46.22%`）。tier 与 quiescence 通过，但 output probe 因目标请求
 不再调整反馈参数或重复 mixed。剩余结构根因是逐块复用价值没有表达 APC 连续前缀价值；下一步只允许一个轻量
 prefix-value 专家候选，禁止启用已证伪的重型 online closure index。若该候选不能同时恢复 mixed physical 与
 output 资格，停止 live takeover，冻结 LRU-safe 方案并转入场景矩阵收尾。
+
+轻量 prefix-value `regret2_two-v7` 已证伪并从代码撤回：scored physical `355344/680608=52.21%`，
+相对冻结 LRU 低 `5.32` 个百分点；总 token 吞吐 `5217.93 token/s`（`-0.09%`），mean TTFT
+`611.67 ms`（`+19.85%`），外部访问 `2737.30 us/block`（`+211.19%`）。output、tier、quiescence
+通过，但 CPU prefix-value 接管达 173 次。历史后继长度不知道后继当前是否仍 resident，会过度保护已经失去闭包
+价值的旧 anchor，因此不能替代真实 closure。当前代码回到 `reuse_recency + physical_hit_cost_v3` 的 v6 状态；
+它仍是未合格实验候选，不得作为正式收益。下一步停止新增排序近似，先收敛 LRU-safe live 行为，再进入场景矩阵。
