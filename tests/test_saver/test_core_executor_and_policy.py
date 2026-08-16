@@ -16,7 +16,6 @@ from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
-from src.runtime.benchmark_arms import ARM_RUN_FIELDS, arm_by_id
 from src.saver.engine.chain_survival import (
     CHAIN_SURVIVAL_CANDIDATE_WINDOW,
     ChainSurvivalCandidate,
@@ -63,19 +62,6 @@ def _make_chain_content_hot(
     engine.stage_access(generation, content, 0, 1)
     assert engine.complete_access(generation, content, reused=True) is False
     assert engine.finish_chain(generation, commit_allowed=True)
-
-
-def test_regret2_recency_arm_changes_only_the_reuse_value_expert() -> None:
-    prefix = arm_by_id("regret2_two").contract()
-    recency = arm_by_id("regret2_recency").contract()
-
-    assert all(
-        recency[field] == prefix[field]
-        for field in ARM_RUN_FIELDS
-        if field != "expert_roster"
-    )
-    assert prefix["expert_roster"] == ["lru", "reuse_prefix"]
-    assert recency["expert_roster"] == ["lru", "reuse_recency"]
 
 
 def test_executor_serves_load_before_queued_store() -> None:

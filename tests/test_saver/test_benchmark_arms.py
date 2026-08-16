@@ -25,12 +25,8 @@ def _bound_contract(arm_id: str) -> dict[str, object]:
     }
 
 
-def test_registry_contains_formal_arms_and_clean_recency_candidate() -> None:
-    assert tuple(BENCHMARK_ARMS) == (
-        "lru",
-        "regret2_two",
-        "regret2_recency",
-    )
+def test_registry_contains_formal_arms() -> None:
+    assert tuple(BENCHMARK_ARMS) == ("lru", "regret2_two")
     assert all(
         arm.request_preemption_policy == "sql"
         for arm in BENCHMARK_ARMS.values()
@@ -42,15 +38,9 @@ def test_registry_contains_formal_arms_and_clean_recency_candidate() -> None:
     )
     assert (
         BENCHMARK_ARMS["regret2_two"].regret2_loss_semantics
-        == "recovery_cost_v2"
+        == "continuous_prefix_v1"
     )
     assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "off"
-    prefix = BENCHMARK_ARMS["regret2_two"].contract()
-    recency = BENCHMARK_ARMS["regret2_recency"].contract()
-    for field in ARM_RUN_FIELDS:
-        if field != "expert_roster":
-            assert recency[field] == prefix[field]
-    assert recency["expert_roster"] == ["lru", "reuse_recency"]
 
 
 def test_shared_arm_registry_has_full_contracts() -> None:
@@ -73,7 +63,7 @@ def test_bound_arm_accepts_only_exact_native_fields(arm_id: str) -> None:
     tampered = copy.deepcopy(contract)
     tampered["regret2_loss_semantics"] = (
         "physical_hit_cost_v3"
-        if contract["regret2_loss_semantics"] == "recovery_cost_v2"
+        if contract["regret2_loss_semantics"] != "physical_hit_cost_v3"
         else "recovery_cost_v2"
     )
     with pytest.raises(ValueError, match="arm field mismatch"):

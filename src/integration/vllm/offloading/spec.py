@@ -92,10 +92,11 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         if self.regret2_loss_semantics not in {
             "recovery_cost_v2",
             "physical_hit_cost_v3",
+            "continuous_prefix_v1",
         }:
             raise ValueError(
-                "regret2_loss_semantics must be recovery_cost_v2 or "
-                "physical_hit_cost_v3"
+                "regret2_loss_semantics must be recovery_cost_v2, "
+                "physical_hit_cost_v3 or continuous_prefix_v1"
             )
         if (
             self.regret2_loss_semantics == "physical_hit_cost_v3"

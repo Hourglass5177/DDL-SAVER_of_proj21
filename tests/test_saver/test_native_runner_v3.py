@@ -99,8 +99,6 @@ def test_formal_cli_accepts_only_registered_arm_and_common_profile_fields(tmp_pa
     args = parse_args([*base, "--arm", "regret2_two"])
     assert args.arm == "regret2_two"
     assert args.logical_block_bytes == 256
-    recency = parse_args([*base, "--arm", "regret2_recency"])
-    assert recency.arm == "regret2_recency"
 
     with pytest.raises(SystemExit):
         parse_args([*base, "--policy", "regret2"])

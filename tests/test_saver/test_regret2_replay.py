@@ -67,18 +67,12 @@ def test_resident_index_reaches_complete_groups_beyond_oldest_64():
     reuse_prefix = index.reuse_plan(
         "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
-    reuse_recency = index.reuse_plan(
-        "cpu", "reuse_recency", 1, lambda _candidate: True
-    )
     assert reuse_prefix is not None
-    assert reuse_recency is not None
     assert reuse_prefix.logical_content_ids == ("content-095",)
-    assert reuse_recency.logical_content_ids == ("content-000",)
     assert index.state_summary()["tiers"]["cpu"] == {
         "member_groups": 96,
         "complete_groups": 96,
         "value_queue_entries": 96,
-        "recency_queue_entries": 96,
     }
 
 
@@ -130,13 +124,8 @@ def test_resident_index_plan_is_repeatable_and_non_destructive():
         )
 
     def queue_state():
-        return {
-            expert: (list(queue._heap), dict(queue._positions))
-            for expert, queue in (
-                ("reuse_prefix", index._value_heaps["cpu"]),
-                ("reuse_recency", index._recency_heaps["cpu"]),
-            )
-        }
+        queue = index._value_heaps["cpu"]
+        return list(queue._heap), dict(queue._positions)
 
     state_before = queue_state()
     clocks_before = (
@@ -245,10 +234,7 @@ def test_resident_index_snapshot_legal_is_complete_filtered_repeatable_and_read_
                     tier: (tuple(queue._heap), dict(queue._positions))
                     for tier, queue in queues.items()
                 }
-                for queue_name, queues in (
-                    ("value", index._value_heaps),
-                    ("recency", index._recency_heaps),
-                )
+                for queue_name, queues in (("value", index._value_heaps),)
             },
         }
 
@@ -537,15 +523,10 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
     default_plan = default.reuse_plan(
         "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
-    default_recency = default.reuse_plan(
-        "cpu", "reuse_recency", 1, lambda _candidate: True
-    )
     default_summary = default.state_summary()
 
     assert default_plan is not None
-    assert default_recency is not None
     assert default_plan.expert == "reuse_prefix"
-    assert default_recency.expert == "reuse_recency"
     assert default.recovery_plan("cpu", 1, lambda _candidate: True) is None
     assert "recovery_event_sequence" not in default_summary
     assert "recovery_queue_entries" not in default_summary["tiers"]["cpu"]
@@ -569,10 +550,7 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
         )
     lru_value_state = {
         name: (tuple(queue._heap), dict(queue._positions))
-        for name, queue in (
-            ("value", index._value_heaps["cpu"]),
-            ("recency", index._recency_heaps["cpu"]),
-        )
+        for name, queue in (("value", index._value_heaps["cpu"]),)
     }
     base_clocks = (
         index.event_sequence,
@@ -601,18 +579,11 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
     binary_prefix = index.reuse_plan(
         "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
-    binary_recency = index.reuse_plan(
-        "cpu", "reuse_recency", 1, lambda _candidate: True
-    )
     assert binary_prefix is not None
-    assert binary_recency is not None
     assert index.recovery_event_sequence == 2
     assert {
         name: (tuple(queue._heap), dict(queue._positions))
-        for name, queue in (
-            ("value", index._value_heaps["cpu"]),
-            ("recency", index._recency_heaps["cpu"]),
-        )
+        for name, queue in (("value", index._value_heaps["cpu"]),)
     } == lru_value_state
     assert (
         index.event_sequence,

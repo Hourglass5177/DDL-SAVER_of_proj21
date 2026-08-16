@@ -52,15 +52,9 @@ def test_reuse_prefix_evicts_low_reuse_before_later_hot_group() -> None:
         prefix = index.reuse_plan(
             tier, "reuse_prefix", 1, lambda _candidate: True
         )
-        recency = index.reuse_plan(
-            tier, "reuse_recency", 1, lambda _candidate: True
-        )
 
         assert prefix is not None
-        assert recency is not None
         assert prefix.logical_content_ids == ("early-rare",)
-        assert recency.logical_content_ids == ("early-rare",)
-        assert prefix.physical_keys == recency.physical_keys
 
 
 def test_reuse_prefix_orders_by_accumulated_value() -> None:

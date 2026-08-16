@@ -745,3 +745,36 @@ scored physical 均有效；专家选择依次比较连续物理复用率、外�
 若连续物理复用率相差不足 0.5 个百分点，才使用后续指标裁决；完全相同则保留更简单且有历史证据的
 `reuse_prefix`。不追加 seed、rate、容量点或第三专家。选定后删除落败专家与临时 arm，再运行一次 LongDoc
 护栏；只有 winner 不合格时才运行 loser 一次。
+
+同条件专家选择已闭合。Mixed-production 的 LRU/reuse-prefix/reuse-recency 连续物理复用率分别为
+`55.00%/54.94%/50.99%`，吞吐分别为 `5220.96/5218.52/5214.34 token/s`，mean TTFT 分别为
+`601.64/575.67/725.26 ms`。LongDoc 三臂分别为 `61.14%/58.59%/59.84%`，吞吐均约
+`6140 token/s`，mean TTFT 为 `197.86/159.91/152.25 ms`。三臂输出、tier、排空和 scored physical
+全部有效。`reuse_prefix` 在 Mixed 明显胜出，且跨两场景最坏物理退化小于 recency，因此正式第二专家确定为
+`reuse_prefix`；recency 不再参与后续策略实验。
+
+新的唯一任务是修复反馈目标错配，而不是继续换专家或调参数。当前 `recovery_cost_v2` 能减少 LongDoc 外部恢复
+块、抢断和 TTFT，却没有直接评价 APC 连续物理前缀，因而不存在相对独立 LRU 轨迹的下界。下一候选只允许复用
+现有 action transaction、request position/source 与 tier-local paired state，将连续物理前缀 token 损失作为
+主反馈、恢复成本作为确定性次级比较；禁止新常驻 heap、完整 closure index、第三专家和参数矩阵。先完成静态调用
+链审计并一次性实现，再只运行 Mixed 与 LongDoc 两个冻结固定点；LRU 数据面、trace、arrival、模型和 geometry
+未变时继承本轮合格 LRU，不重复运行。
+
+## 2026-08-16 连续物理前缀反馈实现状态
+
+正式 `regret2_two` 已收敛为 `LRU + reuse_prefix + continuous_prefix_v1`。请求结束时直接从已有权威位置和
+历史复用标记计算从位置 0 开始的连续可复用块数；Regret2 对每个 request/action/expert 只取最早 recompute cut，
+以连续 token 损失为主分量、`recovery_cost_v2` 为次分量，并按 tier 独立衰减。选择严格按两分量词典序执行，
+全零仍选 LRU。该路径不新增常驻索引；临时 `regret2_recency` arm 和 resident-index recency 队列已删除，第三专家、
+ERC 与 `physical_hit_cost_v3` 不进入正式 arm。
+
+下一固定点只运行 LongDoc 候选并继承已合格冻结 LRU：连续物理复用率 `61.14%`、总 token 吞吐
+`6140.27 token/s`。候选必须同时满足连续物理复用率至少 `59.59%`、吞吐至少冻结 LRU 的 `97%`
+（`5956.06 token/s`），且 output、tier、排空、scored physical 等全部资格有效，才继续 Mixed；任一条件失败即在
+该固定点停止，不追加参数、seed、rate、容量点或其他反馈 gate。
+
+本轮唯一一次聚焦 pytest 原始结果为 `414 passed, 3 failed, 20 warnings`；正式 `continuous_prefix_v1`、policy、
+SSD、resident index、arm/runner 与 expected-recovery 均通过。三项失败只来自 dormant v3/ERC 测试对已取消语义的
+固化：二/三专家 base budget 必须同轨、v3 必须按旧 v2 shadow 学习，以及三专家 takeover 必须等同正式二专家。
+这些交叉兼容断言已静态删除或收窄为仍有效的反馈分数合同；按要求不运行第二轮 pytest。dormant v3/ERC 实现因
+物理删除会扩大本轮范围而保留，但正式 arm、选择热路径和状态更新均不进入这些分支。

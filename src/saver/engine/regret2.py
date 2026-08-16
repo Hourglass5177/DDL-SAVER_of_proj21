@@ -27,7 +27,11 @@ _THIRD_ACTIVE_OVER_REUSE = "third_active_over_reuse"
 
 _UNSET_COST = object()
 _SELECTION_SEMANTICS = ("v2", "legacy_v1", "legacy_only")
-_LOSS_SEMANTICS = ("recovery_cost_v2", "physical_hit_cost_v3")
+_LOSS_SEMANTICS = (
+    "recovery_cost_v2",
+    "physical_hit_cost_v3",
+    "continuous_prefix_v1",
+)
 _SOURCE_TIER = {
     "gpu": "gpu",
     "gpu_primary": "gpu",
@@ -148,6 +152,20 @@ class _PairedActionClock:
 
 
 @dataclass
+class _ContinuousPairedAdvantage:
+    primary: float = 0.0
+    cost: float = 0.0
+
+
+@dataclass
+class _ContinuousPairedActionClock:
+    suffix_scale: float = 1.0
+    suffix_primary_offset: float = 0.0
+    suffix_cost_offset: float = 0.0
+    ticked: bool = False
+
+
+@dataclass
 class _AppliedDecision:
     request_id: str
     tier: str
@@ -165,6 +183,7 @@ class _AppliedDecision:
     paired_clocks: dict[str, _PairedActionClock] = field(
         default_factory=dict
     )
+    continuous_paired_clock: _ContinuousPairedActionClock | None = None
 
 
 @dataclass
@@ -176,12 +195,13 @@ class _AttributionEvent:
     baseline_v2_losses: tuple[float, ...] | None
     physical_miss_losses: tuple[float, ...] | None
     recovery_cost_losses: tuple[float, ...] | None
+    recompute_experts: tuple[bool, ...] | None
     legacy_losses: tuple[float, ...] | None
     source: str
     mode: str
     observed_seq: int
     logical_position: int | None = None
-    prefix_length: int | None = None
+    reusable_prefix_blocks: int | None = None
     erc_shadow: bool = False
     clean: bool = False
 
@@ -221,6 +241,7 @@ class _LossAttribution:
     mode: str
     physical_miss_losses: tuple[float, ...]
     recovery_cost_losses: tuple[float, ...]
+    recompute_experts: tuple[bool, ...]
 
 
 class Regret2Engine:
@@ -238,6 +259,7 @@ class Regret2Engine:
         loss_semantics: str = "recovery_cost_v2",
         experts: tuple[str, ...] = REGRET2_EXPERTS,
         third_expert_prior: float = 0.0,
+        block_tokens: int = 1,
     ) -> None:
         selection_semantics = str(selection_semantics)
         if selection_semantics not in _SELECTION_SEMANTICS:
@@ -247,8 +269,8 @@ class Regret2Engine:
         loss_semantics = str(loss_semantics)
         if loss_semantics not in _LOSS_SEMANTICS:
             raise ValueError(
-                "loss_semantics must be recovery_cost_v2 or "
-                "physical_hit_cost_v3"
+                "loss_semantics must be recovery_cost_v2, "
+                "physical_hit_cost_v3 or continuous_prefix_v1"
             )
         if (
             loss_semantics == "physical_hit_cost_v3"
@@ -271,6 +293,12 @@ class Regret2Engine:
             raise ValueError(
                 "custom or three-expert rosters require v2 selection semantics"
             )
+        if loss_semantics == "continuous_prefix_v1" and (
+            selection_semantics != "v2" or experts != REGRET2_EXPERTS
+        ):
+            raise ValueError(
+                "continuous_prefix_v1 requires the v2 lru/reuse_prefix roster"
+            )
         if isinstance(third_expert_prior, bool) or not isinstance(
             third_expert_prior, (int, float)
         ):
@@ -288,6 +316,7 @@ class Regret2Engine:
         self._loss_semantics = loss_semantics
         self._experts = experts
         self._third_expert_prior = third_expert_prior
+        self._block_tokens = max(1, int(block_tokens))
         self._expert_indices = {
             expert: index for index, expert in enumerate(self._experts)
         }
@@ -391,6 +420,7 @@ class Regret2Engine:
         self._applied_loss_semantic_counts = {
             "recovery_cost_v2": 0,
             "physical_hit_cost_v3": 0,
+            "continuous_prefix_v1": 0,
         }
         paired_initial = {}
         if self._uses_paired_advantage():
@@ -411,6 +441,13 @@ class Regret2Engine:
         self._paired_advantage_updates = {
             tier: dict.fromkeys(paired_initial, 0) for tier in self._tiers
         }
+        self._continuous_paired_advantages = {
+            tier: _ContinuousPairedAdvantage() for tier in self._tiers
+        }
+        self._continuous_paired_advantage_updates = dict.fromkeys(
+            self._tiers, 0
+        )
+        self._continuous_prefix_loss = 0.0
 
     @property
     def cost_feedback_enabled(self) -> bool:
@@ -447,7 +484,12 @@ class Regret2Engine:
     def _uses_optional_third_expert(self) -> bool:
         return len(self._experts) == 3 and self._third_expert is not None
 
+    def _uses_continuous_paired_advantage(self) -> bool:
+        return self._loss_semantics == "continuous_prefix_v1"
+
     def _uses_paired_advantage(self) -> bool:
+        if self._uses_continuous_paired_advantage():
+            return False
         if self._selection_semantics != "v2":
             return False
         if len(self._experts) == 2:
@@ -590,6 +632,17 @@ class Regret2Engine:
         self, tier: str, participants: tuple[int, ...]
     ) -> int:
         state = self._selection_tiers[tier]
+        if self._uses_continuous_paired_advantage():
+            lru, reuse = self._paired_base_indices()
+            advantage = self._continuous_paired_advantages[tier]
+            selected = lru
+            if reuse in participants and (
+                advantage.primary > 0.0
+                or (advantage.primary == 0.0 and advantage.cost > 0.0)
+            ):
+                selected = reuse
+            state.selections[selected] += 1
+            return selected
         paired_selection = self._uses_paired_advantage()
         lru = self._paired_base_indices()[0] if paired_selection else None
         if lru is not None and lru in participants:
@@ -1006,6 +1059,10 @@ class Regret2Engine:
                 action.participants,
                 erc_shadow=False,
             )
+            if self._uses_continuous_paired_advantage():
+                action.continuous_paired_clock = (
+                    _ContinuousPairedActionClock()
+                )
             self._actions[int(token)] = action
             self._actions_by_request.setdefault(
                 selected.request_id, set()
@@ -1170,6 +1227,7 @@ class Regret2Engine:
         losses = [0.0] * len(self._experts)
         physical_miss_losses = [0.0] * len(self._experts)
         recovery_cost_losses = [0.0] * len(self._experts)
+        recompute_experts = [False] * len(self._experts)
         selected_in_plan = action.selected_expert in candidate.experts
         if selected_in_plan:
             if cost is None:
@@ -1210,6 +1268,7 @@ class Regret2Engine:
             losses[expert] = direct_loss
             if normalized_source == "recompute":
                 physical_miss_losses[expert] = direct_loss
+                recompute_experts[expert] = True
             else:
                 recovery_cost_losses[expert] = direct_loss
             normalized_sources.append(normalized_source)
@@ -1226,6 +1285,7 @@ class Regret2Engine:
             mode,
             tuple(physical_miss_losses),
             tuple(recovery_cost_losses),
+            tuple(recompute_experts),
         )
 
     @staticmethod
@@ -1269,6 +1329,7 @@ class Regret2Engine:
         losses = [0.0] * len(self._experts)
         physical_miss_losses = [0.0] * len(self._experts)
         recovery_cost_losses = [0.0] * len(self._experts)
+        recompute_experts = [False] * len(self._experts)
         # Candidate shares already sum to one across every complete action.
         # Scaling the tier-cost term by total_release_units a second time made
         # the recovery signal vanish for the large evictions that dominate
@@ -1316,7 +1377,9 @@ class Regret2Engine:
             physical_miss_losses[expert] = physical_miss_loss
             recovery_cost_losses[expert] = recovery_cost_loss
             assert expert_source is not None
-            normalized_sources.append(str(expert_source).lower())
+            normalized_expert_source = str(expert_source).lower()
+            recompute_experts[expert] = normalized_expert_source == "recompute"
+            normalized_sources.append(normalized_expert_source)
 
         distinct_sources = tuple(dict.fromkeys(normalized_sources))
         attributed_source = (
@@ -1330,6 +1393,7 @@ class Regret2Engine:
             mode,
             tuple(physical_miss_losses),
             tuple(recovery_cost_losses),
+            tuple(recompute_experts),
         )
 
     def _losses(
@@ -1428,6 +1492,7 @@ class Regret2Engine:
                         mode,
                         (0.0,) * len(self._experts),
                         losses,
+                        (False,) * len(self._experts),
                     )
             else:
                 result = (
@@ -1537,6 +1602,11 @@ class Regret2Engine:
                 ),
                 (
                     result.recovery_cost_losses
+                    if result is not None
+                    else None
+                ),
+                (
+                    result.recompute_experts
                     if result is not None
                     else None
                 ),
@@ -1714,7 +1784,7 @@ class Regret2Engine:
             access_tier=access_tier,
         )
 
-    def _effective_recovery_cost_v2_losses(
+    def _event_losses(
         self,
         committed: list[tuple[_AttributionEvent, _AppliedDecision]],
     ) -> tuple[
@@ -1723,110 +1793,11 @@ class Regret2Engine:
         list[tuple[float, ...] | None],
         list[tuple[float, ...] | None],
     ]:
-        active = [
-            list(event.active_losses)
-            if event.active_losses is not None
-            else None
-            for event, _action in committed
-        ]
-        baseline_v2 = [
-            list(event.baseline_v2_losses)
-            if event.baseline_v2_losses is not None
-            else None
-            for event, _action in committed
-        ]
-        recompute = [
-            list(event.physical_miss_losses)
-            if event.physical_miss_losses is not None
-            else None
-            for event, _action in committed
-        ]
-        physical_recovery = [
-            list(event.recovery_cost_losses)
-            if event.recovery_cost_losses is not None
-            else None
-            for event, _action in committed
-        ]
-        by_action: dict[tuple[int, str], list[int]] = {}
-        for index, (event, action) in enumerate(committed):
-            if (
-                self._loss_semantics != "recovery_cost_v2"
-                or event.erc_shadow
-                or action.loss_semantics != "recovery_cost_v2"
-            ):
-                continue
-            by_action.setdefault((event.token, action.tier), []).append(
-                index
-            )
-
-        for event_indices in by_action.values():
-            for expert in range(len(self._experts)):
-                recompute_events = [
-                    index
-                    for index in event_indices
-                    if recompute[index] is not None
-                    and recompute[index][expert] > 0.0
-                ]
-                if not recompute_events or any(
-                    (event := committed[index][0]).logical_position is None
-                    or event.prefix_length is None
-                    or event.logical_position < 0
-                    or event.logical_position >= event.prefix_length
-                    for index in recompute_events
-                ):
-                    continue
-                earliest = min(
-                    recompute_events,
-                    key=lambda index: (
-                        committed[index][0].logical_position,
-                        committed[index][0].observed_seq,
-                    ),
-                )
-                earliest_event = committed[earliest][0]
-                assert earliest_event.logical_position is not None
-                assert earliest_event.prefix_length is not None
-                direct_recompute = 0.0
-                for index in recompute_events:
-                    event_recompute = recompute[index]
-                    assert event_recompute is not None
-                    direct_recompute += event_recompute[expert]
-                closure_fraction = min(
-                    1.0,
-                    max(
-                        0.0,
-                        float(
-                            earliest_event.prefix_length
-                            - earliest_event.logical_position
-                        )
-                        / float(earliest_event.prefix_length),
-                    ),
-                )
-                closure_topup = max(
-                    0.0, closure_fraction - direct_recompute
-                )
-                if closure_topup == 0.0:
-                    continue
-                assert active[earliest] is not None
-                assert recompute[earliest] is not None
-                active[earliest][expert] += closure_topup
-                recompute[earliest][expert] += closure_topup
-                if baseline_v2[earliest] is not None:
-                    baseline_v2[earliest][expert] += closure_topup
-
         return (
-            [tuple(losses) if losses is not None else None for losses in active],
-            [
-                tuple(losses) if losses is not None else None
-                for losses in baseline_v2
-            ],
-            [
-                tuple(losses) if losses is not None else None
-                for losses in recompute
-            ],
-            [
-                tuple(losses) if losses is not None else None
-                for losses in physical_recovery
-            ],
+            [event.active_losses for event, _action in committed],
+            [event.baseline_v2_losses for event, _action in committed],
+            [event.physical_miss_losses for event, _action in committed],
+            [event.recovery_cost_losses for event, _action in committed],
         )
 
     def _update_paired_action_clock(
@@ -1874,6 +1845,54 @@ class Regret2Engine:
                 + insertion_offset
             )
 
+    def _update_continuous_paired_action_clock(
+        self,
+        action: _AppliedDecision,
+        delta: _ContinuousPairedAdvantage,
+    ) -> None:
+        clock = action.continuous_paired_clock
+        assert clock is not None
+        primary_delta = clock.suffix_scale * delta.primary
+        cost_delta = clock.suffix_scale * delta.cost
+        earlier_clocks: list[_ContinuousPairedActionClock] = []
+        for earlier in self._actions.values():
+            if (
+                earlier.tier == action.tier
+                and earlier.paired_applied_seq < action.paired_applied_seq
+                and earlier.continuous_paired_clock is not None
+            ):
+                earlier_clocks.append(earlier.continuous_paired_clock)
+
+        advantage = self._continuous_paired_advantages[action.tier]
+        if clock.ticked:
+            advantage.primary += primary_delta
+            advantage.cost += cost_delta
+            for earlier_clock in earlier_clocks:
+                earlier_clock.suffix_primary_offset += primary_delta
+                earlier_clock.suffix_cost_offset += cost_delta
+            return
+
+        primary_offset = (
+            (1.0 - self.decay) * clock.suffix_primary_offset
+            + primary_delta
+        )
+        cost_offset = (
+            (1.0 - self.decay) * clock.suffix_cost_offset + cost_delta
+        )
+        advantage.primary = self.decay * advantage.primary + primary_offset
+        advantage.cost = self.decay * advantage.cost + cost_offset
+        self._continuous_paired_advantage_updates[action.tier] += 1
+        clock.ticked = True
+        for earlier_clock in earlier_clocks:
+            earlier_clock.suffix_scale *= self.decay
+            earlier_clock.suffix_primary_offset = (
+                self.decay * earlier_clock.suffix_primary_offset
+                + primary_offset
+            )
+            earlier_clock.suffix_cost_offset = (
+                self.decay * earlier_clock.suffix_cost_offset + cost_offset
+            )
+
     def _commit_events(self, events: tuple[_AttributionEvent, ...]) -> int:
         if not events:
             return 0
@@ -1893,7 +1912,7 @@ class Regret2Engine:
             effective_baseline_v2_losses,
             effective_physical_miss_losses,
             effective_recovery_cost_losses,
-        ) = self._effective_recovery_cost_v2_losses(committed)
+        ) = self._event_losses(committed)
 
         active_losses_by_tier = [
             [0.0] * len(self._experts) for _tier in self._tiers
@@ -1911,6 +1930,10 @@ class Regret2Engine:
         ] = [{} for _tier in self._tiers]
         paired_selection = self._uses_paired_advantage()
         pair_specs = self._paired_specs()
+        continuous_actions: dict[
+            tuple[int, str],
+            dict[str, Any],
+        ] = {}
         for event_index, (event, action) in enumerate(committed):
             event_active_losses = effective_active_losses[event_index]
             event_baseline_v2_losses = effective_baseline_v2_losses[
@@ -1955,6 +1978,51 @@ class Regret2Engine:
                     )
                     action_updates.add(pair_name)
                 continue
+            if action.loss_semantics == "continuous_prefix_v1":
+                action_key = (event.token, action.tier)
+                continuous = continuous_actions.setdefault(
+                    action_key,
+                    {
+                        "action": action,
+                        "scope": event.reusable_prefix_blocks,
+                        "cuts": [
+                            event.reusable_prefix_blocks,
+                            event.reusable_prefix_blocks,
+                        ],
+                        "cost_delta": 0.0,
+                        "primary_known": (
+                            event.reusable_prefix_blocks is not None
+                        ),
+                    },
+                )
+                if event.reusable_prefix_blocks is None:
+                    continuous["primary_known"] = False
+                candidate_experts = action.candidates[
+                    event.logical_content_id
+                ].experts
+                lru, reuse = self._paired_base_indices()
+                if event_active_losses is not None and (
+                    lru in candidate_experts or reuse in candidate_experts
+                ):
+                    continuous["cost_delta"] += (
+                        event_active_losses[lru]
+                        - event_active_losses[reuse]
+                    )
+                if event.recompute_experts is not None:
+                    for expert in (lru, reuse):
+                        if not event.recompute_experts[expert]:
+                            continue
+                        if (
+                            event.logical_position is None
+                            or event.reusable_prefix_blocks is None
+                        ):
+                            continuous["primary_known"] = False
+                            continue
+                        current_cut = continuous["cuts"][expert]
+                        continuous["cuts"][expert] = min(
+                            current_cut,
+                            event.logical_position,
+                        )
             if event_active_losses is not None:
                 active_participants_by_tier[tier_index].update(
                     action.participants
@@ -2018,6 +2086,29 @@ class Regret2Engine:
                             pair_name,
                             deltas[pair_name],
                         )
+        for continuous in sorted(
+            continuous_actions.values(),
+            key=lambda item: item["action"].paired_applied_seq,
+        ):
+            if not continuous["primary_known"]:
+                continue
+            scope = continuous["scope"]
+            assert scope is not None
+            lru, reuse = self._paired_base_indices()
+            lru_loss = max(0, scope - continuous["cuts"][lru]) * (
+                self._block_tokens
+            )
+            reuse_loss = max(0, scope - continuous["cuts"][reuse]) * (
+                self._block_tokens
+            )
+            self._continuous_prefix_loss += lru_loss + reuse_loss
+            self._update_continuous_paired_action_clock(
+                continuous["action"],
+                _ContinuousPairedAdvantage(
+                    primary=float(lru_loss - reuse_loss),
+                    cost=float(continuous["cost_delta"]),
+                ),
+            )
         updates = sum(feedback_tier_updates)
 
         for event_index, (event, action) in enumerate(committed):
@@ -2142,12 +2233,12 @@ class Regret2Engine:
         self,
         request_id: str,
         *,
-        prefix_length: int | None,
+        reusable_prefix_blocks: int | None,
     ) -> int:
         events = tuple(self._feedback_by_request.get(request_id, ()))
         for event in events:
             event.clean = True
-            event.prefix_length = prefix_length
+            event.reusable_prefix_blocks = reusable_prefix_blocks
         return self._commit_request_lane(
             request_id, erc_shadow=False
         ) + self._commit_request_lane(request_id, erc_shadow=True)
@@ -2223,7 +2314,7 @@ class Regret2Engine:
         request_id: str,
         *,
         commit_allowed: bool,
-        prefix_length: int | None = None,
+        reusable_prefix_blocks: int | None = None,
     ) -> Regret2Commit:
         request_id = str(request_id)
         prior = self._terminal_requests.get(request_id)
@@ -2249,7 +2340,7 @@ class Regret2Engine:
                 updates += action_updates
             updates += self._clean_feedback(
                 request_id,
-                prefix_length=prefix_length,
+                reusable_prefix_blocks=reusable_prefix_blocks,
             )
             self._drain_legacy_requests()
             self._clean_commits += 1
@@ -2310,6 +2401,7 @@ class Regret2Engine:
         loss_semantics = self._loss_semantics
         experts = self._experts
         third_expert_prior = self._third_expert_prior
+        block_tokens = self._block_tokens
         # Tokens may outlive reset in asynchronous GPU/SSD callbacks.  Keep
         # the allocator monotonic so a stale callback can never close a new
         # decision that happens to reuse the same integer token.
@@ -2320,6 +2412,7 @@ class Regret2Engine:
             loss_semantics=loss_semantics,
             experts=experts,
             third_expert_prior=third_expert_prior,
+            block_tokens=block_tokens,
         )
         self._next_token = next_token
         self._censors["reset"] = reset_censors
@@ -2372,11 +2465,30 @@ class Regret2Engine:
                     for participants, currents in smooth_currents
                 ),
                 "feedback_updates": state.feedback_updates,
-                "paired_advantage_budget": dict(
-                    self._paired_advantages[tier]
+                "paired_advantage_budget": (
+                    {
+                        _BASE_V2_REUSE_OVER_LRU: {
+                            "primary_tokens": (
+                                self._continuous_paired_advantages[
+                                    tier
+                                ].primary
+                            ),
+                            "recovery_cost": (
+                                self._continuous_paired_advantages[tier].cost
+                            ),
+                        }
+                    }
+                    if self._uses_continuous_paired_advantage()
+                    else dict(self._paired_advantages[tier])
                 ),
-                "paired_advantage_updates": dict(
-                    self._paired_advantage_updates[tier]
+                "paired_advantage_updates": (
+                    {
+                        _BASE_V2_REUSE_OVER_LRU: (
+                            self._continuous_paired_advantage_updates[tier]
+                        )
+                    }
+                    if self._uses_continuous_paired_advantage()
+                    else dict(self._paired_advantage_updates[tier])
                 ),
             }
         return summary
@@ -2440,11 +2552,19 @@ class Regret2Engine:
             "decay": self.decay,
             "third_expert_prior": self._third_expert_prior,
             "paired_advantage_rule": {
-                "enabled": self._uses_paired_advantage(),
+                "enabled": (
+                    self._uses_paired_advantage()
+                    or self._uses_continuous_paired_advantage()
+                ),
                 "requires_lru_participant": True,
-                "update": "decay*B+sum(loss_first-loss_second)",
+                "update": (
+                    "lexicographic decay*(P,C)+(prefix_lru-prefix_reuse,"
+                    "cost_lru-cost_reuse)"
+                    if self._uses_continuous_paired_advantage()
+                    else "decay*B+sum(loss_first-loss_second)"
+                ),
                 "takeover_threshold": 0.0,
-                "strict_takeover": False,
+                "strict_takeover": self._uses_continuous_paired_advantage(),
                 "sleeping_experts": True,
             },
             "experts": self._experts,
@@ -2455,6 +2575,8 @@ class Regret2Engine:
                 else
                 "transactional-physical-hit-cost-v3"
                 if effective_loss_semantics == "physical_hit_cost_v3"
+                else "transactional-continuous-prefix-v1"
+                if effective_loss_semantics == "continuous_prefix_v1"
                 else "transactional-cost-aware-v2"
             ),
             "selection_semantics": self._selection_semantics,
@@ -2465,6 +2587,7 @@ class Regret2Engine:
             ),
             "physical_miss_loss": self._physical_miss_loss,
             "recovery_cost_loss": self._recovery_cost_loss,
+            "continuous_prefix_loss_tokens": self._continuous_prefix_loss,
             "experts_by_tier": {
                 tier: self._experts for tier in self._tiers
             },

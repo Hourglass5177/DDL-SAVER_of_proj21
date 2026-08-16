@@ -240,9 +240,6 @@ class ResidentCandidateIndex:
         self._value_heaps: dict[str, _PriorityQueue] = {
             tier: _PriorityQueue() for tier in tier_names
         }
-        self._recency_heaps: dict[str, _PriorityQueue] = {
-            tier: _PriorityQueue() for tier in tier_names
-        }
         self._expected_recovery_enabled = bool(enable_expected_recovery)
         self._recovery_heaps: dict[str, _PriorityQueue] = (
             {tier: _PriorityQueue() for tier in tier_names}
@@ -274,7 +271,6 @@ class ResidentCandidateIndex:
         if tier not in self._groups:
             self._groups[tier] = {}
             self._value_heaps[tier] = _PriorityQueue()
-            self._recency_heaps[tier] = _PriorityQueue()
             if self._expected_recovery_enabled:
                 self._recovery_heaps[tier] = _PriorityQueue()
         return tier
@@ -293,19 +289,6 @@ class ResidentCandidateIndex:
             value.request_seen_count,
             -value.token_start,
             value.last_access_step,
-            group.lru_event,
-        )
-
-    @staticmethod
-    def _recency_priority(
-        group: _ResidentGroup,
-    ) -> tuple[int, int, int, int, int]:
-        value = group.value()
-        return (
-            value.last_access_step,
-            value.reuse_count,
-            value.request_seen_count,
-            -value.token_start,
             group.lru_event,
         )
 
@@ -375,11 +358,6 @@ class ResidentCandidateIndex:
         self._value_heaps[tier].set(
             logical_content_id,
             self._value_priority(group),
-            group.version,
-        )
-        self._recency_heaps[tier].set(
-            logical_content_id,
-            self._recency_priority(group),
             group.version,
         )
         self._publish_recovery_priority(tier, logical_content_id, group)
@@ -510,7 +488,6 @@ class ResidentCandidateIndex:
             groups.pop(logical_content_id, None)
         if not group.complete:
             self._value_heaps[tier].remove(logical_content_id)
-            self._recency_heaps[tier].remove(logical_content_id)
             if self._expected_recovery_enabled:
                 self._recovery_heaps[tier].remove(logical_content_id)
         return event
@@ -601,12 +578,9 @@ class ResidentCandidateIndex:
     ) -> ResidentCandidatePlan | None:
         tier = self._tier(tier)
         expert = str(expert).lower()
-        if expert == "reuse_prefix":
-            heap = self._value_heaps[tier]
-        elif expert == "reuse_recency":
-            heap = self._recency_heaps[tier]
-        else:
+        if expert != "reuse_prefix":
             raise ValueError(f"unknown resident reuse expert: {expert}")
+        heap = self._value_heaps[tier]
         selected: list[ResidentCandidate] = []
         released = 0
         for item in heap.iter_ordered():
@@ -621,12 +595,7 @@ class ResidentCandidateIndex:
                 or group.version != version
             ):
                 continue
-            expected_priority: Any = (
-                self._value_priority(group)
-                if expert == "reuse_prefix"
-                else self._recency_priority(group)
-            )
-            if item[0] != expected_priority:
+            if item[0] != self._value_priority(group):
                 continue
             candidate = self._snapshot(tier, logical_content_id, group)
             if released + candidate.release_units > required_units:
@@ -791,9 +760,6 @@ class ResidentCandidateIndex:
                         group.complete for group in groups.values()
                     ),
                     "value_queue_entries": len(self._value_heaps[tier]),
-                    "recency_queue_entries": len(
-                        self._recency_heaps[tier]
-                    ),
                 }
                 for tier, groups in self._groups.items()
             },

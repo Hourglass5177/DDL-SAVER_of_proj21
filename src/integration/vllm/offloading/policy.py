@@ -370,10 +370,11 @@ class SAVERPolicyCoordinator:
         if regret2_loss_semantics not in {
             "recovery_cost_v2",
             "physical_hit_cost_v3",
+            "continuous_prefix_v1",
         }:
             raise ValueError(
-                "regret2_loss_semantics must be recovery_cost_v2 or "
-                "physical_hit_cost_v3"
+                "regret2_loss_semantics must be recovery_cost_v2, "
+                "physical_hit_cost_v3 or continuous_prefix_v1"
             )
         if (
             regret2_loss_semantics == "physical_hit_cost_v3"
@@ -531,6 +532,7 @@ class SAVERPolicyCoordinator:
                 loss_semantics=regret2_loss_semantics,
                 third_expert_prior=self.regret2_third_expert_prior,
                 experts=self.regret2_experts,
+                block_tokens=self.block_tokens,
             )
             if self.policy_mode == "regret2"
             else None
@@ -2533,18 +2535,6 @@ class SAVERPolicyCoordinator:
             group.lru_order,
         )
 
-    def _regret2_recency_priority(
-        self, group: _Regret2CandidateGroup
-    ) -> tuple[int, int, int, int, int]:
-        states = [self._state(key) for key in group.keys]
-        return (
-            max(state.last_access_step for state in states),
-            sum(state.reuse_count for state in states),
-            sum(state.finished_owners for state in states),
-            -max(state.token_start for state in states),
-            group.lru_order,
-        )
-
     def _regret2_closure_priorities(
         self,
         groups: tuple[_Regret2CandidateGroup, ...],
@@ -3050,8 +3040,6 @@ class SAVERPolicyCoordinator:
         def value_priority(group: _Regret2CandidateGroup) -> tuple[Any, ...]:
             if closure_priorities is not None:
                 return closure_priorities[group.content_id]
-            if self.regret2_experts[1] == "reuse_recency":
-                return self._regret2_recency_priority(group)
             return self._regret2_value_priority(group)
 
         copied_groups: tuple[_Regret2CandidateGroup, ...] = ()
@@ -4582,15 +4570,20 @@ class SAVERPolicyCoordinator:
         authoritative_positions = self._request_authoritative_positions.get(
             req_id, {}
         )
-        position_values = set(authoritative_positions.values())
-        prefix_length = None
-        if position_values:
-            candidate_prefix_length = max(position_values) + 1
-            if (
-                len(authoritative_positions) == candidate_prefix_length
-                and position_values == set(range(candidate_prefix_length))
+        reused_contents = self._request_reused.get(req_id, {})
+        content_by_position = {
+            position: content
+            for content, position in authoritative_positions.items()
+        }
+        reusable_prefix_blocks = None
+        if 0 in content_by_position:
+            reusable_prefix_blocks = 0
+            while (
+                (content := content_by_position.get(reusable_prefix_blocks))
+                is not None
+                and reused_contents.get(content, False)
             ):
-                prefix_length = candidate_prefix_length
+                reusable_prefix_blocks += 1
         self._active_request_ids.discard(req_id)
         self._request_order.pop(req_id, None)
         for key in self._request_keys.pop(req_id, set()):
@@ -4633,7 +4626,7 @@ class SAVERPolicyCoordinator:
             commit = self.regret2_engine.finish_request(
                 req_id,
                 commit_allowed=commit_allowed,
-                prefix_length=prefix_length,
+                reusable_prefix_blocks=reusable_prefix_blocks,
             )
             if self.metrics is not None:
                 feedback_fields: dict[str, Any] = {

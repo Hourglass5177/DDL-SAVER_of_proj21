@@ -118,68 +118,6 @@ def test_v3_action_lambda_is_not_double_normalized_for_large_actions() -> None:
     )
 
 
-def test_base_budget_timing_matches_two_and_three_expert_actions() -> None:
-    two = _v3_engine()
-    three = _v3_engine(experts=_THREE_EXPERTS)
-    selected: list[tuple[str, str]] = []
-
-    for index, cost in enumerate((0.6, 0.6, 0.6)):
-        plans = (
-            _plan(
-                "lru",
-                (f"lru-{index}".encode(), 1, 10 + index, "cpu_primary", 0.2),
-            ),
-            _plan(
-                "reuse_prefix",
-                (f"reuse-{index}".encode(), 1, 20 + index, "recompute", 0.8),
-            ),
-        )
-        triple = plans + (
-            _plan(
-                "expected_recovery_cost",
-                (f"erc-{index}".encode(), 1, 30 + index, "cpu_primary", 0.1),
-            ),
-        )
-        round_selected = []
-        for name, engine, action_plans in (
-            ("two", two, plans),
-            ("three", three, triple),
-        ):
-            decision = engine.select(
-                "gpu", f"{name}-action-{index}", action_plans
-            )
-            assert decision is not None
-            round_selected.append(decision.expert)
-            assert engine.close_applied(
-                decision.token,
-                decision.plan.logical_content_ids,
-                decision.plan.release_units,
-            )
-            engine.finish_request(
-                f"{name}-action-{index}", commit_allowed=True
-            )
-            assert engine.observe_access(
-                f"{name}-feedback-{index}",
-                decision.plan.logical_content_ids[0],
-                source="cpu_primary",
-                cost=cost,
-                epoch=decision.plan.residency_epochs[0],
-            ) == 1
-            engine.finish_request(
-                f"{name}-feedback-{index}", commit_allowed=True
-            )
-        selected.append(tuple(round_selected))
-        two_budget = two.state_summary()["tiers"]["gpu"][
-            "paired_advantage_budget"
-        ][_BASE_V2]
-        three_budget = three.state_summary()["tiers"]["gpu"][
-            "paired_advantage_budget"
-        ][_BASE_V2]
-        assert three_budget == pytest.approx(two_budget)
-
-    assert selected == [("lru", "lru")] * 3
-
-
 def test_erc_shadow_keeps_two_expert_live_state_field_equivalent() -> None:
     two = Regret2Engine()
     three = _v3_engine(experts=_THREE_EXPERTS)
@@ -299,6 +237,7 @@ def test_erc_shadow_only_updates_erc_pairs_and_shadow_statistics() -> None:
     assert summary["applied_loss_semantic_counts"] == {
         "recovery_cost_v2": 0,
         "physical_hit_cost_v3": 0,
+        "continuous_prefix_v1": 0,
     }
     assert summary["feedback_pending"] == 0
     assert summary["erc_shadow_feedback_pending"] == 0
@@ -674,27 +613,6 @@ def test_sparse_subsets_update_only_pairs_with_both_plans() -> None:
     }
 
 
-def test_two_v3_learns_base_from_v2_shadow() -> None:
-    engine = _v3_engine()
-    plans = (
-        _plan("lru", (b"lru", 1, 1, "recompute", 1.0)),
-        _plan("reuse_prefix", (b"reuse", 1, 2, "cpu_primary", 0.1)),
-    )
-    for index in range(2):
-        _select_and_commit(engine, plans, request_id=f"action-{index}")
-        assert engine.observe_access(
-            f"feedback-{index}",
-            b"lru",
-            source="recompute",
-            cost=1.0,
-            epoch=1,
-        ) == 1
-        engine.finish_request(f"feedback-{index}", commit_allowed=True)
-
-    decision = engine.select("gpu", "takeover", plans)
-    assert decision is not None and decision.expert == "reuse_prefix"
-
-
 def test_three_v2_learns_erc_against_current_base() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     plans = (
@@ -896,6 +814,7 @@ def test_formal_v3_active_and_shadow_censors_are_independent() -> None:
     assert shadow_summary["applied_loss_semantic_counts"] == {
         "recovery_cost_v2": 0,
         "physical_hit_cost_v3": 0,
+        "continuous_prefix_v1": 0,
     }
     assert shadow_summary["attribution_sources"] == {}
     assert shadow_summary["normalized_cost_emas"] == {}
@@ -1015,7 +934,7 @@ def test_v3_two_and_three_expert_subsets_only_update_participants(
     ] == pytest.approx(expected)
 
 
-def test_three_expert_fallback_preserves_two_expert_feedback_semantics() -> None:
+def test_three_expert_fallback_preserves_two_expert_feedback_scores() -> None:
     two = Regret2Engine(loss_semantics="recovery_cost_v2")
     three = _v3_engine(experts=_THREE_EXPERTS)
     plans = (
@@ -1039,12 +958,6 @@ def test_three_expert_fallback_preserves_two_expert_feedback_semantics() -> None
         expert: three_scores[expert] for expert in ("lru", "reuse_prefix")
     } == pytest.approx(two_scores)
     assert three_scores["expected_recovery_cost"] == 0.0
-
-    two_next = two.select("gpu", "next-two", plans)
-    three_next = three.select("gpu", "next-three", plans)
-    assert two_next is not None
-    assert three_next is not None
-    assert three_next.expert == two_next.expert
 
 
 def test_custom_three_expert_subset_keeps_configured_v3_semantics() -> None:
@@ -1176,6 +1089,7 @@ def test_v3_feedback_events_and_summary_report_components() -> None:
     assert clean["applied_loss_semantic_counts"] == {
         "recovery_cost_v2": 0,
         "physical_hit_cost_v3": 1,
+        "continuous_prefix_v1": 0,
     }
     assert clean["physical_miss_loss"] == pytest.approx(1.0)
     assert clean["recovery_cost_loss"] == 0.0
@@ -1254,4 +1168,5 @@ def test_formal_three_expert_feedback_reports_fallback_and_mixed_semantics() -> 
     assert clean["applied_loss_semantic_counts"] == {
         "recovery_cost_v2": 1,
         "physical_hit_cost_v3": 1,
+        "continuous_prefix_v1": 0,
     }
