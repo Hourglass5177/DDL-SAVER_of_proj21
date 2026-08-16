@@ -680,3 +680,15 @@ Multi-doc RAG 的 Regret2 物理复用反而由 `27.89%` 提高到 `29.95%`，�
 候选把 GPU last-copy victim 顺序移为 LRU/Regret2 共享数据面语义，并让 SQL 优先单 victim 覆盖 shortfall，
 否则优先最大即时释放量。先重跑共享数据面下的 LongDoc 双臂；若两臂抢断差距和命中断层没有显著收敛，则撤回
 该候选并继续定位 GPU expert override，不恢复剩余场景矩阵。
+
+共享 GPU last-copy 数据面与 SQL 抢断修复后的 LongDoc 固定点仍显示明显退化：LRU/Regret2 连续物理复用为
+`58.32%/27.24%`，mean TTFT 为 `168.41/811.21 ms`，抢断为 `9/138`；两臂 output/tier 均正确。Regret2
+的 `regret2_plan_selected` 为 138 次，其中 GPU 112 次，`reuse_recency` 接管 60 次。该证据把问题进一步
+收敛到 GPU reuse 接管，而非单纯 SQL 抢断：同一套 SQL 修复在 Multi-doc RAG 上没有造成同方向退化。
+
+源码审计发现反馈有效性缺陷：`physical_hit_cost_v3` 动作在 paired advantage 更新时仍按 pair spec 的
+`baseline_v2` 通道取损失，导致 reuse 接管门控用旧恢复成本评价，而不是用当前物理命中损失评价。当前未提交候选
+已改为按已应用 action 的 `loss_semantics` 选择 paired loss；同步更新 v3 测试契约，聚焦反馈测试为 `108 passed`。
+该候选尚未取得云端固定点证据，不能用于正式矩阵。下一步是提交同步后，用全新 LongDoc 固定点验证 GPU reuse
+接管、反馈来源、抢断、连续物理复用、吞吐和 TTFT 是否收敛；若仍退化，再只增加一个有证据支持的最小 GPU
+接管支持条件，不继续堆叠排序或门禁。

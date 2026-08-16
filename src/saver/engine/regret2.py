@@ -1961,13 +1961,13 @@ class Regret2Engine:
                     event.logical_content_id
                 ].experts
                 for pair_name in action_deltas:
-                    first, second, channel = pair_specs[pair_name]
+                    first, second, _channel = pair_specs[pair_name]
                     if not {first, second}.issubset(action.participants):
                         continue
                     losses = (
-                        event_baseline_v2_losses
-                        if channel == "baseline_v2"
-                        else event_active_losses
+                        event_active_losses
+                        if action.loss_semantics == "physical_hit_cost_v3"
+                        else event_baseline_v2_losses
                     )
                     if losses is None or not (
                         first in candidate_experts

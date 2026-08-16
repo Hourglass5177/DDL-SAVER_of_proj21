@@ -119,7 +119,7 @@ def test_v3_action_lambda_is_not_double_normalized_for_large_actions() -> None:
 
 
 def test_base_budget_timing_matches_two_and_three_expert_actions() -> None:
-    two = Regret2Engine()
+    two = _v3_engine()
     three = _v3_engine(experts=_THREE_EXPERTS)
     selected: list[tuple[str, str]] = []
 
@@ -177,7 +177,7 @@ def test_base_budget_timing_matches_two_and_three_expert_actions() -> None:
         ][_BASE_V2]
         assert three_budget == pytest.approx(two_budget)
 
-    assert selected == [("lru", "lru"), ("lru", "lru"), ("reuse_recency",) * 2]
+    assert selected == [("lru", "lru")] * 3
 
 
 def test_erc_shadow_keeps_two_expert_live_state_field_equivalent() -> None:
@@ -581,7 +581,7 @@ def test_formal_v3_active_cost_and_v2_shadow_train_separate_budgets() -> None:
         {"lru": -0.02, "reuse_recency": 0.0, "expected_recovery_cost": 0.0}
     )
     assert tier["paired_advantage_budget"] == pytest.approx(
-        {_BASE_V2: 0.4, _THIRD_ACTIVE_LRU: 0.02, _THIRD_ACTIVE_REUSE: 0.0}
+        {_BASE_V2: 0.02, _THIRD_ACTIVE_LRU: 0.02, _THIRD_ACTIVE_REUSE: 0.0}
     )
     assert tier["paired_advantage_updates"] == {
         _BASE_V2: 1,
@@ -878,7 +878,7 @@ def test_formal_v3_active_and_shadow_censors_are_independent() -> None:
     assert active_summary["baseline_v2_censors"]["missing_cost"] == 1
     assert active_summary["tiers"]["gpu"][
         "paired_advantage_updates"
-    ][_BASE_V2] == 0
+    ][_BASE_V2] == 1
 
     shadow_only = _v3_engine(experts=_THREE_EXPERTS)
     _select_and_commit(shadow_only, plans)
@@ -907,7 +907,7 @@ def test_formal_v3_active_and_shadow_censors_are_independent() -> None:
     }
     assert shadow_summary["tiers"]["gpu"][
         "paired_advantage_budget"
-    ][_BASE_V2] == pytest.approx(0.4)
+    ][_BASE_V2] == pytest.approx(0.0)
 
     shadow_only.reset()
     reset_summary = shadow_only.state_summary()
