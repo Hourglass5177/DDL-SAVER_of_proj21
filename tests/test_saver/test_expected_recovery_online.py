@@ -542,7 +542,7 @@ def test_formal_two_expert_samples_reuse_until_takeover(monkeypatch) -> None:
     assert planned == 2
 
 
-def test_formal_two_expert_plans_every_gpu_opportunity() -> None:
+def test_formal_two_expert_samples_gpu_until_takeover() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
@@ -568,8 +568,8 @@ def test_formal_two_expert_plans_every_gpu_opportunity() -> None:
             planned += 1
             assert coordinator.discard_regret2_selection(result[1])
 
-    assert native_fallbacks == 0
-    assert planned == 17
+    assert native_fallbacks == 15
+    assert planned == 2
 
 
 def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:

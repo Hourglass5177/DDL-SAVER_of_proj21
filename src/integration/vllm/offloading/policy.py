@@ -2983,7 +2983,6 @@ class SAVERPolicyCoordinator:
         sparse_base = bool(
             self.expected_recovery_mode == "off"
             and self.prefix_closure_mode != "online"
-            and tier_name in {"cpu", "ssd"}
         )
         reuse_admission_checked = False
         if preserve_last_copy:
