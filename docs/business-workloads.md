@@ -29,7 +29,7 @@
 | arm ID | 注册合同 |
 |---|---|
 | `lru` | Common last-copy LRU |
-| `regret2_two` | 二专家 Regret2：`lru` + `reuse_prefix`，selection v2、loss `physical_hit_cost_v3` |
+| `regret2_two` | 二专家 Regret2：`lru` + `reuse_prefix`，selection v2、loss `recovery_cost_v2` |
 
 每个场景、每个容量点都记录同一组五个 headline 指标，不跨场景平均：
 

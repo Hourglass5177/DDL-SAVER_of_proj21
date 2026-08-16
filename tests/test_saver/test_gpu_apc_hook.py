@@ -396,27 +396,6 @@ def test_gpu_native_lru_application_keeps_regret2_feedback_token() -> None:
     assert summary["applied"] == 1
 
 
-def test_physical_v3_gpu_reuse_stays_on_native_lru() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-        regret2_loss_semantics="physical_hit_cost_v3",
-    )
-    first, second, tail = _key(78), _key(79), _key(80)
-    coordinator._state(first).reuse_count = 8
-    rows = (
-        (0, 200, first),
-        (1, 201, second),
-        (2, 202, tail),
-    )
-
-    assert coordinator.prepare_native_victims(
-        "physical-v3-gpu", rows, (0,)
-    ) == (None, None)
-    assert coordinator.regret2_engine is not None
-    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
-
-
 @pytest.mark.parametrize("policy_mode", ("lru", "regret2"))
 def test_gpu_last_copy_victim_order_is_shared_by_both_arms(
     policy_mode: str,

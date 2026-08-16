@@ -2968,17 +2968,7 @@ class SAVERPolicyCoordinator:
         closure_priorities = self._regret2_closure_priorities(
             groups, tier_name
         )
-        gpu_reuse_takeover = not (
-            tier_name == "gpu"
-            and self.prefix_closure_mode != "online"
-            and engine.loss_semantics == "physical_hit_cost_v3"
-        )
-        if not gpu_reuse_takeover:
-            value_groups = lru_groups
-        elif (
-            self.prefix_closure_mode == "online"
-            and closure_priorities is None
-        ):
+        if self.prefix_closure_mode == "online" and closure_priorities is None:
             value_groups = lru_groups
 
         def value_priority(group: _Regret2CandidateGroup) -> tuple[Any, ...]:
@@ -3035,25 +3025,24 @@ class SAVERPolicyCoordinator:
                     if group in copied_groups
                 )
                 unique_units = required_units - copied_units
-                if gpu_reuse_takeover:
-                    value_parts: list[_Regret2CandidateGroup] = []
-                    if copied_units:
-                        copied_value = self._take_regret2_groups(
-                            sorted(copied_groups, key=value_priority),
-                            copied_units,
-                        )
-                        if copied_value is None:
-                            return None
-                        value_parts.extend(copied_value)
-                    if unique_units:
-                        unique_value = self._take_regret2_groups(
-                            sorted(unique_groups, key=value_priority),
-                            unique_units,
-                        )
-                        if unique_value is None:
-                            return None
-                        value_parts.extend(unique_value)
-                    value_groups = tuple(value_parts)
+                value_parts: list[_Regret2CandidateGroup] = []
+                if copied_units:
+                    copied_value = self._take_regret2_groups(
+                        sorted(copied_groups, key=value_priority),
+                        copied_units,
+                    )
+                    if copied_value is None:
+                        return None
+                    value_parts.extend(copied_value)
+                if unique_units:
+                    unique_value = self._take_regret2_groups(
+                        sorted(unique_groups, key=value_priority),
+                        unique_units,
+                    )
+                    if unique_value is None:
+                        return None
+                    value_parts.extend(unique_value)
+                value_groups = tuple(value_parts)
         if (
             sparse_base
             and not reuse_admission_checked
