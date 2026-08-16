@@ -573,5 +573,6 @@ LRU 原生命令，physical/output/tier/barrier 全通过后立即运行同输�
 API cached 为 90 blocks，而 terminal 保存的是 connector 在同次 initial prefill 更早一次 lookup 观察到的
 `0` 或 `25` blocks。也就是说外部逻辑位置已经提供了后续发现的权威 GPU prefix base，首观察快照只是陈旧下界。
 reducer 现以 initial external 的最小 full-prefix 位置补全该边界；无 external 的请求仍使用 terminal 快照，
-external 与已记录 GPU prefix 重叠则拒绝。4 项 physical 聚焦回归通过。下一步在已有 `lru-v4` 原始工件上离线
-重算；通过后提交同步，并复用该合格 LRU，只运行同输入 `regret2_two`。
+terminal 快照可能位于外部恢复之前或之后，因此有 initial external 时不再拿该快照做重叠判断；没有 external 时
+仍使用 terminal 快照。下一步在已有 `lru-v4` 原始工件上离线重算；通过后提交同步，并复用该合格 LRU，只运行
+同输入 `regret2_two`。

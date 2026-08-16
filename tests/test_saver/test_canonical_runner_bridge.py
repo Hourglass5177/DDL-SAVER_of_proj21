@@ -2168,7 +2168,10 @@ def test_physical_prefix_keeps_initial_attribution_across_overlapping_recovery(
     assert metric["per_request"][0]["external_tokens"] == 16
 
 
-def test_external_positions_complete_a_stale_initial_gpu_snapshot() -> None:
+@pytest.mark.parametrize("observed_gpu_blocks", [0, 4])
+def test_external_positions_define_initial_gpu_boundary(
+    observed_gpu_blocks: int,
+) -> None:
     requests = [
         {
             "request_id": "late-gpu-prefix",
@@ -2186,7 +2189,9 @@ def test_external_positions_complete_a_stale_initial_gpu_snapshot() -> None:
         "output_lens": [2],
     }
     saver = {
-        "initial_gpu_prefix_blocks": {"late-gpu-prefix": 0},
+        "initial_gpu_prefix_blocks": {
+            "late-gpu-prefix": observed_gpu_blocks
+        },
         "external_gpu_loads": {
             "valid": True,
             "completed_request_signatures": [
