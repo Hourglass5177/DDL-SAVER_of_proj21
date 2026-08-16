@@ -640,6 +640,9 @@ class SAVERPolicyCoordinator:
         self._gpu_access_staged: dict[
             str, OrderedDict[OffloadKey, tuple[int, bool]]
         ] = {}
+        self._recompute_feedback_epochs: dict[
+            str, dict[bytes, int | None]
+        ] = {}
         self._prefix_closure = (
             PrefixClosureAdapter(
                 block_tokens=self.block_tokens,
@@ -4160,6 +4163,11 @@ class SAVERPolicyCoordinator:
         if (
             engine is not None and engine.cost_feedback_enabled
         ) or self.expected_recovery_shadow:
+            feedback_epochs = (
+                self._recompute_feedback_epochs.setdefault(request_id, {})
+                if engine is not None and engine.cost_feedback_enabled
+                else None
+            )
             if engine is not None and engine.cost_feedback_enabled:
                 self._recompute_started_ns.setdefault(
                     request_id, time.perf_counter_ns()
@@ -4167,6 +4175,11 @@ class SAVERPolicyCoordinator:
             for group in self._complete_regret2_groups(
                 key for _position, key in candidates
             ):
+                if feedback_epochs is not None:
+                    feedback_epochs.setdefault(
+                        group.content_id,
+                        self._content_epochs.get(group.content_id),
+                    )
                 self._content_epoch_sequence += 1
                 self._content_epochs[group.content_id] = (
                     self._content_epoch_sequence
@@ -4236,6 +4249,9 @@ class SAVERPolicyCoordinator:
                     (finished_ns - profile_started_ns) / 1_000.0,
                 )
             return
+        recompute_feedback_epochs = self._recompute_feedback_epochs.get(
+            request_id, {}
+        )
         positions = sorted({position for position, _new in staged.values()})[
             : int(completed_blocks)
         ]
@@ -4324,6 +4340,7 @@ class SAVERPolicyCoordinator:
                     staged.pop(key, None)
                 if not staged:
                     self._gpu_access_staged.pop(request_id, None)
+                    self._recompute_feedback_epochs.pop(request_id, None)
                 if profile is not None:
                     finished_ns = time.perf_counter_ns()
                     _accumulate_hot_path(
@@ -4371,7 +4388,11 @@ class SAVERPolicyCoordinator:
                     group.content_id,
                     source="recompute" if recomputed_access else "gpu_primary",
                     cost=1.0 if recomputed_access else 0.0,
-                    epoch=self._content_epochs.get(group.content_id),
+                    epoch=(
+                        recompute_feedback_epochs.get(group.content_id)
+                        if recomputed_access
+                        else self._content_epochs.get(group.content_id)
+                    ),
                     access_tier="gpu",
                     logical_position=(
                         next(iter(logical_positions))
@@ -4383,6 +4404,7 @@ class SAVERPolicyCoordinator:
             staged.pop(key, None)
         if not staged:
             self._gpu_access_staged.pop(request_id, None)
+            self._recompute_feedback_epochs.pop(request_id, None)
             self._recompute_started_ns.pop(request_id, None)
         if profile is not None:
             finished_ns = time.perf_counter_ns()
@@ -4697,6 +4719,7 @@ class SAVERPolicyCoordinator:
                 (feedback_done_ns - refresh_done_ns) / 1_000.0,
             )
         self._gpu_access_staged.pop(req_id, None)
+        self._recompute_feedback_epochs.pop(req_id, None)
         self._recompute_started_ns.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
         self._trim_states()
@@ -4756,6 +4779,7 @@ class SAVERPolicyCoordinator:
             self._ready_groups.pop(req_id, None)
             self._request_reused.pop(req_id, None)
             self._gpu_access_staged.pop(req_id, None)
+            self._recompute_feedback_epochs.pop(req_id, None)
             self._recompute_started_ns.pop(req_id, None)
             if self._expected_recovery_transaction_tracking:
                 self._expected_recovery_request_complete_contents.pop(
@@ -5322,6 +5346,7 @@ class SAVERPolicyCoordinator:
         self._request_reused.clear()
         self._chain_generations.clear()
         self._gpu_access_staged.clear()
+        self._recompute_feedback_epochs.clear()
         self._recompute_started_ns.clear()
         if self._regret2_hot_path_profiles is not None:
             self._regret2_hot_path_profiles.clear()

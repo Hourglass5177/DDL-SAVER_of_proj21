@@ -1338,6 +1338,114 @@ def test_coordinator_finish_uses_contiguous_historical_reuse_scope() -> None:
     assert next_decision.expert == "reuse_prefix"
 
 
+def test_coordinator_recompute_feedback_uses_pre_rollover_epoch() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=1,
+        policy_mode="regret2",
+        regret2_loss_semantics="continuous_prefix_v1",
+    )
+    engine = coordinator.regret2_engine
+    assert engine is not None
+    seed_lru = _offload_key(24)
+    seed_reuse = _offload_key(25)
+    next_lru = _offload_key(26)
+    recomputed_reuse = _offload_key(27)
+
+    primed = (
+        (0, seed_lru),
+        (1, seed_reuse),
+        (2, next_lru),
+        (3, recomputed_reuse),
+    )
+    coordinator.stage_new_blocks("prime", primed)
+    coordinator.complete_access("prime", len(primed))
+    coordinator.finish_request("prime")
+
+    def epoch(key: bytes) -> int:
+        value = coordinator._content_epochs[coordinator.content_id(key)]
+        assert value is not None
+        return value
+
+    seed_plans = (
+        _plan(
+            "lru",
+            (
+                coordinator.content_id(seed_lru),
+                epoch(seed_lru),
+                "cpu_primary",
+                0.2,
+            ),
+        ),
+        _plan(
+            "reuse_prefix",
+            (
+                coordinator.content_id(seed_reuse),
+                epoch(seed_reuse),
+                "recompute",
+                1.0,
+            ),
+        ),
+    )
+    first = _select_and_close(engine, "seed-action", seed_plans)
+    assert first.expert == "lru"
+    engine.finish_request("seed-action", commit_allowed=True)
+    assert engine.observe_access(
+        "seed-feedback",
+        coordinator.content_id(seed_lru),
+        source="cpu_primary",
+        cost=0.2,
+        epoch=epoch(seed_lru),
+        access_tier="gpu",
+        logical_position=0,
+    ) == 1
+    engine.finish_request(
+        "seed-feedback",
+        commit_allowed=True,
+        reusable_prefix_blocks=1,
+    )
+
+    victim_epoch = epoch(recomputed_reuse)
+    plans = (
+        _plan(
+            "lru",
+            (
+                coordinator.content_id(next_lru),
+                epoch(next_lru),
+                "recompute",
+                1.0,
+            ),
+        ),
+        _plan(
+            "reuse_prefix",
+            (
+                coordinator.content_id(recomputed_reuse),
+                victim_epoch,
+                "recompute",
+                1.0,
+            ),
+        ),
+    )
+    selected = _select_and_close(engine, "reuse-action", plans)
+    assert selected.expert == "reuse_prefix"
+    engine.finish_request("reuse-action", commit_allowed=True)
+
+    censors_before = engine.state_summary()["censors"]["epoch_mismatch"]
+    coordinator.stage_new_blocks("recompute", ((0, recomputed_reuse),))
+    assert epoch(recomputed_reuse) != victim_epoch
+    coordinator.complete_access("recompute", 1)
+    coordinator.finish_request("recompute")
+
+    summary = engine.state_summary()
+    assert summary["censors"]["epoch_mismatch"] == censors_before
+    assert summary["continuous_prefix_loss_tokens"] == 16.0
+    assert _continuous_budget(engine)["primary_tokens"] == -16.0
+    assert "recompute" not in coordinator._recompute_feedback_epochs
+    next_decision = engine.select("gpu", "next", plans)
+    assert next_decision is not None
+    assert next_decision.expert == "lru"
+
+
 def test_coordinator_historical_reuse_scope_stops_at_first_gap() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,

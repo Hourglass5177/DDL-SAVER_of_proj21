@@ -778,3 +778,20 @@ SSD、resident index、arm/runner 与 expected-recovery 均通过。三项失败
 固化：二/三专家 base budget 必须同轨、v3 必须按旧 v2 shadow 学习，以及三专家 takeover 必须等同正式二专家。
 这些交叉兼容断言已静态删除或收窄为仍有效的反馈分数合同；按要求不运行第二轮 pytest。dormant v3/ERC 实现因
 物理删除会扩大本轮范围而保留，但正式 arm、选择热路径和状态更新均不进入这些分支。
+
+## 2026-08-16 连续前缀反馈首轮固定点与根因修复
+
+LongDoc 首轮候选全部资格有效，但未达到主指标停止线：连续物理复用率为 `55.27%`，低于旧二专家的
+`58.59%` 与冻结 LRU 的 `61.14%`；总 token 吞吐为 `6140.14 token/s`，mean TTFT 为 `144.45 ms`，
+外部恢复为 `8360` blocks，抢断为 `0`。候选进一步减少搬运和等待，却把 GPU reuse 接管增至 `283/468`，
+SSD reuse 接管增至 `1035/1038`，证明反馈实现存在 runaway，按停止条件没有运行 Mixed。
+
+两份独立静态审计一致定位到 epoch 归因缺陷：action 保存驱逐 incarnation 的旧 epoch，而真实 recompute 在
+反馈前先分配新 epoch，旧 action 因此被 `epoch_mismatch` 删除。被选 reuse 导致的真实前缀损失被系统性抹掉，
+未选 LRU 的动作时反事实却仍可能保留，词典序优势随即错误锁存到 reuse。当前最小修复在 request/content 下保存
+重算前 epoch，并只把它传给 Regret2 recompute 反馈；普通命中和重新物化后的 resident 继续使用新 epoch，
+不放宽 epoch 匹配，不修改损失公式、阈值、专家或 planner。
+
+当前唯一任务：聚焦验证并提交该因果 epoch 修复，然后只重跑相同 LongDoc SAVER 候选，继续继承冻结 LRU。
+通过条件仍为连续物理复用率至少 `59.59%`、吞吐至少 `5956.06 token/s` 且全部资格有效；通过后才运行 Mixed，
+未通过则停止 `continuous_prefix_v1`，不追加参数矩阵。
