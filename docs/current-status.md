@@ -1,4 +1,4 @@
-# DDL-SAVER 当前状态（2026-08-16）
+# DDL-SAVER 当前状态（2026-08-17）
 
 本页记录当前 checkout 已实现的合同、本地检查和用于下一步决策的阶段性云端证据；单点诊断不写成正式收益。
 
@@ -810,3 +810,23 @@ Mixed 的三臂连续物理复用率为 `55.00%/54.94%/57.34%`，总 token 吞�
 当前正式策略候选因此保留 `LRU + reuse_prefix + continuous_prefix_v1`。以上仍是 WSS=576 的固定点命中与性能
 证据，不能冒充跨请求有效上下文扩展倍数；下一阶段先盘点其余正式业务场景是否已有同数据面、同 runner 的可继承
 LRU 工件，再以最少新增运行完成分场景五指标锚点，并对通过锚点的场景执行容量边界搜索。不得跨场景求平均。
+
+## 2026-08-17 六场景锚点矩阵断点
+
+已完成且不重做：Multi-doc RAG 的同输入、同资源 WSS=576/n800 两臂均通过输出、tier、排空与物理统计资格。
+LRU/当前二专家的连续物理复用率为 `30.72%/29.38%`，总 token 吞吐为
+`3149.45/3155.16 token/s`，mean TTFT 为 `1189.21/1096.65 ms`，外部访问为
+`1172.29/1698.52 us/block`，抢断为 `221/150`。当前策略提高吞吐 `0.18%`、改善 mean TTFT `7.8%`、
+减少抢断 `71` 次并降低峰值 RSS `8.9%`，但物理复用下降 `1.35` 个百分点、外部访问延迟增加 `44.9%`；
+该场景暂记真实取舍，不在其余场景完成前调参。
+
+Multi-turn RAG 的首条 LRU 并非策略失败：800 个请求全部终态、服务端 Running/Waiting 均为零、SSD store
+提交与完成数相等，但最后一个请求完成时异步工作已经排空，scheduler 不再进入下一次 `on_schedule_end()`，因此
+缺少最终 `native_run_quiescent` 事件并使 driver 超时。manager 现在会在 request-scoped 清理结束后复用既有
+quiescence 判定；有 pending work 时仍由后续 schedule step 发事件，无 pending work 时直接闭合。
+
+当前唯一任务：提交并同步上述生命周期修复，在新代码绑定的结果根目录只运行尚未完成的 Multi-turn RAG、Long
+Chat、Tool Agent、Coding Repository Agent 与 Shared-prefix Fan-out 两臂锚点。已完成 Multi-doc 不重跑；
+LongDoc 与 Mixed 继续继承已闭合工件。下一步在八个业务场景锚点齐全后一次性做结构性归因，只对能改变容量边界
+结论的策略根因改动，再选择容量轴点。停止条件是任一运行出现真实输出、tier、排空或物理归因失败；此时保留该
+failure 并先修根因，不追加参数矩阵。

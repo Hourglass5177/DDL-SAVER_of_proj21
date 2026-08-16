@@ -158,6 +158,67 @@ def test_native_quiescence_follows_async_transfer_drain() -> None:
     ] == telemetry["erc_decision_funnel"]
 
 
+def test_final_request_terminal_records_quiescence_without_schedule_step() -> None:
+    manager = SAVERTieringOffloadingManager.__new__(SAVERTieringOffloadingManager)
+    metrics = _RecordingMetrics()
+    manager._saver_metrics = metrics
+    active_requests = {"count": 1}
+
+    def finish_primary(req_context: ReqContext) -> None:
+        active_requests["count"] = 0
+        metrics.record(
+            "native_request_terminal",
+            success=True,
+            request_id=req_context.req_id,
+        )
+
+    manager._coordinator = SimpleNamespace(
+        active_request_count=lambda: active_requests["count"],
+        native_run_telemetry_summary=lambda: {},
+    )
+    manager.primary_tier = SimpleNamespace(
+        on_request_finished=finish_primary,
+        has_inflight_blocks=lambda: False,
+    )
+    secondary = SimpleNamespace(
+        on_request_finished=lambda _req_context: None,
+        stats=lambda: {"pending_jobs": 0},
+    )
+    manager.secondary_tiers = (secondary,)
+    manager._transfer_jobs = {}
+    manager._promotion_plans = {}
+    manager._promotion_scans = {"final": object()}
+    manager._promotion_job_tokens = {}
+    manager._promotion_key_jobs = {}
+    manager._promotion_reserved_refs = {}
+    manager._promotion_bypass = {"final"}
+    manager._external_lookup_position_bases = {"final": 0}
+    manager._external_lookup_initial_prefills = {"final": True}
+    manager._external_lookup_verified_positions = {"final": object()}
+    manager._external_lookup_batch_positions = {"final": {}}
+    manager._direct_ready_prefix_positions = {"final": ({}, True)}
+    manager._external_gpu_load_attributions = {"final": object()}
+    manager._request_level_tiers = {"final": object()}
+    manager._native_run_quiescent = False
+
+    manager.on_request_finished(ReqContext("final"))
+
+    assert [event for event, _fields in metrics.events] == [
+        "native_request_terminal",
+        "native_run_quiescent",
+    ]
+    assert metrics.named("native_run_quiescent") == [
+        {
+            "success": True,
+            "active_requests": 0,
+            "transfer_jobs": 0,
+            "tier_pending_jobs": 0,
+            "primary_inflight_blocks": 0,
+            "promotion_work": 0,
+        }
+    ]
+
+
 def test_vllm_scheduler_keeps_empty_steps_alive_for_connector_drain() -> None:
     scheduler = object.__new__(Scheduler)
     scheduler._pause_state = PauseState.UNPAUSED

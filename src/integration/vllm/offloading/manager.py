@@ -2510,6 +2510,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_lookup_batch_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._external_gpu_load_attributions.pop(req_id, None)
+        self._maybe_record_native_run_quiescence()
 
     def shutdown(self) -> None:
         for req_id in tuple(self._promotion_plans):
