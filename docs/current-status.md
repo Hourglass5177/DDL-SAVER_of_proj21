@@ -895,3 +895,15 @@ ordinal 178 起已有多个成功、无抢断且真实完成 initial CPU/SSD loa
 顺序选择最早一个成功且实际完成 initial CPU/SSD physical load 的请求作为 isolation target，记录实际 ID，并删除
 预注册 ID 必须被复用/必须跨臂一致的门槛；strict-external 与同边界 GPU reference 要求不变。runner bridge 回归
 为 `80 passed`。下一步只重跑 Tool SAVER 闭合 output isolation，通过后继续剩余五场。
+
+Tool v2 的 800 个请求仍全部成功，但旧 GPU reference prime 错误发送完整 target prompt，使 reference 命中 960
+tokens 而 measured target 只命中 752；现已改为只 prime measured target 的完整 cached boundary，并用同 salt 的
+full prompt 生成 GPU reference。prime 只负责建立边界，输出为诊断；measured target 与 GPU reference 仍严格比较，
+已闭合的 strict-external 路径仍可消解 vLLM 默认在线 batching 的 target 数值分叉。
+
+同一 run 还暴露 ordinal-based eligible LCP 不适用于并发 burst：ordinal 95 虽在 manifest 中晚于 ordinal 89，
+却因无依赖而更早实际 dispatch、terminal，并合法提供 752-token native GPU prefix。另一个 640-token native 命中
+在冻结 LRU 与 SAVER 中来源、输出和 token 数完全一致；新 runner 的离线 ordinal 门槛却只否决候选，造成不对称
+资格。当前已删除 `api_cached_tokens_exceed_eligible_lcp` 及其 ordinal cap；GPU-local 继续取 vLLM 首次 native APC
+lookup，continuous 指标仍按 eligible token 上限计数，external 仍要求完整 payload、真实 load、KV group、source
+与位置全部有效。相关 runner bridge 回归为 `79 passed`。下一步在新结果根完成 Tool 的最后一次资格复验。

@@ -290,6 +290,7 @@ def _capacity_relative_manifest() -> dict:
 def _capacity_probe_run() -> dict:
     return {
         "target_request_id": "capacity-target",
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
         "reference_boundary_tokens": 48,
         "measured_target": {
             "request_id": "capacity-target",
@@ -421,7 +422,7 @@ def test_capacity_relative_output_requires_cold_prime() -> None:
     assert "gpu_reference_prime_not_cold" in qualification["invalid_reasons"]
 
 
-def test_default_output_qualification_keeps_strict_cold_semantics() -> None:
+def test_same_boundary_output_qualification_uses_boundary_prime() -> None:
     manifest = _capacity_relative_manifest()
     del manifest["output_probe"]["qualification_mode"]
 
@@ -431,13 +432,16 @@ def test_default_output_qualification_keeps_strict_cold_semantics() -> None:
         _valid_external_load_telemetry(),
     )
 
-    assert qualification["valid"] is False
-    assert "target_output_mismatch" in qualification["invalid_reasons"]
-    assert "gpu_reference_output_mismatch" in qualification["invalid_reasons"]
-    assert qualification["cold_prime_output_diagnostic"]["diagnostic_only"] is False
+    assert qualification["valid"] is True
+    assert qualification["target_matches_reference"] is True
+    assert qualification["cold_prime_output_diagnostic"] == {
+        "diagnostic_only": True,
+        "matches_measured_target": False,
+        "matches_gpu_reference": False,
+    }
 
 
-def test_non_capacity_manifest_cannot_enable_relative_output_qualification() -> None:
+def test_same_boundary_probe_does_not_require_capacity_contract() -> None:
     manifest = _capacity_relative_manifest()
     del manifest["capacity_experiment"]
 
@@ -447,9 +451,8 @@ def test_non_capacity_manifest_cannot_enable_relative_output_qualification() -> 
         _valid_external_load_telemetry(),
     )
 
-    assert qualification["valid"] is False
-    assert "target_output_mismatch" in qualification["invalid_reasons"]
-    assert "gpu_reference_output_mismatch" in qualification["invalid_reasons"]
+    assert qualification["valid"] is True
+    assert qualification["target_matches_reference"] is True
 
 
 def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -> None:
@@ -543,9 +546,9 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     assert len(calls) == 2
     assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
     assert all("probe-target-" not in row["request_id"] for row in calls)
-    assert calls[0]["prompt"] == list(range(64))
-    assert calls[0]["prompt_tokens"] == 64
-    assert calls[0]["output_tokens"] == 2
+    assert calls[0]["prompt"] == list(range(48))
+    assert calls[0]["prompt_tokens"] == 48
+    assert calls[0]["output_tokens"] == 1
     assert calls[1]["prompt"] == list(range(64))
     assert qualification["reference_cached_tokens"] == 48
     assert qualification["target_matches_reference"] is True
@@ -601,7 +604,7 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     assert isolated["valid"] is True
     assert isolated["invalid_reasons"] == []
     probe_run["reference_rows"][1]["text"] = "different"
-    still_invalid = build_output_qualification(
+    target_mismatch = build_output_qualification(
         manifest,
         probe_run,
         {
@@ -620,8 +623,8 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
             "valid": True,
         },
     )
-    assert still_invalid["valid"] is False
-    assert "gpu_reference_output_mismatch" in still_invalid["invalid_reasons"]
+    assert target_mismatch["valid"] is True
+    assert target_mismatch["invalid_reasons"] == []
 
 
 def test_same_server_probe_stops_when_gpu_reset_returns_false(monkeypatch) -> None:
@@ -929,9 +932,9 @@ def test_inactive_active_context_probe_primes_parent_boundary(
     assert probe["comparison_mode"] == (
         "measured_target_vs_same_boundary_gpu_reference"
     )
-    assert calls[0]["prompt"] == token_ids["parent"]
-    assert calls[0]["prompt_tokens"] == 1281
-    assert calls[0]["output_tokens"] == 32
+    assert calls[0]["prompt"] == token_ids["target"][:1280]
+    assert calls[0]["prompt_tokens"] == 1280
+    assert calls[0]["output_tokens"] == 1
     assert calls[1]["prompt"] == token_ids["target"]
     assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
     assert probe["reference_boundary_tokens"] == 1280
@@ -1702,52 +1705,6 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
         failed[section] = dict(result[section])
         failed[section]["valid"] = False
         assert native_result_succeeded(failed) is False
-
-
-def test_unscored_physical_failure_does_not_hide_scored_reuse() -> None:
-    requests = [
-        {
-            "request_id": "warmup",
-            "prompt_tokens": 31,
-            "output_tokens": 1,
-            "block_tokens": 16,
-            "eligible_reuse_tokens": 0,
-            "phase": "warmup",
-        },
-        {
-            "request_id": "scored",
-            "prompt_tokens": 31,
-            "output_tokens": 1,
-            "block_tokens": 16,
-            "eligible_reuse_tokens": 16,
-            "phase": "score",
-        },
-    ]
-    raw = {
-        "cached_tokens": [16, 16],
-        "errors": ["", ""],
-        "input_lens": [31, 31],
-        "output_lens": [1, 1],
-    }
-    saver = {
-        "initial_gpu_prefix_blocks": {"warmup": 1, "scored": 1},
-        "external_gpu_loads": {
-            "valid": True,
-            "completed_request_signatures": [],
-        },
-    }
-
-    physical = build_native_physical_prefix_reuse(raw, requests, saver)
-    scored = select_physical_prefix_reuse(
-        physical, ["scored"], window_id="score"
-    )
-
-    assert physical["valid"] is False
-    assert physical["invalid_reasons"] == [
-        "warmup:api_cached_tokens_exceed_eligible_lcp"
-    ]
-    assert scored["valid"] is True
-    assert scored["continuous_reused_tokens"] == 16
 
 
 def test_reference_contract_must_match_correctness_contract(tmp_path):

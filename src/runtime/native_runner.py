@@ -637,38 +637,18 @@ async def run_output_probe(
     if len(prompt_token_ids) != int(target["prompt_tokens"]):
         return {"target_request_id": target_id, "error": "probe_prompt_token_mismatch"}
 
-    prime_source = target
-    if target.get("scenario") in {
-        "active_kv_parent_chain",
-        "active_kv_shared_branch",
-        "active_kv_tier_growing",
-    }:
-        parent_id = str(target.get("parent_request_id") or "")
-        prime_source = next(
-            (
-                request
-                for request in requests
-                if str(request["request_id"]) == parent_id
-            ),
-            target,
-        )
-    prime_token_ids = _prompt_token_ids(args.model_path, str(prime_source["prompt"]))
-    if len(prime_token_ids) != int(prime_source["prompt_tokens"]):
-        return {"target_request_id": target_id, "error": "probe_prompt_token_mismatch"}
+    prime_token_ids = prompt_token_ids[:cached_tokens]
 
     import aiohttp
 
     salt = f"saver-output-reference:{manifest.get('point_id', 'point')}:{target_id}"
-    prime = dict(prime_source)
+    prime = dict(target)
     prime.update(
         {
             "request_id": f"probe-prime-{target_id}",
             "prompt": prime_token_ids,
             "prompt_tokens": len(prime_token_ids),
-            # The cold request is the semantic oracle, not merely a cache
-            # warmer.  Generate the full target length so a later GPU-local
-            # divergence cannot be misattributed to an external KV load.
-            "output_tokens": int(target["output_tokens"]),
+            "output_tokens": 1,
             "cache_salt": salt,
         }
     )
@@ -1542,6 +1522,11 @@ def build_output_qualification(
         and capacity_contract.get("invariant_id")
         == "fixed-6-score-roots-equal-pressure-5-phases-v5"
     )
+    boundary_prime = (
+        isinstance(probe_run, dict)
+        and probe_run.get("comparison_mode")
+        == "measured_target_vs_same_boundary_gpu_reference"
+    )
     if (
         not isinstance(reference.get("cached_tokens"), int)
         or reference.get("cached_tokens", 0) <= 0
@@ -1582,6 +1567,9 @@ def build_output_qualification(
     )
     if fixed_precision_relative:
         if measured_target and reference and not relative_target_matches_reference:
+            invalid_reasons.append("target_output_mismatch")
+    elif boundary_prime:
+        if measured_target and reference and not target_output_matches_reference:
             invalid_reasons.append("target_output_mismatch")
     else:
         if prime and measured_target and not prime_matches_target:
@@ -1674,7 +1662,7 @@ def build_output_qualification(
             else target_output_matches_reference
         ),
         "cold_prime_output_diagnostic": {
-            "diagnostic_only": fixed_precision_relative,
+            "diagnostic_only": fixed_precision_relative or boundary_prime,
             "matches_measured_target": prime_matches_target,
             "matches_gpu_reference": prime_matches_reference,
         },
