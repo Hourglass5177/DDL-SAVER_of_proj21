@@ -845,3 +845,21 @@ decay、阈值与 `reuse_prefix` 排序不变，也不增加常驻状态。两�
 请求与两个请求比较的测试已改为同 request 的 staging-order 等价测试。完整 Regret2 v2 文件回归为 `79 passed`。
 正在运行的五场景矩阵仍使用修复前候选，只作为该缺陷的跨场景诊断；其 LRU 数据面未变，可冻结复用，去重后的
 SAVER 只复测会改变结论的场景。
+
+修复前跨场景诊断已经闭合三个新锚点。Multi-turn RAG 的 LRU/SAVER 连续物理复用率为
+`34.15%/38.64%`，吞吐为 `6445.26/6298.72 token/s`，mean TTFT 为 `2217.20/1354.43 ms`，外部访问为
+`2369.40/1097.14 us/block`：SAVER 提高 `4.49` 个命中百分点，以吞吐下降 `2.27%` 换取 mean TTFT 改善
+`38.9%`、外部访问改善 `53.7%`。Long Chat 的命中和吞吐分别提高 `0.50` 个百分点和 `1.57%`，但 mean
+TTFT 与外部访问分别退化 `24.6%/63.4%`，是 prefix-loss 去重修复必须收敛的主要退化点。Tool Agent 的
+修复前候选诊断为命中提高 `1.72` 个百分点、吞吐下降 `0.03%`、mean TTFT 退化 `1.13%`、外部访问退化
+`10.3%`、抢断减少 `7` 次；800 请求及数据面均完成，但旧 output oracle 因 GPU-local target 命中 192 tokens、
+通用 reference 命中 960 tokens 而误拒绝。
+
+output isolation 现已区分两条同边界证明路径：GPU-local target 必须与按实际 target boundary prime 的 GPU
+reference 在 cached tokens、prompt/output 和文本上完全一致，且 target/prime/reference 均无外部来源；external
+路径仍要求 external row 与 GPU reference 同边界同文本并真实观测 CPU/SSD load。只有 strict external 路径可
+消解并发 target 文本分叉，GPU-local 路径只消解旧 reference 的边界不一致。完整 bridge 回归为 `80 passed`。
+
+下一步先同步 prefix-loss 去重与 GPU-local oracle 修复；Coding Repository Agent 和 Shared-prefix Fan-out 只补
+冻结 LRU，随后使用各场景已物化的同输入与冻结 LRU reference 顺序运行最终 SAVER。此前 LongDoc、Mixed、
+Multi-doc、Multi-turn RAG、Long Chat 和 Tool Agent 的 LRU 不重复。

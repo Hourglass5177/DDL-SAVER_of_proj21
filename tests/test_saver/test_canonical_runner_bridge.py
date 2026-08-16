@@ -594,6 +594,7 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
             "comparison_mode": (
                 "cold_root_external_vs_same_boundary_gpu_reference"
             ),
+            "qualification_path": "strict_external",
             "valid": True,
         },
     )
@@ -615,6 +616,7 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
             "comparison_mode": (
                 "cold_root_external_vs_same_boundary_gpu_reference"
             ),
+            "qualification_path": "strict_external",
             "valid": True,
         },
     )
@@ -1057,6 +1059,7 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
     assert qualified["observed_prime_sources"] == []
     assert qualified["observed_reference_sources"] == []
     assert qualified["boundary_qualified"] is True
+    assert qualified["qualification_path"] == "strict_external"
     assert qualified["valid"] is True
 
     output = build_output_qualification(
@@ -1073,6 +1076,195 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
     assert output["valid"] is True
     assert output["invalid_reasons"] == []
     assert output["target_matches_reference"] is False
+
+
+@pytest.mark.parametrize("expected_source", ("gpu_local", "any_reused"))
+def test_output_isolation_accepts_gpu_local_measured_boundary(
+    monkeypatch, expected_source
+) -> None:
+    calls = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        request_id = str(request["request_id"])
+        return {
+            "request_id": request_id,
+            "success": True,
+            "error": "",
+            "text": "cold-prime" if "prime" in request_id else "same-output",
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
+            "cached_tokens": 192 if "reference" in request_id else 0,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, _prompt: list(range(977)),
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args: True,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(
+            ClientTimeout=lambda **_kwargs: None,
+            ClientSession=lambda **_kwargs: _ClientSession(),
+        ),
+    )
+    args = Namespace(
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+    )
+    request = {
+        "request_id": "tool-target",
+        "phase": "recall",
+        "prompt": "tool prompt",
+        "prompt_tokens": 977,
+        "output_tokens": 2,
+    }
+    probe_run = {
+        "target_request_id": "tool-target",
+        "expected_source": expected_source,
+        "reference_boundary_tokens": 192,
+        "measured_target": {
+            "request_id": "tool-target",
+            "success": True,
+            "text": "same-output",
+            "prompt_tokens": 977,
+            "output_tokens": 2,
+            "cached_tokens": 192,
+        },
+        "reference_rows": [
+            {
+                "request_id": "probe-prime-tool-target",
+                "success": True,
+                "text": "same-output",
+                "prompt_tokens": 977,
+                "output_tokens": 2,
+                "cached_tokens": 0,
+            },
+            {
+                "request_id": "probe-reference-tool-target",
+                "success": True,
+                "text": "same-output",
+                "prompt_tokens": 977,
+                "output_tokens": 2,
+                "cached_tokens": 960,
+            },
+        ],
+    }
+    isolation = asyncio.run(
+        run_output_isolation(args, [request], probe_run)
+    )
+
+    assert [call["prompt_tokens"] for call in calls] == [977, 192, 977]
+    assert "cache_salt" not in calls[0]
+    assert calls[1]["cache_salt"] == calls[2]["cache_salt"]
+    assert isolation["expected_source"] == expected_source
+    assert isolation["measured_target"] == probe_run["measured_target"]
+
+    saver_metrics = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [],
+        }
+    }
+    qualified = qualify_output_isolation(isolation, saver_metrics)
+    assert qualified["observed_target_sources"] == []
+    assert qualified["observed_external_sources"] == []
+    assert qualified["external_qualified"] is False
+    assert qualified["gpu_local_target_qualified"] is True
+    assert qualified["qualification_path"] == "gpu_local_target"
+    assert qualified["valid"] is True
+
+    manifest = {
+        "output_probe": {
+            "required": True,
+            "expected_source": expected_source,
+        }
+    }
+    output = build_output_qualification(
+        manifest, probe_run, saver_metrics, qualified
+    )
+    assert output["valid"] is True
+    assert output["invalid_reasons"] == []
+
+    probe_run["reference_rows"][0]["text"] = "old-mismatch"
+    probe_run["reference_rows"][1]["text"] = "old-mismatch"
+    mismatched = build_output_qualification(
+        manifest, probe_run, saver_metrics, qualified
+    )
+    assert mismatched["valid"] is False
+    assert "target_output_mismatch" in mismatched["invalid_reasons"]
+
+
+@pytest.mark.parametrize("failure", ("text", "boundary", "source"))
+def test_gpu_local_output_isolation_rejects_target_mismatch(failure) -> None:
+    measured_target = {
+        "request_id": "target",
+        "success": True,
+        "text": "same",
+        "prompt_tokens": 977,
+        "output_tokens": 2,
+        "cached_tokens": 192,
+    }
+    reference = {
+        **measured_target,
+        "request_id": "reference",
+    }
+    if failure == "text":
+        measured_target["text"] = "different"
+    elif failure == "boundary":
+        measured_target["cached_tokens"] = 176
+    signatures = (
+        [_signature("cmpl-target-0-server", [(0, "cpu_primary")])]
+        if failure == "source"
+        else []
+    )
+    qualified = qualify_output_isolation(
+        {
+            "comparison_mode": (
+                "cold_root_external_vs_same_boundary_gpu_reference"
+            ),
+            "expected_source": "any_reused",
+            "expected_cached_tokens": 192,
+            "measured_target": measured_target,
+            "external_row": {
+                **reference,
+                "request_id": "external",
+                "cached_tokens": 0,
+            },
+            "prime_row": {
+                "request_id": "prime",
+                "success": True,
+                "prompt_tokens": 192,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            },
+            "gpu_reference": reference,
+        },
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": signatures,
+            }
+        },
+    )
+
+    assert qualified["gpu_local_target_qualified"] is False
+    assert qualified["qualification_path"] is None
+    assert qualified["valid"] is False
 
 
 def test_output_isolation_synthesizes_boundary_for_independent_root(
@@ -1300,6 +1492,7 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     assert qualified["observed_external_sources"] == ["cpu_primary"]
     assert qualified["source_qualified"] is True
     assert qualified["boundary_qualified"] is True
+    assert qualified["qualification_path"] == "strict_external"
     assert qualified["valid"] is True
     isolation["external_row"]["cached_tokens"] = 16
     isolation["gpu_reference"]["cached_tokens"] = 16

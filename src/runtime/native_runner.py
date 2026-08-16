@@ -793,7 +793,8 @@ async def run_output_isolation(
     import aiohttp
 
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
-    if text_mismatch:
+    expected_source = probe_run.get("expected_source")
+    if text_mismatch or expected_source in {"any_reused", "gpu_local"}:
         target_token_ids = _prompt_token_ids(
             args.model_path, str(target["prompt"])
         )
@@ -912,7 +913,9 @@ async def run_output_isolation(
         "comparison_mode": "cold_root_external_vs_same_boundary_gpu_reference",
         "target_request_id": target_id,
         "root_request_id": root_id,
+        "expected_source": expected_source,
         "expected_cached_tokens": target_cache_boundary,
+        "measured_target": dict(measured),
         "external_row": rows[0] if rows else {},
         "prime_row": rows[1] if len(rows) > 1 else {},
         "gpu_reference": rows[2] if len(rows) > 2 else {},
@@ -929,9 +932,10 @@ def qualify_output_isolation(
     external_row = isolation.get("external_row", {})
     prime = isolation.get("prime_row", {})
     reference = isolation.get("gpu_reference", {})
+    measured_target = isolation.get("measured_target", {})
     request_ids = {
         str(row.get("request_id") or "")
-        for row in (external_row, prime, reference)
+        for row in (external_row, prime, reference, measured_target)
         if row.get("request_id")
     }
     sources_by_request: dict[str, set[str]] = {}
@@ -957,34 +961,73 @@ def qualify_output_isolation(
     reference_sources = sources_by_request.get(
         str(reference.get("request_id") or ""), set()
     )
-    boundary_qualified = (
-        external_row.get("success") is True
-        and prime.get("success") is True
+    target_sources = sources_by_request.get(
+        str(measured_target.get("request_id") or ""), set()
+    )
+    expected_cached_tokens = isolation.get("expected_cached_tokens")
+    prime_reference_qualified = (
+        prime.get("success") is True
         and reference.get("success") is True
         and prime.get("cached_tokens") == 0
-        and prime.get("prompt_tokens") == isolation.get("expected_cached_tokens")
-        and external_row.get("cached_tokens") == isolation.get("expected_cached_tokens")
-        and reference.get("cached_tokens") == isolation.get("expected_cached_tokens")
+        and prime.get("prompt_tokens") == expected_cached_tokens
+        and reference.get("cached_tokens") == expected_cached_tokens
+    )
+    external_boundary_qualified = (
+        external_row.get("success") is True
+        and prime_reference_qualified
+        and external_row.get("cached_tokens") == expected_cached_tokens
         and external_row.get("prompt_tokens") == reference.get("prompt_tokens")
         and external_row.get("output_tokens") == reference.get("output_tokens")
         and external_row.get("text") == reference.get("text")
     )
-    source_qualified = bool(external_sources)
+    target_reference_qualified = (
+        measured_target.get("success") is True
+        and prime_reference_qualified
+        and measured_target.get("cached_tokens") == expected_cached_tokens
+        and measured_target.get("prompt_tokens") == reference.get("prompt_tokens")
+        and measured_target.get("output_tokens") == reference.get("output_tokens")
+        and measured_target.get("text") == reference.get("text")
+    )
+    external_qualified = (
+        telemetry_valid
+        and external_boundary_qualified
+        and bool(external_sources)
+        and not prime_sources
+        and not reference_sources
+    )
+    gpu_local_source_qualified = (
+        telemetry_valid
+        and isolation.get("expected_source") in {"any_reused", "gpu_local"}
+        and not target_sources
+    )
+    gpu_local_target_qualified = (
+        gpu_local_source_qualified
+        and target_reference_qualified
+        and not prime_sources
+        and not reference_sources
+    )
+    qualification_path = (
+        "gpu_local_target"
+        if gpu_local_target_qualified
+        else "strict_external"
+        if external_qualified
+        else None
+    )
     return {
         **isolation,
         "observed_external_sources": sorted(external_sources),
         "observed_prime_sources": sorted(prime_sources),
         "observed_reference_sources": sorted(reference_sources),
+        "observed_target_sources": sorted(target_sources),
         "telemetry_valid": telemetry_valid,
-        "boundary_qualified": boundary_qualified,
-        "source_qualified": source_qualified,
-        "valid": (
-            telemetry_valid
-            and boundary_qualified
-            and source_qualified
-            and not prime_sources
-            and not reference_sources
+        "boundary_qualified": (
+            external_boundary_qualified or target_reference_qualified
         ),
+        "source_qualified": bool(external_sources) or gpu_local_source_qualified,
+        "external_qualified": external_qualified,
+        "gpu_local_target_qualified": gpu_local_target_qualified,
+        "qualification_path": qualification_path,
+        "valid": qualification_path is not None,
     }
 
 
@@ -1641,14 +1684,13 @@ def build_output_qualification(
         == "cold_root_external_vs_same_boundary_gpu_reference"
         and isolation.get("valid") is True
     ):
+        resolved_reasons = {"gpu_reference_cache_boundary_mismatch"}
+        if isolation.get("qualification_path") == "strict_external":
+            resolved_reasons.add("target_output_mismatch")
         invalid_reasons = [
             reason
             for reason in invalid_reasons
-            if reason
-            not in {
-                "gpu_reference_cache_boundary_mismatch",
-                "target_output_mismatch",
-            }
+            if reason not in resolved_reasons
         ]
     return {
         "required": True,
