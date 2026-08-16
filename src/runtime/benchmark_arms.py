@@ -40,7 +40,7 @@ class BenchmarkArm:
             raise ValueError("benchmark arm identity is invalid")
         if self.policy not in {"lru", "regret2"}:
             raise ValueError("benchmark arm policy is invalid")
-        if self.request_preemption_policy not in {"native", "sql"}:
+        if self.request_preemption_policy not in {"native", "preemption"}:
             raise ValueError("benchmark arm request-preemption policy is invalid")
         if self.regret2_selection_semantics != "v2":
             raise ValueError("business benchmark requires Regret2 selection v2")
@@ -98,7 +98,7 @@ class BenchmarkArm:
             "lru": (
                 "Common last-copy LRU",
                 "lru",
-                "sql",
+                "preemption",
                 "v2",
                 "recovery_cost_v2",
                 0.0,
@@ -113,7 +113,7 @@ class BenchmarkArm:
             "regret2_two": (
                 "Adaptive two-expert Regret2",
                 "regret2",
-                "sql",
+                "preemption",
                 "v2",
                 "physical_hit_cost_v3",
                 0.0,
@@ -145,7 +145,7 @@ _ARMS = {
         arm_id="lru",
         display_name="Common last-copy LRU",
         policy="lru",
-        request_preemption_policy="sql",
+        request_preemption_policy="preemption",
         regret2_selection_semantics="v2",
         regret2_loss_semantics="recovery_cost_v2",
         regret2_third_expert_prior=0.0,
@@ -160,7 +160,7 @@ _ARMS = {
         arm_id="regret2_two",
         display_name="Adaptive two-expert Regret2",
         policy="regret2",
-        request_preemption_policy="sql",
+        request_preemption_policy="preemption",
         regret2_selection_semantics="v2",
         regret2_loss_semantics="physical_hit_cost_v3",
         regret2_third_expert_prior=0.0,

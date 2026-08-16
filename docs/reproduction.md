@@ -107,8 +107,10 @@ completion 即使直接令现有计数归零，也由 one-shot latch 强制执�
 
 active-KV 是独立的单请求赛道，不是 8+2 的第 11 个场景。它使用独立 workload、容量/输出 oracle 和资格
 记录；不能把 active-KV 的上下文倍数、额外 GPU scratch 或输出结果乘入 business matrix，也不能把它归因于
-`regret2_two`。本 business runner 的 common profile 固定 `active_kv_streaming=false`；
-active-KV 复现应沿其专用注册入口执行。
+`regret2_two`。本 business runner 的 common profile 固定 `active_kv_streaming=false`。native runner 的全局
+Streaming 配置也默认关闭；需要单请求容量扩展时显式传入 `--enable-streaming`。打开后，运行时仍只在唯一 active
+request 的计划 KV 严格超过完整 GPU KV 容量时按需预留 scratch 并进入 Streaming；普通短请求和多请求并发保持
+原生 vLLM 路径。
 
 ## 本地检查
 

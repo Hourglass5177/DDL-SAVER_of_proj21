@@ -216,9 +216,8 @@ def test_active_scheduler_prepares_only_one_primary_lease() -> None:
     assert scheduler._current_batch_allocated_block_ids == {31}
 
 
-def test_active_connector_uses_resident_path_only_when_full_output_fits() -> None:
+def test_active_connector_streams_only_single_request_beyond_gpu_capacity() -> None:
     pool = BlockPool(num_gpu_blocks=160, enable_caching=True, hash_block_size=16)
-    pool.reserve_active_kv_scratch(64)
     scratch_updates = []
     lookup_scopes = []
 
@@ -231,7 +230,6 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
             tuple(ids)
         ),
     )
-    scratch_use = iter((True, False, False))
     scheduler = SimpleNamespace(
         active_kv_streaming=True,
         active_kv_scratch_blocks=64,
@@ -245,7 +243,6 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
             1280,
             not request.active_kv_streaming,
         ),
-        active_kv_scratch_in_use=lambda: next(scratch_use),
     )
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = scheduler
@@ -254,25 +251,18 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         request_id="boundary",
         num_prompt_tokens=2497,
         max_tokens=32,
-        active_kv_streaming=True,
-        skip_reading_prefix_cache=True,
+        active_kv_streaming=False,
+        skip_reading_prefix_cache=False,
         prefill_stats=object(),
         num_preemptions=0,
     )
 
-    assert connector.get_num_new_matched_tokens(boundary, 0) == (None, False)
-    assert len(pool.active_kv_scratch_blocks) == 64
-    assert connector.get_num_new_matched_tokens(boundary, 0) == (None, False)
+    assert connector.prepare_active_kv_request(boundary, 1) is False
     assert boundary.active_kv_streaming is False
     assert boundary.skip_reading_prefix_cache is False
     assert pool.get_num_free_blocks() == 159
-    assert scratch_updates == [()]
-    assert connector.get_num_new_matched_tokens(boundary, 1280) == (
-        1280,
-        True,
-    )
-    boundary.num_preemptions = 1
-    assert connector.get_num_new_matched_tokens(boundary, 1280) == (
+    assert scratch_updates == []
+    assert connector.get_num_new_matched_tokens(boundary, 0) == (
         1280,
         True,
     )
@@ -281,11 +271,19 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
         request_id="larger-output",
         num_prompt_tokens=2497,
         max_tokens=48,
-        active_kv_streaming=True,
-        skip_reading_prefix_cache=True,
+        active_kv_streaming=False,
+        skip_reading_prefix_cache=False,
         prefill_stats=object(),
         num_preemptions=0,
     )
+
+    # An oversized request remains on the native path while another request is
+    # active.  Scheduler retries it after the current running request leaves.
+    assert connector.prepare_active_kv_request(larger_output, 2) is False
+    assert larger_output.active_kv_streaming is False
+    assert not pool.active_kv_scratch_blocks
+
+    assert connector.prepare_active_kv_request(larger_output, 1) is True
     assert connector.get_num_new_matched_tokens(larger_output, 0) == (
         1280,
         False,
@@ -295,11 +293,15 @@ def test_active_connector_uses_resident_path_only_when_full_output_fits() -> Non
     assert scratch_updates[-1] == tuple(
         block.block_id for block in pool.active_kv_scratch_blocks
     )
-    assert lookup_scopes[-3:] == [
-        ("boundary", 80, True),
-        ("boundary", 80, False),
+    assert lookup_scopes == [
+        ("boundary", 0, True),
         ("larger-output", 0, True),
     ]
+
+    connector._release_active_kv_scratch(larger_output)
+    assert not pool.active_kv_scratch_blocks
+    assert pool.get_num_free_blocks() == 159
+    assert scratch_updates[-1] == ()
 
 
 @pytest.mark.parametrize(

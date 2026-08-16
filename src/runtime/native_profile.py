@@ -290,6 +290,7 @@ def build_native_run_profile(
     gpu_memory_utilization: float,
     git_commit: str,
     git_dirty: bool,
+    streaming_enabled: bool = False,
 ) -> tuple[NativeRunProfile, NativeRuntimeGeometry, dict[str, Any]]:
     geometry = registered_runtime_geometry(
         manifest, logical_block_bytes=logical_block_bytes
@@ -328,8 +329,8 @@ def build_native_run_profile(
         "ssd_backing_mode": "deferred",
         "ssd_last_copy_admission": True,
         "promotion_destructive_threshold_blocks": 0,
-        "active_kv_streaming": False,
-        "active_kv_scratch_blocks": 0,
+        "active_kv_streaming": streaming_enabled,
+        "active_kv_scratch_blocks": 64 if streaming_enabled else 0,
     }
     client_contract = {
         "arrival_process": manifest.get("arrival_process"),
@@ -365,8 +366,8 @@ def build_native_run_profile(
         ssd_backing_mode="deferred",
         ssd_last_copy_admission=True,
         promotion_destructive_threshold_blocks=0,
-        active_kv_streaming=False,
-        active_kv_scratch_blocks=0,
+        active_kv_streaming=streaming_enabled,
+        active_kv_scratch_blocks=64 if streaming_enabled else 0,
         allow_gpu_capacity_failure=False,
         regret2_hot_path_profiling=False,
         server_port=port,

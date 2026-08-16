@@ -1982,6 +1982,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         gpu_memory_utilization=args.gpu_memory_utilization,
         git_commit=identity["commit"],
         git_dirty=identity["dirty"],
+        streaming_enabled=bool(getattr(args, "enable_streaming", False)),
     )
     _bind_formal_runtime_args(
         args,
@@ -2202,7 +2203,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raw,
         metric_requests,
         measured_saver_metrics,
-        active_kv_streaming=False,
+        active_kv_streaming=profile.active_kv_streaming,
     )
     scored_physical = select_physical_prefix_reuse(
         physical,
@@ -2420,6 +2421,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--served-model-name", default="saver-model")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--startup-timeout", type=float, default=300.0)
+    parser.add_argument(
+        "--enable-streaming",
+        action="store_true",
+        help=(
+            "globally allow single-request KV streaming; disabled by default "
+            "and activated at runtime only when one request exceeds GPU KV capacity"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.logical_block_bytes <= 0:
         parser.error("--logical-block-bytes must be positive")

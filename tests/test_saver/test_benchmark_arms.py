@@ -28,7 +28,7 @@ def _bound_contract(arm_id: str) -> dict[str, object]:
 def test_registry_contains_exact_two_formal_arms() -> None:
     assert tuple(BENCHMARK_ARMS) == ("lru", "regret2_two")
     assert all(
-        arm.request_preemption_policy == "sql"
+        arm.request_preemption_policy == "preemption"
         for arm in BENCHMARK_ARMS.values()
     )
     assert BENCHMARK_ARMS["lru"].expert_roster == ()

@@ -512,12 +512,12 @@ GPU/CPU/SSD 共 118 次正式学习选择全部为 LRU。该命中提升没有�
 新输入合同上重跑同点 LRU 与二专家，检查是否能消除当前排队/TTFT 放大。随后转到含冷热、漂移、延迟返回的业务
 场景验证真实 reuse 接管；不再用无 reuse 接管的 LongDoc 单点宣称在线学习收益，也不继续微调采样间隔。
 
-队友 SQL request-preemption 已适配当前 vLLM hook：scheduler 保留全部队列、rollback、allocator 与 refcount
+队友旧版 preemption 已适配当前 vLLM hook：scheduler 保留全部队列、rollback、allocator 与 refcount
 副作用，策略只从同一原生 priority cohort 选择已完成 token 最少的可释放请求。首次云端启动暴露参数误传给 primary
 manager 的接线错误，现已移到 tiering manager；云端聚焦回归与原生启动通过。由于公共 scheduler 语义变化，已用
 逐字相同 requests/events 重跑两臂，不继承旧 LRU。
 
-SQL-LRU 为 `442096/625536=70.67%`、`6140.29 token/s`、mean TTFT `296.84ms`，发生 21 次抢断。完整
+旧版 preemption-LRU 为 `442096/625536=70.67%`、`6140.29 token/s`、mean TTFT `296.84ms`，发生 21 次抢断。完整
 Regret2 规划只有 LRU 动作，却产生 85 次抢断并降至 `64.59%/713.18ms`。稀疏机会原先仍显式返回 LRU victims，
 导致 SAVER override 与原生 LRU 执行路径不等价；现在 sleeping expert 的非采样机会返回 `None`，真正交还原生 LRU。
 native-yield 候选将抢断降至 32 次，吞吐 `6140.31 token/s`，mean TTFT `241.03ms`，但 22 次 CPU reuse 接管使
@@ -530,23 +530,23 @@ physical 降至 `394144/625536=63.01%`。LongDoc 同点不再调阈值；当前�
 slot，而编译期权重低估了其真实 token footprint。只取消这两个窗口的额外合成压力，保留真实业务回访以及 w05 起
 overflow；首轮仅取消 w04 后实测仍为 580，确认还需移除 w03 的合成残留。聚焦场景语义测试通过。下一步在云端
 重新物化并核对各窗口真实容量区间，通过后依次运行该新输入的
-SQL-LRU 与 `regret2_two`。停止条件：若同一异构场景中 CPU reuse 仍降低 physical reuse，则停止阈值微调，直接
+旧版 preemption-LRU 与 `regret2_two`。停止条件：若同一异构场景中 CPU reuse 仍降低 physical reuse，则停止阈值微调，直接
 冻结或替换 reuse 专家；若有明确正收益，再进入 RAG 与 Agent 代表点。
 
 真实 tokenizer 复核确认 w03/w04 取消合成压力后累计工作集为 `544/574`，w05 为 `595`，已准确形成三级内到
 overflow 的跃迁。随后暴露出旧合同将注册内容预算 576 强制等同于真实可复用前缀的错误：mixed 增长链和分支会
 额外形成可重复历史块，实测为 582。现已把两者分离：注册轴继续控制同 trace 内容预算，manifest 记录 tokenizer
 实测可复用 blocks，scorecard 的容量绝对值和倍率使用后者。21 项 workload/matrix/scorecard 聚焦回归通过；
-下一步重新物化同一点，通过后运行新输入 SQL-LRU 与双专家，不重复已闭合的 LongDoc。
+下一步重新物化同一点，通过后运行新输入旧版 preemption-LRU 与双专家，不重复已闭合的 LongDoc。
 
-首个 mixed SQL-LRU formal 800/800 请求和工件均完成，但 output probe 失败，因此尚不进入性能结论。预注册目标
+首个 mixed 旧版 preemption-LRU formal 800/800 请求和工件均完成，但 output probe 失败，因此尚不进入性能结论。预注册目标
 725 只因“最后一个相邻 pair 至少共享一块”被选中，实际 cached tokens 为 0；同一 w06 中 724、726、727 分别
 命中 336、1792、720 tokens，证明数据面并非无复用，而是探针选择偏向最晚的最弱 LCP。现改为在全部相邻 scored
 pairs 中选择物化 token LCP 最大的目标，仍是编译期固定目标，不做运行时替换。下一步重新物化和重跑 mixed LRU；
 输出资格通过前不启动双专家。
 
 最强 LCP 探针将目标固定为 660；旧 LRU 工件证明该请求实际命中 1792/1807 prompt tokens。重跑后 output、tier、
-event barrier 均通过，但 physical reducer 暴露 SQL 抢断测量漏洞：6 个请求的 OpenAI `cached_tokens` 含抢断后
+event barrier 均通过，但 physical reducer 暴露旧版 preemption 抢断测量漏洞：6 个请求的 OpenAI `cached_tokens` 含抢断后
 请求自身 KV，超过其跨请求 eligible LCP，导致整场 `api_cached_tokens_exceed_eligible_lcp`。现复用 connector 已有
 首次 prefill 判定，只在首次抢断恢复时记录原始 GPU prefix，physical reducer 对这些请求恢复首次值；不改变调度、
 缓存或请求执行。5 项 lifecycle/metrics/physical 聚焦回归通过。下一步提交同步后重跑 mixed LRU；这是原失败命令
@@ -674,17 +674,17 @@ resident-index LRU。
 
 修复后全新 LongDoc 虽通过 output/tier 资格，但 LRU/Regret2 连续物理复用仍为 `51.20%/30.21%`，mean
 TTFT 为 `294.79/997.35 ms`，抢断为 `43/123`，证明 fallback 正确性修复没有解决策略退化。同期
-Multi-doc RAG 的 Regret2 物理复用反而由 `27.89%` 提高到 `29.95%`，抢断 `34/33`，因此 SQL 抢断不是
+Multi-doc RAG 的 Regret2 物理复用反而由 `27.89%` 提高到 `29.95%`，抢断 `34/33`，因此旧版 preemption 抢断不是
 所有退化的初始根因。源码审计确认两项 P1：GPU duplicate-first last-copy 只在 Regret2 臂、且在学习前直接
-改变 victim；SQL 在 scheduler 每轮只能抢一个请求时仍可能优先选择无法覆盖 shortfall 的小 victim。当前唯一
-候选把 GPU last-copy victim 顺序移为 LRU/Regret2 共享数据面语义，并让 SQL 优先单 victim 覆盖 shortfall，
+改变 victim；旧版 preemption 在 scheduler 每轮只能抢一个请求时仍可能优先选择无法覆盖 shortfall 的小 victim。当前唯一
+候选把 GPU last-copy victim 顺序移为 LRU/Regret2 共享数据面语义，并让旧版 preemption 优先单 victim 覆盖 shortfall，
 否则优先最大即时释放量。先重跑共享数据面下的 LongDoc 双臂；若两臂抢断差距和命中断层没有显著收敛，则撤回
 该候选并继续定位 GPU expert override，不恢复剩余场景矩阵。
 
-共享 GPU last-copy 数据面与 SQL 抢断修复后的 LongDoc 固定点仍显示明显退化：LRU/Regret2 连续物理复用为
+共享 GPU last-copy 数据面与旧版 preemption 抢断修复后的 LongDoc 固定点仍显示明显退化：LRU/Regret2 连续物理复用为
 `58.32%/27.24%`，mean TTFT 为 `168.41/811.21 ms`，抢断为 `9/138`；两臂 output/tier 均正确。Regret2
 的 `regret2_plan_selected` 为 138 次，其中 GPU 112 次，`reuse_recency` 接管 60 次。该证据把问题进一步
-收敛到 GPU reuse 接管，而非单纯 SQL 抢断：同一套 SQL 修复在 Multi-doc RAG 上没有造成同方向退化。
+收敛到 GPU reuse 接管，而非单纯旧版 preemption 抢断：同一套旧版 preemption 修复在 Multi-doc RAG 上没有造成同方向退化。
 
 源码审计发现反馈有效性缺陷：`physical_hit_cost_v3` 动作在 paired advantage 更新时仍按 pair spec 的
 `baseline_v2` 通道取损失，导致 reuse 接管门控用旧恢复成本评价，而不是用当前物理命中损失评价。当前未提交候选
@@ -710,10 +710,10 @@ Multi-doc RAG 的 Regret2 物理复用反而由 `27.89%` 提高到 `29.95%`，�
 `reuse_prefix`、旧反馈/动作时序和不同抢断与 runner 合同，不能与当前 `reuse_recency`、physical-hit-v3 和
 新测量合同直接做百分比回归。当前仍能由同一固定点证实的根因分为四类：旧第三专家的 fallback/token/常驻
 recovery heap 问题已删除或修复；v3 paired loss 通道错配已修复但单独不足；CPU/SSD sleeping fallback 与
-SQL 抢断选择已修复且两臂共享；剩余直接造成 LongDoc GPU prefix 断裂的是 `reuse_recency` 对 GPU native
+旧版 preemption 抢断选择已修复且两臂共享；剩余直接造成 LongDoc GPU prefix 断裂的是 `reuse_recency` 对 GPU native
 victim 的接管。该接管的反馈目标没有编码连续前缀闭合价值，因而先冻结为 v3 GPU 的 LRU 语义，保留 CPU/SSD
 学习动作。只有新固定点证明该差距收敛后，才继续审计 `reuse_recency` 的跨层收益或与历史 `reuse_prefix` 做
-同 runner 对照；不再把第三专家或 SQL 作为未经证实的替罪根因。
+同 runner 对照；不再把第三专家或旧版 preemption 作为未经证实的替罪根因。
 
 GPU-LRU 冻结固定点已完成，但它只是根因隔离实验，不是最终架构：同一 LongDoc 锚点上 LRU/当前 Regret2 的连续
 物理复用为 `60.7735%/31.8370%`，总 token 吞吐为 `6140.04/6110.83 token/s`，外部 KV 加权访问为
@@ -722,6 +722,14 @@ GPU-LRU 冻结固定点已完成，但它只是根因隔离实验，不是最终
 跨层搬运是独立根因；该结果只作诊断，不作正式收益。
 
 当前已撤销未经同条件证明的 `reuse_recency` 替换，正式二专家临时恢复为历史 `lru + reuse_prefix` 排序，并保留
-本轮已修复的反馈、fallback、SQL 与 GPU 隔离代码。下一步在相同 runner、同一物化 trace、同一资源和同一冻结 GPU
+本轮已修复的反馈、fallback、旧版 preemption 与 GPU 隔离代码。下一步在相同 runner、同一物化 trace、同一资源和同一冻结 GPU
 诊断条件下运行一次 `reuse_prefix` 对照；之后必须恢复 SAVER 的 GPU victim 接管并修正其连续前缀语义，GPU-LRU
 冻结不得作为最终版本。
+
+## 2026-08-16 请求级 preemption 升级
+
+当前代码已统一使用正式名称 `preemption`，并将旧单 victim 贪心选择升级为基于 Scheduler
+精确 `shortfall_blocks` 与真实 `releasable_blocks` 的多 victim 最低总重算成本规划。策略仍只向
+Scheduler 返回本轮第一个 victim；队列回滚、allocator、refcount 与请求生命周期继续由 vLLM 持有。
+同 priority 边界内优先保护已被多次抢断的请求，并在有替代候选时避免选择 requester。历史“旧版
+preemption”固定点均使用不同算法合同，不得继承为当前实现的性能证据；正式业务矩阵必须重新运行。

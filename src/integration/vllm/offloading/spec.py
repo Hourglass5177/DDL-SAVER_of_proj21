@@ -41,7 +41,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             self.extra_config.get("active_kv_streaming", False)
         )
         self.active_kv_scratch_blocks = int(
-            self.extra_config.get("active_kv_scratch_blocks", 64)
+            self.extra_config.get(
+                "active_kv_scratch_blocks",
+                64 if self.active_kv_streaming else 0,
+            )
         )
         self.prefix_closure_mode = str(
             self.extra_config.get("prefix_closure_mode", "off")
@@ -53,6 +56,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         ).lower()
         if self.active_kv_streaming and self.active_kv_scratch_blocks != 64:
             raise ValueError("active_kv_scratch_blocks must be 64")
+        if not self.active_kv_streaming and self.active_kv_scratch_blocks != 0:
+            raise ValueError(
+                "active_kv_scratch_blocks must be 0 when streaming is disabled"
+            )
         if self.num_blocks < 1:
             raise ValueError("cpu_bytes_to_use cannot hold one complete KV block")
 

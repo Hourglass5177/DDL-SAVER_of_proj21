@@ -63,6 +63,19 @@ index 保存逻辑 group 与 tier 优先级，不拥有物理 slot；选择必�
 实验性的 `expected_recovery_cost` 实现不属于正式 registry arm。跨请求工作集边界与 active-KV 的
 单请求边界仍须分开报告，不能相乘。
 
+## Streaming（单请求容量扩展）
+
+Streaming 只是一条按需的 single-request KV capacity extension 路径。全局配置默认关闭，可由 native runner 的
+`--enable-streaming` 显式开启；该开关仅表示允许使用，新请求仍默认走原生 vLLM。Scheduler 准备接纳 waiting
+request 时，只有 `active_request_count == 1` 且
+`ceil((prompt_tokens + max_tokens) / block_tokens)` 严格大于未预留 staging 时的完整 GPU KV block 容量，才为该
+请求启用 Streaming。容量内请求以及已有其他 running request 的情况均不启用。
+
+启用后才预留固定 GPU staging blocks；历史完整 KV 保存在 CPU，attention 每层按 chunk 将历史 KV 搬入 staging，
+并以分段归并保证完整历史参与计算。Streaming 请求独占当步 token budget，其他请求保持 waiting，直到它结束并归还
+staging blocks。其目标是让 GPU KV 单独容纳不了的超长请求可以完成，不承诺比纯 GPU attention 更快；上下文越长，
+每个 decode token 的 CPU→GPU 重读和 PCIe 开销越大。
+
 ## GPU hook（模式有界）
 
 vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；研究 hook 收到
