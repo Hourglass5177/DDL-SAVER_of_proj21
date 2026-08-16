@@ -556,3 +556,8 @@ event barrier 均通过，但 physical reducer 暴露 SQL 抢断测量漏洞：6
 同次首次 CPU/SSD external prefix，故转为 `initial_external_position_exceeds_api_cached_tokens`。现已改为首次
 GPU-local + 首次 external；post-preemption external 仍严格排除。先直接用已有 LRU raw 工件离线重算验证该公式，
 通过后再做最后一次正式 runner 复跑，避免盲跑 GPU。
+
+旧工件离线重算只剩 2 个首次 external batch 缺少绝对 prefix 位置：两者均有 connector 传入的 lookup base，但
+`prepare_load` 过去在构造 attribution 前将其丢弃。现仅在没有逐 key、promotion 或 direct-ready 位置时用该 base
+还原连续 batch；不完整或冲突的逐 key 证据仍保持 batch-local。5 项 lookup/冲突/抢断 physical 聚焦回归通过。
+下一步用旧 raw 在内存中模拟这两个已知 base 后重算；闭合后再执行最后一次 LRU 原生命令。

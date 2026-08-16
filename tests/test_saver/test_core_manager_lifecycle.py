@@ -1668,6 +1668,46 @@ def test_scan_external_key_remains_batch_local(monkeypatch):
     assert manager._promotion_scans == {}
 
 
+def test_lookup_base_positions_initial_external_batch(monkeypatch):
+    load_keys = [_key(45, group) for group in (0, 1)]
+    primary, tier = _Primary(2), _Secondary([])
+    primary.state.update({key: True for key in load_keys})
+    manager = _manager(primary, tier)
+    context = ReqContext("lookup-base")
+    manager.set_external_lookup_position_base(
+        context.req_id, 7, initial_prefill=True
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.prepare_load(load_keys, context)
+    manager.complete_load(load_keys, context)
+
+    event = next(
+        {"event": name, **fields}
+        for name, fields in manager._saver_metrics.events
+        if name == "external_gpu_load_completed"
+    )
+    assert event["position_basis"] == "lookup_prefix_base"
+    assert event["prefill_scope"] == "initial"
+    assert [row["logical_position"] for row in event["key_position_pairs"]] == [
+        7,
+        7,
+    ]
+    signature = _completed_external_loads([event])[
+        "completed_request_signatures"
+    ][0]
+    assert signature["position_scope"] == "full_prefix"
+
+
 def test_verified_lookup_positions_override_promotion_scan_order(monkeypatch):
     first = [_key(47, group) for group in (0, 1)]
     second = [_key(48, group) for group in (0, 1)]

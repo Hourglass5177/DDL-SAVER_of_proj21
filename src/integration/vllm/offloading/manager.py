@@ -2057,7 +2057,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 scan.keys, scan.logical_position_base
             )
             initial_prefill = scan.initial_prefill
-        self._external_lookup_position_bases.pop(req_context.req_id, None)
+        lookup_position_base = self._external_lookup_position_bases.pop(
+            req_context.req_id, None
+        )
         self._external_lookup_initial_prefills.pop(req_context.req_id, None)
         self._external_lookup_verified_positions.pop(
             req_context.req_id, None
@@ -2103,6 +2105,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         ):
             positions = {key: direct_positions[key] for key in key_list}
             position_basis = "direct_ready_lookup_prefix"
+        elif lookup_position_base is not None:
+            positions = self._logical_position_by_key(
+                key_list, lookup_position_base
+            )
+            position_basis = "lookup_prefix_base"
+            initial_prefill = verified_initial_prefill
         source_by_key: dict[OffloadKey, dict[str, Any]] = {}
         cost_feedback_enabled = bool(
             getattr(

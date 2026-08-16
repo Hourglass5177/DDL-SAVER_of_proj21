@@ -358,6 +358,7 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
                         "promotion_plan_prefix",
                         "direct_ready_lookup_prefix",
                         "verified_lookup_prefix",
+                        "lookup_prefix_base",
                     }
                     else "load_batch_only"
                 ),
