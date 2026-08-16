@@ -614,8 +614,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_scans: dict[str, _PromotionScan] = {}
         self._external_lookup_position_bases: dict[str, int] = {}
         self._external_lookup_initial_prefills: dict[str, bool] = {}
-        self._initial_gpu_prefix_blocks: dict[str, int] = {}
-        self._reported_preemption_prefixes: set[str] = set()
         self._external_lookup_verified_positions: dict[
             str, tuple[OffloadKey, int]
         ] = {}
@@ -887,19 +885,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_lookup_position_bases[req_id] = position
         self._external_lookup_initial_prefills[req_id] = bool(initial_prefill)
         if initial_prefill:
-            self._initial_gpu_prefix_blocks.setdefault(req_id, position)
-        elif (
-            req_id in self._initial_gpu_prefix_blocks
-            and req_id not in self._reported_preemption_prefixes
-        ):
-            self._reported_preemption_prefixes.add(req_id)
-            self._saver_metrics.record(
-                "preemption_prefix_snapshot",
-                success=True,
-                request_id=req_id,
-                initial_gpu_prefix_blocks=self._initial_gpu_prefix_blocks[req_id],
-                resumed_gpu_prefix_blocks=position,
-            )
+            self._coordinator.record_initial_gpu_prefix(req_id, position)
         if self.external_position_tracking_enabled:
             self._external_lookup_verified_positions.pop(req_id, None)
             self._external_lookup_batch_positions[req_id] = {}
@@ -2525,8 +2511,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_scans.pop(req_id, None)
         self._external_lookup_position_bases.pop(req_id, None)
         self._external_lookup_initial_prefills.pop(req_id, None)
-        self._initial_gpu_prefix_blocks.pop(req_id, None)
-        self._reported_preemption_prefixes.discard(req_id)
         self._external_lookup_verified_positions.pop(req_id, None)
         self._external_lookup_batch_positions.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
@@ -2561,8 +2545,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_scans.clear()
         self._external_lookup_position_bases.clear()
         self._external_lookup_initial_prefills.clear()
-        self._initial_gpu_prefix_blocks.clear()
-        self._reported_preemption_prefixes.clear()
         self._external_lookup_verified_positions.clear()
         self._external_lookup_batch_positions.clear()
         self._direct_ready_prefix_positions.clear()

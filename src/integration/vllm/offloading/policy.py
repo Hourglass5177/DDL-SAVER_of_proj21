@@ -602,6 +602,7 @@ class SAVERPolicyCoordinator:
             str, dict[bytes, int]
         ] = {}
         self._active_request_ids: set[str] = set()
+        self._initial_gpu_prefix_blocks: dict[str, int] = {}
         self._ready_keys: dict[str, set[OffloadKey]] = {}
         self._ready_groups: dict[str, dict[bytes, set[int]]] = {}
         self._request_reused: dict[str, dict[bytes, bool]] = {}
@@ -4382,6 +4383,9 @@ class SAVERPolicyCoordinator:
             self.eviction_engine.begin_chain(generation)
         return created
 
+    def record_initial_gpu_prefix(self, req_id: str, blocks: int) -> None:
+        self._initial_gpu_prefix_blocks.setdefault(req_id, blocks)
+
     def observe_request(
         self,
         keys: Iterable[OffloadKey],
@@ -4510,6 +4514,9 @@ class SAVERPolicyCoordinator:
             )
         self._expected_recovery_risk_plan_cache.pop(req_id, None)
         was_active = req_id in self._active_request_ids
+        initial_gpu_prefix_blocks = self._initial_gpu_prefix_blocks.pop(
+            req_id, 0
+        )
         authoritative_positions = self._request_authoritative_positions.get(
             req_id, {}
         )
@@ -4664,6 +4671,7 @@ class SAVERPolicyCoordinator:
                 success=True,
                 request_id=req_id,
                 commit_allowed=commit_allowed,
+                initial_gpu_prefix_blocks=initial_gpu_prefix_blocks,
             )
 
     def rollback_request_start(
@@ -5253,6 +5261,7 @@ class SAVERPolicyCoordinator:
         self._request_positions.clear()
         self._request_authoritative_positions.clear()
         self._active_request_ids.clear()
+        self._initial_gpu_prefix_blocks.clear()
         self._ready_keys.clear()
         self._ready_groups.clear()
         self._request_reused.clear()

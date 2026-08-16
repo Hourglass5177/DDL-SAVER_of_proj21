@@ -243,6 +243,11 @@ class _Coordinator:
     def emit_feature_summary(self):
         return None
 
+    def record_initial_gpu_prefix(self, request_id, blocks):
+        prefixes = getattr(self, "initial_gpu_prefix_blocks", {})
+        prefixes.setdefault(request_id, blocks)
+        self.initial_gpu_prefix_blocks = prefixes
+
 
 class _Primary:
     def __init__(self, capacity: int):
@@ -452,8 +457,6 @@ def _manager(primary, secondary):
     manager._promotion_scans = {}
     manager._external_lookup_position_bases = {}
     manager._external_lookup_initial_prefills = {}
-    manager._initial_gpu_prefix_blocks = {}
-    manager._reported_preemption_prefixes = set()
     manager._external_lookup_verified_positions = {}
     manager._external_lookup_batch_positions = {}
     manager._direct_ready_prefix_positions = {}
@@ -529,8 +532,6 @@ def _assert_empty(manager):
     assert manager._promotion_plans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._external_lookup_initial_prefills == {}
-    assert manager._initial_gpu_prefix_blocks == {}
-    assert manager._reported_preemption_prefixes == set()
     assert manager._external_lookup_batch_positions == {}
     assert manager._direct_ready_prefix_positions == {}
     assert manager._promotion_reserved_refs == {}
@@ -1565,13 +1566,9 @@ def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):
     manager.set_external_lookup_position_base(
         context.req_id, 9, initial_prefill=False
     )
-    snapshot = next(
-        fields
-        for name, fields in manager._saver_metrics.events
-        if name == "preemption_prefix_snapshot"
-    )
-    assert snapshot["initial_gpu_prefix_blocks"] == 8
-    assert snapshot["resumed_gpu_prefix_blocks"] == 9
+    assert manager._coordinator.initial_gpu_prefix_blocks == {
+        context.req_id: 8
+    }
     assert scan.logical_position_base == 8
     assert manager._promotion_scans == {context.req_id: scan}
     monkeypatch.setattr(

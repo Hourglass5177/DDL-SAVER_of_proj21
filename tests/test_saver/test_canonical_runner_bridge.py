@@ -2105,7 +2105,7 @@ def test_physical_prefix_excludes_post_preemption_request_local_recovery() -> No
         "output_lens": [2],
     }
     saver = {
-        "preemption_initial_gpu_prefix_blocks": {"preempted": 0},
+        "initial_gpu_prefix_blocks": {"preempted": 0},
         "external_gpu_loads": {
             "valid": True,
             "completed_request_signatures": [
@@ -2145,7 +2145,7 @@ def test_physical_prefix_keeps_initial_attribution_across_overlapping_recovery(
         "output_lens": [2],
     }
     saver = {
-        "preemption_initial_gpu_prefix_blocks": {"overlap": 1},
+        "initial_gpu_prefix_blocks": {"overlap": 1},
         "external_gpu_loads": {
             "valid": True,
             "completed_request_signatures": [

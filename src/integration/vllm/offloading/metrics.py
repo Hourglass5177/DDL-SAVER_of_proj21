@@ -643,7 +643,7 @@ def aggregate_metrics(
     request_preemption_totals: dict[str, int] = defaultdict(int)
     request_preemption_policies: dict[str, int] = defaultdict(int)
     request_preemption_scheduling_policies: dict[str, int] = defaultdict(int)
-    preemption_initial_gpu_prefix_blocks: dict[str, int] = {}
+    initial_gpu_prefix_blocks: dict[str, int] = {}
     processes: set[tuple[str, int]] = set()
     identity: dict[str, Any] = {}
     process_identities: list[dict[str, Any]] = []
@@ -684,9 +684,9 @@ def aggregate_metrics(
             request_preemption_scheduling_policies[
                 str(event["scheduling_policy"])
             ] += count
-        if name == "preemption_prefix_snapshot" and event.get("success") is True:
-            preemption_initial_gpu_prefix_blocks[str(event["request_id"])] = int(
-                event["initial_gpu_prefix_blocks"]
+        if name == "native_request_terminal" and event.get("success") is True:
+            initial_gpu_prefix_blocks[str(event["request_id"])] = int(
+                event.get("initial_gpu_prefix_blocks", 0)
             )
         processes.add((str(event.get("role") or "unknown"), int(event.get("pid", 0) or 0)))
         if name == "process_start":
@@ -961,8 +961,8 @@ def aggregate_metrics(
                 request_preemption_scheduling_policies
             ),
         },
-        "preemption_initial_gpu_prefix_blocks": (
-            preemption_initial_gpu_prefix_blocks
+        "initial_gpu_prefix_blocks": (
+            initial_gpu_prefix_blocks
         ),
         "external_gpu_loads": external,
         "external_kv_access_latency_us": external[

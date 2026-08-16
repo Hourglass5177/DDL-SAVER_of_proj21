@@ -368,7 +368,7 @@ def build_native_physical_prefix_reuse(
         return _unavailable("completed_request_signatures_invalid")
 
     initial_gpu_prefix_blocks = saver.get(
-        "preemption_initial_gpu_prefix_blocks", {}
+        "initial_gpu_prefix_blocks", {}
     )
     if not isinstance(initial_gpu_prefix_blocks, dict):
         return _unavailable("preemption_prefix_snapshot_invalid")

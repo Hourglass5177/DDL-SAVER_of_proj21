@@ -561,3 +561,9 @@ GPU-local + 首次 external；post-preemption external 仍严格排除。先直�
 `prepare_load` 过去在构造 attribution 前将其丢弃。现仅在没有逐 key、promotion 或 direct-ready 位置时用该 base
 还原连续 batch；不完整或冲突的逐 key 证据仍保持 batch-local。5 项 lookup/冲突/抢断 physical 聚焦回归通过。
 下一步用旧 raw 在内存中模拟这两个已知 base 后重算；闭合后再执行最后一次 LRU 原生命令。
+
+模拟位置修复后仍有 6 个 API cached 超过 eligible；这些请求没有抢断快照，且增长恰好来自多步 chunked prefill，
+证明 OpenAI 最终 `cached_tokens` 同样混入同请求前序 chunk。采集已推广为所有请求首次 scheduler lookup，并合并进
+既有 `native_request_terminal` 事件，不增加事件条数；reducer 统一使用首次 GPU-local + 首次 external。7 项终态、
+lookup、chunk/preemption physical 聚焦回归通过。旧 raw 不含所有首次值，无法继续离线闭合；下一步执行一次新代码
+LRU 原生命令，physical/output/tier/barrier 全通过后立即运行同输入双专家。
