@@ -60,7 +60,6 @@ _EXPECTED_RECOVERY_DIRECT_TIERS = frozenset({"gpu", "cpu", "ssd"})
 _EXPECTED_RECOVERY_PARETO_ABS_TOL = 1e-12
 _EXPECTED_RECOVERY_PARETO_REL_TOL = 1e-9
 _EXPECTED_RECOVERY_SHADOW_SAMPLE_INTERVAL = 16
-_REUSE_SHADOW_SAMPLE_INTERVAL = 16
 
 
 @dataclass(frozen=True)
@@ -139,6 +138,26 @@ class _Regret2CandidateGroup:
     lru_order: int
 
 
+@dataclass(frozen=True)
+class _PhysicalRegret2Plan:
+    """A caller-owned physical plan used as the LRU baseline."""
+
+    expert: str
+    candidates: tuple[_Regret2CandidateGroup, ...]
+
+    @property
+    def release_units(self) -> int:
+        return sum(group.release_units for group in self.candidates)
+
+    @property
+    def logical_content_ids(self) -> tuple[bytes, ...]:
+        return tuple(group.content_id for group in self.candidates)
+
+    @property
+    def physical_keys(self) -> tuple[OffloadKey, ...]:
+        return tuple(key for group in self.candidates for key in group.keys)
+
+
 @dataclass
 class _RiskBudgetPlanCacheEntry:
     key: tuple[str, str, int, int, int, float, str]
@@ -211,23 +230,19 @@ def _gate_expected_recovery_direct_pareto(
         return False, "not_strict_new", {}
 
     scores: dict[str, dict[str, float]] = {}
-    for name, plan in (
-        ("lru", lru),
-        ("reuse_recency", reuse),
-        ("expected_recovery_cost", recovery),
-    ):
+    for plan in (lru, reuse, recovery):
         score, error = _score_expected_recovery_plan(
             plan, current_clean_serial=current_clean_serial
         )
         if score is None:
             return False, cast(str, error), scores
-        scores[name] = {
+        scores[plan.expert] = {
             "expected_reuse_risk": score[0],
             "expected_recovery_loss": score[1],
         }
 
-    candidate = scores["expected_recovery_cost"]
-    baselines = (scores["lru"], scores["reuse_recency"])
+    candidate = scores[recovery.expert]
+    baselines = (scores[lru.expert], scores[reuse.expert])
 
     def no_worse(field: str, baseline: dict[str, float]) -> bool:
         candidate_value = candidate[field]
@@ -562,7 +577,6 @@ class SAVERPolicyCoordinator:
         }
         self._erc_eligibility_reasons: Counter[str] = Counter()
         self._erc_shadow_sample_opportunities: Counter[str] = Counter()
-        self._reuse_shadow_sample_opportunities: Counter[str] = Counter()
         self._erc_risk_budget = (
             {
                 "opportunities": 0,
@@ -820,6 +834,66 @@ class SAVERPolicyCoordinator:
                 )
             )
         return tuple(groups)
+
+    def make_regret2_baseline_plan(
+        self,
+        expert: str,
+        keys: Iterable[OffloadKey],
+    ) -> _PhysicalRegret2Plan | None:
+        """Wrap one caller-native, executable victim order for arbitration."""
+
+        physical_keys = tuple(keys)
+        if len(physical_keys) != len(set(physical_keys)):
+            return None
+        groups = self._complete_regret2_groups(physical_keys)
+        if sum(group.release_units for group in groups) != len(physical_keys):
+            return None
+        return _PhysicalRegret2Plan(str(expert), groups)
+
+    def make_regret2_reuse_plan(
+        self,
+        tier: Tier | str,
+        required_units: int,
+        legal: Callable[[ResidentCandidate], bool],
+        *,
+        expert: str | None = None,
+    ) -> ResidentCandidatePlan | None:
+        expert_name = (
+            expert
+            if expert is not None
+            else self.regret2_experts[1]
+        )
+        tier_name = (
+            tier.name.lower()
+            if isinstance(tier, Tier)
+            else str(tier).lower()
+        )
+        lock = self._expected_recovery_lock
+        if lock is None:
+            return self.resident_candidates.reuse_plan(
+                tier_name, expert_name, required_units, legal
+            )
+        with lock:
+            return self.resident_candidates.reuse_plan(
+                tier_name, expert_name, required_units, legal
+            )
+
+    @staticmethod
+    def _resident_regret2_plan(
+        plan: ResidentCandidatePlan,
+    ) -> _PhysicalRegret2Plan:
+        return _PhysicalRegret2Plan(
+            plan.expert,
+            tuple(
+                _Regret2CandidateGroup(
+                    cast(bytes, candidate.logical_content_id),
+                    cast(tuple[OffloadKey, ...], candidate.physical_keys),
+                    candidate.release_units,
+                    candidate.lru_event,
+                )
+                for candidate in plan.candidates
+            ),
+        )
 
     def _resident_value(self, key: OffloadKey) -> ResidentValue:
         state = self._state(key)
@@ -1935,17 +2009,10 @@ class SAVERPolicyCoordinator:
         )
         return sample, sample
 
-    def _reuse_planner_admitted(self, tier: str) -> bool:
-        engine = self.regret2_engine
-        if engine is not None and engine.reuse_expert_can_take_over(tier):
-            return True
-        opportunity = self._reuse_shadow_sample_opportunities[tier]
-        self._reuse_shadow_sample_opportunities[tier] += 1
-        return opportunity % _REUSE_SHADOW_SAMPLE_INTERVAL == 0
-
     def select_indexed_regret2_eviction(
         self,
-        required_units: int,
+        baseline: _PhysicalRegret2Plan,
+        reuse_plan: ResidentCandidatePlan | None,
         *,
         tier: Tier | str,
         request_id: str,
@@ -1961,11 +2028,15 @@ class SAVERPolicyCoordinator:
         engine = self.regret2_engine
         if engine is None:
             return None
+        required_units = baseline.release_units
+        if not baseline.candidates:
+            return None
         tier_name = (
             tier.name.lower()
             if isinstance(tier, Tier)
             else str(tier).lower()
         )
+        first_expert, second_expert = self.regret2_experts[:2]
         risk_budget_applies = bool(
             self.expected_recovery_mode == "online"
             and self.expected_recovery_online_risk_budget > 0.0
@@ -1974,67 +2045,20 @@ class SAVERPolicyCoordinator:
         risk_budget_details: dict[str, Any] | None = None
         risk_budget_participating = False
         recovery: ResidentCandidatePlan | None = None
-        lock = self._expected_recovery_lock
-        sparse_base = bool(
-            lock is None
-            and self.expected_recovery_mode == "off"
-            and self.prefix_closure_mode != "online"
-        )
-        if sparse_base:
-            lru = self.resident_candidates.plan(
-                tier_name, "lru", required_units, legal
+        reuse_resident = reuse_plan
+        if (
+            reuse_resident is not None
+            and self.expected_recovery_mode == "online"
+            and not risk_budget_applies
+        ):
+            recovery = self.resident_candidates.online_recovery_plan(
+                tier_name, required_units, legal
             )
-            if lru is None:
-                indexed = None
-            elif not self._reuse_planner_admitted(tier_name):
-                if profile is not None:
-                    prefix = f"indexed_{tier_name}"
-                    now_ns = time.perf_counter_ns()
-                    _accumulate_hot_path(profile, f"{prefix}_calls", 1)
-                    _accumulate_hot_path(
-                        profile, f"{prefix}_required_units", required_units
-                    )
-                    _accumulate_hot_path(
-                        profile,
-                        f"{prefix}_candidate_plan_us",
-                        (now_ns - started_ns) / 1_000.0,
-                    )
-                    _accumulate_hot_path(
-                        profile,
-                        f"{prefix}_total_us",
-                        (now_ns - started_ns) / 1_000.0,
-                    )
-                return None
-            else:
-                value = self.resident_candidates.plan(
-                    tier_name, "reuse_prefix", required_units, legal
-                )
-                indexed = (lru, value) if value is not None else None
-        elif lock is None:
-            indexed = self.resident_candidates.plans(
-                tier_name,
-                required_units,
-                legal,
-            )
-            if (
-                indexed is not None
-                and self.expected_recovery_mode == "online"
-                and not risk_budget_applies
-            ):
-                recovery = self.resident_candidates.online_recovery_plan(
+        elif reuse_resident is not None and self._expected_recovery_lock is not None:
+            with self._expected_recovery_lock:
+                recovery = self.resident_candidates.recovery_plan(
                     tier_name, required_units, legal
                 )
-        else:
-            with lock:
-                indexed = self.resident_candidates.plans(
-                    tier_name,
-                    required_units,
-                    legal,
-                )
-                if indexed is not None:
-                    recovery = self.resident_candidates.recovery_plan(
-                        tier_name, required_units, legal
-                    )
         indexed_done_ns = time.perf_counter_ns() if profile is not None else 0
         prefix = f"indexed_{tier_name}"
         if profile is not None:
@@ -2047,7 +2071,7 @@ class SAVERPolicyCoordinator:
                 f"{prefix}_candidate_plan_us",
                 (indexed_done_ns - started_ns) / 1_000.0,
             )
-        if indexed is None:
+        if reuse_resident is None:
             # A failed two-expert baseline is not a third-expert decision
             # opportunity.  CPU pressure can retry this path thousands of
             # times before enough legal groups exist; emitting a structured
@@ -2061,19 +2085,44 @@ class SAVERPolicyCoordinator:
                     (indexed_done_ns - started_ns) / 1_000.0,
                 )
             return None
-        lru, value = indexed
+        lru = baseline
+        value = self._resident_regret2_plan(reuse_resident)
         if self.prefix_closure_mode == "online":
-            value = self._indexed_closure_value_plan(
+            closure_value = self._indexed_closure_value_plan(
                 tier_name,
                 required_units,
-                (*lru.candidates, *value.candidates),
-            ) or lru
+                reuse_resident.candidates,
+            )
+            if closure_value is not None:
+                value = self._resident_regret2_plan(closure_value)
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         if risk_budget_applies:
             planner_admitted, shadow_sample = (
                 self._expected_recovery_planner_admission(tier_name)
             )
             if planner_admitted:
+                residents = {
+                    candidate.logical_content_id: candidate
+                    for candidate in self.resident_candidates.snapshot_legal(
+                        tier_name, legal
+                    )
+                }
+                risk_lru = ResidentCandidatePlan(
+                    lru.expert,
+                    tuple(
+                        residents[group.content_id]
+                        for group in lru.candidates
+                        if group.content_id in residents
+                    ),
+                )
+                risk_value = ResidentCandidatePlan(
+                    value.expert,
+                    tuple(
+                        residents[group.content_id]
+                        for group in value.candidates
+                        if group.content_id in residents
+                    ),
+                )
                 (
                     recovery,
                     fallback_cache,
@@ -2084,8 +2133,8 @@ class SAVERPolicyCoordinator:
                     request_id=request_id,
                     required_units=required_units,
                     legal=legal,
-                    lru=lru,
-                    reuse=value,
+                    lru=risk_lru,
+                    reuse=risk_value,
                 )
                 risk_budget_details.update(
                     planner_invoked=not risk_budget_details.get(
@@ -2124,16 +2173,16 @@ class SAVERPolicyCoordinator:
             )
         base_plans = (
             self._regret2_plan(
-                REGRET2_EXPERTS[0],
+                first_expert,
                 tier_name,
                 request_id,
                 (
                     (
-                        cast(bytes, candidate.logical_content_id),
-                        cast(tuple[OffloadKey, ...], candidate.physical_keys),
+                        candidate.content_id,
+                        candidate.keys,
                         candidate.release_units,
                         self._content_epochs.get(
-                            cast(bytes, candidate.logical_content_id)
+                            candidate.content_id
                         ),
                     )
                     for candidate in lru.candidates
@@ -2141,16 +2190,16 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             ),
             self._regret2_plan(
-                REGRET2_EXPERTS[1],
+                second_expert,
                 tier_name,
                 request_id,
                 (
                     (
-                        cast(bytes, candidate.logical_content_id),
-                        cast(tuple[OffloadKey, ...], candidate.physical_keys),
+                        candidate.content_id,
+                        candidate.keys,
                         candidate.release_units,
                         self._content_epochs.get(
-                            cast(bytes, candidate.logical_content_id)
+                            candidate.content_id
                         ),
                     )
                     for candidate in value.candidates
@@ -2294,8 +2343,8 @@ class SAVERPolicyCoordinator:
                 )
             return None
         plans_by_expert = {
-            REGRET2_EXPERTS[0]: lru,
-            REGRET2_EXPERTS[1]: value,
+            first_expert: lru,
+            second_expert: value,
         }
         if recovery is not None:
             plans_by_expert["expected_recovery_cost"] = recovery
@@ -2307,10 +2356,10 @@ class SAVERPolicyCoordinator:
         selected_expert = (
             "expected_recovery_cost"
             if direct_recovery
-            else REGRET2_EXPERTS[0] if experts_agree else decision.expert
+            else first_expert if experts_agree else decision.expert
         )
         baseline_expert = (
-            REGRET2_EXPERTS[0] if experts_agree else selected_expert
+            first_expert if experts_agree else selected_expert
         )
         self._record_expected_recovery_plan_status(
             request_id=request_id,
@@ -2447,7 +2496,7 @@ class SAVERPolicyCoordinator:
                 <= candidate.release_units
             )
 
-        plan = self.resident_candidates.plan(
+        plan = self.resident_candidates.reuse_plan(
             tier_name,
             "reuse_prefix",
             required_units,
@@ -2481,6 +2530,18 @@ class SAVERPolicyCoordinator:
             sum(state.finished_owners for state in states),
             -max(state.token_start for state in states),
             max(state.last_access_step for state in states),
+            group.lru_order,
+        )
+
+    def _regret2_recency_priority(
+        self, group: _Regret2CandidateGroup
+    ) -> tuple[int, int, int, int, int]:
+        states = [self._state(key) for key in group.keys]
+        return (
+            max(state.last_access_step for state in states),
+            sum(state.reuse_count for state in states),
+            sum(state.finished_owners for state in states),
+            -max(state.token_start for state in states),
             group.lru_order,
         )
 
@@ -2777,7 +2838,19 @@ class SAVERPolicyCoordinator:
                 if sum(
                     candidate.release_units for candidate in eligible
                 ) < partition_units:
-                    return fail(f"{name}_insufficient_cpu_ready")
+                    partition_details.append(
+                        {
+                            "partition": name,
+                            "units": partition_units,
+                            "candidate_count": len(partition_groups),
+                            "costed_candidate_count": len(eligible),
+                            "fail_reason": (
+                                f"{name}_insufficient_cpu_ready"
+                            ),
+                        }
+                    )
+                    diagnostics["partitions"] = tuple(partition_details)
+                    return fail("all_insufficient_cpu_ready")
 
                 lru_plan = ExpectedRecoveryPlan(
                     "lru", tuple(snapshot(group) for group in partition_lru)
@@ -2939,12 +3012,11 @@ class SAVERPolicyCoordinator:
 
     def select_regret2_eviction(
         self,
+        baseline: _PhysicalRegret2Plan,
         keys: Iterable[OffloadKey],
-        required_units: int,
         *,
         tier: Tier | str,
         request_id: str,
-        preserve_last_copy: bool = False,
     ) -> tuple[tuple[OffloadKey, ...], int | None, str] | None:
         engine = self.regret2_engine
         if engine is None:
@@ -2957,11 +3029,15 @@ class SAVERPolicyCoordinator:
         candidate_keys = tuple(keys)
         if len(candidate_keys) != len(set(candidate_keys)):
             return None
+        required_units = baseline.release_units
         groups = self._complete_regret2_groups(candidate_keys)
         if sum(group.release_units for group in groups) != len(candidate_keys):
             return None
-        lru_groups = self._take_regret2_groups(groups, required_units)
-        if lru_groups is None:
+        lru_groups = baseline.candidates
+        if (
+            sum(group.release_units for group in lru_groups) != required_units
+            or any(key not in candidate_keys for key in baseline.physical_keys)
+        ):
             return None
 
         value_groups: tuple[_Regret2CandidateGroup, ...] | None = None
@@ -2974,18 +3050,15 @@ class SAVERPolicyCoordinator:
         def value_priority(group: _Regret2CandidateGroup) -> tuple[Any, ...]:
             if closure_priorities is not None:
                 return closure_priorities[group.content_id]
+            if self.regret2_experts[1] == "reuse_recency":
+                return self._regret2_recency_priority(group)
             return self._regret2_value_priority(group)
 
         copied_groups: tuple[_Regret2CandidateGroup, ...] = ()
         unique_groups: tuple[_Regret2CandidateGroup, ...] = ()
         copied_units: int | None = None
         unique_units: int | None = None
-        sparse_base = bool(
-            self.expected_recovery_mode == "off"
-            and self.prefix_closure_mode != "online"
-        )
-        reuse_admission_checked = False
-        if preserve_last_copy:
+        if tier_name == "gpu":
 
             def has_other_copy(key: OffloadKey) -> bool:
                 if tier_name == "gpu":
@@ -3002,52 +3075,33 @@ class SAVERPolicyCoordinator:
             unique_groups = tuple(
                 group for group in groups if group not in copied_groups
             )
-            deterministic = self._take_regret2_groups(
-                (*copied_groups, *unique_groups),
-                required_units,
+            copied_content_ids = {
+                group.content_id for group in copied_groups
+            }
+            copied_units = sum(
+                group.release_units
+                for group in lru_groups
+                if group.content_id in copied_content_ids
             )
-            if deterministic is not None and tuple(
-                group.content_id for group in deterministic
-            ) != tuple(group.content_id for group in lru_groups):
-                return (
-                    tuple(key for group in deterministic for key in group.keys),
-                    None,
-                    "last_copy_duplicate_first",
+            unique_units = required_units - copied_units
+            value_parts: list[_Regret2CandidateGroup] = []
+            if copied_units:
+                copied_value = self._take_regret2_groups(
+                    sorted(copied_groups, key=value_priority),
+                    copied_units,
                 )
-            if deterministic is not None:
-                reuse_admission_checked = sparse_base
-                if sparse_base and not self._reuse_planner_admitted(tier_name):
+                if copied_value is None:
                     return None
-                copied_units = sum(
-                    group.release_units
-                    for group in deterministic
-                    if group in copied_groups
+                value_parts.extend(copied_value)
+            if unique_units:
+                unique_value = self._take_regret2_groups(
+                    sorted(unique_groups, key=value_priority),
+                    unique_units,
                 )
-                unique_units = required_units - copied_units
-                value_parts: list[_Regret2CandidateGroup] = []
-                if copied_units:
-                    copied_value = self._take_regret2_groups(
-                        sorted(copied_groups, key=value_priority),
-                        copied_units,
-                    )
-                    if copied_value is None:
-                        return None
-                    value_parts.extend(copied_value)
-                if unique_units:
-                    unique_value = self._take_regret2_groups(
-                        sorted(unique_groups, key=value_priority),
-                        unique_units,
-                    )
-                    if unique_value is None:
-                        return None
-                    value_parts.extend(unique_value)
-                value_groups = tuple(value_parts)
-        if (
-            sparse_base
-            and not reuse_admission_checked
-            and not self._reuse_planner_admitted(tier_name)
-        ):
-            return None
+                if unique_value is None:
+                    return None
+                value_parts.extend(unique_value)
+            value_groups = tuple(value_parts)
         if value_groups is None:
             value_groups = self._take_regret2_groups(
                 sorted(groups, key=value_priority),
@@ -3113,7 +3167,7 @@ class SAVERPolicyCoordinator:
                         "shadow_sample": False,
                         "eligibility_evaluated": False,
                     }
-            elif preserve_last_copy and copied_units is not None:
+            elif tier_name == "gpu" and copied_units is not None:
                 copied_recovery = self._expected_recovery_group_plan(
                     copied_groups,
                     copied_units,
@@ -3147,7 +3201,7 @@ class SAVERPolicyCoordinator:
             }
         base_plans = (
             self._regret2_plan(
-                REGRET2_EXPERTS[0],
+                self.regret2_experts[0],
                 tier_name,
                 request_id,
                 (
@@ -3162,7 +3216,7 @@ class SAVERPolicyCoordinator:
                 fallback_cache,
             ),
             self._regret2_plan(
-                REGRET2_EXPERTS[1],
+                self.regret2_experts[1],
                 tier_name,
                 request_id,
                 (
@@ -3287,7 +3341,7 @@ class SAVERPolicyCoordinator:
                     path="gpu_native",
                     required_units=required_units,
                     plans=base_plans,
-                    baseline_expert=REGRET2_EXPERTS[0],
+                    baseline_expert=self.regret2_experts[0],
                     selected_content_ids=tuple(
                         group.content_id for group in lru_groups
                     ),
@@ -3415,7 +3469,7 @@ class SAVERPolicyCoordinator:
                 required_units=required_units,
                 plans=base_plans,
                 baseline_expert=(
-                    REGRET2_EXPERTS[0]
+                    self.regret2_experts[0]
                     if experts_agree
                     else decision.expert
                 ),
@@ -3830,23 +3884,24 @@ class SAVERPolicyCoordinator:
                     request_id, candidate_rows, cached_native
                 )
             return None, None
-        if self.regret2_engine is None:
-            copied = tuple(
-                key
-                for key in candidate_cached_keys
-                if self.cpu_is_ready(key) or self.ssd_is_ready(key)
-            )
-            unique = tuple(
-                key for key in candidate_cached_keys if key not in copied
-            )
-            result = ((*copied, *unique)[: len(cached_native)], None, "last_copy")
+        copied = tuple(
+            key
+            for key in candidate_cached_keys
+            if self.cpu_is_ready(key) or self.ssd_is_ready(key)
+        )
+        unique = tuple(key for key in candidate_cached_keys if key not in copied)
+        baseline_keys = (*copied, *unique)[: len(cached_native)]
+        baseline = self.make_regret2_baseline_plan("lru", baseline_keys)
+        if baseline is None:
+            result = None
+        elif self.regret2_engine is None:
+            result = (baseline.physical_keys, None, "last_copy")
         else:
             result = self.select_regret2_eviction(
+                baseline,
                 candidate_cached_keys,
-                len(cached_native),
                 tier=Tier.GPU,
                 request_id=request_id,
-                preserve_last_copy=True,
             )
         selection_done_ns = (
             time.perf_counter_ns() if profile is not None else 0
@@ -5303,7 +5358,6 @@ class SAVERPolicyCoordinator:
         self._expected_recovery_pending_decisions.clear()
         self._expected_recovery_risk_plan_cache.clear()
         self._erc_shadow_sample_opportunities.clear()
-        self._reuse_shadow_sample_opportunities.clear()
         self._expected_recovery_ssd_share_ewma = None
         self._expected_recovery_source_samples = 0
         self._expected_recovery_deep_guard_active = False
@@ -5682,20 +5736,11 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         legal=legal,
                     )
                 )
-            else:
-                indexed_regret2 = (
-                    self.coordinator.select_indexed_regret2_eviction(
-                        n,
-                        tier=Tier.CPU,
-                        request_id=request_id,
-                        legal=legal,
-                    )
-                )
             if destructive_promotion and indexed_cold_last_copy is None:
                 return None
         physical_window = (
             ()
-            if indexed_regret2 is not None or indexed_cold_last_copy is not None
+            if indexed_cold_last_copy is not None
             else tuple(
                 islice(self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW)
             )
@@ -5732,9 +5777,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         elif indexed_cold_last_copy is not None:
             selected = list(indexed_cold_last_copy)
             regret2_token = None
-        elif indexed_regret2 is not None:
-            indexed_selected, regret2_token, _indexed_reason = indexed_regret2
-            selected = list(indexed_selected)
         else:
             selected: list[OffloadKey] | None = None
             regret2_token: int | None = None
@@ -5750,7 +5792,13 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 )
             )
             candidates = window_candidates
-            if not chain_window:
+            if promotion and self.coordinator.policy_mode == "regret2":
+                candidates = [
+                    (key, block)
+                    for key, block in self.blocks.items()
+                    if block.ref_cnt == 0 and key not in protected
+                ]
+            elif not chain_window:
                 candidates = list(
                     islice(
                         (
@@ -5871,6 +5919,34 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     if chain_window
                     else [key for key, _block in candidates[:n]]
                 )
+        if (
+            exact_plan is None
+            and indexed_cold_last_copy is None
+            and self.coordinator.policy_mode == "regret2"
+        ):
+            baseline = self.coordinator.make_regret2_baseline_plan(
+                "lru", selected
+            )
+            if baseline is not None:
+                reuse_plan = self.coordinator.make_regret2_reuse_plan(
+                    Tier.CPU,
+                    baseline.release_units,
+                    legal,
+                )
+                indexed_regret2 = (
+                    self.coordinator.select_indexed_regret2_eviction(
+                        baseline,
+                        reuse_plan,
+                        tier=Tier.CPU,
+                        request_id=request_id,
+                        legal=legal,
+                    )
+                )
+                if indexed_regret2 is not None:
+                    indexed_selected, regret2_token, _indexed_reason = (
+                        indexed_regret2
+                    )
+                    selected = list(indexed_selected)
         if exact_plan is not None:
             regret2_token = None
 

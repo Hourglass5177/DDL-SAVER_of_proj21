@@ -444,31 +444,34 @@ class Regret2Engine:
         )
         return budgets[active_budget] > _PAIRED_TAKEOVER_THRESHOLD
 
-    def reuse_expert_can_take_over(self, tier: str) -> bool:
-        if not self._uses_paired_advantage():
-            return False
-        budgets = self._paired_advantages.get(tier.lower())
-        return bool(
-            budgets is not None
-            and budgets[_BASE_V2_REUSE_OVER_LRU]
-            > _PAIRED_TAKEOVER_THRESHOLD
-        )
-
     def _uses_optional_third_expert(self) -> bool:
         return len(self._experts) == 3 and self._third_expert is not None
 
     def _uses_paired_advantage(self) -> bool:
+        if self._selection_semantics != "v2":
+            return False
+        if len(self._experts) == 2:
+            return True
         return bool(
-            self._selection_semantics == "v2"
+            len(self._experts) == 3
             and set(REGRET2_EXPERTS).issubset(self._experts)
-            and len(self._experts) in {2, 3}
+        )
+
+    def _paired_base_indices(self) -> tuple[int, int]:
+        if len(self._experts) == 2:
+            return (
+                self._expert_indices[self._experts[0]],
+                self._expert_indices[self._experts[1]],
+            )
+        return (
+            self._expert_indices[REGRET2_EXPERTS[0]],
+            self._expert_indices[REGRET2_EXPERTS[1]],
         )
 
     def _paired_specs(self) -> dict[str, tuple[int, int, str]]:
         if not self._uses_paired_advantage():
             return {}
-        lru = self._expert_indices[REGRET2_EXPERTS[0]]
-        reuse = self._expert_indices[REGRET2_EXPERTS[1]]
+        lru, reuse = self._paired_base_indices()
         specs = {
             _BASE_V2_REUSE_OVER_LRU: (lru, reuse, "baseline_v2"),
         }
@@ -588,19 +591,19 @@ class Regret2Engine:
     ) -> int:
         state = self._selection_tiers[tier]
         paired_selection = self._uses_paired_advantage()
-        lru = (
-            self._expert_indices[REGRET2_EXPERTS[0]]
-            if paired_selection
-            else None
-        )
+        lru = self._paired_base_indices()[0] if paired_selection else None
         if lru is not None and lru in participants:
             budgets = self._paired_advantages[tier]
-            reuse = self._expert_indices[REGRET2_EXPERTS[1]]
+            reuse = self._paired_base_indices()[1]
             selected = lru
             if (
                 reuse in participants
                 and budgets[_BASE_V2_REUSE_OVER_LRU]
-                > _PAIRED_TAKEOVER_THRESHOLD
+                > (
+                    0.0
+                    if len(self._experts) == 2
+                    else _PAIRED_TAKEOVER_THRESHOLD
+                )
             ):
                 selected = reuse
             third = self._expert_indices.get(self._third_expert)
@@ -745,7 +748,11 @@ class Regret2Engine:
         selected_expert = (
             self._smooth_weighted_choice(tier, participants)
             if live_disagreement
-            else self._expert_indices[REGRET2_EXPERTS[0]]
+            else (
+                self._paired_base_indices()[0]
+                if self._uses_paired_advantage()
+                else participants[0]
+            )
         )
         self._next_token += 1
         token = self._next_token
@@ -2436,8 +2443,8 @@ class Regret2Engine:
                 "enabled": self._uses_paired_advantage(),
                 "requires_lru_participant": True,
                 "update": "decay*B+sum(loss_first-loss_second)",
-                "takeover_threshold": _PAIRED_TAKEOVER_THRESHOLD,
-                "strict_takeover": True,
+                "takeover_threshold": 0.0,
+                "strict_takeover": False,
                 "sleeping_experts": True,
             },
             "experts": self._experts,

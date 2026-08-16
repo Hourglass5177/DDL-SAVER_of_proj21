@@ -101,6 +101,57 @@ def _seed_indexed_candidates(
     return first, recovery, value
 
 
+def _select_indexed_regret2(
+    coordinator: SAVERPolicyCoordinator,
+    baseline_keys: tuple[bytes, ...],
+    *,
+    tier: Tier,
+    request_id: str,
+    legal,
+):
+    baseline = coordinator.make_regret2_baseline_plan("lru", baseline_keys)
+    if baseline is None:
+        return None
+    reuse = coordinator.make_regret2_reuse_plan(
+        tier,
+        baseline.release_units,
+        legal,
+    )
+    return coordinator.select_indexed_regret2_eviction(
+        baseline,
+        reuse,
+        tier=tier,
+        request_id=request_id,
+        legal=legal,
+    )
+
+
+def _select_gpu_regret2(
+    coordinator: SAVERPolicyCoordinator,
+    keys: tuple[bytes, ...],
+    required_units: int,
+    *,
+    request_id: str,
+):
+    copied = tuple(
+        key
+        for key in keys
+        if coordinator.cpu_is_ready(key) or coordinator.ssd_is_ready(key)
+    )
+    unique = tuple(key for key in keys if key not in copied)
+    baseline = coordinator.make_regret2_baseline_plan(
+        "lru", (*copied, *unique)[:required_units]
+    )
+    if baseline is None:
+        return None
+    return coordinator.select_regret2_eviction(
+        baseline,
+        keys,
+        tier=Tier.GPU,
+        request_id=request_id,
+    )
+
+
 def _set_indexed_recovery(
     coordinator: SAVERPolicyCoordinator,
     tier: Tier,
@@ -476,17 +527,23 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
         expected_recovery_mode="plan_only",
         metrics=metrics,
     )
-    _seed_indexed_candidates(disabled)
-    _seed_indexed_candidates(plan_only)
+    disabled_first, _disabled_recovery, _disabled_value = (
+        _seed_indexed_candidates(disabled)
+    )
+    plan_first, _plan_recovery, _plan_value = _seed_indexed_candidates(
+        plan_only
+    )
 
-    disabled_result = disabled.select_indexed_regret2_eviction(
-        1,
+    disabled_result = _select_indexed_regret2(
+        disabled,
+        (disabled_first,),
         tier=Tier.CPU,
         request_id="same",
         legal=lambda _candidate: True,
     )
-    plan_only_result = plan_only.select_indexed_regret2_eviction(
-        1,
+    plan_only_result = _select_indexed_regret2(
+        plan_only,
+        (plan_first,),
         tier=Tier.CPU,
         request_id="same",
         legal=lambda _candidate: True,
@@ -512,66 +569,6 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
     assert metrics.named("expected_recovery_plan_status") == []
 
 
-def test_formal_two_expert_samples_reuse_until_takeover(monkeypatch) -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    _seed_indexed_candidates(coordinator)
-    calls = Counter()
-    original = coordinator.resident_candidates.plan
-
-    def counted_plan(tier, expert, required_units, legal):
-        calls[expert] += 1
-        return original(tier, expert, required_units, legal)
-
-    monkeypatch.setattr(coordinator.resident_candidates, "plan", counted_plan)
-    planned = 0
-    for index in range(17):
-        result = coordinator.select_indexed_regret2_eviction(
-            1,
-            tier=Tier.CPU,
-            request_id=f"sample-{index}",
-            legal=lambda _candidate: True,
-        )
-        if result is not None and result[1] is not None:
-            planned += 1
-            assert coordinator.discard_regret2_selection(result[1])
-
-    assert calls == {"lru": 17, "reuse_prefix": 2}
-    assert planned == 2
-
-
-def test_formal_two_expert_samples_gpu_until_takeover() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    keys = (_key(10), _key(11), _key(12))
-    for index, key in enumerate(keys):
-        state = coordinator._state(key)
-        state.token_start = index * 16
-    coordinator._state(keys[0]).reuse_count = 4
-
-    planned = 0
-    native_fallbacks = 0
-    for index in range(17):
-        result = coordinator.select_regret2_eviction(
-            keys,
-            1,
-            tier=Tier.GPU,
-            request_id=f"gpu-sample-{index}",
-        )
-        if result is None:
-            native_fallbacks += 1
-        elif result[1] is not None:
-            planned += 1
-            assert coordinator.discard_regret2_selection(result[1])
-
-    assert native_fallbacks == 15
-    assert planned == 2
-
-
 def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
     metrics = _Metrics()
     coordinator = SAVERPolicyCoordinator(
@@ -583,8 +580,9 @@ def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
     first, _recovery, _value = _seed_indexed_candidates(coordinator)
     assert coordinator.regret2_engine is not None
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (first,),
         tier=Tier.CPU,
         request_id="online-indexed",
         legal=lambda _candidate: True,
@@ -627,8 +625,9 @@ def test_online_index_does_not_require_fallback_readiness() -> None:
         coordinator.mark_cpu_resident(key, True)
         coordinator.mark_ssd_result(key, success=True)
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (keys[0],),
         tier=Tier.SSD,
         request_id="missing-cost",
         legal=lambda _candidate: True,
@@ -677,8 +676,9 @@ def test_online_index_only_snapshots_fallbacks_for_selected_plans(
         coordinator, "_fallback_snapshot", fallback_snapshot
     )
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (keys[0],),
         tier=Tier.CPU,
         request_id="bounded-fallback-snapshots",
         legal=lambda _candidate: True,
@@ -710,8 +710,9 @@ def test_online_indexed_third_expert_returns_closable_token() -> None:
     for ordinal in range(3):
         if ordinal == 2:
             _prefer_expected_recovery(coordinator, Tier.CPU)
-        result = coordinator.select_indexed_regret2_eviction(
-            1,
+        result = _select_indexed_regret2(
+            coordinator,
+            (first,),
             tier=Tier.CPU,
             request_id=f"online-indexed-{ordinal}",
             legal=lambda _candidate: True,
@@ -753,10 +754,11 @@ def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
         expected_recovery_mode="direct",
         metrics=metrics,
     )
-    _first, recovery, _value = _seed_indexed_candidates(coordinator)
+    first, recovery, _value = _seed_indexed_candidates(coordinator)
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (first,),
         tier=Tier.CPU,
         request_id="direct-indexed",
         legal=lambda _candidate: True,
@@ -786,7 +788,7 @@ def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
         "lru", 101, reuse=3, seen=8, last_serial=64, cost=0.8
     )
     reuse = _pareto_plan(
-        "reuse_recency", 102, reuse=2, seen=8, last_serial=64, cost=0.8
+        "reuse_prefix", 102, reuse=2, seen=8, last_serial=64, cost=0.8
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -808,7 +810,7 @@ def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
     assert eligible is True
     assert reason == "eligible"
     assert scores["expected_recovery_cost"]["expected_reuse_risk"] < (
-        scores["reuse_recency"]["expected_reuse_risk"]
+        scores["reuse_prefix"]["expected_reuse_risk"]
     )
     assert scores["expected_recovery_cost"]["expected_recovery_loss"] < (
         scores["lru"]["expected_recovery_loss"]
@@ -827,7 +829,7 @@ def test_direct_pareto_rejects_physical_hit_risk_regression() -> None:
         "lru", 104, reuse=1, seen=8, last_serial=64, cost=0.9
     )
     reuse = _pareto_plan(
-        "reuse_recency", 105, reuse=2, seen=8, last_serial=64, cost=0.9
+        "reuse_prefix", 105, reuse=2, seen=8, last_serial=64, cost=0.9
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -862,7 +864,7 @@ def test_direct_pareto_rejects_recovery_cost_regression() -> None:
         "lru", 107, reuse=3, seen=8, last_serial=64, cost=0.1
     )
     reuse = _pareto_plan(
-        "reuse_recency", 108, reuse=2, seen=8, last_serial=64, cost=0.1
+        "reuse_prefix", 108, reuse=2, seen=8, last_serial=64, cost=0.1
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -890,7 +892,7 @@ def test_direct_pareto_requires_one_strict_recovery_cost_improvement() -> None:
         "lru", 115, reuse=1, seen=8, last_serial=64, cost=0.5
     )
     reuse = _pareto_plan(
-        "reuse_recency", 116, reuse=1, seen=8, last_serial=64, cost=0.5
+        "reuse_prefix", 116, reuse=1, seen=8, last_serial=64, cost=0.5
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -967,7 +969,7 @@ def test_direct_pareto_missing_or_invalid_evidence_fails_closed(
         "lru", 110, reuse=2, seen=8, last_serial=64, cost=0.8
     )
     reuse = _pareto_plan(
-        "reuse_recency", 111, reuse=1, seen=8, last_serial=64, cost=0.8
+        "reuse_prefix", 111, reuse=1, seen=8, last_serial=64, cost=0.8
     )
 
     eligible, actual_reason, _scores = (
@@ -1029,8 +1031,9 @@ def test_direct_pareto_rejection_falls_back_to_two_experts(
         lambda *_args, **_kwargs: forced_recovery,
     )
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (first,),
         tier=Tier.CPU,
         request_id="pareto-risk-fallback",
         legal=lambda _candidate: True,
@@ -1067,10 +1070,11 @@ def test_direct_indexed_tier_selector_controls_cpu_and_ssd(
         expected_recovery_mode="direct",
         expected_recovery_direct_tiers=direct_tiers,
     )
-    _first, recovery, _value = _seed_indexed_candidates(coordinator, tier)
+    first, recovery, _value = _seed_indexed_candidates(coordinator, tier)
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (first,),
         tier=tier,
         request_id=f"direct-{tier.name.lower()}",
         legal=lambda _candidate: True,
@@ -1101,8 +1105,9 @@ def test_direct_indexed_path_uses_bucketed_cost_age_product() -> None:
         ResidentRecoveryMetadata(2, 3, 32, "cpu_primary", 0.5),
     )
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (fresh_cheap,),
         tier=Tier.CPU,
         request_id="bucketed-cost-age",
         legal=lambda _candidate: True,
@@ -1128,14 +1133,16 @@ def test_direct_missing_cost_matches_two_expert_fallback() -> None:
             coordinator.mark_cpu_resident(key, True)
             coordinator.mark_ssd_result(key, success=True)
 
-    disabled_result = disabled.select_indexed_regret2_eviction(
-        1,
+    disabled_result = _select_indexed_regret2(
+        disabled,
+        (keys[0],),
         tier=Tier.SSD,
         request_id="same",
         legal=lambda _candidate: True,
     )
-    direct_result = direct.select_indexed_regret2_eviction(
-        1,
+    direct_result = _select_indexed_regret2(
+        direct,
+        (keys[0],),
         tier=Tier.SSD,
         request_id="same",
         legal=lambda _candidate: True,
@@ -1202,10 +1209,10 @@ def test_online_does_not_build_recovery_plan_before_source_maturity(
         ),
     )
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         keys,
         1,
-        tier=Tier.GPU,
         request_id="immature",
     )
 
@@ -1290,8 +1297,9 @@ def test_deep_source_guard_only_limits_online_recovery(
         coordinator.mark_ssd_result(key, success=True)
     coordinator._expected_recovery_deep_guard_active = True
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (first,),
         tier=Tier.SSD,
         request_id="deep-source-guard",
         legal=lambda _candidate: True,
@@ -1322,12 +1330,11 @@ def test_online_gpu_plan_preserves_last_copy_partition_quota(
     coordinator._expected_recovery_source_samples = 48
     assert coordinator.regret2_engine is not None
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (*copied, *unique),
         3,
-        tier=Tier.GPU,
         request_id="gpu-partition",
-        preserve_last_copy=True,
     )
 
     assert result is not None
@@ -1379,10 +1386,10 @@ def test_direct_gpu_native_tier_selector(
         coordinator, "_expected_recovery_group_plan", select_recovery
     )
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (first, recovery, value),
         1,
-        tier=Tier.GPU,
         request_id="direct-gpu-native",
     )
 
@@ -1413,12 +1420,11 @@ def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
     coordinator._expected_recovery_clean_reuse[cpu_content] = 5
     coordinator._state(cpu_backed).reuse_count = 5
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (cpu_backed, ssd_backed),
         1,
-        tier=Tier.GPU,
         request_id="no-ssd-victim",
-        preserve_last_copy=True,
     )
 
     assert result is not None
@@ -1432,7 +1438,7 @@ def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
 
 @pytest.mark.parametrize(
     ("equivalent_expert", "recovery_index"),
-    (("lru", 0), ("reuse_recency", 1)),
+    (("lru", 0), ("reuse_prefix", 1)),
 )
 def test_online_equivalent_recovery_uses_two_expert_path_without_join(
     monkeypatch: pytest.MonkeyPatch,
@@ -1467,10 +1473,10 @@ def test_online_equivalent_recovery_uses_two_expert_path_without_join(
         equivalent_recovery,
     )
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         keys,
         1,
-        tier=Tier.GPU,
         request_id=f"same-as-{equivalent_expert}",
     )
 
@@ -1479,7 +1485,7 @@ def test_online_equivalent_recovery_uses_two_expert_path_without_join(
     assert result[2] == "regret2_expert"
     assert metrics.named("regret2_plan_selected")[-1]["expert"] in {
         "lru",
-        "reuse_recency",
+        "reuse_prefix",
     }
     stats = coordinator._expected_recovery_plan_stats[("gpu", "gpu_native")]
     assert stats[
@@ -1526,10 +1532,10 @@ def test_online_gpu_third_expert_is_selected_via_engine_and_feedback_v2() -> Non
     for ordinal in range(3):
         if ordinal == 2:
             _prefer_expected_recovery(coordinator, Tier.GPU)
-        result = coordinator.select_regret2_eviction(
+        result = _select_gpu_regret2(
+            coordinator,
             (first, recovery, value),
             1,
-            tier=Tier.GPU,
             request_id=f"online-gpu-{ordinal}",
         )
         assert result is not None
@@ -1659,8 +1665,9 @@ def test_online_discard_closes_unapplied_selection_token() -> None:
     )
     first, recovery, _value = _seed_indexed_candidates(coordinator)
     assert coordinator.regret2_engine is not None
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (first,),
         tier=Tier.CPU,
         request_id="discard",
         legal=lambda _candidate: True,
@@ -1832,10 +1839,12 @@ def test_online_risk_budget_ignores_unavailable_baseline_retries() -> None:
         expected_recovery_online_risk_budget=0.05,
         metrics=metrics,
     )
+    unavailable_native = (_key(89),)
 
     for ordinal in range(8):
-        assert coordinator.select_indexed_regret2_eviction(
-            1,
+        assert _select_indexed_regret2(
+            coordinator,
+            unavailable_native,
             tier=Tier.CPU,
             request_id=f"baseline-unavailable-{ordinal}",
             legal=lambda _candidate: True,
@@ -1877,8 +1886,9 @@ def test_online_risk_budget_third_expert_participates_and_closes(
     for ordinal in range(3):
         if ordinal == 2:
             _prefer_expected_recovery(coordinator, tier)
-        result = coordinator.select_indexed_regret2_eviction(
-            1,
+        result = _select_indexed_regret2(
+            coordinator,
+            (lru,),
             tier=tier,
             request_id=f"risk-budget-close-{tier.name.lower()}",
             legal=lambda _candidate: True,
@@ -1929,7 +1939,7 @@ def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
         expected_recovery_online_risk_budget=0.05,
         metrics=metrics,
     )
-    _lru, recovery, _reuse = _seed_online_risk_budget_candidates(coordinator)
+    lru, recovery, _reuse = _seed_online_risk_budget_candidates(coordinator)
     _prefer_expected_recovery(coordinator, Tier.CPU)
     original_fallback = coordinator._fallback_snapshot
     probes = 0
@@ -1942,8 +1952,9 @@ def test_online_risk_budget_cache_invalidates_on_resident_and_cost_updates(
     monkeypatch.setattr(coordinator, "_fallback_snapshot", counted_fallback)
 
     def select_and_discard() -> None:
-        result = coordinator.select_indexed_regret2_eviction(
-            1,
+        result = _select_indexed_regret2(
+            coordinator,
+            (lru,),
             tier=Tier.CPU,
             request_id="risk-budget-cache",
             legal=lambda _candidate: True,
@@ -1997,8 +2008,9 @@ def test_online_risk_budget_frontier_keeps_both_feasible_baselines(
         truncated_frontier,
     )
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (lru,),
         tier=Tier.CPU,
         request_id="risk-budget-baseline-union",
         legal=lambda _candidate: True,
@@ -2033,7 +2045,7 @@ def test_online_greedy_risk_budget_uses_bounded_frontier_and_diagnostics(
         expected_recovery_online_planner="greedy",
         metrics=metrics,
     )
-    _seed_online_risk_budget_candidates(coordinator)
+    lru, _recovery, _reuse = _seed_online_risk_budget_candidates(coordinator)
     original_frontier = coordinator.resident_candidates.online_recovery_frontier
     bounds: list[dict[str, int]] = []
 
@@ -2047,8 +2059,9 @@ def test_online_greedy_risk_budget_uses_bounded_frontier_and_diagnostics(
         record_frontier,
     )
 
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (lru,),
         tier=Tier.CPU,
         request_id="risk-budget-greedy",
         legal=lambda _candidate: True,
@@ -2079,7 +2092,7 @@ def test_online_zero_risk_budget_keeps_probability_only_fast_path(
         expected_recovery_online_risk_budget=0.0,
         metrics=metrics,
     )
-    _seed_online_risk_budget_candidates(coordinator)
+    lru, _recovery, _reuse = _seed_online_risk_budget_candidates(coordinator)
 
     def forbidden_frontier(*_args, **_kwargs):
         raise AssertionError("epsilon=0 entered the risk-budget path")
@@ -2089,8 +2102,9 @@ def test_online_zero_risk_budget_keeps_probability_only_fast_path(
         "online_recovery_frontier",
         forbidden_frontier,
     )
-    result = coordinator.select_indexed_regret2_eviction(
-        1,
+    result = _select_indexed_regret2(
+        coordinator,
+        (lru,),
         tier=Tier.CPU,
         request_id="risk-budget-zero",
         legal=lambda _candidate: True,
@@ -2124,10 +2138,10 @@ def test_online_risk_budget_gpu_third_expert_participates_and_closes() -> None:
     for ordinal in range(3):
         if ordinal == 2:
             _prefer_expected_recovery(coordinator, Tier.GPU)
-        result = coordinator.select_regret2_eviction(
+        result = _select_gpu_regret2(
+            coordinator,
             keys,
             2,
-            tier=Tier.GPU,
             request_id=f"risk-budget-gpu-{ordinal}",
         )
         assert result is not None
@@ -2279,10 +2293,10 @@ def test_gpu_risk_budget_untrusted_fallback_or_source_guard_uses_two_experts(
     elif failure == "deep_guard":
         coordinator._expected_recovery_deep_guard_active = True
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         keys,
         1,
-        tier=Tier.GPU,
         request_id=f"gpu-fail-{failure}",
     )
 
@@ -2303,10 +2317,10 @@ def test_gpu_risk_budget_incomplete_or_duplicate_window_fails_closed() -> None:
         expected_recovery_online_risk_budget=0.05,
     )
     key = _key(190)
-    assert duplicate.select_regret2_eviction(
+    assert _select_gpu_regret2(
+        duplicate,
         (key, key),
         1,
-        tier=Tier.GPU,
         request_id="duplicate",
     ) is None
 
@@ -2317,10 +2331,10 @@ def test_gpu_risk_budget_incomplete_or_duplicate_window_fails_closed() -> None:
         expected_recovery_mode="online",
         expected_recovery_online_risk_budget=0.05,
     )
-    assert incomplete.select_regret2_eviction(
+    assert _select_gpu_regret2(
+        incomplete,
         (_key(191, 0),),
         1,
-        tier=Tier.GPU,
         request_id="incomplete",
     ) is None
 
@@ -2344,12 +2358,11 @@ def test_gpu_risk_budget_does_not_borrow_last_copy_partition_quota() -> None:
     for key in copied:
         coordinator.mark_cpu_resident(key, True)
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (*copied, *unique),
         3,
-        tier=Tier.GPU,
         request_id="fixed-partitions",
-        preserve_last_copy=True,
     )
 
     assert result is not None
@@ -2358,7 +2371,7 @@ def test_gpu_risk_budget_does_not_borrow_last_copy_partition_quota() -> None:
     funnel = coordinator.erc_decision_funnel_summary()
     assert funnel["selected"] == 0
     assert funnel["risk_budget"]["fail_reasons"] == {
-        "unique_insufficient_cpu_ready": 1
+        "all_insufficient_cpu_ready": 1
     }
 
 
@@ -2508,10 +2521,10 @@ def test_gpu_risk_budget_equal_to_baseline_retains_two_expert_subset(
         features,
     )
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         keys,
         1,
-        tier=Tier.GPU,
         request_id="erc-equals-lru",
     )
 
@@ -2548,10 +2561,10 @@ def test_gpu_risk_budget_mismatch_discards_regret_and_erc_application() -> None:
     for ordinal in range(3):
         if ordinal == 2:
             _prefer_expected_recovery(coordinator, Tier.GPU)
-        result = coordinator.select_regret2_eviction(
+        result = _select_gpu_regret2(
+            coordinator,
             keys,
             2,
-            tier=Tier.GPU,
             request_id=f"mismatch-{ordinal}",
         )
         assert result is not None

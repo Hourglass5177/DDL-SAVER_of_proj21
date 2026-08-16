@@ -29,6 +29,57 @@ def _key(content: int, group: int = 0) -> bytes:
     return bytes([content]) * 16 + group.to_bytes(4, "big")
 
 
+def _select_indexed_regret2(
+    coordinator: SAVERPolicyCoordinator,
+    baseline_keys: tuple[bytes, ...],
+    *,
+    tier: Tier,
+    request_id: str,
+    legal,
+):
+    baseline = coordinator.make_regret2_baseline_plan("lru", baseline_keys)
+    if baseline is None:
+        return None
+    reuse = coordinator.make_regret2_reuse_plan(
+        tier,
+        baseline.release_units,
+        legal,
+    )
+    return coordinator.select_indexed_regret2_eviction(
+        baseline,
+        reuse,
+        tier=tier,
+        request_id=request_id,
+        legal=legal,
+    )
+
+
+def _select_gpu_regret2(
+    coordinator: SAVERPolicyCoordinator,
+    keys: tuple[bytes, ...],
+    required_units: int,
+    *,
+    request_id: str,
+):
+    copied = tuple(
+        key
+        for key in keys
+        if coordinator.cpu_is_ready(key) or coordinator.ssd_is_ready(key)
+    )
+    unique = tuple(key for key in keys if key not in copied)
+    baseline = coordinator.make_regret2_baseline_plan(
+        "lru", (*copied, *unique)[:required_units]
+    )
+    if baseline is None:
+        return None
+    return coordinator.select_regret2_eviction(
+        baseline,
+        keys,
+        tier=Tier.GPU,
+        request_id=request_id,
+    )
+
+
 def _content_hex(coordinator: SAVERPolicyCoordinator, key: bytes) -> str:
     return coordinator.content_id(key).hex()
 
@@ -77,8 +128,9 @@ def test_shadow_default_off_has_no_events_scans_fallback_or_clock(
     monkeypatch.setattr(coordinator, "_fallback_snapshot", unexpected)
     monkeypatch.setattr(policy_module.time, "perf_counter_ns", unexpected)
 
-    result = coordinator.select_indexed_regret2_eviction(
-        2,
+    result = _select_indexed_regret2(
+        coordinator,
+        (first, second),
         tier=Tier.CPU,
         request_id="disabled",
         legal=lambda _candidate: True,
@@ -122,10 +174,10 @@ def test_gpu_agree_and_disagree_snapshots_and_exact_actions(
         return original_fallback(tier, physical, request_id)
 
     coordinator._fallback_snapshot = counted_fallback  # type: ignore[method-assign]
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         keys,
         required_units,
-        tier=Tier.GPU,
         request_id=f"gpu-{required_units}",
     )
 
@@ -141,7 +193,7 @@ def test_gpu_agree_and_disagree_snapshots_and_exact_actions(
     assert len(snapshot["candidates"]) == 3
     assert len(fallback_calls) == 3
     assert len(set(fallback_calls)) == 3
-    assert snapshot["baseline_expert"] in {"lru", "reuse_recency"}
+    assert snapshot["baseline_expert"] in {"lru", "reuse_prefix"}
 
     rows = tuple((index, 100 + index, key) for index, key in enumerate(selected))
     coordinator.close_native_victims(
@@ -159,38 +211,38 @@ def test_gpu_agree_and_disagree_snapshots_and_exact_actions(
     json.dumps(metrics.events)
 
 
-def test_gpu_last_copy_without_snapshot_records_physical_mutation() -> None:
+def test_gpu_copy_first_baseline_closes_the_same_sidecar_action() -> None:
     metrics = _Metrics()
     coordinator = _coordinator(metrics=metrics)
     unique, duplicated = _key(20), _key(21)
     coordinator.mark_cpu_resident(duplicated, True)
 
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (unique, duplicated),
         1,
-        tier=Tier.GPU,
         request_id="last-copy",
-        preserve_last_copy=True,
     )
 
     assert result is not None
     assert result[0] == (duplicated,)
-    assert result[2] == "last_copy_duplicate_first"
-    assert metrics.named("expected_recovery_snapshot") == []
+    assert result[2] == "regret2_experts_agree"
+    snapshot = metrics.named("expected_recovery_snapshot")[0]
+    assert snapshot["current_plans"][0]["content_ids_hex"] == [
+        _content_hex(coordinator, duplicated)
+    ]
     rows = ((0, 100, duplicated),)
     coordinator.close_native_victims("last-copy", result[1], rows, rows)
 
-    assert metrics.named("expected_recovery_action") == []
-    mutation = metrics.named("expected_recovery_mutation")[0]
-    assert mutation["mutation_sequence"] == 1
-    assert mutation["clean_serial"] == 0
-    assert mutation["request_id"] == "last-copy"
-    assert mutation["tier"] == "gpu"
-    assert mutation["path"] == "gpu_native"
-    assert mutation["applied_content_ids_hex"] == [
+    action = metrics.named("expected_recovery_action")[0]
+    assert action["request_id"] == "last-copy"
+    assert action["tier"] == "gpu"
+    assert action["path"] == "gpu_native"
+    assert action["applied_content_ids_hex"] == [
         _content_hex(coordinator, duplicated)
     ]
-    assert mutation["applied_release_units"] == [1]
+    assert action["applied_release_units"] == [1]
+    assert metrics.named("expected_recovery_mutation") == []
 
 
 def test_cpu_snapshot_contains_full_legal_universe_and_closes_after_apply() -> None:
@@ -274,10 +326,10 @@ def test_complete_access_terminal_clean_age_abort_and_external_none_cost() -> No
     coordinator.begin_request("empty-clean")
     coordinator.finish_request("empty-clean", commit_allowed=True)
 
-    coordinator.select_regret2_eviction(
+    _select_gpu_regret2(
+        coordinator,
         (*clean, *other),
         4,
-        tier=Tier.GPU,
         request_id="age-check",
     )
     age_snapshot = metrics.named("expected_recovery_snapshot")[-1]
@@ -308,10 +360,10 @@ def test_complete_access_terminal_clean_age_abort_and_external_none_cost() -> No
     coordinator.stage_hits("clean-again", ((0, clean[0]), (0, clean[1])))
     coordinator.complete_access("clean-again", 1)
     coordinator.finish_request("clean-again", commit_allowed=True)
-    coordinator.select_regret2_eviction(
+    _select_gpu_regret2(
+        coordinator,
         (*clean, *other),
         4,
-        tier=Tier.GPU,
         request_id="reuse-check",
     )
     reuse_snapshot = metrics.named("expected_recovery_snapshot")[-1]
@@ -571,10 +623,10 @@ def test_inexact_action_discards_pending_and_terminal_discards_unapplied() -> No
     coordinator = _coordinator(metrics=metrics)
     first, second = _key(50), _key(51)
     coordinator.begin_request("discard")
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (first, second),
         2,
-        tier=Tier.GPU,
         request_id="discard",
     )
     assert result is not None
@@ -594,10 +646,10 @@ def test_inexact_action_discards_pending_and_terminal_discards_unapplied() -> No
     assert mutation["applied_release_units"] == [1]
     assert metrics.named("expected_recovery_action") == []
 
-    coordinator.select_regret2_eviction(
+    _select_gpu_regret2(
+        coordinator,
         (first, second),
         2,
-        tier=Tier.GPU,
         request_id="discard",
     )
     coordinator.finish_request("discard")
@@ -610,10 +662,10 @@ def test_delayed_action_uses_current_clean_serial_and_one_mutation_sequence() ->
     metrics = _Metrics()
     coordinator = _coordinator(metrics=metrics)
     first, second = _key(52), _key(53)
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (first, second),
         2,
-        tier=Tier.GPU,
         request_id="delayed",
     )
     assert result is not None
@@ -639,10 +691,10 @@ def test_physical_action_after_abort_is_preserved_as_mutation() -> None:
     coordinator = _coordinator(metrics=metrics)
     first, second = _key(54), _key(55)
     coordinator.begin_request("aborted-action")
-    result = coordinator.select_regret2_eviction(
+    result = _select_gpu_regret2(
+        coordinator,
         (first, second),
         2,
-        tier=Tier.GPU,
         request_id="aborted-action",
     )
     assert result is not None
@@ -679,10 +731,10 @@ def test_shadow_ssd_fallback_requires_both_ewmas_and_sums_full_path() -> None:
     assert coordinator._normalized_recovery_cost(
         "ssd_promotion", 2, "missing-transfer"
     ) == pytest.approx(0.2)
-    coordinator.select_regret2_eviction(
+    _select_gpu_regret2(
+        coordinator,
         keys,
         2,
-        tier=Tier.GPU,
         request_id="missing-transfer",
     )
     missing = metrics.named("expected_recovery_snapshot")[-1]
@@ -692,10 +744,10 @@ def test_shadow_ssd_fallback_requires_both_ewmas_and_sums_full_path() -> None:
     assert all(item["cost"] is None for item in missing["candidates"])
 
     coordinator._cpu_load_cost_us = 5.0
-    coordinator.select_regret2_eviction(
+    _select_gpu_regret2(
+        coordinator,
         keys,
         2,
-        tier=Tier.GPU,
         request_id="full-path",
     )
     complete = metrics.named("expected_recovery_snapshot")[-1]
@@ -712,11 +764,11 @@ def test_shadow_does_not_change_regret2_selection_or_engine_state() -> None:
     _make_first_group_hot(disabled, (keys[0],))
     _make_first_group_hot(enabled, (keys[0],))
 
-    disabled_result = disabled.select_regret2_eviction(
-        keys, 1, tier=Tier.GPU, request_id="same"
+    disabled_result = _select_gpu_regret2(
+        disabled, keys, 1, request_id="same"
     )
-    enabled_result = enabled.select_regret2_eviction(
-        keys, 1, tier=Tier.GPU, request_id="same"
+    enabled_result = _select_gpu_regret2(
+        enabled, keys, 1, request_id="same"
     )
 
     assert disabled_result == enabled_result
@@ -734,8 +786,8 @@ def test_reset_clears_all_sidecar_state() -> None:
     coordinator.stage_hits("reset", ((0, key),))
     coordinator.complete_access("reset", 1)
     coordinator.finish_request("reset")
-    coordinator.select_regret2_eviction(
-        (key,), 1, tier=Tier.GPU, request_id="pending"
+    _select_gpu_regret2(
+        coordinator, (key,), 1, request_id="pending"
     )
 
     coordinator.reset()
@@ -763,8 +815,8 @@ def test_reset_clears_all_sidecar_state() -> None:
     assert coordinator._expected_recovery_pending_snapshots == {}
 
     new_keys = (_key(71), _key(72))
-    coordinator.select_regret2_eviction(
-        new_keys, 2, tier=Tier.GPU, request_id="next-segment"
+    _select_gpu_regret2(
+        coordinator, new_keys, 2, request_id="next-segment"
     )
     next_snapshot = metrics.named("expected_recovery_snapshot")[-1]
     assert next_snapshot["segment_id"] == 1

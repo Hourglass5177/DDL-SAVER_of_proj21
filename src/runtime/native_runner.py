@@ -27,6 +27,7 @@ from src.runtime.adaptive_metrics import (
 )
 from src.runtime.adaptive_trace import ExecutionSchedule, build_execution_schedule
 from src.runtime.benchmark_arms import (
+    BENCHMARK_ARMS,
     BenchmarkArm,
     arm_by_id,
     validate_benchmark_arm_registry,
@@ -2404,7 +2405,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--arm",
-        choices=("lru", "regret2_two"),
+        choices=tuple(BENCHMARK_ARMS),
         required=True,
         help="select one exact registry-owned benchmark arm",
     )

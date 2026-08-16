@@ -25,8 +25,12 @@ def _bound_contract(arm_id: str) -> dict[str, object]:
     }
 
 
-def test_registry_contains_exact_two_formal_arms() -> None:
-    assert tuple(BENCHMARK_ARMS) == ("lru", "regret2_two")
+def test_registry_contains_formal_arms_and_clean_recency_candidate() -> None:
+    assert tuple(BENCHMARK_ARMS) == (
+        "lru",
+        "regret2_two",
+        "regret2_recency",
+    )
     assert all(
         arm.request_preemption_policy == "sql"
         for arm in BENCHMARK_ARMS.values()
@@ -41,6 +45,12 @@ def test_registry_contains_exact_two_formal_arms() -> None:
         == "recovery_cost_v2"
     )
     assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "off"
+    prefix = BENCHMARK_ARMS["regret2_two"].contract()
+    recency = BENCHMARK_ARMS["regret2_recency"].contract()
+    for field in ARM_RUN_FIELDS:
+        if field != "expert_roster":
+            assert recency[field] == prefix[field]
+    assert recency["expert_roster"] == ["lru", "reuse_recency"]
 
 
 def test_shared_arm_registry_has_full_contracts() -> None:

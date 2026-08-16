@@ -436,19 +436,36 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     )
                 )
 
-            selected = self._coordinator.select_indexed_regret2_eviction(
-                needed,
-                tier="ssd",
-                request_id=request_id,
-                legal=legal,
+            baseline_keys = tuple(
+                key
+                for key_id, _slot in victims
+                if (key := self._coordinator.key_by_text(key_id)) is not None
             )
-            if selected is not None:
-                selected_keys, regret2_token, _reason = selected
-                victims = tuple(
-                    (_key_text(key), self._catalog[_key_text(key)].slot)
-                    for key in selected_keys
+            baseline = (
+                self._coordinator.make_regret2_baseline_plan(
+                    "lru", baseline_keys
                 )
-                regret2_selected_keys = tuple(selected_keys)
+                if len(baseline_keys) == len(victims)
+                else None
+            )
+            if baseline is not None:
+                reuse_plan = self._coordinator.make_regret2_reuse_plan(
+                    "ssd", baseline.release_units, legal
+                )
+                selected = self._coordinator.select_indexed_regret2_eviction(
+                    baseline,
+                    reuse_plan,
+                    tier="ssd",
+                    request_id=request_id,
+                    legal=legal,
+                )
+                if selected is not None:
+                    selected_keys, regret2_token, _reason = selected
+                    victims = tuple(
+                        (_key_text(key), self._catalog[_key_text(key)].slot)
+                        for key in selected_keys
+                    )
+                    regret2_selected_keys = tuple(selected_keys)
         return _StoreReservationPlan(
             rows,
             free_count,

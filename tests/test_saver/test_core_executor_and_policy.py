@@ -16,6 +16,7 @@ from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
+from src.runtime.benchmark_arms import ARM_RUN_FIELDS, arm_by_id
 from src.saver.engine.chain_survival import (
     CHAIN_SURVIVAL_CANDIDATE_WINDOW,
     ChainSurvivalCandidate,
@@ -62,6 +63,19 @@ def _make_chain_content_hot(
     engine.stage_access(generation, content, 0, 1)
     assert engine.complete_access(generation, content, reused=True) is False
     assert engine.finish_chain(generation, commit_allowed=True)
+
+
+def test_regret2_recency_arm_changes_only_the_reuse_value_expert() -> None:
+    prefix = arm_by_id("regret2_two").contract()
+    recency = arm_by_id("regret2_recency").contract()
+
+    assert all(
+        recency[field] == prefix[field]
+        for field in ARM_RUN_FIELDS
+        if field != "expert_roster"
+    )
+    assert prefix["expert_roster"] == ["lru", "reuse_prefix"]
+    assert recency["expert_roster"] == ["lru", "reuse_recency"]
 
 
 def test_executor_serves_load_before_queued_store() -> None:
@@ -519,7 +533,9 @@ def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
     assert policy.pop_eviction_shortfall() is None
 
 
-def test_regret2_promotion_uses_global_indexed_safe_candidate() -> None:
+def test_regret2_promotion_passes_native_safe_baseline_to_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
@@ -538,15 +554,59 @@ def test_regret2_promotion_uses_global_indexed_safe_candidate() -> None:
     for index, key in enumerate((*unsafe, safe_outside_window)):
         policy.insert(key, _block(index))
     coordinator.request_urgent_backing(unsafe)
+    captured: dict[str, tuple[bytes, ...]] = {}
+
+    def observe_baseline(baseline, *_args, **_kwargs):
+        captured["keys"] = baseline.physical_keys
+        return None
+
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        observe_baseline,
+    )
     policy.stage_eviction_once("regret2-promotion", promotion=True)
 
     victims = policy.evict(1, set())
 
     assert victims is not None
     assert [key for key, _block_status in victims] == [safe_outside_window]
+    assert captured["keys"] == (safe_outside_window,)
     assert all(key in policy.blocks for key in unsafe)
     assert policy.pop_promotion_source_slot_offer() is None
     assert policy.pop_eviction_shortfall() is None
+
+
+def test_regret2_cpu_baseline_comes_from_ordered_dict_not_resident_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    oldest, middle, newest = _key(247), _key(248), _key(249)
+    for index, key in enumerate((oldest, middle, newest)):
+        policy.insert(key, _block(index))
+    coordinator._state(oldest).reuse_count = 100
+    coordinator.refresh_resident("cpu", oldest)
+    captured: dict[str, tuple[bytes, ...]] = {}
+
+    def observe_baseline(baseline, *_args, **_kwargs):
+        captured["keys"] = baseline.physical_keys
+        return None
+
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        observe_baseline,
+    )
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [oldest]
+    assert captured["keys"] == (oldest,)
 
 
 def test_gpu_regret2_reuse_priority_uses_expected_closure_loss() -> None:

@@ -49,15 +49,18 @@ def test_reuse_prefix_evicts_low_reuse_before_later_hot_group() -> None:
             tier=tier,
         )
 
-        lru = index.plan(tier, "lru", 1, lambda _candidate: True)
-        reuse = index.plan(
+        prefix = index.reuse_plan(
             tier, "reuse_prefix", 1, lambda _candidate: True
         )
+        recency = index.reuse_plan(
+            tier, "reuse_recency", 1, lambda _candidate: True
+        )
 
-        assert lru is not None
-        assert reuse is not None
-        assert lru.logical_content_ids == ("early-rare",)
-        assert reuse.logical_content_ids == ("early-rare",)
+        assert prefix is not None
+        assert recency is not None
+        assert prefix.logical_content_ids == ("early-rare",)
+        assert recency.logical_content_ids == ("early-rare",)
+        assert prefix.physical_keys == recency.physical_keys
 
 
 def test_reuse_prefix_orders_by_accumulated_value() -> None:
@@ -79,7 +82,7 @@ def test_reuse_prefix_orders_by_accumulated_value() -> None:
         ResidentValue(0, 1, 0, 700),
     )
 
-    plan = index.plan(
+    plan = index.reuse_plan(
         "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
 
@@ -101,7 +104,7 @@ def test_reuse_prefix_uses_depth_only_after_value_ties() -> None:
             "cpu", content_id, 0, f"{content_id}-key", 1, value
         )
 
-    plan = index.plan(
+    plan = index.reuse_plan(
         "cpu", "reuse_prefix", len(values), lambda _candidate: True
     )
 
@@ -139,7 +142,7 @@ def test_reuse_prefix_releases_multiple_complete_groups_exactly() -> None:
         group_count=2,
     )
 
-    plan = index.plan(
+    plan = index.reuse_plan(
         "cpu", "reuse_prefix", 4, lambda _candidate: True
     )
 
@@ -165,7 +168,7 @@ def test_reuse_prefix_depth_only_breaks_equal_value_ties() -> None:
     )
     _publish_group(index, "late-rare", token_start=128, reuse_count=0)
 
-    initial = index.plan(
+    initial = index.reuse_plan(
         "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
     assert initial is not None
@@ -182,7 +185,7 @@ def test_reuse_prefix_depth_only_breaks_equal_value_ties() -> None:
             last_access_step=9,
         ),
     )
-    refreshed = index.plan(
+    refreshed = index.reuse_plan(
         "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
 

@@ -698,27 +698,27 @@ def test_paired_advantage_cold_start_and_equal_loss_stay_on_lru() -> None:
         "enabled": True,
         "requires_lru_participant": True,
         "update": "decay*B+sum(loss_first-loss_second)",
-        "takeover_threshold": 1.0,
-        "strict_takeover": True,
+        "takeover_threshold": 0.0,
+        "strict_takeover": False,
         "sleeping_experts": True,
     }
     next_decision = engine.select("gpu", "equal-next", plans)
     assert next_decision is not None and next_decision.expert == "lru"
 
 
-def test_paired_advantage_takeover_threshold_is_strict() -> None:
+def test_paired_advantage_zero_ties_lru_and_positive_selects_reuse() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"threshold-lru", 1, "cpu_primary", 0.2)),
         _plan("reuse_prefix", (b"threshold-reuse", 2, "recompute", 0.8)),
     )
-    engine._paired_advantages["gpu"][_BASE_V2] = 1.0
-    exact = engine.select("gpu", "threshold-exact", plans)
-    assert exact is not None and exact.expert == "lru"
-    assert engine.discard(exact.token)
+    engine._paired_advantages["gpu"][_BASE_V2] = 0.0
+    tie = engine.select("gpu", "threshold-tie", plans)
+    assert tie is not None and tie.expert == "lru"
+    assert engine.discard(tie.token)
 
-    engine._paired_advantages["gpu"][_BASE_V2] = 1.1
-    above = engine.select("gpu", "threshold-above", plans)
+    engine._paired_advantages["gpu"][_BASE_V2] = 0.000001
+    above = engine.select("gpu", "threshold-positive", plans)
     assert above is not None and above.expert == "reuse_prefix"
 
 
@@ -1523,13 +1523,35 @@ def test_expected_recovery_takeover_threshold_is_strict() -> None:
     assert engine.third_expert_can_take_over("ssd")
 
 
-def test_reuse_takeover_threshold_is_strict() -> None:
+def test_reuse_takeover_uses_signed_advantage_without_extra_threshold() -> None:
     engine = Regret2Engine()
-    engine._paired_advantages["cpu"][_BASE_V2] = 1.0
-    assert not engine.reuse_expert_can_take_over("cpu")
+    plans = (
+        _plan("lru", (b"signed-lru", 1, "cpu_primary", 0.2)),
+        _plan("reuse_prefix", (b"signed-reuse", 2, "recompute", 0.8)),
+    )
+    engine._paired_advantages["cpu"][_BASE_V2] = 0.0
+    tie = engine.select("cpu", "signed-tie", plans)
+    assert tie is not None and tie.expert == "lru"
+    assert engine.discard(tie.token)
 
-    engine._paired_advantages["cpu"][_BASE_V2] = 1.000001
-    assert engine.reuse_expert_can_take_over("cpu")
+    engine._paired_advantages["cpu"][_BASE_V2] = 0.000001
+    reuse = engine.select("cpu", "signed-positive", plans)
+    assert reuse is not None and reuse.expert == "reuse_prefix"
+
+
+def test_recency_candidate_is_a_clean_second_expert_roster() -> None:
+    engine = Regret2Engine(experts=("lru", "reuse_recency"))
+    plans = (
+        _plan("lru", (b"recency-lru", 1, "cpu_primary", 0.2)),
+        _plan("reuse_recency", (b"recency-reuse", 2, "recompute", 0.8)),
+    )
+
+    tie = engine.select("cpu", "recency-tie", plans)
+    assert tie is not None and tie.expert == "lru"
+    assert engine.discard(tie.token)
+    engine._paired_advantages["cpu"][_BASE_V2] = 0.1
+    reuse = engine.select("cpu", "recency-reuse", plans)
+    assert reuse is not None and reuse.expert == "reuse_recency"
 
 
 def test_third_takeover_uses_the_configured_expert_name() -> None:

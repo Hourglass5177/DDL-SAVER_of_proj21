@@ -725,3 +725,23 @@ GPU-LRU 冻结固定点已完成，但它只是根因隔离实验，不是最终
 本轮已修复的反馈、fallback、SQL 与 GPU 隔离代码。下一步在相同 runner、同一物化 trace、同一资源和同一冻结 GPU
 诊断条件下运行一次 `reuse_prefix` 对照；之后必须恢复 SAVER 的 GPU victim 接管并修正其连续前缀语义，GPU-LRU
 冻结不得作为最终版本。
+
+## 2026-08-16 二专家原生基线结构修复
+
+已完成且不重做：CPU、SSD、GPU 三条 victim 路径不再由 resident index 伪造 LRU。CPU 先完成原生
+OrderedDict、backing、promotion 和完整 group 选择，SSD 以 catalog victims 为原生顺序，GPU 以两臂共享的
+copy-first last-copy 顺序为原生计划；Regret2 只在该计划与复用计划之间仲裁。resident index 只维护
+`reuse_prefix` 与 `reuse_recency` 候选。正式双专家取消 1/16 稀疏规划，零 paired advantage 选择 LRU，正值才由
+复用专家接管；正式 `regret2_two` 固定为 `LRU + reuse_prefix + recovery_cost_v2`。临时
+`regret2_recency` 与其除第二专家价值函数外完全相同，仅用于一次同条件选择，选择后删除落败专家与临时 arm。
+
+本地唯一聚焦验证覆盖 policy、SSD、feedback、resident index、arm 与 native runner，共 `323 passed, 20
+warnings`；相关源码 compileall 通过。旧 mixed-production LRU 工件使用过时的 scored physical 合同，不能冻结，
+因此本次在固定 WSS=576、n=800、GPU/CPU/SSD=160/192/224 上必须顺序运行一次当前 LRU、reuse-prefix 和
+reuse-recency。三臂共享同一物化请求、arrival、模型、资源和 SQL 策略。
+
+当前唯一任务：提交并同步该结构修复，然后执行上述三条 mixed-production 固定点。先要求输出、tier、排空和
+scored physical 均有效；专家选择依次比较连续物理复用率、外部 KV 访问延迟、总 token 吞吐和 mean TTFT。
+若连续物理复用率相差不足 0.5 个百分点，才使用后续指标裁决；完全相同则保留更简单且有历史证据的
+`reuse_prefix`。不追加 seed、rate、容量点或第三专家。选定后删除落败专家与临时 arm，再运行一次 LongDoc
+护栏；只有 winner 不合格时才运行 loser 一次。

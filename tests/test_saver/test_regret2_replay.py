@@ -64,16 +64,21 @@ def test_resident_index_reaches_complete_groups_beyond_oldest_64():
             ),
         )
 
-    plans = index.plans("cpu", 1, lambda _candidate: True)
-    assert plans is not None
-    lru, reuse_prefix = plans
-    assert lru.logical_content_ids == ("content-000",)
+    reuse_prefix = index.reuse_plan(
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
+    )
+    reuse_recency = index.reuse_plan(
+        "cpu", "reuse_recency", 1, lambda _candidate: True
+    )
+    assert reuse_prefix is not None
+    assert reuse_recency is not None
     assert reuse_prefix.logical_content_ids == ("content-095",)
+    assert reuse_recency.logical_content_ids == ("content-000",)
     assert index.state_summary()["tiers"]["cpu"] == {
         "member_groups": 96,
         "complete_groups": 96,
-        "lru_queue_entries": 96,
         "value_queue_entries": 96,
+        "recency_queue_entries": 96,
     }
 
 
@@ -128,8 +133,8 @@ def test_resident_index_plan_is_repeatable_and_non_destructive():
         return {
             expert: (list(queue._heap), dict(queue._positions))
             for expert, queue in (
-                ("lru", index._lru_heaps["cpu"]),
                 ("reuse_prefix", index._value_heaps["cpu"]),
+                ("reuse_recency", index._recency_heaps["cpu"]),
             )
         }
 
@@ -152,10 +157,10 @@ def test_resident_index_plan_is_repeatable_and_non_destructive():
         examined.append(candidate.logical_content_id)
         return candidate.logical_content_id != "illegal"
 
-    first = index.plan("cpu", "lru", 1, legal)
+    first = index.reuse_plan("cpu", "reuse_prefix", 1, legal)
     first_examined = list(examined)
     examined.clear()
-    second = index.plan("cpu", "lru", 1, legal)
+    second = index.reuse_plan("cpu", "reuse_prefix", 1, legal)
 
     assert first is not None
     assert first.logical_content_ids == ("selected",)
@@ -177,19 +182,19 @@ def test_resident_index_plan_is_repeatable_and_non_destructive():
     ) == clocks_before
 
     examined.clear()
-    exact = index.plan("cpu", "lru", 2, legal)
+    exact = index.reuse_plan("cpu", "reuse_prefix", 2, legal)
     assert exact is not None
     assert exact.logical_content_ids == ("oversize",)
     assert examined == ["oversize"]
 
     examined.clear()
-    assert index.plan("cpu", "lru", 4, legal) is None
+    assert index.reuse_plan("cpu", "reuse_prefix", 4, legal) is None
     assert examined == ["oversize", "illegal", "selected"]
     assert queue_state() == state_before
 
     examined.clear()
-    assert index.plan("cpu", "lru", 0, legal).candidates == ()
-    assert index.plan("cpu", "lru", -1, legal) is None
+    assert index.reuse_plan("cpu", "reuse_prefix", 0, legal).candidates == ()
+    assert index.reuse_plan("cpu", "reuse_prefix", -1, legal) is None
     assert examined == []
 
 
@@ -241,13 +246,15 @@ def test_resident_index_snapshot_legal_is_complete_filtered_repeatable_and_read_
                     for tier, queue in queues.items()
                 }
                 for queue_name, queues in (
-                    ("lru", index._lru_heaps),
                     ("value", index._value_heaps),
+                    ("recency", index._recency_heaps),
                 )
             },
         }
 
-    plans_before = index.plans("cpu", 1, lambda _candidate: True)
+    plans_before = index.reuse_plan(
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
+    )
     state_before = mutable_state()
     examined = []
 
@@ -262,12 +269,12 @@ def test_resident_index_snapshot_legal_is_complete_filtered_repeatable_and_read_
     second = index.snapshot_legal("cpu", legal)
 
     assert tuple(candidate.logical_content_id for candidate in first) == (
-        "first",
         "multi",
+        "first",
     )
-    assert first[0].physical_keys == ("first-key",)
-    assert first[1].physical_keys == ("multi-key-0", "multi-key-1")
-    assert first_examined == ["first", "multi", "filtered"]
+    assert first[0].physical_keys == ("multi-key-0", "multi-key-1")
+    assert first[1].physical_keys == ("first-key",)
+    assert first_examined == ["filtered", "multi", "first"]
     assert second == first
     assert examined == first_examined
     assert state_after_first == state_before
@@ -275,29 +282,23 @@ def test_resident_index_snapshot_legal_is_complete_filtered_repeatable_and_read_
 
     all_candidates = index.snapshot_legal("cpu", lambda _candidate: True)
     assert tuple(candidate.logical_content_id for candidate in all_candidates) == (
-        "first",
-        "multi",
         "filtered",
+        "multi",
+        "first",
     )
     assert index.snapshot_legal("unknown", lambda _candidate: True) == ()
     assert mutable_state() == state_before
 
-    plans_after = index.plans("cpu", 1, lambda _candidate: True)
+    plans_after = index.reuse_plan(
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
+    )
     assert plans_after == plans_before
 
 
-def test_resident_index_skips_value_plan_when_lru_is_impossible(monkeypatch):
+def test_resident_index_has_no_live_lru_plan():
     index = ResidentCandidateIndex()
-    calls = []
-
-    def plan(tier, expert, required_units, legal):
-        del tier, required_units, legal
-        calls.append(expert)
-
-    monkeypatch.setattr(index, "plan", plan)
-
-    assert index.plans("cpu", 1, lambda _candidate: True) is None
-    assert calls == ["lru"]
+    with pytest.raises(ValueError, match="unknown resident reuse expert"):
+        index.reuse_plan("cpu", "lru", 1, lambda _candidate: True)
 
 
 def _expected_recovery_snapshot(candidate, *, clean_serial=64):
@@ -533,14 +534,18 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
     default.publish_member(
         "cpu", "default", 0, "default-key", 1, ResidentValue()
     )
-    default_plans = default.plans("cpu", 1, lambda _candidate: True)
+    default_plan = default.reuse_plan(
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
+    )
+    default_recency = default.reuse_plan(
+        "cpu", "reuse_recency", 1, lambda _candidate: True
+    )
     default_summary = default.state_summary()
 
-    assert default_plans is not None
-    assert tuple(plan.expert for plan in default_plans) == (
-        "lru",
-        "reuse_prefix",
-    )
+    assert default_plan is not None
+    assert default_recency is not None
+    assert default_plan.expert == "reuse_prefix"
+    assert default_recency.expert == "reuse_recency"
     assert default.recovery_plan("cpu", 1, lambda _candidate: True) is None
     assert "recovery_event_sequence" not in default_summary
     assert "recovery_queue_entries" not in default_summary["tiers"]["cpu"]
@@ -548,9 +553,13 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
         default.update_recovery_metadata(
             "cpu", "default", ResidentRecoveryMetadata(fallback_cost=0.5)
         )
-    with pytest.raises(ValueError, match="unknown resident expert"):
-        default.plan("cpu", "not-an-expert", 1, lambda _candidate: True)
-    assert default.plans("cpu", 1, lambda _candidate: True) == default_plans
+    with pytest.raises(ValueError, match="unknown resident reuse expert"):
+        default.reuse_plan(
+            "cpu", "not-an-expert", 1, lambda _candidate: True
+        )
+    assert default.reuse_plan(
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
+    ) == default_plan
     assert default.state_summary() == default_summary
 
     index = ResidentCandidateIndex(enable_expected_recovery=True)
@@ -561,8 +570,8 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
     lru_value_state = {
         name: (tuple(queue._heap), dict(queue._positions))
         for name, queue in (
-            ("lru", index._lru_heaps["cpu"]),
             ("value", index._value_heaps["cpu"]),
+            ("recency", index._recency_heaps["cpu"]),
         )
     }
     base_clocks = (
@@ -589,18 +598,20 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
 
     assert plan is not None
     assert plan.logical_content_ids == ("known",)
-    binary_plans = index.plans("cpu", 1, lambda _candidate: True)
-    assert binary_plans is not None
-    assert tuple(item.expert for item in binary_plans) == (
-        "lru",
-        "reuse_prefix",
+    binary_prefix = index.reuse_plan(
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
+    binary_recency = index.reuse_plan(
+        "cpu", "reuse_recency", 1, lambda _candidate: True
+    )
+    assert binary_prefix is not None
+    assert binary_recency is not None
     assert index.recovery_event_sequence == 2
     assert {
         name: (tuple(queue._heap), dict(queue._positions))
         for name, queue in (
-            ("lru", index._lru_heaps["cpu"]),
             ("value", index._value_heaps["cpu"]),
+            ("recency", index._recency_heaps["cpu"]),
         )
     } == lru_value_state
     assert (
