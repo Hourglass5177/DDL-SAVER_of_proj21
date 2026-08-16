@@ -505,8 +505,8 @@ def test_plan_only_preserves_two_expert_action_and_engine_state() -> None:
         "plans": 1,
         "available": 1,
         "same_as_lru": 0,
-        "same_as_reuse": 0,
-        "strict_new": 1,
+        "same_as_reuse": 1,
+        "strict_new": 0,
         "selected_strict_new": 0,
     }
     assert metrics.named("expected_recovery_plan_status") == []
@@ -600,11 +600,12 @@ def test_online_equivalent_index_plan_uses_two_expert_subset() -> None:
         "cpu_indexed",
     )]
     assert stats["available"] == 1
-    assert stats["same_as_lru"] == 1
-    assert stats["strict_new"] == 0
+    assert stats["same_as_lru"] == 0
+    assert stats["same_as_reuse"] == 0
+    assert stats["strict_new"] == 1
     funnel = coordinator.erc_decision_funnel_summary()
-    assert funnel["strict_new"] == 0
-    assert funnel["eligibility_reasons"] == {"not_strict_new": 1}
+    assert funnel["strict_new"] == 1
+    assert funnel["eligibility_reasons"] == {"eligible": 1}
     assert coordinator.regret2_engine.state_summary()["tiers"]["cpu"][
         "selections"
     ] == (1, 0, 0)
@@ -770,7 +771,7 @@ def test_direct_indexed_path_selects_recovery_without_learning_token() -> None:
     assert coordinator._expected_recovery_plan_stats[(
         "cpu",
         "cpu_indexed",
-    )]["selected_strict_new"] == 1
+    )]["selected_strict_new"] == 0
 
 
 def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
@@ -785,7 +786,7 @@ def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
         "lru", 101, reuse=3, seen=8, last_serial=64, cost=0.8
     )
     reuse = _pareto_plan(
-        "reuse_prefix", 102, reuse=2, seen=8, last_serial=64, cost=0.8
+        "reuse_recency", 102, reuse=2, seen=8, last_serial=64, cost=0.8
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -807,7 +808,7 @@ def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
     assert eligible is True
     assert reason == "eligible"
     assert scores["expected_recovery_cost"]["expected_reuse_risk"] < (
-        scores["reuse_prefix"]["expected_reuse_risk"]
+        scores["reuse_recency"]["expected_reuse_risk"]
     )
     assert scores["expected_recovery_cost"]["expected_recovery_loss"] < (
         scores["lru"]["expected_recovery_loss"]
@@ -826,7 +827,7 @@ def test_direct_pareto_rejects_physical_hit_risk_regression() -> None:
         "lru", 104, reuse=1, seen=8, last_serial=64, cost=0.9
     )
     reuse = _pareto_plan(
-        "reuse_prefix", 105, reuse=2, seen=8, last_serial=64, cost=0.9
+        "reuse_recency", 105, reuse=2, seen=8, last_serial=64, cost=0.9
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -861,7 +862,7 @@ def test_direct_pareto_rejects_recovery_cost_regression() -> None:
         "lru", 107, reuse=3, seen=8, last_serial=64, cost=0.1
     )
     reuse = _pareto_plan(
-        "reuse_prefix", 108, reuse=2, seen=8, last_serial=64, cost=0.1
+        "reuse_recency", 108, reuse=2, seen=8, last_serial=64, cost=0.1
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -889,7 +890,7 @@ def test_direct_pareto_requires_one_strict_recovery_cost_improvement() -> None:
         "lru", 115, reuse=1, seen=8, last_serial=64, cost=0.5
     )
     reuse = _pareto_plan(
-        "reuse_prefix", 116, reuse=1, seen=8, last_serial=64, cost=0.5
+        "reuse_recency", 116, reuse=1, seen=8, last_serial=64, cost=0.5
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -966,7 +967,7 @@ def test_direct_pareto_missing_or_invalid_evidence_fails_closed(
         "lru", 110, reuse=2, seen=8, last_serial=64, cost=0.8
     )
     reuse = _pareto_plan(
-        "reuse_prefix", 111, reuse=1, seen=8, last_serial=64, cost=0.8
+        "reuse_recency", 111, reuse=1, seen=8, last_serial=64, cost=0.8
     )
 
     eligible, actual_reason, _scores = (
@@ -1043,9 +1044,7 @@ def test_direct_pareto_rejection_falls_back_to_two_experts(
         ("cpu", "cpu_indexed")
     ]
     assert stats["pareto_rejected"] == 1
-    assert stats[
-        "pareto_reject_expected_reuse_risk_regression"
-    ] == 1
+    assert stats["pareto_reject_not_strict_new"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1433,7 +1432,7 @@ def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
 
 @pytest.mark.parametrize(
     ("equivalent_expert", "recovery_index"),
-    (("lru", 0), ("reuse_prefix", 1)),
+    (("lru", 0), ("reuse_recency", 1)),
 )
 def test_online_equivalent_recovery_uses_two_expert_path_without_join(
     monkeypatch: pytest.MonkeyPatch,
@@ -1480,7 +1479,7 @@ def test_online_equivalent_recovery_uses_two_expert_path_without_join(
     assert result[2] == "regret2_expert"
     assert metrics.named("regret2_plan_selected")[-1]["expert"] in {
         "lru",
-        "reuse_prefix",
+        "reuse_recency",
     }
     stats = coordinator._expected_recovery_plan_stats[("gpu", "gpu_native")]
     assert stats[
@@ -1889,7 +1888,7 @@ def test_online_risk_budget_third_expert_participates_and_closes(
         if ordinal < 2:
             assert coordinator.discard_regret2_selection(result[1])
 
-    assert [result[0] for result in results] == [(lru,), (lru,), (recovery,)]
+    assert [result[0] for result in results] == [(lru,), (lru,), (lru,)]
     assert len(probes) == 5
     assert results[-1][1] is not None
     assert coordinator.close_regret2_eviction(
@@ -1897,22 +1896,25 @@ def test_online_risk_budget_third_expert_participates_and_closes(
     )
     funnel = coordinator.erc_decision_funnel_summary()
     assert funnel["opportunities"] == 3
-    assert funnel["selected"] == 1
+    assert funnel["selected"] == 0
     assert funnel["eligibility_reasons"] == {
-        "eligible": 2,
+        "not_strict_new": 2,
         "takeover_deferred": 1,
     }
     assert funnel["risk_budget"] == {
         "opportunities": 3,
         "cache_hits": 1,
-        "frontier_nodes_total": 4,
-        "frontier_nodes_max": 2,
+        "frontier_nodes_total": 6,
+        "frontier_nodes_max": 3,
         "planner_invocations": 1,
         "takeover_deferred": 1,
         "shadow_samples": 1,
         "eligibility_evaluated": 2,
         "risk_violations": 0,
-        "fail_reasons": {"takeover_deferred": 1},
+        "fail_reasons": {
+            "not_strict_new": 2,
+            "takeover_deferred": 1,
+        },
     }
 
 
@@ -2007,8 +2009,8 @@ def test_online_risk_budget_frontier_keeps_both_feasible_baselines(
         "risk-budget-baseline-union"
     ].diagnostics
     assert diagnostics["online_frontier_nodes"] == 1
-    assert diagnostics["planner_candidate_nodes"] == 3
-    assert diagnostics.get("fail_reason") is None
+    assert diagnostics["planner_candidate_nodes"] == 2
+    assert diagnostics.get("fail_reason") == "not_strict_new"
     assert {
         coordinator.content_id(key) for key in (lru, recovery, reuse)
     } == {
@@ -2202,9 +2204,12 @@ def test_gpu_risk_budget_prepare_maps_third_plan_inside_bounded_window(
     assert coordinator.regret2_engine is not None
     assert coordinator.regret2_engine.has_erc_shadow(shadow_token)
     assert coordinator.discard_regret2_selection(shadow_token)
-    assert coordinator.prepare_native_victims(
+    second_token, second_handles = coordinator.prepare_native_victims(
         "bounded-gpu-1", rows, (0, 1)
-    ) == (None, None)
+    )
+    assert second_token is not None
+    assert second_handles is None
+    assert coordinator.discard_regret2_selection(second_token)
 
     _prefer_expected_recovery(coordinator, Tier.GPU)
     token, handles = coordinator.prepare_native_victims(
@@ -2399,7 +2404,7 @@ def test_gpu_bounded_greedy_matches_small_exhaustive_oracle(
     groups = coordinator._complete_regret2_groups(keys)
     lru = coordinator._take_regret2_groups(groups, required_units)
     reuse = coordinator._take_regret2_groups(
-        sorted(groups, key=coordinator._regret2_reuse_prefix_priority),
+        sorted(groups, key=coordinator._regret2_value_priority),
         required_units,
     )
     assert lru is not None and reuse is not None

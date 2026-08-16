@@ -213,7 +213,7 @@ def _gate_expected_recovery_direct_pareto(
     scores: dict[str, dict[str, float]] = {}
     for name, plan in (
         ("lru", lru),
-        ("reuse_prefix", reuse),
+        ("reuse_recency", reuse),
         ("expected_recovery_cost", recovery),
     ):
         score, error = _score_expected_recovery_plan(
@@ -227,7 +227,7 @@ def _gate_expected_recovery_direct_pareto(
         }
 
     candidate = scores["expected_recovery_cost"]
-    baselines = (scores["lru"], scores["reuse_prefix"])
+    baselines = (scores["lru"], scores["reuse_recency"])
 
     def no_worse(field: str, baseline: dict[str, float]) -> bool:
         candidate_value = candidate[field]
@@ -1814,7 +1814,7 @@ class SAVERPolicyCoordinator:
                 tuple(snapshot(candidate) for candidate in lru.candidates),
             )
             reuse_snapshot_plan = ExpectedRecoveryPlan(
-                "reuse_prefix",
+                "reuse_recency",
                 tuple(snapshot(candidate) for candidate in reuse.candidates),
             )
         except (TypeError, ValueError):
@@ -2783,7 +2783,7 @@ class SAVERPolicyCoordinator:
                     "lru", tuple(snapshot(group) for group in partition_lru)
                 )
                 reuse_plan = ExpectedRecoveryPlan(
-                    "reuse_prefix",
+                    "reuse_recency",
                     tuple(snapshot(group) for group in partition_reuse),
                 )
                 part_diagnostics: dict[str, Any] = {}

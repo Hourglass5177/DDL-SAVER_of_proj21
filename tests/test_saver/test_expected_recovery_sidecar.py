@@ -141,7 +141,7 @@ def test_gpu_agree_and_disagree_snapshots_and_exact_actions(
     assert len(snapshot["candidates"]) == 3
     assert len(fallback_calls) == 3
     assert len(set(fallback_calls)) == 3
-    assert snapshot["baseline_expert"] in {"lru", "reuse_prefix"}
+    assert snapshot["baseline_expert"] in {"lru", "reuse_recency"}
 
     rows = tuple((index, 100 + index, key) for index, key in enumerate(selected))
     coordinator.close_native_victims(
