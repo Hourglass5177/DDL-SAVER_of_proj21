@@ -1230,8 +1230,8 @@ def test_continuous_prefix_feedback_keeps_tier_budgets_isolated() -> None:
     }
 
 
-def test_continuous_prefix_preserves_batch_split_action_clock_equivalence() -> None:
-    def run(*, batched: bool) -> dict[str, object]:
+def test_continuous_prefix_staging_order_preserves_action_clock() -> None:
+    def run(*, reverse_staging: bool) -> dict[str, object]:
         engine = Regret2Engine(
             loss_semantics="continuous_prefix_v1", block_tokens=16
         )
@@ -1256,44 +1256,141 @@ def test_continuous_prefix_preserves_batch_split_action_clock_equivalence() -> N
             _select_and_close(engine, f"{name}-action", plans)
             engine.finish_request(f"{name}-action", commit_allowed=True)
 
-        reversed_actions = tuple(reversed(actions))
-        feedback_groups = (
-            (reversed_actions,)
-            if batched
-            else tuple((action,) for action in reversed_actions)
+        staged = tuple(reversed(actions)) if reverse_staging else actions
+        for name, position, epoch in staged:
+            assert engine.observe_access(
+                "feedback",
+                f"{name}-gap".encode(),
+                source="recompute",
+                cost=1.0,
+                epoch=epoch,
+                access_tier="gpu",
+                logical_position=position,
+            ) == 1
+        engine.finish_request(
+            "feedback",
+            commit_allowed=True,
+            reusable_prefix_blocks=8,
         )
-        for index, group in enumerate(feedback_groups):
-            request_id = f"feedback-{index}"
-            for name, position, epoch in group:
-                assert engine.observe_access(
-                    request_id,
-                    f"{name}-gap".encode(),
-                    source="recompute",
-                    cost=1.0,
-                    epoch=epoch,
-                    access_tier="gpu",
-                    logical_position=position,
-                ) == 1
-            engine.finish_request(
-                request_id,
-                commit_allowed=True,
-                reusable_prefix_blocks=8,
-            )
-        return engine.state_summary()["tiers"]["gpu"]
+        return engine.state_summary()
 
-    batched = run(batched=True)
-    split = run(batched=False)
+    batched = run(reverse_staging=False)
+    split = run(reverse_staging=True)
+    batched_tier = batched["tiers"]["gpu"]
+    split_tier = split["tiers"]["gpu"]
 
-    batched_budget = batched["paired_advantage_budget"][_BASE_V2]
-    split_budget = split["paired_advantage_budget"][_BASE_V2]
+    batched_budget = batched_tier["paired_advantage_budget"][_BASE_V2]
+    split_budget = split_tier["paired_advantage_budget"][_BASE_V2]
     assert batched_budget == pytest.approx(split_budget)
-    assert batched["paired_advantage_updates"] == split[
+    assert batched_tier["paired_advantage_updates"] == split_tier[
         "paired_advantage_updates"
     ] == {_BASE_V2: 2}
     assert batched_budget == pytest.approx(
         {
+            "primary_tokens": 96.0 * (63.0 / 64.0),
+            "recovery_cost": 0.25 * (63.0 / 64.0) + 0.25,
+        }
+    )
+    assert batched["continuous_prefix_loss_tokens"] == 96.0
+    assert split["continuous_prefix_loss_tokens"] == 96.0
+
+
+def test_continuous_prefix_accumulates_independent_feedback_requests() -> None:
+    engine = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    actions = (("first", 2, 1), ("second", 4, 5))
+    for name, _position, epoch in actions:
+        plans = (
+            _plan(
+                "lru",
+                (f"{name}-gap".encode(), epoch, "recompute", 1.0),
+                (f"{name}-lru-2".encode(), epoch + 1, "recompute", 1.0),
+                (f"{name}-lru-3".encode(), epoch + 2, "recompute", 1.0),
+                (f"{name}-lru-4".encode(), epoch + 3, "recompute", 1.0),
+            ),
+            _plan(
+                "reuse_prefix",
+                (f"{name}-retained".encode(), epoch + 2, "recompute", 1.0),
+                (f"{name}-reuse-2".encode(), epoch + 4, "recompute", 1.0),
+                (f"{name}-reuse-3".encode(), epoch + 5, "recompute", 1.0),
+                (f"{name}-reuse-4".encode(), epoch + 6, "recompute", 1.0),
+            ),
+        )
+        _select_and_close(engine, f"{name}-action", plans)
+        engine.finish_request(f"{name}-action", commit_allowed=True)
+
+    for index, (name, position, epoch) in enumerate(reversed(actions)):
+        request_id = f"feedback-{index}"
+        assert engine.observe_access(
+            request_id,
+            f"{name}-gap".encode(),
+            source="recompute",
+            cost=1.0,
+            epoch=epoch,
+            access_tier="gpu",
+            logical_position=position,
+        ) == 1
+        engine.finish_request(
+            request_id,
+            commit_allowed=True,
+            reusable_prefix_blocks=8,
+        )
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert summary["continuous_prefix_loss_tokens"] == 160.0
+    assert tier["paired_advantage_updates"] == {_BASE_V2: 2}
+    assert tier["paired_advantage_budget"][_BASE_V2] == pytest.approx(
+        {
             "primary_tokens": 96.0 * (63.0 / 64.0) + 64.0,
             "recovery_cost": 0.25 * (63.0 / 64.0) + 0.25,
+        }
+    )
+
+
+def test_continuous_prefix_equal_cut_uses_latest_action_owner() -> None:
+    engine = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    for name, epoch in (("first", 1), ("second", 3)):
+        plans = (
+            _plan(
+                "lru",
+                (f"{name}-gap".encode(), epoch, "recompute", 1.0),
+            ),
+            _plan(
+                "reuse_prefix",
+                (f"{name}-retained".encode(), epoch + 1, "recompute", 1.0),
+            ),
+        )
+        _select_and_close(engine, f"{name}-action", plans)
+        engine.finish_request(f"{name}-action", commit_allowed=True)
+
+    for name, epoch in (("first", 1), ("second", 3)):
+        assert engine.observe_access(
+            "feedback",
+            f"{name}-gap".encode(),
+            source="recompute",
+            cost=1.0,
+            epoch=epoch,
+            access_tier="gpu",
+            logical_position=2,
+        ) == 1
+    engine.finish_request(
+        "feedback",
+        commit_allowed=True,
+        reusable_prefix_blocks=8,
+    )
+
+    summary = engine.state_summary()
+    tier = summary["tiers"]["gpu"]
+    assert summary["continuous_prefix_loss_tokens"] == 96.0
+    assert tier["paired_advantage_updates"] == {_BASE_V2: 2}
+    assert tier["paired_advantage_budget"][_BASE_V2] == pytest.approx(
+        {
+            "primary_tokens": 96.0,
+            "recovery_cost": 1.0 * (63.0 / 64.0) + 1.0,
         }
     )
 

@@ -1932,7 +1932,14 @@ class Regret2Engine:
         pair_specs = self._paired_specs()
         continuous_actions: dict[
             tuple[int, str],
-            dict[str, Any],
+            tuple[_AppliedDecision, _ContinuousPairedAdvantage],
+        ] = {}
+        continuous_action_primary_known: dict[tuple[int, str], bool] = {}
+        continuous_scopes: dict[str, int | None] = {}
+        continuous_primary_known: dict[str, bool] = {}
+        continuous_cut_owners: dict[
+            str,
+            dict[int, tuple[int, tuple[int, str]]],
         ] = {}
         for event_index, (event, action) in enumerate(committed):
             event_active_losses = effective_active_losses[event_index]
@@ -1980,23 +1987,22 @@ class Regret2Engine:
                 continue
             if action.loss_semantics == "continuous_prefix_v1":
                 action_key = (event.token, action.tier)
-                continuous = continuous_actions.setdefault(
+                continuous_action = continuous_actions.setdefault(
                     action_key,
-                    {
-                        "action": action,
-                        "scope": event.reusable_prefix_blocks,
-                        "cuts": [
-                            event.reusable_prefix_blocks,
-                            event.reusable_prefix_blocks,
-                        ],
-                        "cost_delta": 0.0,
-                        "primary_known": (
-                            event.reusable_prefix_blocks is not None
-                        ),
-                    },
+                    (action, _ContinuousPairedAdvantage()),
+                )
+                continuous_action_primary_known.setdefault(
+                    action_key, event.reusable_prefix_blocks is not None
+                )
+                continuous_scopes.setdefault(
+                    action.tier, event.reusable_prefix_blocks
+                )
+                continuous_primary_known.setdefault(
+                    action.tier, event.reusable_prefix_blocks is not None
                 )
                 if event.reusable_prefix_blocks is None:
-                    continuous["primary_known"] = False
+                    continuous_action_primary_known[action_key] = False
+                    continuous_primary_known[action.tier] = False
                 candidate_experts = action.candidates[
                     event.logical_content_id
                 ].experts
@@ -2004,7 +2010,7 @@ class Regret2Engine:
                 if event_active_losses is not None and (
                     lru in candidate_experts or reuse in candidate_experts
                 ):
-                    continuous["cost_delta"] += (
+                    continuous_action[1].cost += (
                         event_active_losses[lru]
                         - event_active_losses[reuse]
                     )
@@ -2016,13 +2022,28 @@ class Regret2Engine:
                             event.logical_position is None
                             or event.reusable_prefix_blocks is None
                         ):
-                            continuous["primary_known"] = False
+                            continuous_action_primary_known[action_key] = False
+                            continuous_primary_known[action.tier] = False
                             continue
-                        current_cut = continuous["cuts"][expert]
-                        continuous["cuts"][expert] = min(
-                            current_cut,
-                            event.logical_position,
+                        owners = continuous_cut_owners.setdefault(
+                            action.tier, {}
                         )
+                        current = owners.get(expert)
+                        if (
+                            current is None
+                            or event.logical_position < current[0]
+                            or (
+                                event.logical_position == current[0]
+                                and action.paired_applied_seq
+                                > continuous_actions[current[1]][
+                                    0
+                                ].paired_applied_seq
+                            )
+                        ):
+                            owners[expert] = (
+                                event.logical_position,
+                                action_key,
+                            )
             if event_active_losses is not None:
                 active_participants_by_tier[tier_index].update(
                     action.participants
@@ -2086,28 +2107,28 @@ class Regret2Engine:
                             pair_name,
                             deltas[pair_name],
                         )
-        for continuous in sorted(
-            continuous_actions.values(),
-            key=lambda item: item["action"].paired_applied_seq,
-        ):
-            if not continuous["primary_known"]:
+        lru, reuse = self._paired_base_indices()
+        for tier, scope in continuous_scopes.items():
+            if not continuous_primary_known[tier]:
                 continue
-            scope = continuous["scope"]
             assert scope is not None
-            lru, reuse = self._paired_base_indices()
-            lru_loss = max(0, scope - continuous["cuts"][lru]) * (
-                self._block_tokens
-            )
-            reuse_loss = max(0, scope - continuous["cuts"][reuse]) * (
-                self._block_tokens
-            )
-            self._continuous_prefix_loss += lru_loss + reuse_loss
+            owners = continuous_cut_owners.get(tier, {})
+            for expert, sign in ((lru, 1.0), (reuse, -1.0)):
+                owner = owners.get(expert)
+                cut = scope if owner is None else owner[0]
+                loss = max(0, scope - cut) * self._block_tokens
+                self._continuous_prefix_loss += loss
+                if owner is not None:
+                    continuous_actions[owner[1]][1].primary += sign * loss
+        for action_key, (action, delta) in sorted(
+            continuous_actions.items(),
+            key=lambda item: item[1][0].paired_applied_seq,
+        ):
+            if not continuous_action_primary_known[action_key]:
+                continue
             self._update_continuous_paired_action_clock(
-                continuous["action"],
-                _ContinuousPairedAdvantage(
-                    primary=float(lru_loss - reuse_loss),
-                    cost=float(continuous["cost_delta"]),
-                ),
+                action,
+                delta,
             )
         updates = sum(feedback_tier_updates)
 

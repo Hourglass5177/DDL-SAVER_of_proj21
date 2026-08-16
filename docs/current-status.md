@@ -837,3 +837,11 @@ Chat、Tool Agent、Coding Repository Agent 与 Shared-prefix Fan-out 两臂锚�
 LongDoc 与 Mixed 继续继承已闭合工件。下一步在八个业务场景锚点齐全后一次性做结构性归因，只对能改变容量边界
 结论的策略根因改动，再选择容量轴点。停止条件是任一运行出现真实输出、tier、排空或物理归因失败；此时保留该
 failure 并先修根因，不追加参数矩阵。
+
+静态结构审计还确认了 `continuous_prefix_v1` 的请求内重复归因：同一 feedback request 的多个历史 action
+分别计算完整 `scope-cut`，会把已经被更早缺口遮蔽的后续后缀再次计入 primary loss。当前实现改为按 tier/expert
+只取请求内全局最早 cut，并把两侧 loss 分别归给对应 owner action；恢复成本仍按 action 累加，action clock、
+decay、阈值与 `reuse_prefix` 排序不变，也不增加常驻状态。两个独立 feedback request 仍各自计损；原先把一个
+请求与两个请求比较的测试已改为同 request 的 staging-order 等价测试。完整 Regret2 v2 文件回归为 `79 passed`。
+正在运行的五场景矩阵仍使用修复前候选，只作为该缺陷的跨场景诊断；其 LRU 数据面未变，可冻结复用，去重后的
+SAVER 只复测会改变结论的场景。
