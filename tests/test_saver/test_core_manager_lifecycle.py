@@ -581,6 +581,10 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
         (request.request_id, 1, False),
     ]
 
+    request.num_preemptions = 0
+    assert connector.get_num_new_matched_tokens(request, 32) == (64, True)
+    assert manager.positions[-1] == (request.request_id, 1, True)
+
 
 def test_connector_passes_terminal_disposition_to_cpu_policy():
     calls = []

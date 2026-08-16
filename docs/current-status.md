@@ -576,3 +576,9 @@ reducer 现以 initial external 的最小 full-prefix 位置补全该边界；�
 terminal 快照可能位于外部恢复之前或之后，因此有 initial external 时不再拿该快照做重叠判断；没有 external 时
 仍使用 terminal 快照。下一步在已有 `lru-v4` 原始工件上离线重算；通过后提交同步，并复用该合格 LRU，只运行
 同输入 `regret2_two`。
+
+第二次离线重算发现 terminal 快照本身仍有 3 个 warmup 请求高于真实 token LCP；原始事件证明它们没有抢断。
+根因是 connector 曾用 `PrefillStats` 是否已经挂载判断 initial prefill：首次 lookup retry 时该对象可能尚未挂载，
+于是没有保存真正的首值，后续请求内 KV 已可见时才保存。scheduler 只会在 request computed tokens 为零时调用该
+hook，因此现直接以 `num_preemptions == 0` 区分 initial 与抢断恢复。它同时使唯一一条陈旧 promotion scan 从首次
+lookup 就获得正确 base。下一步聚焦回归后重跑一次 LRU；旧 `lru-v4` 保留为该测量根因证据，不再离线推断正式值。

@@ -46,9 +46,10 @@ class SAVEROffloadingConnector(OffloadingConnector):
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
-        initial_prefill = (
-            request.prefill_stats is not None and request.num_preemptions == 0
-        )
+        # The scheduler calls this hook only while the request has no computed
+        # tokens.  PrefillStats may be attached after an earlier lookup retry,
+        # so preemption state is the stable initial-vs-resume discriminator.
+        initial_prefill = request.num_preemptions == 0
         if self.connector_scheduler.active_kv_streaming:
             group_config = self.connector_scheduler.config.kv_group_configs[0]
             manager = self.connector_scheduler.manager
