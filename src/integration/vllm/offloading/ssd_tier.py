@@ -1797,6 +1797,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if pending.direction == "store":
                     skipped = set(outcome.resource_skipped_keys)
                     intentional_skipped = set(outcome.intentional_skipped_keys)
+                    if intentional_skipped:
+                        self._coordinator.consume_urgent_backing(
+                            pending.keys[key_id]
+                            for key_id in intentional_skipped
+                        )
                     cancelled = str(outcome.failure_code).lower() in {
                         "canceled",
                         "cancelled",

@@ -588,3 +588,8 @@ LCP，560 个 scored 请求无超界。runner 过去让全请求 physical fail-f
 现改为保留逐请求 invalid 证据，同时由 scored reducer 独立验证正式请求；正式运行资格只要求 scored physical，
 不再要求包含 warmup 的诊断汇总也全有效。下一步用 `lru-v5` 原始工件离线重算；若 scored 有效则冻结该 LRU，
 不再重跑，直接运行同输入双专家。
+
+首个 mixed 双专家 800 个 terminal 全部完成，但 quiescence 超时。末尾事件精确闭合为同 2 个 urgent CPU blocks
+在 SSD 满时被 last-copy admission intentional-skip 后立即重提：20,000 余次提交均 `attempted=0/completed=0`。
+放置选择本身正确，缺陷是 intentional-skip 完成路径没有消费该次 urgent 标记。现于 SSD completion 清除这些
+标记；后续真实访问仍可重新请求 backing。下一步聚焦回归，并只复跑这条原失败的双专家命令；LRU 继续冻结。

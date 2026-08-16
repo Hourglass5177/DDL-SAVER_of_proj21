@@ -672,6 +672,9 @@ def test_last_copy_admission_all_skip_is_success_without_payload_io(
         gpu_resident.clear()
         assert coordinator.gpu_is_ready(incoming) is False
         gpu_resident.add(incoming)
+        coordinator.mark_cpu_resident(incoming, True)
+        coordinator.request_urgent_backing([incoming])
+        assert coordinator.urgent_backing_keys() == (incoming,)
         monkeypatch.setattr(
             tier._executor,
             "submit_batch",
@@ -686,6 +689,7 @@ def test_last_copy_admission_all_skip_is_success_without_payload_io(
         assert tier.stats()["pending_jobs"] == 0
         assert tier.stats()["pending_write_bytes"] == 0
         assert coordinator._states[incoming].ssd_backing_attempts == 0
+        assert coordinator.urgent_backing_keys() == ()
         events = [
             json.loads(line)
             for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
