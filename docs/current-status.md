@@ -632,3 +632,13 @@ physical 门槛则立即停止该候选，不调衰减常数、不追加矩阵�
 当前唯一候选改为反馈目标对齐：保持同一 `reuse_recency` 动作空间，将正式双专家 loss 从
 `recovery_cost_v2` 切换为 `physical_hit_cost_v3`，优先惩罚物理丢失，再比较恢复成本。固定点、baseline、
 收益门槛和 guardrail 继续沿用 mixed WSS=576；不满足 physical 门槛则停止策略层迭代并冻结 LRU-safe 方案。
+
+`physical_hit_cost_v3` mixed `regret2_two-v6` 的 scored physical 为 `382944/680608=56.26%`，比 v5 再提升
+`1.45` 个百分点，但仍比冻结 LRU 低 `1.27` 个百分点；总 token 吞吐 `5220.05 token/s`（相对 LRU
+`-0.05%`），mean TTFT `619.53 ms`（相对 LRU `+21.40%`），外部访问 `1286.15 us/block`（相对
+LRU `+46.22%`）。tier 与 quiescence 通过，但 output probe 因目标请求未观察到复用而不合格。反馈目标对齐
+方向有效但不足以晋级；正式结果不可引用为合格收益。
+
+不再调整反馈参数或重复 mixed。剩余结构根因是逐块复用价值没有表达 APC 连续前缀价值；下一步只允许一个轻量
+prefix-value 专家候选，禁止启用已证伪的重型 online closure index。若该候选不能同时恢复 mixed physical 与
+output 资格，停止 live takeover，冻结 LRU-safe 方案并转入场景矩阵收尾。
