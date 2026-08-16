@@ -602,3 +602,12 @@ LCP，560 个 scored 请求无超界。runner 过去让全请求 physical fail-f
 Git 定位到近期 `1682012` 将 resident reuse priority 的 `-token_start` 从第三键提升为第一键，使专家无条件全局
 suffix-first，复用次数和请求覆盖只在深度相同时生效。当前候选恢复原始 value-first 排序：低复用、低覆盖优先，
 深度只作同价值 tie-break。只再运行一次 mixed 双专家；若仍低于冻结 LRU，停止该专家并冻结为 LRU fallback。
+
+value-first `regret2_two-v3` 全部资格通过，但仍不合格：scored physical
+`363728/680608=53.44%`，相对冻结 LRU `57.53%` 低 `4.09` 个百分点（相对 `-7.11%`）；总 token 吞吐
+`5210.02` vs `5222.60 token/s`（`-0.24%`）；外部 KV 访问延迟 `991.53` vs `879.63 us/block`
+（`+12.72%`）；mean TTFT `733.50` vs `510.34 ms`（`+43.73%`）。value-first 将 CPU reuse 接管从
+235 次降至 27 次并明显恢复 physical，证明 suffix-first 是近期结构回归；但剩余 27 次接管仍无净收益。
+按预注册停止条件，不再调整 reuse 阈值、排序或采样率。当前 reuse expert 停止晋级，下一步冻结其 live takeover，
+保留 transactional feedback 与 LRU fallback，再选择新的第二专家；现有 mixed 与 LongDoc 作为替代专家的退化
+护栏，不为候选重写场景。
