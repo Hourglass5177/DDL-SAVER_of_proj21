@@ -19,8 +19,8 @@ allocator 和 manager 执行动作。只有候选已从policy map移除后才改
 当前vLLM CPU allocator随后把该`BlockStatus`追加到free list；这条追加路径不失败。上述闭环描述的是策略
 所有权边界，不把它夸大为独立的物理allocator成功回执。
 
-`regret2_two` 为每个 tier 维护 LRU 与 reuse-recency 两个专家。后者用在线观测的复用概率与访问时效联合排序，
-历史复用信用按请求间隔自然衰减，避免热点漂移后长期滞留。策略拥有增量 resident index，但 index 只记录逻辑内容、
+`regret2_two` 为每个 tier 维护 LRU 与 prefix-value 两个专家。后者联合在线复用概率、最近一次完整请求中该块
+覆盖的连续后继长度与访问时效，历史复用信用按请求间隔自然衰减。策略拥有增量 resident index，但 index 只记录逻辑内容、
 完整 group、LRU/value 优先级和 tier，不记录物理 slot 或 block ID。两个专家只有形成相同释放单位的完整终态计划时才进入
 选择；manager 返回的实际应用逻辑 group 必须与选择闭合。exact applied 后立即建立 provisional action；action request
 clean 才允许提交、abort 删除动作。其他 request 的完整 access 形成 factual 或动作时 fallback counterfactual，feedback

@@ -642,3 +642,8 @@ LRU `+46.22%`）。tier 与 quiescence 通过，但 output probe 因目标请求
 不再调整反馈参数或重复 mixed。剩余结构根因是逐块复用价值没有表达 APC 连续前缀价值；下一步只允许一个轻量
 prefix-value 专家候选，禁止启用已证伪的重型 online closure index。若该候选不能同时恢复 mixed physical 与
 output 资格，停止 live takeover，冻结 LRU-safe 方案并转入场景矩阵收尾。
+
+轻量 `prefix_value` 已替换 `reuse_recency`，不保留旧专家兼容路径。clean request 在原有 resident refresh 循环中
+记录每个块最近一次完整前缀内的后继 block 数；专家按“平滑复用概率 × 连续后继覆盖 × 时效”排序，仍使用增量
+heap，不维护全局 chain 图或扫描 resident 表。正式双专家相关 249 项测试与新增 prefix-value 发布/排序测试通过。
+下一步只运行一次同 mixed 固定点；门槛与停止条件不变。

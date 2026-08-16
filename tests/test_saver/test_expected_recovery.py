@@ -18,7 +18,7 @@ from src.saver.engine.expected_recovery import (
     evaluate_expected_recovery_events,
 )
 
-EXPERTS = ("lru", "reuse_recency", "expected_recovery_cost")
+EXPERTS = ("lru", "prefix_value", "expected_recovery_cost")
 
 
 def _candidate(
@@ -55,7 +55,7 @@ def _plans(
 ) -> tuple[ExpectedRecoveryPlan, ...]:
     return (
         ExpectedRecoveryPlan("lru", lru),
-        ExpectedRecoveryPlan("reuse_recency", reuse),
+        ExpectedRecoveryPlan("prefix_value", reuse),
         ExpectedRecoveryPlan("expected_recovery_cost", erc),
     )
 
@@ -208,7 +208,7 @@ def test_shadow_action_rejects_apply_and_shared_snapshot_mismatch() -> None:
     with pytest.raises(ValueError, match="inconsistent snapshot"):
         _action(2, 2, inconsistent)
 
-    with pytest.raises(ValueError, match="must be lru or reuse_recency"):
+    with pytest.raises(ValueError, match="must be lru or prefix_value"):
         _action(3, 3, plans, selected="expected_recovery_cost")
 
 
@@ -241,7 +241,7 @@ def test_factual_counterfactual_overlap_and_same_request_isolation() -> None:
 
     assert summary["paired_count"] == 1
     assert summary["loss_by_expert"] == pytest.approx(
-        {"lru": 0.3, "reuse_recency": 0.5, "expected_recovery_cost": 0.15}
+        {"lru": 0.3, "prefix_value": 0.5, "expected_recovery_cost": 0.15}
     )
     modes = {
         item["content_id"]: item["mode"]
@@ -377,7 +377,7 @@ def test_baseline_cross_tier_observation_uses_factual_cost() -> None:
 
     assert summary["paired_count"] == 1
     assert summary["loss_by_expert"] == pytest.approx(
-        {"lru": 0.4, "reuse_recency": 0.0, "expected_recovery_cost": 0.0}
+        {"lru": 0.4, "prefix_value": 0.0, "expected_recovery_cost": 0.0}
     )
     factual_attribution = next(
         item
@@ -414,7 +414,7 @@ def test_baseline_recompute_accepts_proven_advanced_epoch() -> None:
 
     assert summary["paired_count"] == 1
     assert summary["loss_by_expert"] == pytest.approx(
-        {"lru": 1.0, "reuse_recency": 0.0, "expected_recovery_cost": 0.0}
+        {"lru": 1.0, "prefix_value": 0.0, "expected_recovery_cost": 0.0}
     )
     attribution = next(
         item
@@ -559,7 +559,7 @@ def test_later_action_mutation_converges_one_content_without_losing_pair() -> No
     assert summary["paired_count"] == 2
     assert summary["censors"]["superseded"] == 0
     assert summary["loss_by_expert"] == pytest.approx(
-        {"lru": 0.85, "reuse_recency": 0.3, "expected_recovery_cost": 0.15}
+        {"lru": 0.85, "prefix_value": 0.3, "expected_recovery_cost": 0.15}
     )
     old_result = summary["paired_actions"][0]
     assert old_result["action_sequence"] == 1
@@ -851,7 +851,7 @@ def _sidecar_fixture() -> list[dict[str, object]]:
                     "release_units": [1],
                 },
                 {
-                    "expert": "reuse_recency",
+                    "expert": "prefix_value",
                     "content_ids_hex": ["bb"],
                     "release_units": [1],
                 },
@@ -928,7 +928,7 @@ def test_native_sidecar_events_build_one_strict_paired_action() -> None:
     assert result["paired_count"] == 1
     assert result["strict_new_count"] == 1
     assert result["loss_by_expert"] == pytest.approx(
-        {"lru": 0.8, "reuse_recency": 0.6, "expected_recovery_cost": 0.1}
+        {"lru": 0.8, "prefix_value": 0.6, "expected_recovery_cost": 0.1}
     )
     assert result["online_support_cohort"] == {
         "paired_action_count": 0,
@@ -1001,7 +1001,7 @@ def test_online_equivalent_plan_and_online_support_cohort_are_fail_closed() -> N
     assert cohort["strict_new_count"] == 1
     assert cohort["strict_new_request_count"] == 1
     assert cohort["loss_by_expert"] == pytest.approx(
-        {"lru": 0.8, "reuse_recency": 0.6, "expected_recovery_cost": 0.1}
+        {"lru": 0.8, "prefix_value": 0.6, "expected_recovery_cost": 0.1}
     )
     assert cohort["best_existing_loss"] == pytest.approx(0.6)
     assert cohort["erc_improvement_vs_best_existing"] == pytest.approx(5 / 6)
@@ -1147,7 +1147,7 @@ def test_generic_mutation_event_converges_affected_content() -> None:
     assert result["paired_count"] == 1
     assert result["censors"]["superseded"] == 0
     assert result["loss_by_expert"] == pytest.approx(
-        {"lru": 0.0, "reuse_recency": 0.6, "expected_recovery_cost": 0.1}
+        {"lru": 0.0, "prefix_value": 0.6, "expected_recovery_cost": 0.1}
     )
     assert next(
         item
@@ -1282,7 +1282,7 @@ def test_same_local_ids_are_isolated_across_producers() -> None:
         202,
     }
     assert result["loss_by_expert"] == pytest.approx(
-        {"lru": 0.35, "reuse_recency": 0.6, "expected_recovery_cost": 0.1}
+        {"lru": 0.35, "prefix_value": 0.6, "expected_recovery_cost": 0.1}
     )
 
 

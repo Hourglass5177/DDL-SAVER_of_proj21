@@ -20,6 +20,7 @@ class ResidentValue:
     request_seen_count: int = 0
     token_start: int = 0
     last_access_step: int = 0
+    prefix_successor_blocks: int = 0
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,13 @@ class _ResidentGroup:
             ),
             last_access_step=max(
                 (item.last_access_step for item in self.values.values()),
+                default=0,
+            ),
+            prefix_successor_blocks=max(
+                (
+                    item.prefix_successor_blocks
+                    for item in self.values.values()
+                ),
                 default=0,
             ),
         )
@@ -292,7 +300,9 @@ class ResidentCandidateIndex:
             value.request_seen_count + 2.0
         )
         return (
-            math.log2(reuse_probability) + value.last_access_step / 256.0,
+            math.log2(reuse_probability)
+            + math.log2(value.prefix_successor_blocks + 1.0)
+            + value.last_access_step / 256.0,
             value.last_access_step,
             group.lru_event,
             -value.token_start,
@@ -593,7 +603,7 @@ class ResidentCandidateIndex:
         expert = str(expert).lower()
         if expert == "lru":
             heap = self._lru_heaps[tier]
-        elif expert == "reuse_recency":
+        elif expert == "prefix_value":
             heap = self._value_heaps[tier]
         else:
             raise ValueError(f"unknown resident expert: {expert}")
@@ -772,7 +782,7 @@ class ResidentCandidateIndex:
         lru = self.plan(tier, "lru", required_units, legal)
         if lru is None:
             return None
-        value = self.plan(tier, "reuse_recency", required_units, legal)
+        value = self.plan(tier, "prefix_value", required_units, legal)
         if value is None:
             return None
         return lru, value

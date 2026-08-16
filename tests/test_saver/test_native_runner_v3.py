@@ -219,7 +219,7 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
 
     assert contract["benchmark_arm_id"] == "regret2_two"
     assert contract["run_profile"] == profile.as_dict()
-    assert contract["expert_roster"] == ["lru", "reuse_recency"]
+    assert contract["expert_roster"] == ["lru", "prefix_value"]
     assert contract["expected_recovery_mode"] == "off"
     assert contract["prefix_closure_mode"] == "off"
     assert contract["request_preemption_policy"] == "sql"

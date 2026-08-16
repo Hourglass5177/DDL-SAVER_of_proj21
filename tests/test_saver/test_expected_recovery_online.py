@@ -214,7 +214,7 @@ def test_third_expert_prior_reaches_spec_and_policy(monkeypatch) -> None:
 
 
 def test_expected_recovery_roster_reaches_spec_and_policy(monkeypatch) -> None:
-    roster = ("lru", "reuse_recency", "expected_recovery_cost")
+    roster = ("lru", "prefix_value", "expected_recovery_cost")
     spec = _offloading_spec(
         monkeypatch,
         {
@@ -437,17 +437,17 @@ def test_online_mode_uses_fixed_three_expert_roster_only() -> None:
     assert online.regret2_engine is not None
     assert plan_only.regret2_engine.state_summary()["online_roster"] == (
         "lru",
-        "reuse_recency",
+        "prefix_value",
     )
     assert online.regret2_engine.state_summary()["online_roster"] == (
         "lru",
-        "reuse_recency",
+        "prefix_value",
         "expected_recovery_cost",
     )
     online.reset()
     assert online.regret2_engine.state_summary()["online_roster"] == (
         "lru",
-        "reuse_recency",
+        "prefix_value",
         "expected_recovery_cost",
     )
 
@@ -463,7 +463,7 @@ def test_non_online_modes_keep_two_expert_roster(mode: str) -> None:
     assert coordinator.regret2_engine is not None
     assert coordinator.regret2_engine.state_summary()["online_roster"] == (
         "lru",
-        "reuse_recency",
+        "prefix_value",
     )
 
 
@@ -538,7 +538,7 @@ def test_formal_two_expert_samples_reuse_until_takeover(monkeypatch) -> None:
             planned += 1
             assert coordinator.discard_regret2_selection(result[1])
 
-    assert calls == {"lru": 17, "reuse_recency": 2}
+    assert calls == {"lru": 17, "prefix_value": 2}
     assert planned == 2
 
 
@@ -785,7 +785,7 @@ def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
         "lru", 101, reuse=3, seen=8, last_serial=64, cost=0.8
     )
     reuse = _pareto_plan(
-        "reuse_recency", 102, reuse=2, seen=8, last_serial=64, cost=0.8
+        "prefix_value", 102, reuse=2, seen=8, last_serial=64, cost=0.8
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -807,7 +807,7 @@ def test_direct_pareto_selects_strict_new_dominating_plan() -> None:
     assert eligible is True
     assert reason == "eligible"
     assert scores["expected_recovery_cost"]["expected_reuse_risk"] < (
-        scores["reuse_recency"]["expected_reuse_risk"]
+        scores["prefix_value"]["expected_reuse_risk"]
     )
     assert scores["expected_recovery_cost"]["expected_recovery_loss"] < (
         scores["lru"]["expected_recovery_loss"]
@@ -826,7 +826,7 @@ def test_direct_pareto_rejects_physical_hit_risk_regression() -> None:
         "lru", 104, reuse=1, seen=8, last_serial=64, cost=0.9
     )
     reuse = _pareto_plan(
-        "reuse_recency", 105, reuse=2, seen=8, last_serial=64, cost=0.9
+        "prefix_value", 105, reuse=2, seen=8, last_serial=64, cost=0.9
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -861,7 +861,7 @@ def test_direct_pareto_rejects_recovery_cost_regression() -> None:
         "lru", 107, reuse=3, seen=8, last_serial=64, cost=0.1
     )
     reuse = _pareto_plan(
-        "reuse_recency", 108, reuse=2, seen=8, last_serial=64, cost=0.1
+        "prefix_value", 108, reuse=2, seen=8, last_serial=64, cost=0.1
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -889,7 +889,7 @@ def test_direct_pareto_requires_one_strict_recovery_cost_improvement() -> None:
         "lru", 115, reuse=1, seen=8, last_serial=64, cost=0.5
     )
     reuse = _pareto_plan(
-        "reuse_recency", 116, reuse=1, seen=8, last_serial=64, cost=0.5
+        "prefix_value", 116, reuse=1, seen=8, last_serial=64, cost=0.5
     )
     recovery = _pareto_plan(
         "expected_recovery_cost",
@@ -966,7 +966,7 @@ def test_direct_pareto_missing_or_invalid_evidence_fails_closed(
         "lru", 110, reuse=2, seen=8, last_serial=64, cost=0.8
     )
     reuse = _pareto_plan(
-        "reuse_recency", 111, reuse=1, seen=8, last_serial=64, cost=0.8
+        "prefix_value", 111, reuse=1, seen=8, last_serial=64, cost=0.8
     )
 
     eligible, actual_reason, _scores = (
@@ -1433,7 +1433,7 @@ def test_online_gpu_context_rejects_ssd_backed_recovery_plan() -> None:
 
 @pytest.mark.parametrize(
     ("equivalent_expert", "recovery_index"),
-    (("lru", 0), ("reuse_recency", 1)),
+    (("lru", 0), ("prefix_value", 1)),
 )
 def test_online_equivalent_recovery_uses_two_expert_path_without_join(
     monkeypatch: pytest.MonkeyPatch,
@@ -1480,7 +1480,7 @@ def test_online_equivalent_recovery_uses_two_expert_path_without_join(
     assert result[2] == "regret2_expert"
     assert metrics.named("regret2_plan_selected")[-1]["expert"] in {
         "lru",
-        "reuse_recency",
+        "prefix_value",
     }
     stats = coordinator._expected_recovery_plan_stats[("gpu", "gpu_native")]
     assert stats[
@@ -2399,7 +2399,7 @@ def test_gpu_bounded_greedy_matches_small_exhaustive_oracle(
     groups = coordinator._complete_regret2_groups(keys)
     lru = coordinator._take_regret2_groups(groups, required_units)
     reuse = coordinator._take_regret2_groups(
-        sorted(groups, key=coordinator._regret2_reuse_recency_priority),
+        sorted(groups, key=coordinator._regret2_prefix_value_priority),
         required_units,
     )
     assert lru is not None and reuse is not None
