@@ -2099,12 +2099,13 @@ def test_physical_prefix_excludes_post_preemption_request_local_recovery() -> No
         }
     ]
     raw = {
-        "cached_tokens": [0],
+        "cached_tokens": [32],
         "errors": [""],
         "input_lens": [47],
         "output_lens": [2],
     }
     saver = {
+        "preemption_initial_gpu_prefix_blocks": {"preempted": 0},
         "external_gpu_loads": {
             "valid": True,
             "completed_request_signatures": [

@@ -349,6 +349,7 @@ def build_native_physical_prefix_reuse(
         for value in cached
     ):
         return _unavailable("cached_tokens_detail_invalid")
+    cached = list(cached)
 
     index = {str(row["request_id"]): offset for offset, row in enumerate(requests)}
     required_active_offsets = {
@@ -365,6 +366,22 @@ def build_native_physical_prefix_reuse(
     signatures = attribution.get("completed_request_signatures", [])
     if not isinstance(signatures, list):
         return _unavailable("completed_request_signatures_invalid")
+
+    initial_gpu_prefix_blocks = saver.get(
+        "preemption_initial_gpu_prefix_blocks", {}
+    )
+    if not isinstance(initial_gpu_prefix_blocks, dict):
+        return _unavailable("preemption_prefix_snapshot_invalid")
+    for request_id, blocks in initial_gpu_prefix_blocks.items():
+        offset = _request_index(str(request_id), index)
+        if (
+            offset is None
+            or isinstance(blocks, bool)
+            or not isinstance(blocks, int)
+            or blocks < 0
+        ):
+            return _unavailable("preemption_prefix_snapshot_invalid")
+        cached[offset] = blocks * int(requests[offset]["block_tokens"])
 
     active_tokens: dict[int, int] = {}
     active = saver.get("active_kv_streaming")

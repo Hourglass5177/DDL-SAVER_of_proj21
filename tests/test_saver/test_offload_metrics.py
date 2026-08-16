@@ -149,6 +149,23 @@ def test_request_preemption_is_reduced_to_compact_scalar_totals(tmp_path):
     assert '"request_id"' not in raw
 
 
+def test_preemption_prefix_snapshot_preserves_initial_gpu_reuse(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "preemption-prefix", "scheduler")
+    metrics.record(
+        "preemption_prefix_snapshot",
+        success=True,
+        request_id="request-6",
+        initial_gpu_prefix_blocks=15,
+        resumed_gpu_prefix_blocks=30,
+    )
+
+    summary = aggregate_metrics(tmp_path, "preemption-prefix")
+
+    assert summary["preemption_initial_gpu_prefix_blocks"] == {
+        "request-6": 15
+    }
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     (

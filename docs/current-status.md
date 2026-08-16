@@ -544,3 +544,10 @@ overflow 的跃迁。随后暴露出旧合同将注册内容预算 576 强制等
 命中 336、1792、720 tokens，证明数据面并非无复用，而是探针选择偏向最晚的最弱 LCP。现改为在全部相邻 scored
 pairs 中选择物化 token LCP 最大的目标，仍是编译期固定目标，不做运行时替换。下一步重新物化和重跑 mixed LRU；
 输出资格通过前不启动双专家。
+
+最强 LCP 探针将目标固定为 660；旧 LRU 工件证明该请求实际命中 1792/1807 prompt tokens。重跑后 output、tier、
+event barrier 均通过，但 physical reducer 暴露 SQL 抢断测量漏洞：6 个请求的 OpenAI `cached_tokens` 含抢断后
+请求自身 KV，超过其跨请求 eligible LCP，导致整场 `api_cached_tokens_exceed_eligible_lcp`。现复用 connector 已有
+首次 prefill 判定，只在首次抢断恢复时记录原始 GPU prefix，physical reducer 对这些请求恢复首次值；不改变调度、
+缓存或请求执行。5 项 lifecycle/metrics/physical 聚焦回归通过。下一步提交同步后重跑 mixed LRU；这是原失败命令
+的一次源码修复复跑，通过后才运行双专家。
