@@ -692,3 +692,25 @@ Multi-doc RAG 的 Regret2 物理复用反而由 `27.89%` 提高到 `29.95%`，�
 该候选尚未取得云端固定点证据，不能用于正式矩阵。下一步是提交同步后，用全新 LongDoc 固定点验证 GPU reuse
 接管、反馈来源、抢断、连续物理复用、吞吐和 TTFT 是否收敛；若仍退化，再只增加一个有证据支持的最小 GPU
 接管支持条件，不继续堆叠排序或门禁。
+
+`1637538` 的 paired-loss 修复云端聚焦测试为 `108 passed`，但新 LongDoc 固定点仍未恢复：LRU/Regret2 连续物理
+复用为 `48.41%/23.96%`，总 token 吞吐为 `6139.49/6139.22 token/s`，mean TTFT 为
+`532.46/1902.55 ms`，P95 TTFT 为 `1913.54/6686.54 ms`，外部 KV 访问为 `629.90/1366.76 us/block`，
+抢断为 `68/303`；两臂 output/tier 均正确。该次 LRU 绝对值受云端运行波动影响，不能与旧 LRU 绝对值直接相减，
+但同一 trace、同一资源和同一运行中的 Regret2 退化仍明确存在。paired-loss 修复尚不足以解决 GPU reuse 接管。
+
+当前候选进一步收敛为 GPU 语义修复：当 `physical_hit_cost_v3` 且 prefix-closure 未启用时，GPU `reuse_recency`
+不再直接接管 victim，GPU 保留共享 native LRU/last-copy 顺序；CPU/SSD 仍继续使用二专家在线学习。原因是 v3 的
+物理命中反馈没有连续前缀价值，允许它改变 GPU victim 会把单块反馈优势转成即时 prefix 断裂。该改动已加入 GPU
+回归测试，当前本地聚焦测试为 `143 passed, 20 warnings`，尚未取得云端固定点结果。下一步提交同步后，用新结果根
+只重跑 LongDoc；若物理复用和抢断接近 LRU，再继续检查 CPU/SSD 学习是否保留收益，否则比较 main 的
+`reuse_prefix` 与当前 `reuse_recency`，不恢复第三专家或完整矩阵。
+
+当前结构审计已完成一次历史—现行调用链对账。历史收益调查子Agent的结论已采信：旧 `main` 的优势来自
+`reuse_prefix`、旧反馈/动作时序和不同抢断与 runner 合同，不能与当前 `reuse_recency`、physical-hit-v3 和
+新测量合同直接做百分比回归。当前仍能由同一固定点证实的根因分为四类：旧第三专家的 fallback/token/常驻
+recovery heap 问题已删除或修复；v3 paired loss 通道错配已修复但单独不足；CPU/SSD sleeping fallback 与
+SQL 抢断选择已修复且两臂共享；剩余直接造成 LongDoc GPU prefix 断裂的是 `reuse_recency` 对 GPU native
+victim 的接管。该接管的反馈目标没有编码连续前缀闭合价值，因而先冻结为 v3 GPU 的 LRU 语义，保留 CPU/SSD
+学习动作。只有新固定点证明该差距收敛后，才继续审计 `reuse_recency` 的跨层收益或与历史 `reuse_prefix` 做
+同 runner 对照；不再把第三专家或 SQL 作为未经证实的替罪根因。
