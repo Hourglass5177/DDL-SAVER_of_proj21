@@ -553,8 +553,11 @@ def build_native_physical_prefix_reuse(
             return _unavailable("eligible_reuse_tokens_missing")
         eligible = eligible // block_tokens * block_tokens
         api_cached = int(cached[offset] or 0)
-        if api_cached > eligible:
-            return _unavailable("api_cached_tokens_exceed_eligible_lcp")
+        invalid_reason = (
+            "api_cached_tokens_exceed_eligible_lcp"
+            if api_cached > eligible
+            else ""
+        )
         attributed_tokens = external_tokens.get(offset, 0) + active_tokens.get(
             offset, 0
         )
@@ -581,6 +584,7 @@ def build_native_physical_prefix_reuse(
                     and int(output_lens[offset]) == int(request["output_tokens"])
                 ),
                 "phase": str(request.get("phase") or "unknown"),
+                "invalid_reason": invalid_reason,
             }
         )
     result = build_physical_prefix_reuse(

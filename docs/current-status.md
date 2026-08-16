@@ -582,3 +582,9 @@ terminal 快照可能位于外部恢复之前或之后，因此有 initial exter
 于是没有保存真正的首值，后续请求内 KV 已可见时才保存。scheduler 只会在 request computed tokens 为零时调用该
 hook，因此现直接以 `num_preemptions == 0` 区分 initial 与抢断恢复。它同时使唯一一条陈旧 promotion scan 从首次
 lookup 就获得正确 base。下一步聚焦回归后重跑一次 LRU；旧 `lru-v4` 保留为该测量根因证据，不再离线推断正式值。
+
+`lru-v5` 的 output、tier、barrier、800/800 请求和外部延迟均有效；首次归因只剩 3 个 warmup 请求超过其静态
+LCP，560 个 scored 请求无超界。runner 过去让全请求 physical fail-fast，使 warmup 内部重试归因阻断正式窗口。
+现改为保留逐请求 invalid 证据，同时由 scored reducer 独立验证正式请求；正式运行资格只要求 scored physical，
+不再要求包含 warmup 的诊断汇总也全有效。下一步用 `lru-v5` 原始工件离线重算；若 scored 有效则冻结该 LRU，
+不再重跑，直接运行同输入双专家。

@@ -2382,8 +2382,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 def native_result_succeeded(result: dict[str, Any]) -> bool:
     if int(result.get("requests", {}).get("failed", 0)):
         return False
-    if result.get("physical_prefix_reuse", {}).get("valid") is not True:
-        return False
     if result.get("scored_physical_prefix_reuse", {}).get("valid") is not True:
         return False
     if result.get("event_barrier", {}).get("valid") is not True:

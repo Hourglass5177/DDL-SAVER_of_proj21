@@ -29,6 +29,11 @@ def _reduce_request(
     request: Mapping[str, Any], completion: Mapping[str, Any] | None
 ) -> dict[str, Any]:
     request_id = str(request.get("request_id") or "")
+    invalid_reason = str(request.get("invalid_reason") or "")
+    if invalid_reason:
+        item = _invalid(request_id, invalid_reason)
+        item["phase"] = str(request.get("phase") or "unknown")
+        return item
     block_tokens = int(request.get("block_tokens", 0) or 0)
     eligible_tokens = int(request.get("eligible_tokens", 0) or 0)
     gpu_tokens = int(request.get("gpu_local_prefix_tokens", 0) or 0)

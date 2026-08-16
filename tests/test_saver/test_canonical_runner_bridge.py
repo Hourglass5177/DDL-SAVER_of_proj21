@@ -13,6 +13,7 @@ import pytest
 from src.runtime.adaptive_metrics import (
     build_native_external_kv_access_latency,
     build_native_physical_prefix_reuse,
+    select_physical_prefix_reuse,
 )
 from src.runtime.adaptive_trace import (
     ExecutionSchedule,
@@ -1438,7 +1439,6 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
     }
     assert native_result_succeeded(result) is True
     for section in (
-        "physical_prefix_reuse",
         "scored_physical_prefix_reuse",
         "event_barrier",
         "server_process_identity",
@@ -1449,6 +1449,52 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
         failed[section] = dict(result[section])
         failed[section]["valid"] = False
         assert native_result_succeeded(failed) is False
+
+
+def test_unscored_physical_failure_does_not_hide_scored_reuse() -> None:
+    requests = [
+        {
+            "request_id": "warmup",
+            "prompt_tokens": 31,
+            "output_tokens": 1,
+            "block_tokens": 16,
+            "eligible_reuse_tokens": 0,
+            "phase": "warmup",
+        },
+        {
+            "request_id": "scored",
+            "prompt_tokens": 31,
+            "output_tokens": 1,
+            "block_tokens": 16,
+            "eligible_reuse_tokens": 16,
+            "phase": "score",
+        },
+    ]
+    raw = {
+        "cached_tokens": [16, 16],
+        "errors": ["", ""],
+        "input_lens": [31, 31],
+        "output_lens": [1, 1],
+    }
+    saver = {
+        "initial_gpu_prefix_blocks": {"warmup": 1, "scored": 1},
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [],
+        },
+    }
+
+    physical = build_native_physical_prefix_reuse(raw, requests, saver)
+    scored = select_physical_prefix_reuse(
+        physical, ["scored"], window_id="score"
+    )
+
+    assert physical["valid"] is False
+    assert physical["invalid_reasons"] == [
+        "warmup:api_cached_tokens_exceed_eligible_lcp"
+    ]
+    assert scored["valid"] is True
+    assert scored["continuous_reused_tokens"] == 16
 
 
 def test_reference_contract_must_match_correctness_contract(tmp_path):

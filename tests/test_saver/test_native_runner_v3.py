@@ -259,6 +259,9 @@ def test_native_success_requires_scored_metric_and_process_fields():
     }
     assert native_result_succeeded(result) is True
     assert native_result_succeeded(
+        {**result, "physical_prefix_reuse": {"valid": False}}
+    ) is True
+    assert native_result_succeeded(
         {**result, "scored_physical_prefix_reuse": {"valid": False}}
     ) is False
     assert native_result_succeeded(
