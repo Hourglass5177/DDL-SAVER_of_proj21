@@ -27,6 +27,9 @@ clean 才允许提交、abort 删除动作。其他 request 的完整 access 形
 request clean 提交、abort rearm。恢复成本相对 recompute 归一化，缺失成本和逻辑重计算世代失配只 censor，不写成零损失。
 CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给出的有界victim集合内排序。
 
+正式二专家使用 `physical_hit_cost_v3`：先惩罚物理丢失，再以恢复成本区分 CPU、SSD 与重算，和跨请求有效
+上下文、连续物理命中的首要目标一致。
+
 `expected_recovery_cost` 有 `shadow`、`plan_only`、`online`、`direct` 四种显式模式。`shadow` 保留完整
 clean/abort ledger，只评价不接管；`online` 只在成熟且非深层压力状态下参与 GPU 选择，并不得接管 CPU
 last-copy 或绕过 placement legality；`direct` 仅用于诊断。该实现只保留为实验路径，不属于正式 registry arm。

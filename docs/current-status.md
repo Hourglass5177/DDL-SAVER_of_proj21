@@ -621,3 +621,14 @@ value-first `regret2_two-v3` 全部资格通过，但仍不合格：scored physi
 当前唯一性能任务是 mixed WSS=576 单点：复用冻结 `lru-v5`，主要指标 scored physical 必须至少超过
 `57.53%` 一个百分点；guardrail 为总 token 吞吐退化不超过 3%、mean TTFT 退化不超过 15%。不满足
 physical 门槛则立即停止该候选，不调衰减常数、不追加矩阵；满足后才进入 LongDoc 护栏。
+
+`reuse_recency` mixed `regret2_two-v5` 全部原生资格通过：scored physical `373072/680608=54.81%`，
+相对旧双专家 `53.44%` 提升 `1.37` 个百分点，但仍低于冻结 LRU `57.53%` `2.72` 个百分点；总 token
+吞吐 `5219.66 token/s`，相对 LRU `-0.06%`；mean TTFT `683.25 ms`，相对旧双专家改善 `6.85%`，
+相对 LRU 仍 `+33.88%`；外部访问 `1238.59 us/block`，相对 LRU `+40.81%`。按停止条件不调排序或
+衰减常数，不进入 LongDoc。分窗口动作表明 reuse 只在 warmup 与 w02 接管，w03 起已退回 LRU，但早期动作在
+后续 overflow 留下长期 physical 损失。
+
+当前唯一候选改为反馈目标对齐：保持同一 `reuse_recency` 动作空间，将正式双专家 loss 从
+`recovery_cost_v2` 切换为 `physical_hit_cost_v3`，优先惩罚物理丢失，再比较恢复成本。固定点、baseline、
+收益门槛和 guardrail 继续沿用 mixed WSS=576；不满足 physical 门槛则停止策略层迭代并冻结 LRU-safe 方案。

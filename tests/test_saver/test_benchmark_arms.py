@@ -36,6 +36,10 @@ def test_registry_contains_exact_two_formal_arms() -> None:
         "lru",
         "reuse_recency",
     )
+    assert (
+        BENCHMARK_ARMS["regret2_two"].regret2_loss_semantics
+        == "physical_hit_cost_v3"
+    )
     assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "off"
 
 
@@ -57,7 +61,11 @@ def test_bound_arm_accepts_only_exact_native_fields(arm_id: str) -> None:
     validate_bound_arm(arm_id, contract)
 
     tampered = copy.deepcopy(contract)
-    tampered["regret2_loss_semantics"] = "physical_hit_cost_v3"
+    tampered["regret2_loss_semantics"] = (
+        "recovery_cost_v2"
+        if contract["regret2_loss_semantics"] == "physical_hit_cost_v3"
+        else "physical_hit_cost_v3"
+    )
     with pytest.raises(ValueError, match="arm field mismatch"):
         validate_bound_arm(arm_id, tampered)
 
