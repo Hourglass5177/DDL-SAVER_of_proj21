@@ -26,6 +26,26 @@ from .ssd_tier import SAVERSSDSecondaryTier, ssd_backing_capacity_bytes
 
 logger = logging.getLogger(__name__)
 
+
+def _create_saver_mmap_region(
+    *,
+    instance_id: str,
+    num_blocks: int,
+    rank: int | None,
+    kv_bytes_per_block: int,
+    cpu_page_size: int,
+) -> SharedOffloadRegion:
+    """Create SAVER's CPU region without eager tmpfs page population."""
+    return SharedOffloadRegion(
+        instance_id=instance_id,
+        num_blocks=num_blocks,
+        rank=rank,
+        kv_bytes_per_block=kv_bytes_per_block,
+        cpu_page_size=cpu_page_size,
+        populate_write=False,
+    )
+
+
 class SAVEROffloadingSpec(CPUOffloadingSpec):
     """CPU primary tier plus SAVER's SSD staging and promotion paths."""
 
@@ -399,7 +419,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         if self._manager is not None:
             return self._manager
 
-        mmap_region = SharedOffloadRegion(
+        mmap_region = _create_saver_mmap_region(
             instance_id=self.vllm_config.instance_id,
             num_blocks=self.num_blocks,
             rank=None,
@@ -565,7 +585,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             process_rank=rank,
             process_world_size=world_size,
         )
-        mmap_region = SharedOffloadRegion(
+        mmap_region = _create_saver_mmap_region(
             instance_id=self.vllm_config.instance_id,
             num_blocks=self.num_blocks,
             rank=rank,

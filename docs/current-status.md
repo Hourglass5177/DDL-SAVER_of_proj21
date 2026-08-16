@@ -863,3 +863,22 @@ reference 在 cached tokens、prompt/output 和文本上完全一致，且 targe
 下一步先同步 prefix-loss 去重与 GPU-local oracle 修复；Coding Repository Agent 和 Shared-prefix Fan-out 只补
 冻结 LRU，随后使用各场景已物化的同输入与冻结 LRU reference 顺序运行最终 SAVER。此前 LongDoc、Mixed、
 Multi-doc、Multi-turn RAG、Long Chat 和 Tool Agent 的 LRU 不重复。
+
+## 2026-08-17 最终锚点执行与共享内存故障
+
+请求内 prefix-loss 去重后的 Coding Repository Agent 两臂均通过全部资格。LRU/SAVER 的连续物理复用率为
+`76.10%/76.59%`，总 token 吞吐均为约 `3204.4 token/s`，mean TTFT 为 `182.22/113.61 ms`，外部访问为
+`859.39/821.21 us/block`；SAVER 在最后高压窗口把命中率从 `48.23%` 提高到 `58.83%`，同时降低 RSS、CPU
+和写入量。该结果保留为在线学习随压力增长转强的正式锚点证据。
+
+Shared-prefix Fan-out 的冻结 LRU 已通过全部资格：连续物理复用率 `75.74%`，总 token 吞吐
+`6616.36 token/s`，mean TTFT `477.53 ms`，外部访问 `1589.06 us/block`。随后 SAVER 在 EngineCore 初始化时
+因 worker `SharedOffloadRegion` 的 `MADV_POPULATE_WRITE` 返回 `EFAULT` 而退出，未产生策略结果。静态审计确认
+192-block mmap 的地址、长度和页边界正确；真实根因是 `/dev/shm` 中 107 个无进程引用的旧 vLLM mmap 文件占用
+约 `48.318 GB`，仅剩 `4 KiB`，不是策略或 allocator 地址错误。
+
+当前实现为锁定 vLLM 的 `SharedOffloadRegion` 增加默认开启的 `populate_write` 参数，只有 SAVER 的 scheduler/
+worker region 明确关闭启动期 eager populate；mmap 布局、按需缺页、allocator 和 CPU offload 数据语义不变。
+聚焦回归为 `1 passed, 2 warnings`，patch 正反应用、compile/import 与 diff-check 通过。下一步在确认没有进程或
+映射引用后逐个删除这 107 个已审计残留文件，更新云端锁定 vLLM，再只重跑失败的 Shared SAVER；通过后由同一个
+实验代理继续 Tool、Long Chat、Multi-doc、Multi-turn、LongDoc、Mixed 的最终 SAVER 固定点，冻结 LRU 不重跑。
