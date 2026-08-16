@@ -593,3 +593,12 @@ LCP，560 个 scored 请求无超界。runner 过去让全请求 physical fail-f
 在 SSD 满时被 last-copy admission intentional-skip 后立即重提：20,000 余次提交均 `attempted=0/completed=0`。
 放置选择本身正确，缺陷是 intentional-skip 完成路径没有消费该次 urgent 标记。现于 SSD completion 清除这些
 标记；后续真实访问仍可重新请求 backing。下一步聚焦回归，并只复跑这条原失败的双专家命令；LRU 继续冻结。
+
+修复后的双专家已排空且 800/800 formal 请求成功，但策略不合格：scored physical 为
+`350416/680608=51.49%`，冻结 LRU 为 `391568/680608=57.53%`；吞吐仅 `-0.032%`，mean TTFT
+`+11.48%`，外部 KV 访问延迟由 `879.63` 升至 `2239.91 us/block`。后置 output probe 失败，不能晋级。
+动作证据显示 CPU 层 reuse/LRU 选择为 `235/78`，因此是 reuse 大量真实接管造成退化，不是影子时序。
+
+Git 定位到近期 `1682012` 将 resident reuse priority 的 `-token_start` 从第三键提升为第一键，使专家无条件全局
+suffix-first，复用次数和请求覆盖只在深度相同时生效。当前候选恢复原始 value-first 排序：低复用、低覆盖优先，
+深度只作同价值 tie-break。只再运行一次 mixed 双专家；若仍低于冻结 LRU，停止该专家并冻结为 LRU fallback。

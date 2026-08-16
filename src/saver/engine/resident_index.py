@@ -289,9 +289,9 @@ class ResidentCandidateIndex:
     ) -> tuple[int, int, int, int, int]:
         value = group.value()
         return (
-            -value.token_start,
             value.reuse_count,
             value.request_seen_count,
+            -value.token_start,
             value.last_access_step,
             group.lru_event,
         )

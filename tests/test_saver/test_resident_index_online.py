@@ -31,7 +31,7 @@ def _publish_group(
         )
 
 
-def test_reuse_prefix_evicts_later_group_before_earlier_low_reuse() -> None:
+def test_reuse_prefix_evicts_low_reuse_before_later_hot_group() -> None:
     for tier in ("cpu", "ssd"):
         index = ResidentCandidateIndex()
         _publish_group(
@@ -57,7 +57,7 @@ def test_reuse_prefix_evicts_later_group_before_earlier_low_reuse() -> None:
         assert lru is not None
         assert reuse is not None
         assert lru.logical_content_ids == ("early-rare",)
-        assert reuse.logical_content_ids == ("late-frequent",)
+        assert reuse.logical_content_ids == ("early-rare",)
 
 
 def test_reuse_prefix_value_and_recency_break_position_ties() -> None:
@@ -113,21 +113,21 @@ def test_reuse_prefix_releases_multiple_complete_groups_exactly() -> None:
     )
 
     assert plan is not None
-    assert plan.logical_content_ids == ("latest", "late")
+    assert plan.logical_content_ids == ("early-rare", "late")
     assert plan.release_units == 4
     assert tuple(candidate.release_units for candidate in plan.candidates) == (
         2,
         2,
     )
     assert plan.physical_keys == (
-        "latest-key-0",
-        "latest-key-1",
+        "early-rare-key-0",
+        "early-rare-key-1",
         "late-key-0",
         "late-key-1",
     )
 
 
-def test_reuse_prefix_refresh_reorders_heap_by_latest_token_start() -> None:
+def test_reuse_prefix_depth_only_breaks_equal_value_ties() -> None:
     index = ResidentCandidateIndex()
     _publish_group(
         index, "early-frequent", token_start=0, reuse_count=8
@@ -156,7 +156,7 @@ def test_reuse_prefix_refresh_reorders_heap_by_latest_token_start() -> None:
     )
 
     assert refreshed is not None
-    assert refreshed.logical_content_ids == ("early-frequent",)
+    assert refreshed.logical_content_ids == ("late-rare",)
 
 
 def test_online_recovery_order_tracks_publish_refresh_touch_and_retire() -> None:
