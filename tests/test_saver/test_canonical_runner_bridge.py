@@ -935,20 +935,23 @@ def test_inactive_active_context_probe_primes_parent_boundary(
     assert probe["reference_boundary_tokens"] == 1280
 
 
-def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) -> None:
+def test_output_isolation_uses_measured_boundary_for_text_mismatch(
+    monkeypatch,
+) -> None:
     calls = []
     resets = []
 
     async def fake_completion(_session, *, request, **_kwargs):
         calls.append(dict(request))
+        prime = "prime" in str(request["request_id"])
         return {
             "request_id": request["request_id"],
             "success": True,
             "error": "",
-            "text": "gpu-reference",
-            "prompt_tokens": 64,
-            "output_tokens": 2,
-            "cached_tokens": 48,
+            "text": "cold-prime" if prime else "isolated-output",
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
+            "cached_tokens": 0 if prime else 208,
         }
 
     class _ClientSession:
@@ -958,7 +961,7 @@ def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) ->
     monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
     monkeypatch.setattr(
         "src.runtime.native_runner._prompt_token_ids",
-        lambda _model_path, _prompt: list(range(64)),
+        lambda _model_path, _prompt: list(range(1169)),
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
@@ -984,47 +987,92 @@ def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) ->
         "request_id": "recall-one",
         "phase": "recall",
         "prompt": "x",
-        "prompt_tokens": 64,
+        "prompt_tokens": 1169,
         "output_tokens": 2,
     }
-    isolation = asyncio.run(
-        run_output_isolation(
-            args,
-            [request],
+    probe_run = {
+        "target_request_id": "recall-one",
+        "expected_source": "cpu_primary",
+        "reference_boundary_tokens": 208,
+        "measured_target": {
+            "request_id": "recall-one",
+            "success": True,
+            "text": "concurrent-output",
+            "prompt_tokens": 1169,
+            "output_tokens": 2,
+            "cached_tokens": 208,
+        },
+        "reference_rows": [
             {
-                "target_request_id": "recall-one",
-                "expected_source": "ssd_promotion",
-                "measured_target": {"cached_tokens": 48, "text": "external"},
-                "reference_rows": [
-                    {"text": "prime"},
-                    {"cached_tokens": 48, "text": "gpu-reference"},
-                ],
+                "request_id": "probe-prime-recall-one",
+                "success": True,
+                "text": "old-gpu-output",
+                "prompt_tokens": 1169,
+                "output_tokens": 2,
+                "cached_tokens": 0,
             },
-        )
+            {
+                "request_id": "probe-reference-recall-one",
+                "success": True,
+                "text": "old-gpu-output",
+                "prompt_tokens": 1169,
+                "output_tokens": 2,
+                "cached_tokens": 1152,
+            },
+        ],
+    }
+    isolation = asyncio.run(
+        run_output_isolation(args, [request], probe_run)
     )
 
     assert resets == [True]
-    assert calls[0]["prompt"] == list(range(64))
+    assert [call["prompt_tokens"] for call in calls] == [1169, 208, 1169]
+    assert calls[0]["prompt"] == list(range(1169))
+    assert calls[1]["prompt"] == list(range(208))
+    assert calls[2]["prompt"] == list(range(1169))
     assert "cache_salt" not in calls[0]
-    assert isolation["target_matches_gpu_reference"] is True
+    assert calls[1]["cache_salt"] == calls[2]["cache_salt"]
+    assert isolation["expected_cached_tokens"] == 208
 
+    saver_metrics = {
+        "external_gpu_loads": {
+            "valid": True,
+            "completed_request_signatures": [
+                _signature(
+                    "cmpl-recall-one-0-server",
+                    [(0, "cpu_primary")],
+                ),
+                _signature(
+                    "cmpl-probe-root-external-recall-one-recall-one-0-server",
+                    [(0, "ssd_promotion")],
+                ),
+            ],
+        }
+    }
     qualified = qualify_output_isolation(
         isolation,
+        saver_metrics,
+    )
+    assert qualified["observed_external_sources"] == ["ssd_promotion"]
+    assert qualified["observed_prime_sources"] == []
+    assert qualified["observed_reference_sources"] == []
+    assert qualified["boundary_qualified"] is True
+    assert qualified["valid"] is True
+
+    output = build_output_qualification(
         {
-            "external_gpu_loads": {
-                "valid": True,
-                "completed_request_signatures": [
-                    _signature(
-                        "cmpl-probe-external-recall-one-0-server",
-                        [(0, "cpu_primary")],
-                    )
-                ],
+            "output_probe": {
+                "required": True,
+                "expected_source": "cpu_primary",
             }
         },
+        probe_run,
+        saver_metrics,
+        qualified,
     )
-    assert qualified["observed_external_sources"] == ["cpu_primary"]
-    assert qualified["source_qualified"] is False
-    assert qualified["valid"] is False
+    assert output["valid"] is True
+    assert output["invalid_reasons"] == []
+    assert output["target_matches_reference"] is False
 
 
 def test_output_isolation_synthesizes_boundary_for_independent_root(
@@ -1227,10 +1275,10 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     assert len(calls) == 3
     assert [call["prompt"] for call in calls] == [
         list(range(34)),
-        list(range(33)),
+        list(range(32)),
         list(range(34)),
     ]
-    assert [call["prompt_tokens"] for call in calls] == [34, 33, 34]
+    assert [call["prompt_tokens"] for call in calls] == [34, 32, 34]
     assert [call["output_tokens"] for call in calls] == [32, 1, 32]
     assert "cache_salt" not in calls[0]
     assert calls[1]["cache_salt"] == calls[2]["cache_salt"]
@@ -1260,27 +1308,34 @@ def test_output_isolation_replays_earliest_cold_root_then_gpu_reference(
     )["boundary_qualified"] is False
 
 
-def test_output_isolation_rejects_a_different_cached_boundary() -> None:
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("text", "different"), ("cached_tokens", 192)),
+)
+def test_output_isolation_rejects_text_or_boundary_divergence(
+    field, value
+) -> None:
+    row = {
+        "success": True,
+        "text": "same",
+        "prompt_tokens": 1169,
+        "output_tokens": 2,
+        "cached_tokens": 208,
+    }
     isolation = {
-        "expected_source": "ssd_promotion",
-        "expected_cached_tokens": 48,
-        "external_row": {
-            "request_id": "probe-external-recall-one",
+        "comparison_mode": (
+            "cold_root_external_vs_same_boundary_gpu_reference"
+        ),
+        "expected_cached_tokens": 208,
+        "external_row": {**row, "request_id": "external"},
+        "prime_row": {
+            "request_id": "prime",
             "success": True,
-            "text": "same",
-            "prompt_tokens": 64,
-            "output_tokens": 2,
-            "cached_tokens": 32,
+            "prompt_tokens": 208,
+            "output_tokens": 1,
+            "cached_tokens": 0,
         },
-        "gpu_reference": {
-            "request_id": "probe-reference-recall-one",
-            "success": True,
-            "text": "same",
-            "prompt_tokens": 64,
-            "output_tokens": 2,
-            "cached_tokens": 48,
-        },
-        "target_matches_gpu_reference": True,
+        "gpu_reference": {**row, "request_id": "reference", field: value},
     }
     qualified = qualify_output_isolation(
         isolation,
@@ -1288,10 +1343,7 @@ def test_output_isolation_rejects_a_different_cached_boundary() -> None:
             "external_gpu_loads": {
                 "valid": True,
                 "completed_request_signatures": [
-                    _signature(
-                        "cmpl-probe-external-recall-one-0-server",
-                        [(0, "ssd_promotion")],
-                    )
+                    _signature("cmpl-external-0-server", [(0, "cpu_primary")])
                 ],
             }
         },
@@ -1302,7 +1354,7 @@ def test_output_isolation_rejects_a_different_cached_boundary() -> None:
     assert qualified["valid"] is False
 
 
-def test_gpu_local_output_isolation_requires_valid_source_telemetry() -> None:
+def test_output_isolation_requires_valid_source_telemetry() -> None:
     row = {
         "success": True,
         "text": "same",
@@ -1311,11 +1363,19 @@ def test_gpu_local_output_isolation_requires_valid_source_telemetry() -> None:
         "cached_tokens": 48,
     }
     isolation = {
-        "expected_source": "gpu_local",
+        "comparison_mode": (
+            "cold_root_external_vs_same_boundary_gpu_reference"
+        ),
         "expected_cached_tokens": 48,
         "external_row": {**row, "request_id": "external"},
+        "prime_row": {
+            "request_id": "prime",
+            "success": True,
+            "prompt_tokens": 48,
+            "output_tokens": 1,
+            "cached_tokens": 0,
+        },
         "gpu_reference": {**row, "request_id": "reference"},
-        "target_matches_gpu_reference": True,
     }
 
     qualified = qualify_output_isolation(
@@ -1323,7 +1383,7 @@ def test_gpu_local_output_isolation_requires_valid_source_telemetry() -> None:
         {"external_gpu_loads": {"valid": False}},
     )
 
-    assert qualified["source_qualified"] is True
+    assert qualified["source_qualified"] is False
     assert qualified["telemetry_valid"] is False
     assert qualified["valid"] is False
 

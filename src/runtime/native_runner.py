@@ -794,90 +794,106 @@ async def run_output_isolation(
 
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     if text_mismatch:
-        item = dict(target)
-        item.update(
+        target_token_ids = _prompt_token_ids(
+            args.model_path, str(target["prompt"])
+        )
+        target_cache_boundary = int(measured["cached_tokens"])
+        root_id = target_id
+        external = dict(target)
+        external.update(
             {
-                "request_id": f"probe-external-{target_id}",
-                "prompt": _prompt_token_ids(args.model_path, str(target["prompt"])),
+                "request_id": f"probe-root-external-{target_id}-{root_id}",
+                "prompt": target_token_ids,
+                "prompt_tokens": len(target_token_ids),
             }
         )
-        item.pop("cache_salt", None)
-        _reset_gpu_prefix_cache(args)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            row = await _completion(
-                session,
-                url=f"http://{args.host}:{args.port}/v1/completions",
-                model=model,
-                request=item,
-            )
-        return {
-            "comparison_mode": ("singleton_external_vs_same_boundary_gpu_reference"),
-            "expected_source": probe_run.get("expected_source"),
-            "expected_cached_tokens": measured.get("cached_tokens"),
-            "external_row": row,
-            "gpu_reference": reference,
-            "target_matches_gpu_reference": (row.get("text") == reference.get("text")),
-        }
-
-    root = target
-    root_child = None
-    while root.get("parent_request_id"):
-        root_child = root
-        root = request_by_id[str(root["parent_request_id"])]
-    model = _model_for_request(args, root)
-    if model is None:
-        return None
-    block_tokens = int(root.get("block_tokens") or args.block_size)
-    if root_child is None:
-        # An independent-root trace still has a well-defined complete-block
-        # boundary.  Synthesize the cold prime from that boundary instead of
-        # requiring a materialized parent/child edge solely for qualification.
-        child_token_ids = _prompt_token_ids(args.model_path, str(target["prompt"]))
-        root_length = len(child_token_ids) // block_tokens * block_tokens
-        if root_length <= 0 or root_length >= len(child_token_ids):
-            return None
-        root_token_ids = child_token_ids[:root_length]
-        root_child = target
+        external.pop("cache_salt", None)
+        salt = f"saver-output-isolation:{target_id}:{root_id}"
+        prime = dict(target)
+        prime.update(
+            {
+                "request_id": f"probe-root-prime-{target_id}-{root_id}",
+                "prompt": target_token_ids[:target_cache_boundary],
+                "prompt_tokens": target_cache_boundary,
+                "output_tokens": 1,
+                "cache_salt": salt,
+            }
+        )
+        reference_item = dict(target)
+        reference_item.update(
+            {
+                "request_id": f"probe-root-reference-{target_id}-{root_id}",
+                "prompt": target_token_ids,
+                "prompt_tokens": len(target_token_ids),
+                "cache_salt": salt,
+            }
+        )
     else:
-        root_token_ids = _prompt_token_ids(args.model_path, str(root["prompt"]))
-        child_token_ids = _prompt_token_ids(args.model_path, str(root_child["prompt"]))
-        root_length = len(root_token_ids)
-    root_cache_boundary = root_length // block_tokens * block_tokens
-    assert child_token_ids[:root_length] == root_token_ids
-    probe_token_ids = child_token_ids[: root_length + 1]
-    assert len(probe_token_ids) == root_length + 1
-    root_id = str(root["request_id"])
-    external = dict(root_child)
-    external.update(
-        {
-            "request_id": f"probe-root-external-{target_id}-{root_id}",
-            "prompt": probe_token_ids,
-            "prompt_tokens": len(probe_token_ids),
-            "output_tokens": int(root["output_tokens"]),
-        }
-    )
-    external.pop("cache_salt", None)
-    salt = f"saver-output-isolation:{target_id}:{root_id}"
-    prime = dict(root)
-    prime.update(
-        {
-            "request_id": f"probe-root-prime-{target_id}-{root_id}",
-            "prompt": root_token_ids,
-            "prompt_tokens": root_length,
-            "output_tokens": 1,
-            "cache_salt": salt,
-        }
-    )
-    reference_item = dict(root_child)
-    reference_item.update(
-        {
-            "request_id": f"probe-root-reference-{target_id}-{root_id}",
-            "prompt": probe_token_ids,
-            "prompt_tokens": len(probe_token_ids),
-            "output_tokens": int(root["output_tokens"]),
-            "cache_salt": salt,
-        }
-    )
+        root = target
+        root_child = None
+        while root.get("parent_request_id"):
+            root_child = root
+            root = request_by_id[str(root["parent_request_id"])]
+        model = _model_for_request(args, root)
+        if model is None:
+            return None
+        block_tokens = int(root.get("block_tokens") or args.block_size)
+        if root_child is None:
+            # An independent-root trace still has a well-defined complete-block
+            # boundary.  Synthesize the cold prime from that boundary instead of
+            # requiring a materialized parent/child edge solely for qualification.
+            child_token_ids = _prompt_token_ids(
+                args.model_path, str(target["prompt"])
+            )
+            root_length = len(child_token_ids) // block_tokens * block_tokens
+            if root_length <= 0 or root_length >= len(child_token_ids):
+                return None
+            root_token_ids = child_token_ids[:root_length]
+            root_child = target
+        else:
+            root_token_ids = _prompt_token_ids(
+                args.model_path, str(root["prompt"])
+            )
+            child_token_ids = _prompt_token_ids(
+                args.model_path, str(root_child["prompt"])
+            )
+            root_length = len(root_token_ids)
+        target_cache_boundary = root_length // block_tokens * block_tokens
+        assert child_token_ids[:root_length] == root_token_ids
+        probe_token_ids = child_token_ids[: root_length + 1]
+        assert len(probe_token_ids) == root_length + 1
+        root_id = str(root["request_id"])
+        external = dict(root_child)
+        external.update(
+            {
+                "request_id": f"probe-root-external-{target_id}-{root_id}",
+                "prompt": probe_token_ids,
+                "prompt_tokens": len(probe_token_ids),
+                "output_tokens": int(root["output_tokens"]),
+            }
+        )
+        external.pop("cache_salt", None)
+        salt = f"saver-output-isolation:{target_id}:{root_id}"
+        prime = dict(root)
+        prime.update(
+            {
+                "request_id": f"probe-root-prime-{target_id}-{root_id}",
+                "prompt": root_token_ids[:target_cache_boundary],
+                "prompt_tokens": target_cache_boundary,
+                "output_tokens": 1,
+                "cache_salt": salt,
+            }
+        )
+        reference_item = dict(root_child)
+        reference_item.update(
+            {
+                "request_id": f"probe-root-reference-{target_id}-{root_id}",
+                "prompt": probe_token_ids,
+                "prompt_tokens": len(probe_token_ids),
+                "output_tokens": int(root["output_tokens"]),
+                "cache_salt": salt,
+            }
+        )
     _reset_gpu_prefix_cache(args)
 
     rows = []
@@ -896,7 +912,7 @@ async def run_output_isolation(
         "comparison_mode": "cold_root_external_vs_same_boundary_gpu_reference",
         "target_request_id": target_id,
         "root_request_id": root_id,
-        "expected_cached_tokens": root_cache_boundary,
+        "expected_cached_tokens": target_cache_boundary,
         "external_row": rows[0] if rows else {},
         "prime_row": rows[1] if len(rows) > 1 else {},
         "gpu_reference": rows[2] if len(rows) > 2 else {},
@@ -941,51 +957,12 @@ def qualify_output_isolation(
     reference_sources = sources_by_request.get(
         str(reference.get("request_id") or ""), set()
     )
-    if isolation.get("comparison_mode") != (
-        "cold_root_external_vs_same_boundary_gpu_reference"
-    ):
-        expected_cached_tokens = isolation.get("expected_cached_tokens")
-        boundary_qualified = (
-            external_row.get("success") is True
-            and reference.get("success") is True
-            and external_row.get("cached_tokens") == expected_cached_tokens
-            and reference.get("cached_tokens") == expected_cached_tokens
-            and external_row.get("prompt_tokens") == reference.get("prompt_tokens")
-            and external_row.get("output_tokens") == reference.get("output_tokens")
-        )
-        expected_source = isolation.get("expected_source")
-        if expected_source == "gpu_local":
-            source_qualified = (
-                not external_sources
-                and int(external_row.get("cached_tokens", 0) or 0) > 0
-            )
-        elif expected_source == "any_reused":
-            source_qualified = int(external_row.get("cached_tokens", 0) or 0) > 0
-        elif expected_source == "any_external":
-            source_qualified = bool(external_sources)
-        else:
-            source_qualified = expected_source in external_sources
-        return {
-            **isolation,
-            "observed_external_sources": sorted(external_sources),
-            "observed_reference_sources": sorted(reference_sources),
-            "telemetry_valid": telemetry_valid,
-            "boundary_qualified": boundary_qualified,
-            "source_qualified": source_qualified,
-            "valid": (
-                isolation.get("target_matches_gpu_reference") is True
-                and telemetry_valid
-                and boundary_qualified
-                and source_qualified
-                and not reference_sources
-            ),
-        }
-
     boundary_qualified = (
         external_row.get("success") is True
         and prime.get("success") is True
         and reference.get("success") is True
         and prime.get("cached_tokens") == 0
+        and prime.get("prompt_tokens") == isolation.get("expected_cached_tokens")
         and external_row.get("cached_tokens") == isolation.get("expected_cached_tokens")
         and reference.get("cached_tokens") == isolation.get("expected_cached_tokens")
         and external_row.get("prompt_tokens") == reference.get("prompt_tokens")
@@ -1659,13 +1636,20 @@ def build_output_qualification(
             if expected_source and expected_source not in target_sources:
                 invalid_reasons.append("target_external_source_mismatch")
     if (
-        invalid_reasons == ["gpu_reference_cache_boundary_mismatch"]
-        and isolation is not None
+        isolation is not None
         and isolation.get("comparison_mode")
         == "cold_root_external_vs_same_boundary_gpu_reference"
         and isolation.get("valid") is True
     ):
-        invalid_reasons.clear()
+        invalid_reasons = [
+            reason
+            for reason in invalid_reasons
+            if reason
+            not in {
+                "gpu_reference_cache_boundary_mismatch",
+                "target_output_mismatch",
+            }
+        ]
     return {
         "required": True,
         "valid": not invalid_reasons,

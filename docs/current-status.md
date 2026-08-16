@@ -825,7 +825,14 @@ Multi-turn RAG 的首条 LRU 并非策略失败：800 个请求全部终态、�
 缺少最终 `native_run_quiescent` 事件并使 driver 超时。manager 现在会在 request-scoped 清理结束后复用既有
 quiescence 判定；有 pending work 时仍由后续 schedule step 发事件，无 pending work 时直接闭合。
 
-当前唯一任务：提交并同步上述生命周期修复，在新代码绑定的结果根目录只运行尚未完成的 Multi-turn RAG、Long
+修复后的同点运行已证明 quiescence 问题闭合：800/800 请求完成，最终 barrier 有效。该运行随后暴露了独立的
+output oracle 缺陷。并发 measured target 与旧 GPU reference 文本发生数值分叉；旧 isolation 虽复现出相同
+文本，但 external 与 GPU reference 分别命中 `208/1152` tokens，并非同边界，既不能判定数据面错误也不能作为
+正确性豁免。当前 isolation 改为按 measured target 的实际缓存边界执行 external full prompt、独立 salt 的 cold
+boundary prime、同 salt 的 full GPU reference；只有两侧缓存边界、prompt/output、文本和 CPU/SSD source
+遥测全部一致才可消解原并发 target 的数值分叉。该合同的完整 runner bridge 回归为 `75 passed`。
+
+当前唯一任务：提交并同步上述同边界 output isolation 修复，在新代码绑定的结果根目录只运行尚未完成的 Multi-turn RAG、Long
 Chat、Tool Agent、Coding Repository Agent 与 Shared-prefix Fan-out 两臂锚点。已完成 Multi-doc 不重跑；
 LongDoc 与 Mixed 继续继承已闭合工件。下一步在八个业务场景锚点齐全后一次性做结构性归因，只对能改变容量边界
 结论的策略根因改动，再选择容量轴点。停止条件是任一运行出现真实输出、tier、排空或物理归因失败；此时保留该
