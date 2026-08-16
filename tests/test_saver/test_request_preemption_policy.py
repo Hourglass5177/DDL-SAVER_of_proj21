@@ -76,14 +76,14 @@ def test_sql_keeps_requester_when_it_is_the_only_native_priority_victim() -> Non
     ) == "requester"
 
 
-def test_sql_uses_only_current_releasable_blocks_for_lexicographic_cost() -> None:
+def test_sql_prefers_one_victim_that_covers_the_shortfall() -> None:
     candidates = (
         _candidate("requester", 0, computed_tokens=1_000, releasable_blocks=20),
         _candidate("cheapest", 1, computed_tokens=10, releasable_blocks=3),
         _candidate("one-victim", 2, computed_tokens=11, releasable_blocks=8),
     )
 
-    assert _select(candidates, "requester", shortfall_blocks=8) == "cheapest"
+    assert _select(candidates, "requester", shortfall_blocks=8) == "one-victim"
 
 
 @pytest.mark.parametrize(
@@ -92,7 +92,7 @@ def test_sql_uses_only_current_releasable_blocks_for_lexicographic_cost() -> Non
         (
             (
                 _candidate("requester", 0, computed_tokens=100),
-                _candidate("three-victims", 1, computed_tokens=10, releasable_blocks=3),
+                _candidate("three-victims", 1, computed_tokens=9, releasable_blocks=3),
                 _candidate("two-victims", 2, computed_tokens=10, releasable_blocks=4),
             ),
             "two-victims",
@@ -103,7 +103,7 @@ def test_sql_uses_only_current_releasable_blocks_for_lexicographic_cost() -> Non
                 _candidate("excess-two", 1, computed_tokens=10, releasable_blocks=5),
                 _candidate("exact", 2, computed_tokens=10, releasable_blocks=4),
             ),
-            "exact",
+            "excess-two",
         ),
         (
             (
@@ -115,7 +115,7 @@ def test_sql_uses_only_current_releasable_blocks_for_lexicographic_cost() -> Non
         ),
     ),
 )
-def test_sql_ties_use_fewer_victims_excess_then_native_order(
+def test_sql_uses_max_relief_then_computation_and_native_order(
     candidates: tuple[RequestPreemptionCandidate, ...],
     expected: str,
 ) -> None:

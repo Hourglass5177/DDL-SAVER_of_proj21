@@ -671,3 +671,12 @@ resident-index LRU。
 完整规划，CPU/SSD 继续 1/16 稀疏采样。三层行为、GPU hook、反馈 v2/v3 与 arm 合同聚焦回归为
 `247 passed, 20 warnings`。下一步提交并同步云端，在全新结果根重跑 LongDoc 两臂；若 Regret2 correctness
 合格且不再出现资源失败型回归，再自动继续其余七个业务情境。
+
+修复后全新 LongDoc 虽通过 output/tier 资格，但 LRU/Regret2 连续物理复用仍为 `51.20%/30.21%`，mean
+TTFT 为 `294.79/997.35 ms`，抢断为 `43/123`，证明 fallback 正确性修复没有解决策略退化。同期
+Multi-doc RAG 的 Regret2 物理复用反而由 `27.89%` 提高到 `29.95%`，抢断 `34/33`，因此 SQL 抢断不是
+所有退化的初始根因。源码审计确认两项 P1：GPU duplicate-first last-copy 只在 Regret2 臂、且在学习前直接
+改变 victim；SQL 在 scheduler 每轮只能抢一个请求时仍可能优先选择无法覆盖 shortfall 的小 victim。当前唯一
+候选把 GPU last-copy victim 顺序移为 LRU/Regret2 共享数据面语义，并让 SQL 优先单 victim 覆盖 shortfall，
+否则优先最大即时释放量。先重跑共享数据面下的 LongDoc 双臂；若两臂抢断差距和命中断层没有显著收敛，则撤回
+该候选并继续定位 GPU expert override，不恢复剩余场景矩阵。

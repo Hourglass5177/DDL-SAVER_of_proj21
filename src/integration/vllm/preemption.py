@@ -109,17 +109,28 @@ class SQLRequestPreemptionPolicy:
         if not eligible:
             return None
 
-        def cost(candidate: RequestPreemptionCandidate) -> tuple[object, ...]:
-            relief = candidate.releasable_blocks
-            victims_needed = (shortfall_blocks + relief - 1) // relief
-            return (
+        covering = tuple(
+            candidate
+            for candidate in eligible
+            if candidate.releasable_blocks >= shortfall_blocks
+        )
+        if covering:
+            return min(
+                covering,
+                key=lambda candidate: (
+                    candidate.computed_tokens,
+                    candidate.releasable_blocks - shortfall_blocks,
+                    *_native_order_key(candidate, scheduling_policy),
+                ),
+            ).request_id
+        return min(
+            eligible,
+            key=lambda candidate: (
+                -candidate.releasable_blocks,
                 candidate.computed_tokens,
-                victims_needed,
-                victims_needed * relief - shortfall_blocks,
                 *_native_order_key(candidate, scheduling_policy),
-            )
-
-        return min(eligible, key=cost).request_id
+            ),
+        ).request_id
 
 
 class InstrumentedRequestPreemptionHook:

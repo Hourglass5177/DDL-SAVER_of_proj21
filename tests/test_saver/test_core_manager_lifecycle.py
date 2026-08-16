@@ -90,6 +90,17 @@ def test_hybrid_regret2_keeps_gpu_hook_dormant() -> None:
     assert manager.external_position_tracking_enabled is True
 
 
+def test_single_group_lru_uses_shared_gpu_last_copy_hook() -> None:
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=1,
+        policy_mode="lru",
+    )
+
+    assert manager.gpu_apc_hook is manager._coordinator
+
+
 def _activate_admission_chain(manager: SAVERPrimaryTierOffloadingManager) -> None:
     engine = manager._coordinator.eviction_engine
     assert engine is not None

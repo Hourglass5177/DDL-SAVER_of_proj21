@@ -676,12 +676,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     @property
     def gpu_apc_hook(self) -> SAVERPolicyCoordinator | None:
-        if self._coordinator.prefix_closure_enabled:
-            return self._coordinator
-        if (
-            self._coordinator.regret2_engine is None
-            or self._coordinator.expected_kv_groups != 1
-        ):
+        if self._coordinator.expected_kv_groups != 1:
             return None
         return self._coordinator
 

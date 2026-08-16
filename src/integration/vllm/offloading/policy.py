@@ -781,10 +781,7 @@ class SAVERPolicyCoordinator:
 
     @property
     def victim_selection_enabled(self) -> bool:
-        return (
-            self.regret2_engine is not None
-            and self.expected_kv_groups == 1
-        )
+        return self.expected_kv_groups == 1
 
     @property
     def victim_observation_enabled(self) -> bool:
@@ -3843,13 +3840,24 @@ class SAVERPolicyCoordinator:
                     request_id, candidate_rows, cached_native
                 )
             return None, None
-        result = self.select_regret2_eviction(
-            candidate_cached_keys,
-            len(cached_native),
-            tier=Tier.GPU,
-            request_id=request_id,
-            preserve_last_copy=True,
-        )
+        if self.regret2_engine is None:
+            copied = tuple(
+                key
+                for key in candidate_cached_keys
+                if self.cpu_is_ready(key) or self.ssd_is_ready(key)
+            )
+            unique = tuple(
+                key for key in candidate_cached_keys if key not in copied
+            )
+            result = ((*copied, *unique)[: len(cached_native)], None, "last_copy")
+        else:
+            result = self.select_regret2_eviction(
+                candidate_cached_keys,
+                len(cached_native),
+                tier=Tier.GPU,
+                request_id=request_id,
+                preserve_last_copy=True,
+            )
         selection_done_ns = (
             time.perf_counter_ns() if profile is not None else 0
         )

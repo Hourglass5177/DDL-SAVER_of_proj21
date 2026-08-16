@@ -396,6 +396,26 @@ def test_gpu_native_lru_application_keeps_regret2_feedback_token() -> None:
     assert summary["applied"] == 1
 
 
+@pytest.mark.parametrize("policy_mode", ("lru", "regret2"))
+def test_gpu_last_copy_victim_order_is_shared_by_both_arms(
+    policy_mode: str,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode=policy_mode,
+    )
+    unique, backed = _key(81), _key(82)
+    coordinator.mark_cpu_resident(backed, True)
+    rows = ((0, 210, unique), (1, 211, backed))
+
+    token, alternate = coordinator.prepare_native_victims(
+        "shared-last-copy", rows, (0,)
+    )
+
+    assert token is None
+    assert alternate == (1,)
+
+
 @pytest.mark.parametrize(
     ("epsilon", "cpu_ready"),
     ((0.0, True), (0.05, False)),
