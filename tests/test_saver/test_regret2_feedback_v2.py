@@ -10,7 +10,7 @@ from src.saver.engine.regret2 import Regret2Engine, Regret2Plan
 
 _THREE_EXPERTS = (
     "lru",
-    "prefix_value",
+    "reuse_recency",
     "expected_recovery_cost",
 )
 _BASE_V2 = "base_v2_reuse_over_lru"
@@ -176,7 +176,7 @@ def test_chosen_only_uses_factual_source_and_cost() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
     assert engine.finish_request("action", commit_allowed=True).published_decisions == 1
@@ -200,7 +200,7 @@ def test_unchosen_same_tier_access_uses_action_snapshot_counterfactual() -> None
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"retained", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"retained", 2, "recompute", 0.8)),
     )
     _select_and_close(engine, "action", plans)
     engine.finish_request("action", commit_allowed=True)
@@ -229,7 +229,7 @@ def test_overlap_assigns_the_same_factual_cost_to_both_experts() -> None:
             (b"chosen", 4, "cpu_primary", 0.4),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"overlap", 3, "cpu_primary", 0.4),
             (b"other", 5, "recompute", 0.9),
         ),
@@ -258,7 +258,7 @@ def test_action_abort_deletes_provisional_action_and_feedback(
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
     assert engine.observe_access(
@@ -285,7 +285,7 @@ def test_feedback_abort_rearms_the_causal_reference() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
     engine.finish_request("action", commit_allowed=True)
@@ -309,7 +309,7 @@ def test_feedback_clean_can_precede_action_clean() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
     assert engine.observe_access(
@@ -335,11 +335,11 @@ def test_early_clean_feedback_waits_for_all_action_terminals(
     engine = Regret2Engine()
     gpu_plans = (
         _plan("lru", (b"gpu-chosen", 1, "cpu_primary", 0.3)),
-        _plan("prefix_value", (b"gpu-other", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"gpu-other", 2, "recompute", 0.8)),
     )
     cpu_plans = (
         _plan("lru", (b"cpu-chosen", 3, "ssd_promotion", 0.5)),
-        _plan("prefix_value", (b"cpu-other", 4, "recompute", 0.9)),
+        _plan("reuse_recency", (b"cpu-other", 4, "recompute", 0.9)),
     )
     _select_and_close(engine, "gpu-action", gpu_plans, tier="gpu")
     _select_and_close(engine, "cpu-action", cpu_plans, tier="cpu")
@@ -391,7 +391,7 @@ def test_action_request_does_not_train_on_its_own_eviction() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
 
@@ -413,7 +413,7 @@ def test_missing_cost_and_epoch_mismatch_are_censored() -> None:
             (b"stale", 2, "cpu_primary", 0.4),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"other-1", 3, "recompute", 0.9),
             (b"other-2", 4, "recompute", 0.9),
         ),
@@ -440,11 +440,11 @@ def test_new_same_tier_action_supersedes_old_content_reference() -> None:
     engine = Regret2Engine()
     first = (
         _plan("lru", (b"shared", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"old-other", 1, "recompute", 0.9)),
+        _plan("reuse_recency", (b"old-other", 1, "recompute", 0.9)),
     )
     second = (
         _plan("lru", (b"shared", 2, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"new-other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"new-other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "first-action", first)
     engine.finish_request("first-action", commit_allowed=True)
@@ -468,14 +468,14 @@ def test_erc_shadow_third_only_does_not_supersede_live_reference() -> None:
     )
     old_live = (
         _plan("lru", (b"shared", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"old-other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"old-other", 2, "recompute", 0.9)),
     )
     old = _select_and_close(engine, "old-action", old_live)
     engine.finish_request("old-action", commit_allowed=True)
 
     live = (
         _plan("lru", (b"new-lru", 3, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"new-reuse", 4, "recompute", 0.9)),
+        _plan("reuse_recency", (b"new-reuse", 4, "recompute", 0.9)),
     )
     shadow = live + (
         _plan(
@@ -527,7 +527,7 @@ def test_feedback_aggregates_same_tier_events_before_one_decay() -> None:
             (b"chosen-2", 2, "cpu_primary", 0.4),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"other-1", 3, "recompute", 0.9),
             (b"other-2", 4, "recompute", 0.9),
         ),
@@ -556,7 +556,7 @@ def test_capacity_rejects_new_work_without_dropping_selected_or_open_action() ->
     engine = Regret2Engine(pending_capacity=1)
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     first = engine.select("gpu", "first", plans)
     assert first is not None
@@ -579,7 +579,7 @@ def test_reset_censors_pending_action() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
 
@@ -594,7 +594,7 @@ def test_reset_never_reuses_token_for_stale_async_callback() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     stale = engine.select("gpu", "before-reset", plans)
     assert stale is not None
@@ -616,7 +616,7 @@ def test_three_expert_agreement_uses_every_available_named_plan() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     agreement = (
         _plan("lru", (b"shared", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"shared", 1, "cpu_primary", 0.2)),
+        _plan("reuse_recency", (b"shared", 1, "cpu_primary", 0.2)),
         _plan(
             "expected_recovery_cost",
             (b"shared", 1, "cpu_primary", 0.2),
@@ -648,12 +648,12 @@ def test_plan_tuple_order_is_not_used_as_the_global_expert_index() -> None:
             "expected_recovery_cost",
             (b"recovery", 2, "recompute", 0.8),
         ),
-        _plan("prefix_value", (b"reuse", 1, "cpu_primary", 0.2)),
+        _plan("reuse_recency", (b"reuse", 1, "cpu_primary", 0.2)),
     )
 
     decision = _select_and_close(engine, "action", plans)
 
-    assert decision.expert == "prefix_value"
+    assert decision.expert == "reuse_recency"
     assert decision.plan is plans[1]
     assert engine.finish_request(
         "action", commit_allowed=True
@@ -669,7 +669,7 @@ def test_paired_advantage_cold_start_and_equal_loss_stay_on_lru() -> None:
             (b"lru-only", 2, "cpu_primary", 0.2),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"shared", 1, "cpu_primary", 0.2),
             (b"reuse-only", 3, "recompute", 0.8),
         ),
@@ -710,7 +710,7 @@ def test_paired_advantage_takeover_threshold_is_strict() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"threshold-lru", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"threshold-reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"threshold-reuse", 2, "recompute", 0.8)),
     )
     engine._paired_advantages["gpu"][_BASE_V2] = 1.0
     exact = engine.select("gpu", "threshold-exact", plans)
@@ -719,14 +719,14 @@ def test_paired_advantage_takeover_threshold_is_strict() -> None:
 
     engine._paired_advantages["gpu"][_BASE_V2] = 1.1
     above = engine.select("gpu", "threshold-above", plans)
-    assert above is not None and above.expert == "prefix_value"
+    assert above is not None and above.expert == "reuse_recency"
 
 
 def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"drift-lru", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"drift-reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"drift-reuse", 2, "recompute", 0.8)),
     )
 
     def sample(label: str, advantage: float) -> list[str]:
@@ -743,9 +743,9 @@ def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
     drift = sample("drift", -4.0)
     regain = sample("regain", 4.0)
 
-    assert gain.count("prefix_value") > gain.count("lru")
-    assert drift.count("lru") > drift.count("prefix_value")
-    assert regain.count("prefix_value") > regain.count("lru")
+    assert gain.count("reuse_recency") > gain.count("lru")
+    assert drift.count("lru") > drift.count("reuse_recency")
+    assert regain.count("reuse_recency") > regain.count("lru")
 
 
 def test_mixed_subsets_update_only_event_paired_advantages_once_per_action() -> None:
@@ -757,7 +757,7 @@ def test_mixed_subsets_update_only_event_paired_advantages_once_per_action() -> 
     engine._paired_advantages["gpu"][_BASE_V2] = 0.8
     pair = (
         _plan("lru", (b"pair-lru", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"pair-reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"pair-reuse", 2, "recompute", 0.8)),
     )
     triple = (
         _plan(
@@ -766,7 +766,7 @@ def test_mixed_subsets_update_only_event_paired_advantages_once_per_action() -> 
             (b"triple-lru", 4, "cpu_primary", 0.2),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"triple-shared", 3, "cpu_primary", 0.2),
             (b"triple-reuse", 5, "recompute", 0.8),
         ),
@@ -823,7 +823,7 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
                     (f"{name}-lru".encode(), epoch, "cpu_primary", cost),
                 ),
                 _plan(
-                    "prefix_value",
+                    "reuse_recency",
                     (f"{name}-reuse".encode(), epoch + 2, "recompute", 0.8),
                 ),
             )
@@ -875,7 +875,7 @@ def test_paired_advantage_batch_matches_split_action_commits() -> None:
 
     next_plans = (
         _plan("lru", (b"next-lru", 5, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"next-reuse", 6, "recompute", 0.8)),
+        _plan("reuse_recency", (b"next-reuse", 6, "recompute", 0.8)),
     )
     batch_decision = batched.select("gpu", "batch-next", next_plans)
     split_decision = split.select("gpu", "split-next", next_plans)
@@ -894,7 +894,7 @@ def test_prefix_closure_uses_normalized_earliest_recompute_gap() -> None:
             (b"lru-4", 4, "recompute", 1.0),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"reuse-1", 5, "recompute", 0.8),
             (b"reuse-2", 6, "recompute", 0.8),
             (b"reuse-3", 7, "recompute", 0.8),
@@ -938,7 +938,7 @@ def test_prefix_closure_does_not_double_count_nested_gaps() -> None:
             (b"lru-4", 4, "recompute", 1.0),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"reuse-first", 3, "recompute", 1.0),
             (b"reuse-second", 4, "recompute", 1.0),
             (b"reuse-third", 5, "recompute", 1.0),
@@ -980,7 +980,7 @@ def test_prefix_closure_does_not_expand_physical_recovery(source: str) -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"physical", 1, source, 0.2)),
-        _plan("prefix_value", (b"retained", 2, "recompute", 1.0)),
+        _plan("reuse_recency", (b"retained", 2, "recompute", 1.0)),
     )
     _select_and_close(engine, "action", plans)
     engine.finish_request("action", commit_allowed=True)
@@ -1012,7 +1012,7 @@ def test_cpu_observation_keeps_action_time_ssd_fallback_cost_unexpanded() -> Non
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "recompute", 1.0)),
-        _plan("prefix_value", (b"retained", 2, "ssd_promotion", 0.2)),
+        _plan("reuse_recency", (b"retained", 2, "ssd_promotion", 0.2)),
     )
     _select_and_close(engine, "action", plans, tier="cpu")
     engine.finish_request("action", commit_allowed=True)
@@ -1048,7 +1048,7 @@ def test_prefix_closure_falls_back_when_recompute_positions_are_incomplete() -> 
             (b"lru-4", 4, "recompute", 1.0),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"reuse-1", 5, "recompute", 1.0),
             (b"reuse-2", 6, "recompute", 1.0),
             (b"reuse-3", 7, "recompute", 1.0),
@@ -1094,7 +1094,7 @@ def test_prefix_closure_feedback_keeps_tier_budgets_isolated() -> None:
                 (f"{tier}-lru-4".encode(), epoch + 3, "recompute", 1.0),
             ),
             _plan(
-                "prefix_value",
+                "reuse_recency",
                 (f"{tier}-retained".encode(), epoch + 2, "recompute", 1.0),
                 (f"{tier}-reuse-2".encode(), epoch + 4, "recompute", 1.0),
                 (f"{tier}-reuse-3".encode(), epoch + 5, "recompute", 1.0),
@@ -1147,7 +1147,7 @@ def test_prefix_closure_preserves_batch_split_action_clock_equivalence() -> None
                     (f"{name}-lru-4".encode(), epoch + 3, "recompute", 1.0),
                 ),
                 _plan(
-                    "prefix_value",
+                    "reuse_recency",
                     (f"{name}-retained".encode(), epoch + 2, "recompute", 1.0),
                     (f"{name}-reuse-2".encode(), epoch + 4, "recompute", 1.0),
                     (f"{name}-reuse-3".encode(), epoch + 5, "recompute", 1.0),
@@ -1215,7 +1215,7 @@ def test_coordinator_uses_authoritative_external_position_without_expanding_it()
             (b"lru-4", 3, "recompute", 1.0),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"reuse-1", 4, "recompute", 1.0),
             (b"reuse-2", 5, "recompute", 1.0),
             (b"reuse-3", 6, "recompute", 1.0),
@@ -1273,7 +1273,7 @@ def test_coordinator_incomplete_prefix_falls_back_to_direct_recompute() -> None:
             (b"lru-4", 4, "recompute", 1.0),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"reuse-1", 5, "recompute", 1.0),
             (b"reuse-2", 6, "recompute", 1.0),
             (b"reuse-3", 7, "recompute", 1.0),
@@ -1305,7 +1305,7 @@ def test_paired_advantage_same_action_candidates_match_split_feedback() -> None:
                 (b"lru-second", 2, "cpu_primary", 0.8),
             ),
             _plan(
-                "prefix_value",
+                "reuse_recency",
                 (b"reuse-first", 3, "recompute", 0.8),
                 (b"reuse-second", 4, "recompute", 0.8),
             ),
@@ -1360,7 +1360,7 @@ def test_shadow_feedback_interleaving_preserves_live_base_action_clock() -> None
                 (f"{name}-lru".encode(), epoch, "cpu_primary", cost),
             ),
             _plan(
-                "prefix_value",
+                "reuse_recency",
                 (f"{name}-reuse".encode(), epoch + 2, "recompute", 0.8),
             ),
         )
@@ -1381,7 +1381,7 @@ def test_shadow_feedback_interleaving_preserves_live_base_action_clock() -> None
     shadow_live = (
         _plan("lru", (b"shadow-live-lru", 5, "cpu_primary", 0.2)),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"shadow-live-reuse", 6, "recompute", 0.8),
         ),
     )
@@ -1450,7 +1450,7 @@ def test_third_expert_uses_only_budget_relative_to_selected_base() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     plans = (
         _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"reuse", 2, "recompute", 0.8)),
         _plan(
             "expected_recovery_cost",
             (b"recovery", 3, "cpu_primary", 0.1),
@@ -1465,7 +1465,7 @@ def test_third_expert_uses_only_budget_relative_to_selected_base() -> None:
         }
     )
     reuse = engine.select("gpu", "third-reuse", plans)
-    assert reuse is not None and reuse.expert == "prefix_value"
+    assert reuse is not None and reuse.expert == "reuse_recency"
     assert engine.discard(reuse.token)
 
     budgets[_THIRD_ACTIVE_REUSE] = 1.1
@@ -1533,7 +1533,7 @@ def test_reuse_takeover_threshold_is_strict() -> None:
 
 
 def test_third_takeover_uses_the_configured_expert_name() -> None:
-    generic = Regret2Engine(experts=("lru", "prefix_value", "other"))
+    generic = Regret2Engine(experts=("lru", "reuse_recency", "other"))
     generic._paired_advantages["gpu"][_THIRD_ACTIVE_LRU] = 1.1
 
     assert generic.third_expert_can_take_over("gpu")
@@ -1546,10 +1546,10 @@ def test_third_takeover_uses_the_configured_expert_name() -> None:
 def test_reordered_named_roster_uses_the_same_paired_budget() -> None:
     canonical = Regret2Engine(experts=_THREE_EXPERTS)
     reordered = Regret2Engine(
-        experts=("expected_recovery_cost", "prefix_value", "lru")
+        experts=("expected_recovery_cost", "reuse_recency", "lru")
     )
     plans = (
-        _plan("prefix_value", (b"reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"reuse", 2, "recompute", 0.8)),
         _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
         _plan(
             "expected_recovery_cost",
@@ -1561,15 +1561,15 @@ def test_reordered_named_roster_uses_the_same_paired_budget() -> None:
             {_BASE_V2: 1.5, _THIRD_ACTIVE_REUSE: 0.5}
         )
         decision = engine.select("gpu", f"reordered-{index}", plans)
-        assert decision is not None and decision.expert == "prefix_value"
+        assert decision is not None and decision.expert == "reuse_recency"
 
 
 def test_named_two_expert_subsets_use_paired_only_with_lru() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     plans = {
         "lru": _plan("lru", (b"lru", 1, "cpu_primary", 0.2)),
-        "prefix_value": _plan(
-            "prefix_value", (b"reuse", 2, "recompute", 0.8)
+        "reuse_recency": _plan(
+            "reuse_recency", (b"reuse", 2, "recompute", 0.8)
         ),
         "expected_recovery_cost": _plan(
             "expected_recovery_cost",
@@ -1581,7 +1581,7 @@ def test_named_two_expert_subsets_use_paired_only_with_lru() -> None:
     )
 
     lru_reuse = engine.select(
-        "gpu", "lru-reuse", (plans["lru"], plans["prefix_value"])
+        "gpu", "lru-reuse", (plans["lru"], plans["reuse_recency"])
     )
     lru_erc = engine.select(
         "gpu",
@@ -1591,31 +1591,31 @@ def test_named_two_expert_subsets_use_paired_only_with_lru() -> None:
     no_lru_first = engine.select(
         "gpu",
         "no-lru-first",
-        (plans["prefix_value"], plans["expected_recovery_cost"]),
+        (plans["reuse_recency"], plans["expected_recovery_cost"]),
     )
     no_lru_second = engine.select(
         "gpu",
         "no-lru-second",
-        (plans["expected_recovery_cost"], plans["prefix_value"]),
+        (plans["expected_recovery_cost"], plans["reuse_recency"]),
     )
 
-    assert lru_reuse is not None and lru_reuse.expert == "prefix_value"
+    assert lru_reuse is not None and lru_reuse.expert == "reuse_recency"
     assert lru_erc is not None and lru_erc.expert == "expected_recovery_cost"
-    assert no_lru_first is not None and no_lru_first.expert == "prefix_value"
+    assert no_lru_first is not None and no_lru_first.expert == "reuse_recency"
     assert no_lru_second is not None
     assert no_lru_second.expert == "expected_recovery_cost"
     assert all(
         decision.expert in {plan.expert for plan in subset}
         for decision, subset in (
-            (lru_reuse, (plans["lru"], plans["prefix_value"])),
+            (lru_reuse, (plans["lru"], plans["reuse_recency"])),
             (lru_erc, (plans["lru"], plans["expected_recovery_cost"])),
             (
                 no_lru_first,
-                (plans["prefix_value"], plans["expected_recovery_cost"]),
+                (plans["reuse_recency"], plans["expected_recovery_cost"]),
             ),
             (
                 no_lru_second,
-                (plans["expected_recovery_cost"], plans["prefix_value"]),
+                (plans["expected_recovery_cost"], plans["reuse_recency"]),
             ),
         )
     )
@@ -1623,7 +1623,7 @@ def test_named_two_expert_subsets_use_paired_only_with_lru() -> None:
 
 def test_no_lru_subset_is_named_roster_order_independent() -> None:
     plans = (
-        _plan("prefix_value", (b"reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"reuse", 2, "recompute", 0.8)),
         _plan(
             "expected_recovery_cost",
             (b"recovery", 3, "cpu_primary", 0.1),
@@ -1638,7 +1638,7 @@ def test_no_lru_subset_is_named_roster_order_independent() -> None:
     assert canonical_decision is not None
     assert reordered_decision is not None
     assert canonical_decision.expert == reordered_decision.expert
-    assert canonical_decision.expert == "prefix_value"
+    assert canonical_decision.expert == "reuse_recency"
 
 
 def test_third_expert_prior_penalizes_only_effective_weight() -> None:
@@ -1657,7 +1657,7 @@ def test_third_expert_prior_penalizes_only_effective_weight() -> None:
     assert tier["weights_by_expert"] == pytest.approx(
         {
             "lru": 1.0,
-            "prefix_value": 1.0,
+            "reuse_recency": 1.0,
             "expected_recovery_cost": math.exp(-2.25),
         }
     )
@@ -1682,7 +1682,7 @@ def test_unselected_third_expert_learns_once_per_clean_request_tier() -> None:
             (b"lru-b", 2, "cpu_primary", 0.2),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"reuse-a", 3, "recompute", 0.8),
             (b"reuse-b", 4, "recompute", 0.8),
         ),
@@ -1722,7 +1722,7 @@ def test_unselected_third_expert_learns_once_per_clean_request_tier() -> None:
 def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> None:
     all_plans = (
         _plan("lru", (b"abort-lru", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"abort-reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"abort-reuse", 2, "recompute", 0.8)),
         _plan(
             "expected_recovery_cost",
             (b"abort-recovery", 3, "recompute", 0.6),
@@ -1782,7 +1782,7 @@ def test_aborted_censored_and_absent_third_expert_feedback_do_not_count() -> Non
         "clean_feedback_counts_by_expert"
     ] == {
         "lru": 1,
-        "prefix_value": 1,
+        "reuse_recency": 1,
         "expected_recovery_cost": 0,
     }
     absent_budgets = absent.state_summary()["tiers"]["gpu"][
@@ -1796,7 +1796,7 @@ def test_reset_preserves_third_expert_prior_and_clears_feedback_counts() -> None
     engine = Regret2Engine(experts=_THREE_EXPERTS, third_expert_prior=4.5)
     plans = (
         _plan("lru", (b"reset-lru", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"reset-reuse", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"reset-reuse", 2, "recompute", 0.8)),
         _plan(
             "expected_recovery_cost",
             (b"reset-recovery", 3, "recompute", 0.6),
@@ -1832,7 +1832,7 @@ def test_feedback_does_not_decay_an_expert_absent_from_the_action() -> None:
     engine = Regret2Engine(experts=_THREE_EXPERTS)
     first = (
         _plan("lru", (b"first-chosen", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"reuse-loss", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"reuse-loss", 2, "recompute", 0.8)),
     )
     _select_and_close(engine, "first-action", first)
     engine.finish_request("first-action", commit_allowed=True)
@@ -1848,7 +1848,7 @@ def test_feedback_does_not_decay_an_expert_absent_from_the_action() -> None:
     assert before == pytest.approx(
         {
             "lru": 0.0,
-            "prefix_value": -0.8,
+            "reuse_recency": -0.8,
             "expected_recovery_cost": 0.0,
         }
     )
@@ -1875,7 +1875,7 @@ def test_feedback_does_not_decay_an_expert_absent_from_the_action() -> None:
     assert after == pytest.approx(
         {
             "lru": -0.4,
-            "prefix_value": -0.8,
+            "reuse_recency": -0.8,
             "expected_recovery_cost": 0.0,
         }
     )
@@ -1912,7 +1912,7 @@ def test_reset_preserves_three_expert_roster_and_named_summary_fields() -> None:
         "post-reset",
         (
             pending[1],
-            _plan("prefix_value", (b"reuse", 3, "recompute", 0.7)),
+            _plan("reuse_recency", (b"reuse", 3, "recompute", 0.7)),
             pending[0],
         ),
     )
@@ -1934,7 +1934,7 @@ def test_three_expert_roster_is_v2_only(selection_semantics: str) -> None:
     (
         ("lru",),
         ("lru", "lru"),
-        ("lru", "prefix_value", "expected_recovery_cost", "fourth"),
+        ("lru", "reuse_recency", "expected_recovery_cost", "fourth"),
     ),
 )
 def test_online_roster_requires_two_or_three_unique_names(experts) -> None:
@@ -1965,7 +1965,7 @@ def test_legacy_v1_selection_uses_legacy_scores_and_scheduler_state() -> None:
     engine = Regret2Engine(selection_semantics="legacy_v1")
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.0)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.0)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.0)),
     )
     _select_and_close(engine, "action", plans)
     engine.finish_request("action", commit_allowed=True)
@@ -1983,7 +1983,7 @@ def test_legacy_v1_selection_uses_legacy_scores_and_scheduler_state() -> None:
     summary = engine.state_summary()
     selection = summary["selection_tiers"]["gpu"]
     shadow = summary["feedback_tiers"]["gpu"]
-    assert third.expert == "prefix_value"
+    assert third.expert == "reuse_recency"
     assert selection["scores"] == (-1.0, 0.0)
     assert selection["weights"] == pytest.approx((math.exp(-0.5), 1.0))
     assert selection["selections"] == (1, 2)
@@ -2004,7 +2004,7 @@ def test_legacy_v1_complete_access_stages_distinct_selection_and_v2_losses(
             (b"chosen-peer", 2, "cpu_primary", 0.2),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"other", 3, "recompute", 0.8),
             (b"other-peer", 4, "recompute", 0.8),
         ),
@@ -2049,7 +2049,7 @@ def test_legacy_v1_aggregates_one_request_tier_before_decay() -> None:
             (b"chosen-2", 2, "cpu_primary", 0.2),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"other-1", 3, "recompute", 0.8),
             (b"other-2", 4, "recompute", 0.8),
         ),
@@ -2086,7 +2086,7 @@ def test_legacy_v1_keeps_early_clean_feedback_requests_distinct() -> None:
             (b"chosen-2", 2, "cpu_primary", 0.2),
         ),
         _plan(
-            "prefix_value",
+            "reuse_recency",
             (b"other-1", 3, "recompute", 0.8),
             (b"other-2", 4, "recompute", 0.8),
         ),
@@ -2132,7 +2132,7 @@ def test_legacy_v1_abort_discards_selection_and_shadow_losses(
     engine = Regret2Engine(selection_semantics="legacy_v1")
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
     if abort_side == "feedback":
@@ -2159,7 +2159,7 @@ def test_default_selection_semantics_remains_v2() -> None:
     engine = Regret2Engine()
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.4)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.9)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.9)),
     )
     _select_and_close(engine, "action", plans)
     engine.finish_request("action", commit_allowed=True)
@@ -2179,7 +2179,7 @@ def test_legacy_only_commits_legacy_feedback_without_v2_shadow() -> None:
     engine = Regret2Engine(selection_semantics="legacy_only")
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.8)),
     )
     _select_and_close(engine, "action", plans)
     engine.finish_request("action", commit_allowed=True)
@@ -2199,7 +2199,7 @@ def test_legacy_only_does_not_publish_candidates_before_action_clean() -> None:
     engine = Regret2Engine(selection_semantics="legacy_only")
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.8)),
     )
     _select_and_close(engine, "action", plans)
 
@@ -2229,7 +2229,7 @@ def test_legacy_only_trains_all_same_tier_candidate_refs() -> None:
                 (f"lru-{index}".encode(), index * 4 + 2, "cpu_primary", 0.2),
             ),
             _plan(
-                "prefix_value",
+                "reuse_recency",
                 (b"shared", index * 4 + 1, "cpu_primary", 0.2),
                 (
                     f"reuse-{index}".encode(),
@@ -2263,7 +2263,7 @@ def test_legacy_only_empty_clean_request_decays_every_tier_once() -> None:
     ):
         plans = (
             _plan("lru", (f"{tier}-chosen".encode(), 1, source, 0.2)),
-            _plan("prefix_value", (f"{tier}-other".encode(), 2, source, 0.8)),
+            _plan("reuse_recency", (f"{tier}-other".encode(), 2, source, 0.8)),
         )
         _select_and_close(engine, f"{tier}-action", plans, tier=tier)
         engine.finish_request(f"{tier}-action", commit_allowed=True)
@@ -2289,7 +2289,7 @@ def test_legacy_only_abort_neither_publishes_nor_trains(abort_side: str) -> None
     engine = Regret2Engine(selection_semantics="legacy_only")
     plans = (
         _plan("lru", (b"chosen", 1, "cpu_primary", 0.2)),
-        _plan("prefix_value", (b"other", 2, "recompute", 0.8)),
+        _plan("reuse_recency", (b"other", 2, "recompute", 0.8)),
     )
     _select_and_close(engine, "action", plans)
 

@@ -118,7 +118,6 @@ class _SignalState:
     request_positions: dict[str, int] = field(default_factory=dict)
     active_requests: set[str] = field(default_factory=set)
     finished_owners: int = 0
-    prefix_successor_blocks: int = 0
     latest_request_id: str = ""
     cpu_resident: bool = False
     ssd_resident: bool = False
@@ -214,7 +213,7 @@ def _gate_expected_recovery_direct_pareto(
     scores: dict[str, dict[str, float]] = {}
     for name, plan in (
         ("lru", lru),
-        ("prefix_value", reuse),
+        ("reuse_recency", reuse),
         ("expected_recovery_cost", recovery),
     ):
         score, error = _score_expected_recovery_plan(
@@ -228,7 +227,7 @@ def _gate_expected_recovery_direct_pareto(
         }
 
     candidate = scores["expected_recovery_cost"]
-    baselines = (scores["lru"], scores["prefix_value"])
+    baselines = (scores["lru"], scores["reuse_recency"])
 
     def no_worse(field: str, baseline: dict[str, float]) -> bool:
         candidate_value = candidate[field]
@@ -834,7 +833,6 @@ class SAVERPolicyCoordinator:
             ),
             token_start=state.token_start,
             last_access_step=state.last_access_step,
-            prefix_successor_blocks=state.prefix_successor_blocks,
         )
 
     def publish_resident(self, tier: Tier | str, key: OffloadKey) -> None:
@@ -1819,7 +1817,7 @@ class SAVERPolicyCoordinator:
                 tuple(snapshot(candidate) for candidate in lru.candidates),
             )
             reuse_snapshot_plan = ExpectedRecoveryPlan(
-                "prefix_value",
+                "reuse_recency",
                 tuple(snapshot(candidate) for candidate in reuse.candidates),
             )
         except (TypeError, ValueError):
@@ -2012,7 +2010,7 @@ class SAVERPolicyCoordinator:
                 return None
             else:
                 value = self.resident_candidates.plan(
-                    tier_name, "prefix_value", required_units, legal
+                    tier_name, "reuse_recency", required_units, legal
                 )
                 indexed = (lru, value) if value is not None else None
         elif lock is None:
@@ -2454,7 +2452,7 @@ class SAVERPolicyCoordinator:
 
         plan = self.resident_candidates.plan(
             tier_name,
-            "prefix_value",
+            "reuse_recency",
             required_units,
             cold_one_shot,
         )
@@ -2477,7 +2475,7 @@ class SAVERPolicyCoordinator:
                 return tuple(selected)
         return None
 
-    def _regret2_prefix_value_priority(
+    def _regret2_reuse_recency_priority(
         self, group: _Regret2CandidateGroup
     ) -> tuple[float, int, int, int, int]:
         states = [self._state(key) for key in group.keys]
@@ -2487,14 +2485,10 @@ class SAVERPolicyCoordinator:
             for state in states
         )
         last_access_step = max(state.last_access_step for state in states)
-        prefix_successor_blocks = max(
-            state.prefix_successor_blocks for state in states
-        )
         return (
             math.log2(
                 (reuse_count + 1.0) / (request_seen_count + 2.0)
             )
-            + math.log2(prefix_successor_blocks + 1.0)
             + last_access_step / 256.0,
             last_access_step,
             group.lru_order,
@@ -2607,7 +2601,7 @@ class SAVERPolicyCoordinator:
             selected.append(candidate)
             released += candidate.release_units
             if released == required_units:
-                return ResidentCandidatePlan("prefix_value", tuple(selected))
+                return ResidentCandidatePlan("reuse_recency", tuple(selected))
         return None
 
     def _expected_recovery_group_plan(
@@ -2801,7 +2795,7 @@ class SAVERPolicyCoordinator:
                     "lru", tuple(snapshot(group) for group in partition_lru)
                 )
                 reuse_plan = ExpectedRecoveryPlan(
-                    "prefix_value",
+                    "reuse_recency",
                     tuple(snapshot(group) for group in partition_reuse),
                 )
                 part_diagnostics: dict[str, Any] = {}
@@ -2992,7 +2986,7 @@ class SAVERPolicyCoordinator:
         def value_priority(group: _Regret2CandidateGroup) -> tuple[Any, ...]:
             if closure_priorities is not None:
                 return closure_priorities[group.content_id]
-            return self._regret2_prefix_value_priority(group)
+            return self._regret2_reuse_recency_priority(group)
 
         copied_groups: tuple[_Regret2CandidateGroup, ...] = ()
         unique_groups: tuple[_Regret2CandidateGroup, ...] = ()
@@ -4550,15 +4544,6 @@ class SAVERPolicyCoordinator:
             state = self._states.get(key)
             if state is None:
                 continue
-            position = state.request_positions.get(req_id)
-            if (
-                commit_allowed
-                and prefix_length is not None
-                and position is not None
-            ):
-                state.prefix_successor_blocks = max(
-                    0, prefix_length - position - 1
-                )
             state.request_positions.pop(req_id, None)
             state.active_requests.discard(req_id)
             if commit_allowed:

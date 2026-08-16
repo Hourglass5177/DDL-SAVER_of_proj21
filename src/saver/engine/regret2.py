@@ -3,7 +3,7 @@
 The engine owns logical policy state only.  Callers generate legal complete
 plans, execute them, and report exact terminal application.  No allocator slot
 or physical block identifier enters this module.  The default online roster
-uses the formal LRU/prefix-value experts; feedback-v2 may opt into a third expert and
+uses the formal LRU/reuse-recency experts; feedback-v2 may opt into a third expert and
 may submit any two/three-expert subset of that fixed roster.
 """
 
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 REGRET2_POLICY_ID = "tiered-two-expert-regret2.v2"
-REGRET2_EXPERTS = ("lru", "prefix_value")
+REGRET2_EXPERTS = ("lru", "reuse_recency")
 REGRET2_ETA = 0.5
 REGRET2_DECAY = 63.0 / 64.0
 REGRET2_PENDING_CAPACITY = 4096

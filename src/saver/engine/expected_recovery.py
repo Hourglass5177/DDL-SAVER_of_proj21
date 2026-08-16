@@ -8,7 +8,7 @@ from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-_EXPERTS = ("lru", "prefix_value", "expected_recovery_cost")
+_EXPERTS = ("lru", "reuse_recency", "expected_recovery_cost")
 _HORIZON = 64
 RISK_BUDGET_MAX_CANDIDATES = 256
 RISK_BUDGET_MAX_STATES = 20_000
@@ -196,7 +196,7 @@ class ExpectedRecoveryPlanner:
         stable = _stable_id(candidate.content_id)
         if expert == "lru":
             return candidate.lru_event, stable
-        if expert == "prefix_value":
+        if expert == "reuse_recency":
             return (
                 candidate.reuse_count,
                 candidate.clean_seen_count,
@@ -354,7 +354,7 @@ class ExpectedRecoveryPlanner:
             not isinstance(lru_plan, ExpectedRecoveryPlan)
             or lru_plan.expert != "lru"
             or not isinstance(reuse_plan, ExpectedRecoveryPlan)
-            or reuse_plan.expert != "prefix_value"
+            or reuse_plan.expert != "reuse_recency"
             or lru_plan.total_release_units != required_units
             or reuse_plan.total_release_units != required_units
         ):
@@ -535,7 +535,7 @@ class ExpectedRecoveryPlanner:
             not isinstance(lru_plan, ExpectedRecoveryPlan)
             or lru_plan.expert != "lru"
             or not isinstance(reuse_plan, ExpectedRecoveryPlan)
-            or reuse_plan.expert != "prefix_value"
+            or reuse_plan.expert != "reuse_recency"
             or lru_plan.total_release_units != required_units
             or reuse_plan.total_release_units != required_units
         ):
@@ -749,7 +749,7 @@ class ShadowAction:
         _set(self, "tier", _name(self.tier, "tier").lower())
         selected = _name(self.selected_expert, "selected_expert").lower()
         if selected not in _EXPERTS[:2]:
-            raise ValueError("selected_expert must be lru or prefix_value")
+            raise ValueError("selected_expert must be lru or reuse_recency")
         _set(self, "selected_expert", selected)
         if not isinstance(self.committed_clean, bool):
             raise TypeError("committed_clean must be bool")

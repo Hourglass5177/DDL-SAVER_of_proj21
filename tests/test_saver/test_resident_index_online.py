@@ -31,7 +31,7 @@ def _publish_group(
         )
 
 
-def test_prefix_value_evicts_low_reuse_before_later_hot_group() -> None:
+def test_reuse_recency_evicts_low_reuse_before_later_hot_group() -> None:
     for tier in ("cpu", "ssd"):
         index = ResidentCandidateIndex()
         _publish_group(
@@ -51,7 +51,7 @@ def test_prefix_value_evicts_low_reuse_before_later_hot_group() -> None:
 
         lru = index.plan(tier, "lru", 1, lambda _candidate: True)
         reuse = index.plan(
-            tier, "prefix_value", 1, lambda _candidate: True
+            tier, "reuse_recency", 1, lambda _candidate: True
         )
 
         assert lru is not None
@@ -60,7 +60,7 @@ def test_prefix_value_evicts_low_reuse_before_later_hot_group() -> None:
         assert reuse.logical_content_ids == ("early-rare",)
 
 
-def test_prefix_value_expires_stale_historical_credit() -> None:
+def test_reuse_recency_expires_stale_historical_credit() -> None:
     index = ResidentCandidateIndex()
     index.publish_member(
         "cpu",
@@ -80,39 +80,14 @@ def test_prefix_value_expires_stale_historical_credit() -> None:
     )
 
     plan = index.plan(
-        "cpu", "prefix_value", 1, lambda _candidate: True
+        "cpu", "reuse_recency", 1, lambda _candidate: True
     )
 
     assert plan is not None
     assert plan.logical_content_ids == ("stale-hot",)
 
 
-def test_prefix_value_protects_a_reused_prefix_anchor() -> None:
-    index = ResidentCandidateIndex()
-    index.publish_member(
-        "cpu",
-        "anchor",
-        0,
-        "anchor-key",
-        1,
-        ResidentValue(1, 2, 0, 20, 8),
-    )
-    index.publish_member(
-        "cpu",
-        "tail",
-        0,
-        "tail-key",
-        1,
-        ResidentValue(1, 2, 128, 20, 0),
-    )
-
-    plan = index.plan("cpu", "prefix_value", 1, lambda _candidate: True)
-
-    assert plan is not None
-    assert plan.logical_content_ids == ("tail",)
-
-
-def test_prefix_value_value_and_recency_break_position_ties() -> None:
+def test_reuse_recency_value_and_recency_break_position_ties() -> None:
     index = ResidentCandidateIndex()
     values = (
         ("low-probability", ResidentValue(0, 9, 64, 9)),
@@ -127,7 +102,7 @@ def test_prefix_value_value_and_recency_break_position_ties() -> None:
         )
 
     plan = index.plan(
-        "cpu", "prefix_value", len(values), lambda _candidate: True
+        "cpu", "reuse_recency", len(values), lambda _candidate: True
     )
 
     assert plan is not None
@@ -140,7 +115,7 @@ def test_prefix_value_value_and_recency_break_position_ties() -> None:
     )
 
 
-def test_prefix_value_releases_multiple_complete_groups_exactly() -> None:
+def test_reuse_recency_releases_multiple_complete_groups_exactly() -> None:
     index = ResidentCandidateIndex()
     _publish_group(
         index,
@@ -165,7 +140,7 @@ def test_prefix_value_releases_multiple_complete_groups_exactly() -> None:
     )
 
     plan = index.plan(
-        "cpu", "prefix_value", 4, lambda _candidate: True
+        "cpu", "reuse_recency", 4, lambda _candidate: True
     )
 
     assert plan is not None
@@ -183,7 +158,7 @@ def test_prefix_value_releases_multiple_complete_groups_exactly() -> None:
     )
 
 
-def test_prefix_value_depth_only_breaks_equal_value_ties() -> None:
+def test_reuse_recency_depth_only_breaks_equal_value_ties() -> None:
     index = ResidentCandidateIndex()
     _publish_group(
         index, "early-frequent", token_start=0, reuse_count=8
@@ -191,7 +166,7 @@ def test_prefix_value_depth_only_breaks_equal_value_ties() -> None:
     _publish_group(index, "late-rare", token_start=128, reuse_count=0)
 
     initial = index.plan(
-        "cpu", "prefix_value", 1, lambda _candidate: True
+        "cpu", "reuse_recency", 1, lambda _candidate: True
     )
     assert initial is not None
     assert initial.logical_content_ids == ("late-rare",)
@@ -208,7 +183,7 @@ def test_prefix_value_depth_only_breaks_equal_value_ties() -> None:
         ),
     )
     refreshed = index.plan(
-        "cpu", "prefix_value", 1, lambda _candidate: True
+        "cpu", "reuse_recency", 1, lambda _candidate: True
     )
 
     assert refreshed is not None

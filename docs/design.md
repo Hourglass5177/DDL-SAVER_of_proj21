@@ -46,7 +46,7 @@ promotion 默认关闭，显式启用时也只允许完整 cold one-shot 组，�
 - `lru`：按 vLLM 的可逐出顺序选择，作为公平基线。
 - `last-copy`：三级放置的确定性基础规则。SSD replacement 先保留唯一的下层副本，promotion需要换槽时
   先完成现有source-slot事务；这些已经有确定答案的位置不交给学习器改写。
-- `regret2_two`：在每个 tier 让 LRU 与 prefix-value 专家竞争，只评价完整、释放单位相同且可立即终结的计划。
+- `regret2_two`：在每个 tier 让 LRU 与 reuse-recency 专家竞争，只评价完整、释放单位相同且可立即终结的计划。
   当前代码使用事务性 cost-aware feedback-v2：exact applied 后即可观察其他请求的完整 access，动作与反馈请求分别
   clean/abort；chosen 使用事实恢复成本，未选计划使用动作时 fallback counterfactual。
 

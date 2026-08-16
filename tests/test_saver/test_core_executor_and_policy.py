@@ -1029,30 +1029,6 @@ def test_adaptive_store_frontier_expands_on_second_request() -> None:
     assert second[keys[1]].admit is True
 
 
-def test_clean_request_publishes_lightweight_prefix_value() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16, policy_mode="regret2"
-    )
-    keys = (_key(30), _key(31), _key(32))
-    for key in keys:
-        coordinator.mark_cpu_resident(key, True)
-
-    coordinator.stage_new_blocks(
-        "prefix-value", tuple(enumerate(keys))
-    )
-    coordinator.finish_request("prefix-value")
-
-    candidates = {
-        candidate.physical_keys[0]: candidate
-        for candidate in coordinator.resident_candidates.snapshot_legal(
-            "cpu", lambda _candidate: True
-        )
-    }
-    assert [
-        candidates[key].value.prefix_successor_blocks for key in keys
-    ] == [2, 1, 0]
-
-
 def test_backing_reserve_counts_backed_and_inflight_cpu_blocks() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16, policy_mode="lru", ssd_enabled=True
