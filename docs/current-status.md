@@ -551,3 +551,8 @@ event barrier 均通过，但 physical reducer 暴露 SQL 抢断测量漏洞：6
 首次 prefill 判定，只在首次抢断恢复时记录原始 GPU prefix，physical reducer 对这些请求恢复首次值；不改变调度、
 缓存或请求执行。5 项 lifecycle/metrics/physical 聚焦回归通过。下一步提交同步后重跑 mixed LRU；这是原失败命令
 的一次源码修复复跑，通过后才运行双专家。
+
+该复跑已捕获 23 个首次 prefix 快照（27 次抢断），但 reducer 首版只用首次 GPU-local 值替换 API 总 cached，遗漏
+同次首次 CPU/SSD external prefix，故转为 `initial_external_position_exceeds_api_cached_tokens`。现已改为首次
+GPU-local + 首次 external；post-preemption external 仍严格排除。先直接用已有 LRU raw 工件离线重算验证该公式，
+通过后再做最后一次正式 runner 复跑，避免盲跑 GPU。

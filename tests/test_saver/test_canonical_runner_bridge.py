@@ -2099,7 +2099,7 @@ def test_physical_prefix_excludes_post_preemption_request_local_recovery() -> No
         }
     ]
     raw = {
-        "cached_tokens": [32],
+        "cached_tokens": [48],
         "errors": [""],
         "input_lens": [47],
         "output_lens": [2],
@@ -2145,6 +2145,7 @@ def test_physical_prefix_keeps_initial_attribution_across_overlapping_recovery(
         "output_lens": [2],
     }
     saver = {
+        "preemption_initial_gpu_prefix_blocks": {"overlap": 1},
         "external_gpu_loads": {
             "valid": True,
             "completed_request_signatures": [

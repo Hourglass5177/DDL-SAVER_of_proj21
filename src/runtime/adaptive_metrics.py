@@ -372,6 +372,7 @@ def build_native_physical_prefix_reuse(
     )
     if not isinstance(initial_gpu_prefix_blocks, dict):
         return _unavailable("preemption_prefix_snapshot_invalid")
+    initial_gpu_tokens_by_offset: dict[int, int] = {}
     for request_id, blocks in initial_gpu_prefix_blocks.items():
         offset = _request_index(str(request_id), index)
         if (
@@ -381,7 +382,9 @@ def build_native_physical_prefix_reuse(
             or blocks < 0
         ):
             return _unavailable("preemption_prefix_snapshot_invalid")
-        cached[offset] = blocks * int(requests[offset]["block_tokens"])
+        initial_gpu_tokens_by_offset[offset] = blocks * int(
+            requests[offset]["block_tokens"]
+        )
 
     active_tokens: dict[int, int] = {}
     active = saver.get("active_kv_streaming")
@@ -476,9 +479,6 @@ def build_native_physical_prefix_reuse(
         block_tokens, groups = next(iter(geometries))
         if block_tokens != request_block_tokens:
             return _unavailable("external_trace_block_size_mismatch")
-        api_cached = int(cached[offset] or 0)
-        if api_cached < 0 or api_cached % block_tokens:
-            return _unavailable("api_cached_tokens_geometry_invalid")
         merged_pairs: list[dict[str, Any]] = []
         occupied: set[tuple[int, int]] = set()
         for signature in grouped_signatures:
@@ -499,6 +499,16 @@ def build_native_physical_prefix_reuse(
                         "source": str(item["source"]),
                     }
                 )
+        positions = {int(item["logical_position"]) for item in merged_pairs}
+        initial_external_tokens = len(positions) * block_tokens
+        api_cached = (
+            initial_gpu_tokens_by_offset[offset] + initial_external_tokens
+            if offset in initial_gpu_tokens_by_offset
+            else int(cached[offset] or 0)
+        )
+        cached[offset] = api_cached
+        if api_cached < 0 or api_cached % block_tokens:
+            return _unavailable("api_cached_tokens_geometry_invalid")
         # ``cached_tokens`` and initial external-load batches describe the same
         # first scheduled prefill. Post-preemption batches were validated and
         # excluded above; this boundary remains a strict consistency check.
@@ -510,8 +520,7 @@ def build_native_physical_prefix_reuse(
             return _unavailable(
                 "initial_external_position_exceeds_api_cached_tokens"
             )
-        positions = {int(item["logical_position"]) for item in merged_pairs}
-        total = len(positions) * block_tokens
+        total = initial_external_tokens
         external_tokens[offset] = total
         external_positions_by_offset[offset] = positions
         if merged_pairs:
@@ -526,6 +535,9 @@ def build_native_physical_prefix_reuse(
                     "key_position_pairs": merged_pairs,
                 }
             )
+
+    for offset, initial_gpu_tokens in initial_gpu_tokens_by_offset.items():
+        cached[offset] = initial_gpu_tokens + external_tokens.get(offset, 0)
 
     metric_requests = []
     for offset, request in enumerate(requests):
