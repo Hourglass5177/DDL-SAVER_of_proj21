@@ -31,7 +31,7 @@ def _publish_group(
         )
 
 
-def test_reuse_prefix_evicts_low_reuse_before_later_hot_group() -> None:
+def test_reuse_recency_evicts_low_reuse_before_later_hot_group() -> None:
     for tier in ("cpu", "ssd"):
         index = ResidentCandidateIndex()
         _publish_group(
@@ -51,7 +51,7 @@ def test_reuse_prefix_evicts_low_reuse_before_later_hot_group() -> None:
 
         lru = index.plan(tier, "lru", 1, lambda _candidate: True)
         reuse = index.plan(
-            tier, "reuse_prefix", 1, lambda _candidate: True
+            tier, "reuse_recency", 1, lambda _candidate: True
         )
 
         assert lru is not None
@@ -60,14 +60,41 @@ def test_reuse_prefix_evicts_low_reuse_before_later_hot_group() -> None:
         assert reuse.logical_content_ids == ("early-rare",)
 
 
-def test_reuse_prefix_value_and_recency_break_position_ties() -> None:
+def test_reuse_recency_expires_stale_historical_credit() -> None:
+    index = ResidentCandidateIndex()
+    index.publish_member(
+        "cpu",
+        "stale-hot",
+        0,
+        "stale-hot-key",
+        1,
+        ResidentValue(12, 13, 0, 1),
+    )
+    index.publish_member(
+        "cpu",
+        "recent-scan",
+        0,
+        "recent-scan-key",
+        1,
+        ResidentValue(0, 1, 0, 700),
+    )
+
+    plan = index.plan(
+        "cpu", "reuse_recency", 1, lambda _candidate: True
+    )
+
+    assert plan is not None
+    assert plan.logical_content_ids == ("stale-hot",)
+
+
+def test_reuse_recency_value_and_recency_break_position_ties() -> None:
     index = ResidentCandidateIndex()
     values = (
-        ("reuse", ResidentValue(0, 9, 64, 9)),
-        ("seen", ResidentValue(1, 1, 64, 9)),
-        ("access", ResidentValue(1, 2, 64, 1)),
-        ("old-lru", ResidentValue(1, 2, 64, 2)),
-        ("new-lru", ResidentValue(1, 2, 64, 2)),
+        ("low-probability", ResidentValue(0, 9, 64, 9)),
+        ("old", ResidentValue(1, 2, 64, 1)),
+        ("recent-old-lru", ResidentValue(1, 2, 64, 2)),
+        ("recent-new-lru", ResidentValue(1, 2, 64, 2)),
+        ("high-probability", ResidentValue(1, 1, 64, 9)),
     )
     for content_id, value in values:
         index.publish_member(
@@ -75,16 +102,20 @@ def test_reuse_prefix_value_and_recency_break_position_ties() -> None:
         )
 
     plan = index.plan(
-        "cpu", "reuse_prefix", len(values), lambda _candidate: True
+        "cpu", "reuse_recency", len(values), lambda _candidate: True
     )
 
     assert plan is not None
-    assert plan.logical_content_ids == tuple(
-        content_id for content_id, _value in values
+    assert plan.logical_content_ids == (
+        "low-probability",
+        "old",
+        "recent-old-lru",
+        "recent-new-lru",
+        "high-probability",
     )
 
 
-def test_reuse_prefix_releases_multiple_complete_groups_exactly() -> None:
+def test_reuse_recency_releases_multiple_complete_groups_exactly() -> None:
     index = ResidentCandidateIndex()
     _publish_group(
         index,
@@ -109,7 +140,7 @@ def test_reuse_prefix_releases_multiple_complete_groups_exactly() -> None:
     )
 
     plan = index.plan(
-        "cpu", "reuse_prefix", 4, lambda _candidate: True
+        "cpu", "reuse_recency", 4, lambda _candidate: True
     )
 
     assert plan is not None
@@ -127,7 +158,7 @@ def test_reuse_prefix_releases_multiple_complete_groups_exactly() -> None:
     )
 
 
-def test_reuse_prefix_depth_only_breaks_equal_value_ties() -> None:
+def test_reuse_recency_depth_only_breaks_equal_value_ties() -> None:
     index = ResidentCandidateIndex()
     _publish_group(
         index, "early-frequent", token_start=0, reuse_count=8
@@ -135,7 +166,7 @@ def test_reuse_prefix_depth_only_breaks_equal_value_ties() -> None:
     _publish_group(index, "late-rare", token_start=128, reuse_count=0)
 
     initial = index.plan(
-        "cpu", "reuse_prefix", 1, lambda _candidate: True
+        "cpu", "reuse_recency", 1, lambda _candidate: True
     )
     assert initial is not None
     assert initial.logical_content_ids == ("late-rare",)
@@ -152,7 +183,7 @@ def test_reuse_prefix_depth_only_breaks_equal_value_ties() -> None:
         ),
     )
     refreshed = index.plan(
-        "cpu", "reuse_prefix", 1, lambda _candidate: True
+        "cpu", "reuse_recency", 1, lambda _candidate: True
     )
 
     assert refreshed is not None

@@ -34,7 +34,7 @@ def test_registry_contains_exact_two_formal_arms() -> None:
     assert BENCHMARK_ARMS["lru"].expert_roster == ()
     assert BENCHMARK_ARMS["regret2_two"].expert_roster == (
         "lru",
-        "reuse_prefix",
+        "reuse_recency",
     )
     assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "off"
 

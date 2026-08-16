@@ -21,9 +21,9 @@ from src.saver.engine.resident_index import (
 def test_regret2_engine_commits_clean_feedback_and_discards_abort():
     engine = Regret2Engine()
     lru = Regret2Plan("lru", (b"a",), (1,))
-    reuse_prefix = Regret2Plan("reuse_prefix", (b"b",), (1,))
+    reuse_recency = Regret2Plan("reuse_recency", (b"b",), (1,))
 
-    decision = engine.select("gpu", "request-1", (lru, reuse_prefix))
+    decision = engine.select("gpu", "request-1", (lru, reuse_recency))
     assert decision is not None
     assert decision.expert == "lru"
     assert decision.disagreement is True
@@ -35,7 +35,7 @@ def test_regret2_engine_commits_clean_feedback_and_discards_abort():
     feedback = engine.finish_request("request-2", commit_allowed=True)
     assert feedback.feedback_updates == 1
 
-    aborted_decision = engine.select("cpu", "request-3", (lru, reuse_prefix))
+    aborted_decision = engine.select("cpu", "request-3", (lru, reuse_recency))
     assert aborted_decision is not None
     assert engine.close_applied(aborted_decision.token, (b"a",), (1,)) is True
     aborted = engine.finish_request("request-3", commit_allowed=False)
@@ -66,9 +66,9 @@ def test_resident_index_reaches_complete_groups_beyond_oldest_64():
 
     plans = index.plans("cpu", 1, lambda _candidate: True)
     assert plans is not None
-    lru, reuse_prefix = plans
+    lru, reuse_recency = plans
     assert lru.logical_content_ids == ("content-000",)
-    assert reuse_prefix.logical_content_ids == ("content-095",)
+    assert reuse_recency.logical_content_ids == ("content-095",)
     assert index.state_summary()["tiers"]["cpu"] == {
         "member_groups": 96,
         "complete_groups": 96,
@@ -129,7 +129,7 @@ def test_resident_index_plan_is_repeatable_and_non_destructive():
             expert: (list(queue._heap), dict(queue._positions))
             for expert, queue in (
                 ("lru", index._lru_heaps["cpu"]),
-                ("reuse_prefix", index._value_heaps["cpu"]),
+                ("reuse_recency", index._value_heaps["cpu"]),
             )
         }
 
@@ -539,7 +539,7 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
     assert default_plans is not None
     assert tuple(plan.expert for plan in default_plans) == (
         "lru",
-        "reuse_prefix",
+        "reuse_recency",
     )
     assert default.recovery_plan("cpu", 1, lambda _candidate: True) is None
     assert "recovery_event_sequence" not in default_summary
@@ -593,7 +593,7 @@ def test_resident_recovery_is_opt_in_fail_closed_and_clock_isolated():
     assert binary_plans is not None
     assert tuple(item.expert for item in binary_plans) == (
         "lru",
-        "reuse_prefix",
+        "reuse_recency",
     )
     assert index.recovery_event_sequence == 2
     assert {

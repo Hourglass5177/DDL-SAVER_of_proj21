@@ -111,7 +111,7 @@ class BenchmarkArm:
                 "off",
             ),
             "regret2_two": (
-                "Original two-expert Regret2",
+                "Adaptive two-expert Regret2",
                 "regret2",
                 "sql",
                 "v2",
@@ -122,7 +122,7 @@ class BenchmarkArm:
                 False,
                 0.0,
                 "exact",
-                ("lru", "reuse_prefix"),
+                ("lru", "reuse_recency"),
                 "off",
             ),
         }.get(self.arm_id)
@@ -158,7 +158,7 @@ _ARMS = {
     ),
     "regret2_two": BenchmarkArm(
         arm_id="regret2_two",
-        display_name="Original two-expert Regret2",
+        display_name="Adaptive two-expert Regret2",
         policy="regret2",
         request_preemption_policy="sql",
         regret2_selection_semantics="v2",
@@ -169,7 +169,7 @@ _ARMS = {
         expected_recovery_direct_pareto=False,
         expected_recovery_online_risk_budget=0.0,
         expected_recovery_online_planner="exact",
-        expert_roster=("lru", "reuse_prefix"),
+        expert_roster=("lru", "reuse_recency"),
         prefix_closure_mode="off",
     ),
 }

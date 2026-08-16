@@ -1142,7 +1142,7 @@ def test_large_promotion_can_drop_last_copy_without_source_slot_exchange(
         "evicted_cpu_blocks": 2,
         "required_victims": 2,
         "exchange_blocks_avoided": 2,
-        "selection_guard": "cold_one_shot_reuse_prefix",
+        "selection_guard": "cold_one_shot_reuse_recency",
         "threshold_blocks": 2,
     }
     manager._release_promotion_plan("destructive", "gpu_load_prepared")

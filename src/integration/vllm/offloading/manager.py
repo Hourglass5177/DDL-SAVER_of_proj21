@@ -1822,7 +1822,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         evicted_cpu_blocks=len(reserve.evicted_keys),
                         required_victims=offer.required_victims,
                         exchange_blocks_avoided=len(offer.exchange_keys),
-                        selection_guard="cold_one_shot_reuse_prefix",
+                        selection_guard="cold_one_shot_reuse_recency",
                         threshold_blocks=(
                             self._promotion_destructive_threshold_blocks
                         ),

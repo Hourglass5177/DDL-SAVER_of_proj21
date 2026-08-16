@@ -611,3 +611,13 @@ value-first `regret2_two-v3` 全部资格通过，但仍不合格：scored physi
 按预注册停止条件，不再调整 reuse 阈值、排序或采样率。当前 reuse expert 停止晋级，下一步冻结其 live takeover，
 保留 transactional feedback 与 LRU fallback，再选择新的第二专家；现有 mixed 与 LongDoc 作为替代专家的退化
 护栏，不为候选重写场景。
+
+新的第二专家直接替换旧 `reuse_prefix`，不保留旧排序兼容路径。`reuse_recency` 以 Beta 平滑复用概率与
+256 请求时效联合排序，解决累计复用信用在热点漂移后永久滞留的问题，同时继续使用增量 resident heap，
+不启用高开销 prefix-closure。首次全仓 769 项中 750 项通过：17 项来自已放弃 ERC 第三专家夹具对旧 victim
+排序的硬编码，另 2 项直接语义问题已修复；随后正式双专家相关 248 项聚焦测试全部通过。当前双专家固定点不以
+废弃 ERC 实验为资格条件。
+
+当前唯一性能任务是 mixed WSS=576 单点：复用冻结 `lru-v5`，主要指标 scored physical 必须至少超过
+`57.53%` 一个百分点；guardrail 为总 token 吞吐退化不超过 3%、mean TTFT 退化不超过 15%。不满足
+physical 门槛则立即停止该候选，不调衰减常数、不追加矩阵；满足后才进入 LongDoc 护栏。
