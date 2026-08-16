@@ -38,7 +38,7 @@ def _baselines(
 ) -> tuple[ExpectedRecoveryPlan, ExpectedRecoveryPlan]:
     return (
         ExpectedRecoveryPlan("lru", candidates[:count]),
-        ExpectedRecoveryPlan("reuse_recency", candidates[-count:]),
+        ExpectedRecoveryPlan("reuse_prefix", candidates[-count:]),
     )
 
 
@@ -194,7 +194,7 @@ def test_risk_budget_plan_is_stable_across_input_order() -> None:
         _candidate(content_id, age=32, cost=0.5) for content_id in ("c", "a", "b")
     )
     baseline = ExpectedRecoveryPlan("lru", (candidates[0],))
-    reuse = ExpectedRecoveryPlan("reuse_recency", (candidates[1],))
+    reuse = ExpectedRecoveryPlan("reuse_prefix", (candidates[1],))
 
     forward = planner.plan_risk_budget(candidates, 1, baseline, reuse, 0.0)
     reverse = planner.plan_risk_budget(reversed(candidates), 1, baseline, reuse, 0.0)
@@ -226,7 +226,7 @@ def test_risk_budget_fails_closed_for_missing_cost_and_heterogeneous_units() -> 
             heterogeneous,
             2,
             ExpectedRecoveryPlan("lru", (heterogeneous[1],)),
-            ExpectedRecoveryPlan("reuse_recency", (heterogeneous[1],)),
+            ExpectedRecoveryPlan("reuse_prefix", (heterogeneous[1],)),
             0.1,
         )
         is None
@@ -284,7 +284,7 @@ def test_greedy_risk_budget_is_deterministic_and_never_exceeds_budget() -> None:
         combinations(candidates, 2), repeat=2
     ):
         lru = ExpectedRecoveryPlan("lru", lru_members)
-        reuse = ExpectedRecoveryPlan("reuse_recency", reuse_members)
+        reuse = ExpectedRecoveryPlan("reuse_prefix", reuse_members)
         for epsilon in (0.0, 0.05, 0.25):
             forward_diagnostics: dict[str, object] = {}
             reverse_diagnostics: dict[str, object] = {}
@@ -343,7 +343,7 @@ def test_greedy_risk_budget_matches_full_recomputation_reference() -> None:
             "lru", tuple(rng.sample(values, select_count))
         )
         reuse = ExpectedRecoveryPlan(
-            "reuse_recency", tuple(rng.sample(values, select_count))
+            "reuse_prefix", tuple(rng.sample(values, select_count))
         )
         epsilon = rng.choice((0.0, 0.05, 0.1, 0.25))
         diagnostics: dict[str, object] = {}
@@ -382,7 +382,7 @@ def test_greedy_pair_loop_does_not_recompute_full_plan_per_pair(
         for ordinal in range(8)
     )
     lru = ExpectedRecoveryPlan("lru", candidates[:4])
-    reuse = ExpectedRecoveryPlan("reuse_recency", candidates[:4])
+    reuse = ExpectedRecoveryPlan("reuse_prefix", candidates[:4])
     risk_calls = 0
     loss_calls = 0
     original_risk = planner.risk
@@ -422,7 +422,7 @@ def test_greedy_incremental_pair_ranking_preserves_stable_ties() -> None:
     candidate_b = _candidate("candidate-b", seen=6, cost=0.1)
     candidates = (candidate_b, victim_b, candidate_a, victim_a)
     baseline = ExpectedRecoveryPlan("lru", (victim_b, victim_a))
-    reuse = ExpectedRecoveryPlan("reuse_recency", (victim_a, victim_b))
+    reuse = ExpectedRecoveryPlan("reuse_prefix", (victim_a, victim_b))
     diagnostics: dict[str, object] = {}
 
     result = planner.plan_risk_budget_greedy(
@@ -452,7 +452,7 @@ def test_greedy_risk_budget_returns_seed_when_no_swap_improves_loss() -> None:
         (too_risky, worse, seed),
         1,
         ExpectedRecoveryPlan("lru", (seed,)),
-        ExpectedRecoveryPlan("reuse_recency", (worse,)),
+        ExpectedRecoveryPlan("reuse_prefix", (worse,)),
         0.0,
         diagnostics=diagnostics,
     )
@@ -474,7 +474,7 @@ def test_greedy_risk_budget_swap_finds_simple_optimum() -> None:
         (baseline, optimum, seed),
         1,
         ExpectedRecoveryPlan("lru", (seed,)),
-        ExpectedRecoveryPlan("reuse_recency", (baseline,)),
+        ExpectedRecoveryPlan("reuse_prefix", (baseline,)),
         0.25,
         diagnostics=diagnostics,
     )
@@ -512,7 +512,7 @@ def test_greedy_risk_budget_seed_evidence_fails_closed(failure: str) -> None:
         frontier,
         1,
         ExpectedRecoveryPlan("lru", (seed,)),
-        ExpectedRecoveryPlan("reuse_recency", (reuse_candidate,)),
+        ExpectedRecoveryPlan("reuse_prefix", (reuse_candidate,)),
         0.25,
         diagnostics=diagnostics,
     )
@@ -540,7 +540,7 @@ def test_greedy_accepts_large_baseline_union_within_planner_limit() -> None:
         for ordinal in range(96)
     )
     lru = ExpectedRecoveryPlan("lru", candidates[:40])
-    reuse = ExpectedRecoveryPlan("reuse_recency", candidates[40:80])
+    reuse = ExpectedRecoveryPlan("reuse_prefix", candidates[40:80])
     diagnostics: dict[str, object] = {}
 
     result = planner.plan_risk_budget_greedy(

@@ -714,3 +714,14 @@ SQL 抢断选择已修复且两臂共享；剩余直接造成 LongDoc GPU prefix
 victim 的接管。该接管的反馈目标没有编码连续前缀闭合价值，因而先冻结为 v3 GPU 的 LRU 语义，保留 CPU/SSD
 学习动作。只有新固定点证明该差距收敛后，才继续审计 `reuse_recency` 的跨层收益或与历史 `reuse_prefix` 做
 同 runner 对照；不再把第三专家或 SQL 作为未经证实的替罪根因。
+
+GPU-LRU 冻结固定点已完成，但它只是根因隔离实验，不是最终架构：同一 LongDoc 锚点上 LRU/当前 Regret2 的连续
+物理复用为 `60.7735%/31.8370%`，总 token 吞吐为 `6140.04/6110.83 token/s`，外部 KV 加权访问为
+`579.12/1018.04 us/block`，抢断为 `4/99`；800/800 请求完成，但 Regret2 的固定 target 未观察到应有复用，
+输出资格为 `target_output_mismatch`。GPU 接管冻结后退化仍在，说明 CPU/SSD 的 `reuse_recency` 接管及其引发的
+跨层搬运是独立根因；该结果只作诊断，不作正式收益。
+
+当前已撤销未经同条件证明的 `reuse_recency` 替换，正式二专家临时恢复为历史 `lru + reuse_prefix` 排序，并保留
+本轮已修复的反馈、fallback、SQL 与 GPU 隔离代码。下一步在相同 runner、同一物化 trace、同一资源和同一冻结 GPU
+诊断条件下运行一次 `reuse_prefix` 对照；之后必须恢复 SAVER 的 GPU victim 接管并修正其连续前缀语义，GPU-LRU
+冻结不得作为最终版本。

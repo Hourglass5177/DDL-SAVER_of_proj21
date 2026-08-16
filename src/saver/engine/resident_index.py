@@ -286,17 +286,14 @@ class ResidentCandidateIndex:
     @staticmethod
     def _value_priority(
         group: _ResidentGroup,
-    ) -> tuple[float, int, int, int, int]:
+    ) -> tuple[int, int, int, int, int]:
         value = group.value()
-        reuse_probability = (value.reuse_count + 1.0) / (
-            value.request_seen_count + 2.0
-        )
         return (
-            math.log2(reuse_probability) + value.last_access_step / 256.0,
+            value.reuse_count,
+            value.request_seen_count,
+            -value.token_start,
             value.last_access_step,
             group.lru_event,
-            -value.token_start,
-            value.request_seen_count,
         )
 
     @classmethod
@@ -593,7 +590,7 @@ class ResidentCandidateIndex:
         expert = str(expert).lower()
         if expert == "lru":
             heap = self._lru_heaps[tier]
-        elif expert == "reuse_recency":
+        elif expert == "reuse_prefix":
             heap = self._value_heaps[tier]
         else:
             raise ValueError(f"unknown resident expert: {expert}")
@@ -772,7 +769,7 @@ class ResidentCandidateIndex:
         lru = self.plan(tier, "lru", required_units, legal)
         if lru is None:
             return None
-        value = self.plan(tier, "reuse_recency", required_units, legal)
+        value = self.plan(tier, "reuse_prefix", required_units, legal)
         if value is None:
             return None
         return lru, value

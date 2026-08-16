@@ -213,7 +213,7 @@ def _gate_expected_recovery_direct_pareto(
     scores: dict[str, dict[str, float]] = {}
     for name, plan in (
         ("lru", lru),
-        ("reuse_recency", reuse),
+        ("reuse_prefix", reuse),
         ("expected_recovery_cost", recovery),
     ):
         score, error = _score_expected_recovery_plan(
@@ -227,7 +227,7 @@ def _gate_expected_recovery_direct_pareto(
         }
 
     candidate = scores["expected_recovery_cost"]
-    baselines = (scores["lru"], scores["reuse_recency"])
+    baselines = (scores["lru"], scores["reuse_prefix"])
 
     def no_worse(field: str, baseline: dict[str, float]) -> bool:
         candidate_value = candidate[field]
@@ -1814,7 +1814,7 @@ class SAVERPolicyCoordinator:
                 tuple(snapshot(candidate) for candidate in lru.candidates),
             )
             reuse_snapshot_plan = ExpectedRecoveryPlan(
-                "reuse_recency",
+                "reuse_prefix",
                 tuple(snapshot(candidate) for candidate in reuse.candidates),
             )
         except (TypeError, ValueError):
@@ -2007,7 +2007,7 @@ class SAVERPolicyCoordinator:
                 return None
             else:
                 value = self.resident_candidates.plan(
-                    tier_name, "reuse_recency", required_units, legal
+                    tier_name, "reuse_prefix", required_units, legal
                 )
                 indexed = (lru, value) if value is not None else None
         elif lock is None:
@@ -2449,7 +2449,7 @@ class SAVERPolicyCoordinator:
 
         plan = self.resident_candidates.plan(
             tier_name,
-            "reuse_recency",
+            "reuse_prefix",
             required_units,
             cold_one_shot,
         )
@@ -2472,25 +2472,16 @@ class SAVERPolicyCoordinator:
                 return tuple(selected)
         return None
 
-    def _regret2_reuse_recency_priority(
+    def _regret2_value_priority(
         self, group: _Regret2CandidateGroup
-    ) -> tuple[float, int, int, int, int]:
+    ) -> tuple[int, int, int, int, int]:
         states = [self._state(key) for key in group.keys]
-        reuse_count = sum(state.reuse_count for state in states)
-        request_seen_count = sum(
-            state.finished_owners + len(state.active_requests)
-            for state in states
-        )
-        last_access_step = max(state.last_access_step for state in states)
         return (
-            math.log2(
-                (reuse_count + 1.0) / (request_seen_count + 2.0)
-            )
-            + last_access_step / 256.0,
-            last_access_step,
-            group.lru_order,
+            sum(state.reuse_count for state in states),
+            sum(state.finished_owners for state in states),
             -max(state.token_start for state in states),
-            request_seen_count,
+            max(state.last_access_step for state in states),
+            group.lru_order,
         )
 
     def _regret2_closure_priorities(
@@ -2598,7 +2589,7 @@ class SAVERPolicyCoordinator:
             selected.append(candidate)
             released += candidate.release_units
             if released == required_units:
-                return ResidentCandidatePlan("reuse_recency", tuple(selected))
+                return ResidentCandidatePlan("reuse_prefix", tuple(selected))
         return None
 
     def _expected_recovery_group_plan(
@@ -2792,7 +2783,7 @@ class SAVERPolicyCoordinator:
                     "lru", tuple(snapshot(group) for group in partition_lru)
                 )
                 reuse_plan = ExpectedRecoveryPlan(
-                    "reuse_recency",
+                    "reuse_prefix",
                     tuple(snapshot(group) for group in partition_reuse),
                 )
                 part_diagnostics: dict[str, Any] = {}
@@ -2993,7 +2984,7 @@ class SAVERPolicyCoordinator:
         def value_priority(group: _Regret2CandidateGroup) -> tuple[Any, ...]:
             if closure_priorities is not None:
                 return closure_priorities[group.content_id]
-            return self._regret2_reuse_recency_priority(group)
+            return self._regret2_value_priority(group)
 
         copied_groups: tuple[_Regret2CandidateGroup, ...] = ()
         unique_groups: tuple[_Regret2CandidateGroup, ...] = ()

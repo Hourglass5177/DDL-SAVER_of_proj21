@@ -31,7 +31,7 @@ def _publish_group(
         )
 
 
-def test_reuse_recency_evicts_low_reuse_before_later_hot_group() -> None:
+def test_reuse_prefix_evicts_low_reuse_before_later_hot_group() -> None:
     for tier in ("cpu", "ssd"):
         index = ResidentCandidateIndex()
         _publish_group(
@@ -51,7 +51,7 @@ def test_reuse_recency_evicts_low_reuse_before_later_hot_group() -> None:
 
         lru = index.plan(tier, "lru", 1, lambda _candidate: True)
         reuse = index.plan(
-            tier, "reuse_recency", 1, lambda _candidate: True
+            tier, "reuse_prefix", 1, lambda _candidate: True
         )
 
         assert lru is not None
@@ -60,7 +60,7 @@ def test_reuse_recency_evicts_low_reuse_before_later_hot_group() -> None:
         assert reuse.logical_content_ids == ("early-rare",)
 
 
-def test_reuse_recency_expires_stale_historical_credit() -> None:
+def test_reuse_prefix_orders_by_accumulated_value() -> None:
     index = ResidentCandidateIndex()
     index.publish_member(
         "cpu",
@@ -80,14 +80,14 @@ def test_reuse_recency_expires_stale_historical_credit() -> None:
     )
 
     plan = index.plan(
-        "cpu", "reuse_recency", 1, lambda _candidate: True
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
 
     assert plan is not None
-    assert plan.logical_content_ids == ("stale-hot",)
+    assert plan.logical_content_ids == ("recent-scan",)
 
 
-def test_reuse_recency_value_and_recency_break_position_ties() -> None:
+def test_reuse_prefix_uses_depth_only_after_value_ties() -> None:
     index = ResidentCandidateIndex()
     values = (
         ("low-probability", ResidentValue(0, 9, 64, 9)),
@@ -102,20 +102,20 @@ def test_reuse_recency_value_and_recency_break_position_ties() -> None:
         )
 
     plan = index.plan(
-        "cpu", "reuse_recency", len(values), lambda _candidate: True
+        "cpu", "reuse_prefix", len(values), lambda _candidate: True
     )
 
     assert plan is not None
     assert plan.logical_content_ids == (
         "low-probability",
+        "high-probability",
         "old",
         "recent-old-lru",
         "recent-new-lru",
-        "high-probability",
     )
 
 
-def test_reuse_recency_releases_multiple_complete_groups_exactly() -> None:
+def test_reuse_prefix_releases_multiple_complete_groups_exactly() -> None:
     index = ResidentCandidateIndex()
     _publish_group(
         index,
@@ -140,7 +140,7 @@ def test_reuse_recency_releases_multiple_complete_groups_exactly() -> None:
     )
 
     plan = index.plan(
-        "cpu", "reuse_recency", 4, lambda _candidate: True
+        "cpu", "reuse_prefix", 4, lambda _candidate: True
     )
 
     assert plan is not None
@@ -158,7 +158,7 @@ def test_reuse_recency_releases_multiple_complete_groups_exactly() -> None:
     )
 
 
-def test_reuse_recency_depth_only_breaks_equal_value_ties() -> None:
+def test_reuse_prefix_depth_only_breaks_equal_value_ties() -> None:
     index = ResidentCandidateIndex()
     _publish_group(
         index, "early-frequent", token_start=0, reuse_count=8
@@ -166,7 +166,7 @@ def test_reuse_recency_depth_only_breaks_equal_value_ties() -> None:
     _publish_group(index, "late-rare", token_start=128, reuse_count=0)
 
     initial = index.plan(
-        "cpu", "reuse_recency", 1, lambda _candidate: True
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
     assert initial is not None
     assert initial.logical_content_ids == ("late-rare",)
@@ -183,7 +183,7 @@ def test_reuse_recency_depth_only_breaks_equal_value_ties() -> None:
         ),
     )
     refreshed = index.plan(
-        "cpu", "reuse_recency", 1, lambda _candidate: True
+        "cpu", "reuse_prefix", 1, lambda _candidate: True
     )
 
     assert refreshed is not None
