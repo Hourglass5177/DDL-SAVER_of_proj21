@@ -932,3 +932,15 @@ non-owner action 均不获 credit。同一 feedback request/tier 只衰减一次
 下一步只同步该候选并运行三个固定点：退化场景 Multi-doc、Shared，收益护栏 Multi-turn；三者继续继承冻结 LRU。
 停止条件是任一资格失败，Multi-doc 命中仍低于 LRU `0.5pp` 以上，Shared 外部访问仍高于 LRU `25%` 以上，或
 Multi-turn 命中优势低于 `+5pp`。通过后才决定是否运行容量轴，不追加参数矩阵。
+
+请求级 owner 的首个 Multi-doc 固定点已完成数据面与物理统计，连续物理复用由旧候选相对 LRU 的 `-3.80pp`
+翻转为 `+2.09pp`，吞吐提高 `0.15%`、mean TTFT 改善 `66.0%`、抢断从 221 降到 30；但旧 isolation 无法
+重建 measured target 的 928-token 边界，只从 formal run 残留 tier 找到 96 tokens，因而 output qualification
+未闭合。该结果证明策略主修复方向有效，但在新 isolation 通过前不作为正式候选结论。
+
+output isolation 现使用独立 salt 的可控五阶段序列：reset 后 prime measured boundary，发送覆盖 GPU 容量的
+独立 filler 让该边界经正常 victim hook demote，再请求同 salt full target；随后再次 reset，并用另一 salt prime
+同边界后生成 GPU reference。strict-external 要求 external load 的 logical positions 精确覆盖整个 boundary、
+CPU/SSD source 与 telemetry 有效，其他 prime/filler/reference 均无 external load，且 external 与 GPU reference
+的 prompt/output/text 完全一致。该路径不再依赖正式 run 结束时的偶然 tier 残留，runner bridge 回归为
+`84 passed`。下一步只重跑 Multi-doc 请求级 owner 固定点；资格通过后继续 Shared 与 Multi-turn。
