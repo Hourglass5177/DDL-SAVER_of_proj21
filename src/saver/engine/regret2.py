@@ -165,7 +165,6 @@ class Regret2Engine:
         self._feedback_by_request: dict[str, list[_FeedbackEvent]] = {}
         self._events_by_action: dict[int, list[_FeedbackEvent]] = {}
         self._terminal_requests: OrderedDict[str, bool] = OrderedDict()
-        self._aged_requests: set[str] = set()
         self._arbitrations = 0
         self._disagreements = 0
         self._applied = 0
@@ -543,15 +542,6 @@ class Regret2Engine:
     def tracks(self, logical_content_id: bytes) -> bool:
         return bytes(logical_content_id) in self._candidate_index
 
-    def _age_request(self, request_id: str) -> None:
-        if request_id in self._aged_requests:
-            return
-        self._aged_requests.add(request_id)
-        for state in self._tiers.values():
-            state.advantage.primary *= self.decay
-            state.advantage.cost *= self.decay
-            state.clean_feedback_count += 1
-
     def _feedback_ready(self, request_id: str) -> bool:
         events = self._feedback_by_request.get(request_id, ())
         return all(
@@ -624,8 +614,15 @@ class Regret2Engine:
                 min(1.0, (costs[0] - costs[1]) / action_count),
             )
             update_rate = 1.0 - self.decay
-            state.advantage.primary += update_rate * primary_delta
-            state.advantage.cost += update_rate * cost_delta
+            state.advantage.primary = (
+                self.decay * state.advantage.primary
+                + update_rate * primary_delta
+            )
+            state.advantage.cost = (
+                self.decay * state.advantage.cost
+                + update_rate * cost_delta
+            )
+            state.clean_feedback_count += 1
             state.feedback_updates += 1
             self._continuous_prefix_loss += sum(primary_losses)
             self._physical_miss_loss += sum(primary_losses)
@@ -688,7 +685,6 @@ class Regret2Engine:
         published = 0
         updates = 0
         if commit_allowed:
-            self._age_request(request_id)
             for token in tuple(self._actions_by_request.get(request_id, ())):
                 action = self._actions.get(token)
                 if action is not None and not action.committed:
@@ -706,8 +702,7 @@ class Regret2Engine:
             self._abort_feedback(request_id)
             self._aborts += 1
         while len(self._terminal_requests) > self._pending_capacity:
-            expired, _clean = self._terminal_requests.popitem(last=False)
-            self._aged_requests.discard(expired)
+            self._terminal_requests.popitem(last=False)
         return Regret2Commit(bool(commit_allowed), published, updates)
 
     def reset(self) -> None:

@@ -162,6 +162,90 @@ def test_recovery_cost_remains_secondary_when_prefix_feedback_exists() -> None:
     assert second["reuse_prefix"] > first["reuse_prefix"]
 
 
+def test_requests_without_tier_feedback_do_not_erase_learning() -> None:
+    engine = Regret2Engine(block_tokens=16)
+    _apply(engine)
+    engine.observe_access(
+        "recall",
+        b"lru-victim",
+        source="recompute",
+        cost=1.0,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=0,
+    )
+    engine.finish_request(
+        "recall", commit_allowed=True, prefix_scope_blocks=8
+    )
+    learned = engine.state_summary()["tiers"]["gpu"]
+
+    for index in range(64):
+        engine.finish_request(f"unrelated-{index}", commit_allowed=True)
+
+    unchanged = engine.state_summary()["tiers"]["gpu"]
+    assert unchanged["paired_advantage_budget"] == learned[
+        "paired_advantage_budget"
+    ]
+    assert unchanged["weights"] == learned["weights"]
+    assert unchanged["clean_feedback_count"] == 1
+
+
+def test_prefix_feedback_direction_can_restore_lru_weight() -> None:
+    engine = Regret2Engine(block_tokens=16)
+    plans = (
+        Regret2Plan(
+            "lru",
+            (b"lru-victim",),
+            (1,),
+            (1,),
+            ("cpu_primary",),
+            (0.2,),
+        ),
+        Regret2Plan(
+            "reuse_prefix",
+            (b"reuse-victim",),
+            (1,),
+            (1,),
+            ("recompute",),
+            (1.0,),
+        ),
+    )
+    decision = engine.select("gpu", "evict", plans)
+    assert decision is not None and decision.expert == "lru"
+    assert engine.close_applied(
+        decision.token,
+        decision.plan.logical_content_ids,
+        decision.plan.release_units,
+    )
+    engine.finish_request("evict", commit_allowed=True)
+    engine.observe_access(
+        "recall",
+        b"lru-victim",
+        source="cpu_primary",
+        cost=0.2,
+        epoch=1,
+        access_tier="cpu",
+        logical_position=0,
+    )
+    engine.observe_access(
+        "recall",
+        b"reuse-victim",
+        source="gpu_primary",
+        cost=0.0,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=1,
+    )
+    engine.finish_request(
+        "recall", commit_allowed=True, prefix_scope_blocks=8
+    )
+
+    weights = engine.state_summary()["tiers"]["gpu"][
+        "weights_by_expert"
+    ]
+    assert weights["lru"] > weights["reuse_prefix"]
+
+
 def test_smooth_wrr_never_turns_positive_advantage_into_full_takeover() -> None:
     engine = Regret2Engine(block_tokens=16)
     _apply(engine)

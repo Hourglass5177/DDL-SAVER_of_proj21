@@ -28,6 +28,23 @@
   因而问题是仲裁状态迟滞，而不是反馈缺失。
 - 当前单 WSS 只能报告固定点命中、吞吐、延迟和资源，不能声称有效上下文扩展倍数。
 
+### 归一化仲裁失败（`e99c812`，已冻结）
+
+- Shared-prefix 连续物理命中 `80.151%`，相对冻结 LRU `-0.337pp`。
+- Multi-turn RAG 连续物理命中 `47.414%`，相对冻结 LRU `-6.952pp`，也低于
+  `492d6a8` 的 `50.321%`。
+- 两臂均 400/400 正确且吞吐稳定，故这是策略退化，不是输出、环境或 runner 失败；
+  禁止据此进入 800-request 矩阵。
+- `e99c812` 将每次反馈缩放为 `1-decay`，同时每个 clean request 又衰减所有
+  tier。稀疏 tier 的有效证据因此被双重削弱；这与历史 `main` 仅在该 tier 收到
+  feedback 时衰减的控制律不一致。
+- 当前修复恢复 tier-local EWMA：每个 tier 只在收到该 tier 的 clean paired
+  feedback 时执行一次衰减与更新。连续前缀归一化目标、恢复成本次级项和 smooth
+  WRR 保持不变。
+- GPU APC victim 本身不自动创建 CPU demotion 副本；CPU store 是独立完成路径。
+  因而 fallback 必须依据动作时已有的 ready GPU/CPU/SSD 副本，不能把未发生的
+  hypothetical demotion 当作可恢复副本。
+
 ### 本轮静态根因与修复
 
 - `reuse_prefix` 的 suffix-first 次序与历史 `main` 一致，目的是淘汰后缀并保护
@@ -75,15 +92,15 @@ Shared-prefix 的 400-request 诊断结果：
 
 ## 当前唯一任务
 
-完成归一化快速适应仲裁的唯一固定点复验。提交推送后，由固定 Luna-max tester 在
-两台 5090D 上分别只重跑 Shared-prefix 与 Multi-turn 的 Regret2 arm；`492d6a8`
-的同场景 LRU 结果冻结复用。禁止追加参数扫描或零碎实验。
+完成 tier-local EWMA 的唯一固定点复验。提交推送后，由固定 Luna-max tester 在
+两台 5090D 上分别只重跑 Shared-prefix 与 Multi-turn 的 Regret2 arm；冻结同场景
+LRU。禁止追加参数扫描或零碎实验。
 
 本机证据：
 
-- Regret2 engine 聚焦回归：`15 passed`。
-- policy、GPU APC、manager、SSD 受影响回归：`180 passed`。
-- 本轮只修改仲裁数值状态和 quiescence 摘要；云端复验前不重复全仓测试。
+- tier-local EWMA、Regret2、policy、GPU APC、manager 与 SSD 聚焦回归：
+  `197 passed`。
+- 本轮只修改仲裁反馈时钟与对应测试；云端复验前不重复全仓测试。
 
 ## 实施方案
 
@@ -196,9 +213,11 @@ quiescence。当前只替换 Regret2 仲裁状态，因此 LRU 冻结；下一�
 
 ## 下一步
 
-1. 提交并推送 output isolation filler 修复，同步两台 5090D。
+1. 完成 tier-local EWMA 聚焦回归并提交推送，同步四台 5090D。
 2. 由固定 Luna-max tester 并行复验两个固定点并汇总证据。
-3. 若固定点通过，冻结策略并进入正式 8 场景矩阵；若仍失败，按同轮证据只做一次针对性静态修复。
+3. 若固定点无严重退化，冻结策略并进入正式 8 场景矩阵；若仍失败，按同轮证据只做一次针对性静态修复。
+4. 正式容量指标冻结为：跨请求有效上下文扩展倍数相对 GPU-only vLLM APC；单请求
+   最高有效上下文扩展倍数相对 native GPU-only 单请求容量。
 
 ## 停止条件
 
