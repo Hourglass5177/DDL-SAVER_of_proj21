@@ -251,6 +251,7 @@ def test_server_command_receives_the_exact_registered_arm(
     )
     command = build_server_command(args, metrics_dir=tmp_path / "events", run_id="r1")
     assert ("--enable-prefix-caching" in command) is arm.prefix_caching
+    assert ("--no-enable-prefix-caching" in command) is not arm.prefix_caching
     if arm.backend == "saver":
         transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
         extra = transfer["kv_connector_extra_config"]

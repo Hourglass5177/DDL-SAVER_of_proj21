@@ -171,6 +171,8 @@ def build_server_command(
     ]
     if arm.prefix_caching:
         command.append("--enable-prefix-caching")
+    else:
+        command.append("--no-enable-prefix-caching")
     if args.gpu_blocks is not None:
         command.extend(["--num-gpu-blocks-override", str(args.gpu_blocks)])
     if arm.backend == "lmcache":
@@ -659,25 +661,38 @@ async def run_output_probe(
         return {**probe_contract, "error": "model_route_unmapped"}
     prompt_token_ids = _request_prompt_token_ids(target)
 
-    prime_token_ids = prompt_token_ids[:target_cached_tokens]
+    measured_cached_tokens = measured_target.get("cached_tokens")
+    if (
+        not isinstance(measured_cached_tokens, int)
+        or isinstance(measured_cached_tokens, bool)
+        or measured_cached_tokens < 0
+        or measured_cached_tokens > len(prompt_token_ids)
+        or measured_cached_tokens % block_tokens
+    ):
+        return {**probe_contract, "error": "measured_probe_boundary_invalid"}
+    prime_token_ids = prompt_token_ids[:measured_cached_tokens]
 
     import aiohttp
 
     salt = f"saver-output-reference:{manifest.get('point_id', 'point')}:{target_id}"
-    prime = _request_with_prompt_token_ids(
-        target,
-        prime_token_ids,
-        request_id=f"probe-prime-{target_id}",
-        output_tokens=1,
-        cache_salt=salt,
-    )
     reference = _request_with_prompt_token_ids(
         target,
         prompt_token_ids,
         request_id=f"probe-reference-{target_id}",
         cache_salt=salt,
     )
-    probe_requests = [prime, reference]
+    probe_requests = []
+    if prime_token_ids:
+        probe_requests.append(
+            _request_with_prompt_token_ids(
+                target,
+                prime_token_ids,
+                request_id=f"probe-prime-{target_id}",
+                output_tokens=1,
+                cache_salt=salt,
+            )
+        )
+    probe_requests.append(reference)
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     rows = []
     try:
@@ -711,7 +726,7 @@ async def run_output_probe(
         **probe_contract,
         "expected_source": probe.get("expected_source"),
         "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
-        "reference_boundary_tokens": target_cached_tokens,
+        "reference_boundary_tokens": measured_cached_tokens,
         "measured_target_boundary_matches": (
             measured_target.get("cached_tokens") == target_cached_tokens
         ),

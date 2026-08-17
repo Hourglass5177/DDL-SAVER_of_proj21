@@ -434,6 +434,82 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     assert probe_run["measured_target_boundary_matches"] is True
 
 
+def test_same_server_probe_replays_a_measured_cache_miss_as_cold(monkeypatch) -> None:
+    calls = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        return {
+            "request_id": request["request_id"],
+            "success": True,
+            "error": "",
+            "text": "same-cold-output",
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
+            "cached_tokens": 0,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args, **_kwargs: True,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(ClientTimeout=lambda **_kwargs: None, ClientSession=lambda **_kwargs: _ClientSession()),
+    )
+    request = {
+        "request_id": "recall-miss",
+        "phase": "recall",
+        "prompt": "x",
+        "prompt_token_ids": list(range(64)),
+        "prompt_tokens": 64,
+        "output_tokens": 2,
+        "block_tokens": 16,
+        "eligible_reuse_tokens": 48,
+    }
+    measured = {
+        "request_id": "recall-miss",
+        "success": True,
+        "error": "",
+        "text": "same-cold-output",
+        "prompt_tokens": 64,
+        "output_tokens": 2,
+        "cached_tokens": 0,
+    }
+    manifest = {
+        "point_id": "point",
+        "block_tokens": 16,
+        "output_probe": {
+            "required": True,
+            "target_request_id": "recall-miss",
+            "target_cached_tokens": 48,
+            "target_cached_blocks": 3,
+            "expected_source": "any_reused",
+        },
+    }
+    args = Namespace(
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+    )
+
+    probe = asyncio.run(run_output_probe(args, [request], [measured], manifest))
+
+    assert [row["request_id"] for row in calls] == ["probe-reference-recall-miss"]
+    assert probe["reference_boundary_tokens"] == 0
+    assert probe["measured_target_boundary_matches"] is False
+    assert qualify_output_probe(manifest, probe)["valid"] is True
+
+
 def test_same_server_probe_stops_when_gpu_reset_returns_false(monkeypatch) -> None:
     async def unexpected_completion(*_args, **_kwargs):
         pytest.fail("probe completion ran after a failed cache reset")
