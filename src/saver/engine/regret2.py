@@ -635,12 +635,38 @@ class Regret2Engine:
         if self._uses_continuous_paired_advantage():
             lru, reuse = self._paired_base_indices()
             advantage = self._continuous_paired_advantages[tier]
-            selected = lru
-            if reuse in participants and (
-                advantage.primary > 0.0
-                or (advantage.primary == 0.0 and advantage.cost > 0.0)
-            ):
-                selected = reuse
+            weights = [1.0] * len(participants)
+            if lru in participants and reuse in participants:
+                signal = (
+                    advantage.primary / self._block_tokens
+                    if advantage.primary != 0.0
+                    else advantage.cost
+                )
+                signal = math.tanh(signal)
+                lru_position = participants.index(lru)
+                reuse_position = participants.index(reuse)
+                weights[lru_position] *= math.exp(-self.eta * signal)
+                weights[reuse_position] *= math.exp(self.eta * signal)
+            currents = (
+                state.currents
+                if participants == self._all_experts
+                else state.subset_currents.setdefault(
+                    participants, [0.0] * len(participants)
+                )
+            )
+            selected_position = self._advance_smooth_currents(
+                currents,
+                tuple(weights),
+                tuple(
+                    (
+                        REGRET2_EXPERTS.index(self._experts[expert])
+                        if self._experts[expert] in REGRET2_EXPERTS
+                        else len(REGRET2_EXPERTS)
+                    )
+                    for expert in participants
+                ),
+            )
+            selected = participants[selected_position]
             state.selections[selected] += 1
             return selected
         paired_selection = self._uses_paired_advantage()
@@ -1939,10 +1965,11 @@ class Regret2Engine:
         continuous_cut_owners: dict[
             int, tuple[int, tuple[int, str]]
         ] = {}
-        lru, reuse = self._paired_base_indices()
         continuous_recovery_costs: dict[
             tuple[int, str], dict[int, float]
         ] = {}
+        if self._uses_continuous_paired_advantage():
+            lru, reuse = self._paired_base_indices()
         for event_index, (event, action) in enumerate(committed):
             event_active_losses = effective_active_losses[event_index]
             event_baseline_v2_losses = effective_baseline_v2_losses[
@@ -2105,7 +2132,11 @@ class Regret2Engine:
                             pair_name,
                             deltas[pair_name],
                         )
-        if continuous_scope is not None and continuous_primary_known:
+        if (
+            self._uses_continuous_paired_advantage()
+            and continuous_scope is not None
+            and continuous_primary_known
+        ):
             owner_losses: dict[int, tuple[int, tuple[int, str]]] = {}
             for expert in (lru, reuse):
                 owner = continuous_cut_owners.get(expert)
@@ -2600,7 +2631,7 @@ class Regret2Engine:
                     else "decay*B+sum(loss_first-loss_second)"
                 ),
                 "takeover_threshold": 0.0,
-                "strict_takeover": self._uses_continuous_paired_advantage(),
+                "strict_takeover": False,
                 "sleeping_experts": True,
             },
             "experts": self._experts,

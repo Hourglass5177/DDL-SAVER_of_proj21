@@ -4458,6 +4458,23 @@ class SAVERPolicyCoordinator:
     def record_initial_gpu_prefix(self, req_id: str, blocks: int) -> None:
         self._initial_gpu_prefix_blocks.setdefault(req_id, blocks)
 
+    def request_growth_backing(
+        self, req_id: str, keys: Iterable[OffloadKey]
+    ) -> None:
+        initial_gpu_prefix_blocks = self._initial_gpu_prefix_blocks.get(
+            req_id, 0
+        )
+        if (
+            self.backing_mode != "deferred"
+            or not self.ssd_enabled
+            or not initial_gpu_prefix_blocks
+        ):
+            return
+        prefix_tokens = initial_gpu_prefix_blocks * self.block_tokens
+        for key in keys:
+            if self._state(key).token_start >= prefix_tokens:
+                self._urgent_backing[key] = None
+
     def observe_request(
         self,
         keys: Iterable[OffloadKey],

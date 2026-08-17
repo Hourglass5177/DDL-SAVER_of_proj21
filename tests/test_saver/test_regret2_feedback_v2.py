@@ -57,6 +57,37 @@ def _continuous_budget(
     ][_BASE_V2]
 
 
+def _continuous_selection_sequence(
+    primary: float,
+    *,
+    cost: float = 0.0,
+    count: int = 64,
+    engine: Regret2Engine | None = None,
+    start: int = 0,
+) -> list[str]:
+    if engine is None:
+        engine = Regret2Engine(
+            loss_semantics="continuous_prefix_v1", block_tokens=16
+        )
+    engine._continuous_paired_advantages["gpu"].primary = primary
+    engine._continuous_paired_advantages["gpu"].cost = cost
+    plans = (
+        _plan("lru", (b"selection-lru", 1, "recompute", 1.0)),
+        _plan(
+            "reuse_prefix", (b"selection-reuse", 2, "recompute", 1.0)
+        ),
+    )
+    selected: list[str] = []
+    for index in range(count):
+        decision = engine.select(
+            "gpu", f"selection-{start + index}", plans
+        )
+        assert decision is not None
+        selected.append(decision.expert)
+        assert engine.discard(decision.token)
+    return selected
+
+
 class _Metrics:
     def __init__(self) -> None:
         self.events: list[tuple[str, dict[str, object]]] = []
@@ -756,6 +787,63 @@ def test_paired_advantage_drift_falls_back_then_reacquires() -> None:
     assert regain.count("reuse_prefix") > regain.count("lru")
 
 
+def test_continuous_prefix_positive_advantage_biases_without_takeover() -> None:
+    selected = _continuous_selection_sequence(16.0)
+
+    assert selected.count("reuse_prefix") > selected.count("lru")
+    assert selected.count("lru") > 0
+
+
+def test_continuous_prefix_advantage_strength_changes_share_progressively() -> None:
+    engine = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    strong = _continuous_selection_sequence(64.0, engine=engine, start=0)
+    moderate = _continuous_selection_sequence(
+        16.0, engine=engine, start=64
+    )
+    neutral = _continuous_selection_sequence(0.0, engine=engine, start=128)
+
+    assert strong.count("reuse_prefix") > moderate.count("reuse_prefix")
+    assert moderate.count("reuse_prefix") > neutral.count("reuse_prefix")
+
+
+def test_continuous_prefix_zero_or_negative_advantage_prefers_lru() -> None:
+    neutral = _continuous_selection_sequence(0.0)
+    negative = _continuous_selection_sequence(-64.0)
+
+    assert neutral.count("lru") >= neutral.count("reuse_prefix")
+    assert negative.count("lru") > negative.count("reuse_prefix")
+
+
+def test_continuous_prefix_smooth_selection_is_deterministic() -> None:
+    assert _continuous_selection_sequence(16.0) == (
+        _continuous_selection_sequence(16.0)
+    )
+
+
+def test_continuous_prefix_ignores_old_selection_scores() -> None:
+    lru_scores = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    reuse_scores = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    lru_scores._selection_tiers["gpu"].scores[:] = [1000.0, -1000.0]
+    reuse_scores._selection_tiers["gpu"].scores[:] = [-1000.0, 1000.0]
+
+    lru_biased = _continuous_selection_sequence(
+        16.0, engine=lru_scores, start=0
+    )
+    reuse_biased = _continuous_selection_sequence(
+        16.0, engine=reuse_scores, start=0
+    )
+
+    assert lru_biased == reuse_biased
+    assert lru_biased.count("reuse_prefix") > lru_biased.count("lru")
+    assert lru_biased.count("lru") > 0
+
+
 def test_mixed_subsets_update_only_event_paired_advantages_once_per_action() -> None:
     engine = Regret2Engine(
         experts=_THREE_EXPERTS,
@@ -1067,7 +1155,7 @@ def test_continuous_prefix_requires_both_owner_endpoints() -> None:
         _plan("reuse_prefix", (b"second-reuse", 4, "recompute", 1.0)),
     )
     second = _select_and_close(engine, "second-action", second_plans)
-    assert second.expert == "lru"
+    assert second.expert == "reuse_prefix"
     engine.finish_request("second-action", commit_allowed=True)
     assert engine.observe_access(
         "second-feedback",
@@ -1563,7 +1651,7 @@ def test_continuous_prefix_two_owner_actions_use_one_clock_and_owner_costs() -> 
     tier = engine.state_summary()["tiers"]["gpu"]
     assert tier["paired_advantage_updates"] == {_BASE_V2: 1}
     assert _continuous_budget(engine) == pytest.approx(
-        {"primary_tokens": 16.0, "recovery_cost": 5.0}
+        {"primary_tokens": 16.0, "recovery_cost": 6.0}
     )
 
 
@@ -1605,7 +1693,7 @@ def test_coordinator_finish_uses_contiguous_historical_reuse_scope() -> None:
     }
     next_decision = engine.select("gpu", "next", plans)
     assert next_decision is not None
-    assert next_decision.expert == "lru"
+    assert next_decision.expert == "reuse_prefix"
 
 
 def test_coordinator_recompute_feedback_uses_pre_rollover_epoch() -> None:
@@ -1697,7 +1785,7 @@ def test_coordinator_recompute_feedback_uses_pre_rollover_epoch() -> None:
         ),
     )
     selected = _select_and_close(engine, "reuse-action", plans)
-    assert selected.expert == "lru"
+    assert selected.expert == "reuse_prefix"
     engine.finish_request("reuse-action", commit_allowed=True)
 
     censors_before = engine.state_summary()["censors"]["epoch_mismatch"]

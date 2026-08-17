@@ -27,18 +27,26 @@
 
 ## 当前唯一任务
 
-两台 5090D 正在并行运行 400-request 候选点：
+Multi-turn RAG 的 400-request 两臂已经在 CUDA 13.2 环境合格完成。Regret2 相对 LRU 的共同窗口
+连续物理命中为 `-1.3454pp`，吞吐为 `-0.0011%`，mean TTFT 为 `-0.421%`，外部 KV 平均访问延迟
+为 `+24.648%`。w04 的 reuse 全接管带来 `+4.544pp`，但热点切换后的 w05 仍保持 84.3% reuse，
+命中转为 `-8.161pp`。
 
-- Shared-prefix Fan-out：LRU 对双专家 Regret2；
-- Multi-turn RAG：LRU 对双专家 Regret2。
+根因是 `continuous_prefix_v1` 曾把 smooth WRR 改成正优势触发的确定性接管。当前工作树已恢复持久
+current 的 smooth WRR，权重只由连续前缀 paired advantage 产生；旧 score 不能覆盖该目标，LRU 始终
+保留曝光。
 
-两点都使用同一模型、arrival、tier geometry、workload 参数与 CUDA 13.2 环境。它们只验证增长链、
-学习趋势和候选收益，不作为正式五指标报告。
+Shared-prefix 的 LRU 完成 400/400，但 output isolation 只恢复 93-block growth target 的前 64 blocks。
+静态根因是新增 29-block suffix 只有一次 owner，未进入 deferred SSD backing，随后被 filler 压力丢失。
+当前工作树已让真实 initial GPU prefix 后的新 suffix 立即进入 urgent backing，不降低 93-block 资格。
+
+两项合并聚焦回归为 `316 passed`。当前唯一任务是提交、同步两台 5090D，然后冻结 Multi-turn 合格 LRU，
+只重跑该场景的 Regret2；Shared 因数据面 backing 修复影响两臂，必须重新运行 LRU 与 Regret2。
 
 ## 下一步
 
-1. 两个候选点合格后，比较连续物理复用、吞吐、外部 KV 平均访问延迟、mean TTFT 和资源占用。
-2. 若双专家在增长阶段仍明显低于 LRU，沿动作/反馈和连续前缀归因做一次结构性修复，不扩矩阵。
+1. 重跑 Multi-turn Regret2，验证 smooth WRR 是否消除 w05 的陈旧全接管与总体命中退化。
+2. 重跑 Shared 两臂，验证 93-block growth target 的 external output qualification 和策略收益。
 3. 若双专家闭合，选择一个实际发生较多抢占的场景，对比 `regret2_two` 与
    `regret2_preemption`；无明确收益即保留原 `sql` 抢占策略。
 4. 策略候选冻结后再执行 8+2 正式大规模矩阵，并按场景分别报告五项指标，不跨场景平均。

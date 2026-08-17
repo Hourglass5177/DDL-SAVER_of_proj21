@@ -1229,6 +1229,13 @@ def test_output_isolation_grows_large_prime_and_waits_for_store(
         1488,
         1503,
     ]
+    target_token_ids = list(range(1503))
+    assert calls[0]["prompt"] == target_token_ids[:1024]
+    assert calls[1]["prompt"] == target_token_ids[:1488]
+    assert calls[5]["prompt"] == target_token_ids
+    assert calls[6]["prompt"] == target_token_ids[:1024]
+    assert calls[7]["prompt"] == target_token_ids[:1488]
+    assert calls[8]["prompt"] == target_token_ids
     assert [row["cached_tokens"] for row in isolation["external_prime_steps"]] == [
         0,
         1024,

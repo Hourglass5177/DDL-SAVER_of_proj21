@@ -189,6 +189,8 @@ def test_manager_admits_new_suffix_after_initial_gpu_prefix() -> None:
         block_tokens=16,
         expected_kv_groups=1,
         policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
         store_admission_mode="adaptive",
         store_probation_tokens=16 * 64,
         store_frontier_growth_factor=4,
@@ -215,6 +217,7 @@ def test_manager_admits_new_suffix_after_initial_gpu_prefix() -> None:
 
     assert second is not None
     assert tuple(second.keys_to_store) == suffix
+    assert coordinator.urgent_backing_keys() == suffix
 
 
 def test_strictly_colder_overflow_vetoes_complete_new_tail_once(

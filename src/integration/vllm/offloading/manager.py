@@ -274,6 +274,10 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             key_list,
             req_id=req_context.req_id,
         )
+        self._coordinator.request_growth_backing(
+            req_context.req_id,
+            key_list,
+        )
         for (accepted, reason, target_tier, backing_tier), count in (
             admission_batches.items()
         ):
