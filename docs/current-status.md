@@ -10,7 +10,7 @@
 - LMCache 0.4.7 只应用了公开、最小、透明的 local-disk 竞态补丁；Multi-turn RAG、Long chat、Mixed Production 的 LMCache 失败保留为 N/A，没有修改其内部实现或把失败请求算入收益。
 - vLLM 0.23 的 `native` arm 已修复为显式关闭 APC；输出 probe 已改为按实际测得缓存边界建立 GPU reference，避免 cache miss 被误判成输出错误。
 - 抢占专项数据已纳入 README、PPT 与图表：集合规划总重算 `7811 → 6445 tokens`，相对 native 降低 `17.5%`，抢占次数 `7 → 5`；Agent `4460 → 2149 tokens`。
-- README、答辩 PPT、录制讲解稿、最终汇总 JSON 和 9 张图表已经生成。
+- README、答辩 PPT、录制讲解稿、最终汇总 JSON 和 10 张图表已经生成。
 
 ## 正式主矩阵摘要
 
@@ -27,13 +27,20 @@
 | Shared prefix | N/A | 78.87% | 7090.0 | 72.96% | 0.00% |
 | Mixed | N/A | 48.73% | 6249.1 | 44.12% | 0.00% |
 
+## 护栏摘要
+
+8+2 汇总文件还包含两个不参与主容量倍率的退化护栏：对称护栏四系统均合格；seeded no-reuse 四系统均完成
+800 请求开销测量，命中率与容量倍率按定义为 N/A。SAVER 在对称护栏吞吐 `4381.7 tok/s`，vLLM APC 为
+`4381.6 tok/s`；no-reuse 吞吐 `252.1 tok/s`，SAVER mean TTFT `14.57 ms`，native `13.04 ms`。
+总计 33 条容量/对称护栏合格结果，37 条可报告结果（另 3 条 LMCache 主场景 N/A）。
+
 独立单请求 active-KV 容量为 `287/159 = 1.805×`，不与跨请求倍率相乘。
 
-## 当前唯一收尾任务
+## 本轮交付状态
 
-1. 等 Cloud-1/Cloud-3 的两个护栏 arm 结束并读取结果；护栏只用于检查纯管理开销，不改动主矩阵结论。
-2. 运行一次本地 Release 级最小检查：`tests/test_saver`、compileall、PPT 重开、图表/路径检查与 `git diff --check`。
-3. 提交 gzy，检查 `AGENTS.md`/`CLAUDE.md` 仍存在且逐字一致，然后按用户授权合并 `gzy → develop → main` 并推送。
+- 8+2 汇总、10 张图表、README、答辩 PPT（36 页）和录制讲解稿已经更新。
+- 本轮只做了脚本编译、JSON/图表生成、PPT 重开和路径检查；完整 `tests/test_saver` 曾在此前运行中无新输出而被停止，不能声称本轮全量通过。
+- 下一步是按用户授权完成 gzy → develop → main 的提交、合并和推送，并再次确认 `AGENTS.md`/`CLAUDE.md` 存在且逐字一致。
 
 ## 证据边界
 
