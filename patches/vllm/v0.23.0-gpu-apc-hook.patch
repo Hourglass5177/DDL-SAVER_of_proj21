@@ -2064,7 +2064,7 @@ index 889232c..5195ea9 100644
 
  from vllm.compilation.cuda_graph import CUDAGraphStat
  from vllm.config import VllmConfig
-@@ -62,6 +62,36 @@
+@@ -62,6 +62,37 @@
  logger = init_logger(__name__)
 
 
@@ -2078,6 +2078,7 @@ index 889232c..5195ea9 100644
 +    arrival_time: float
 +    computed_tokens: int
 +    releasable_blocks: int
++    num_preemptions: int
 +
 +
 +class RequestPreemptionHook(Protocol):
@@ -2114,7 +2115,7 @@ index 889232c..5195ea9 100644
 +                self.request_preemption_hook = get_hook()
 
          self.use_pp = self.parallel_config.pipeline_parallel_size > 1
-@@ -289,6 +325,56 @@ class Scheduler(SchedulerInterface):
+@@ -289,6 +326,57 @@ class Scheduler(SchedulerInterface):
          # async KV loads). Their remaining-block reservation gates async loads.
          self._inflight_prefills: set[Request] = set()
 
@@ -2136,6 +2137,7 @@ index 889232c..5195ea9 100644
 +                            candidate.request_id
 +                        )
 +                    ),
++                    num_preemptions=candidate.num_preemptions,
 +                )
 +                for position, candidate in enumerate(self.running)
 +            )
@@ -2171,7 +2173,7 @@ index 889232c..5195ea9 100644
      def _mamba_block_aligned_split(
          self,
          request: Request,
-@@ -405,6 +491,9 @@ class Scheduler(SchedulerInterface):
+@@ -405,6 +493,9 @@ class Scheduler(SchedulerInterface):
                  + request.num_output_placeholders
                  - request.num_computed_tokens
              )
@@ -2181,7 +2183,7 @@ index 889232c..5195ea9 100644
              if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                  num_new_tokens = self.scheduler_config.long_prefill_token_threshold
              num_new_tokens = min(num_new_tokens, token_budget)
-@@ -475,31 +564,36 @@ class Scheduler(SchedulerInterface):
+@@ -475,31 +566,36 @@ class Scheduler(SchedulerInterface):
                      # The request cannot be scheduled.
 -                    # Preempt the lowest-priority request.
 -                    if self.policy == SchedulingPolicy.PRIORITY:
@@ -2245,7 +2247,7 @@ index 889232c..5195ea9 100644
 +                            preempted_req.request_id,
 +                        )
                      preempted_reqs.append(preempted_req)
-@@ -514,6 +608,8 @@ class Scheduler(SchedulerInterface):
+@@ -514,6 +610,8 @@ class Scheduler(SchedulerInterface):
              req_to_new_blocks[request_id] = new_blocks
              num_scheduled_tokens[request_id] = num_new_tokens
              token_budget -= num_new_tokens
@@ -2254,16 +2256,24 @@ index 889232c..5195ea9 100644
              req_index += 1
 
              # Speculative decode related.
-@@ -572,6 +668,8 @@ class Scheduler(SchedulerInterface):
+@@ -572,6 +670,16 @@ class Scheduler(SchedulerInterface):
 
                  request = request_queue.peek_request()
                  request_id = request.request_id
++                prepare_active_kv = getattr(
++                    self.connector, "prepare_active_kv_request", None
++                )
++                if prepare_active_kv is not None:
++                    prepare_active_kv(
++                        request,
++                        active_request_count=len(self.running) + 1,
++                    )
 +                if request.active_kv_streaming and num_scheduled_tokens:
 +                    break
 
                  # try to promote blocked statuses while traversing skipped queue.
                  if self._is_blocked_waiting_status(
-@@ -656,5 +754,8 @@ class Scheduler(SchedulerInterface):
+@@ -656,5 +756,8 @@ class Scheduler(SchedulerInterface):
                      # Track first scheduled prefill, not post-preemption repeat prefills
 -                    if request.prefill_stats is not None:
 +                    if (
@@ -2273,7 +2283,7 @@ index 889232c..5195ea9 100644
                          assert num_computed_tokens <= request.num_prompt_tokens
                          request.prefill_stats.set(
                              num_prompt_tokens=request.num_prompt_tokens,
-@@ -779,7 +880,9 @@ class Scheduler(SchedulerInterface):
+@@ -779,7 +882,9 @@ class Scheduler(SchedulerInterface):
                      # manager
                      if request.has_encoder_inputs:
                          self.encoder_cache_manager.free(request)
@@ -2284,7 +2294,7 @@ index 889232c..5195ea9 100644
 
                  # KVTransfer: the connector uses this info to determine
                  # if a load is needed. Note that
-@@ -793,6 +896,7 @@ class Scheduler(SchedulerInterface):
+@@ -793,6 +898,7 @@ class Scheduler(SchedulerInterface):
                      if (
                          self.connector_prefix_cache_stats is not None
                          and connector_prefix_cache_queries != 0
@@ -2292,7 +2302,7 @@ index 889232c..5195ea9 100644
                      ):
                          self.connector_prefix_cache_stats.record(
                              num_tokens=connector_prefix_cache_queries,
-@@ -842,6 +946,8 @@ class Scheduler(SchedulerInterface):
+@@ -842,6 +948,8 @@ class Scheduler(SchedulerInterface):
                  )
                  num_scheduled_tokens[request_id] = num_new_tokens
                  token_budget -= num_new_tokens
@@ -2301,7 +2311,7 @@ index 889232c..5195ea9 100644
                  request.status = RequestStatus.RUNNING
                  request.num_computed_tokens = num_computed_tokens
                  # Only track requests that will still be prefilling after this chunk.
-@@ -1437,6 +1543,10 @@ class Scheduler(SchedulerInterface):
+@@ -1437,6 +1545,10 @@ class Scheduler(SchedulerInterface):
                      request_id=req_id,
                  )
 

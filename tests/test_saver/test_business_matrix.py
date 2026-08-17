@@ -86,6 +86,52 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
     assert len(plan["runs"]) == 20
 
 
+def test_preemption_candidate_is_opt_in_and_outside_formal_matrix(tmp_path: Path):
+    assert MATRIX_ARMS == ("lru", "regret2_two")
+
+    common = [
+        "--model-path",
+        str(tmp_path / "model"),
+        "--output-root",
+        str(tmp_path / "matrix"),
+        "--tier-profile",
+        "tier-b16-g160-c192-s224",
+        "--context-limit",
+        "8192",
+        "--trace-request-count",
+        "160",
+        "--pressure-intensity",
+        "1.0",
+        "--logical-block-bytes",
+        "256",
+    ]
+    default_args = parse_args(common)
+    assert default_args.arms == MATRIX_ARMS
+
+    candidate_args = parse_args(
+        [
+            *common,
+            "--arm",
+            "lru",
+            "--arm",
+            "regret2_preemption",
+        ]
+    )
+    assert candidate_args.arms == ("lru", "regret2_preemption")
+
+    plan = build_business_matrix_plan(
+        tier_profile_id=candidate_args.tier_profile,
+        context_limit=candidate_args.context_limit,
+        trace_request_count=candidate_args.trace_request_count,
+        pressure_intensity=candidate_args.pressure_intensity,
+        runtime_contract=_RUNTIME_CONTRACT,
+        scenario_ids=("longdoc",),
+        arm_ids=candidate_args.arms,
+    )
+    assert plan["arm_order"] == ["lru", "regret2_preemption"]
+    assert plan["complete_scorecard_matrix"] is False
+
+
 def test_single_working_set_point_keeps_two_arms_but_is_not_a_scorecard():
     plan = build_business_matrix_plan(
         tier_profile_id="tier-b16-g160-c192-s224",

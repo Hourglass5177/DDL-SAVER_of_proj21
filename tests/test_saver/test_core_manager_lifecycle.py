@@ -267,6 +267,12 @@ class _Coordinator:
     expected_kv_groups = 2
     prefix_closure_enabled = False
 
+    def active_request_count(self):
+        return 0
+
+    def native_run_telemetry_summary(self):
+        return {}
+
     def observe_lookup(self, *_args):
         return None
 
@@ -521,6 +527,7 @@ def _manager(primary, secondary):
     manager._job_id_counter = 0
     manager._pending_load_submissions = {}
     manager._processed_jobs_this_step = False
+    manager._native_run_quiescent = False
     manager._request_level_tiers = defaultdict(set)
     manager.events = None
     manager._backing_mode = "eager"
@@ -723,6 +730,37 @@ def test_connector_records_geometry_and_disables_production_gpu_hook():
     connector.bind_gpu_block_pool(pool)
 
     assert calls == [("geometry", 727), ("hook", None)]
+
+
+def test_preemption_cpu_signal_is_the_complete_ready_prefix_across_groups():
+    ready = SimpleNamespace(is_ready=True)
+    pending = SimpleNamespace(is_ready=False)
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary._policy = SimpleNamespace(
+        get=lambda key: {
+            b"g0-ready-0": ready,
+            b"g0-ready-1": ready,
+            b"g0-pending": pending,
+            b"g1-ready-0": ready,
+            b"g1-pending": pending,
+        }.get(key)
+    )
+
+    assert primary.cpu_ready_prefix_blocks(
+        (b"g0-ready-0", b"g0-ready-1", b"g0-pending")
+    ) == 2
+    assert primary.cpu_ready_prefix_blocks(
+        (b"g1-ready-0", b"g1-pending", b"g0-ready-1")
+    ) == 1
+
+    tiering = object.__new__(SAVERTieringOffloadingManager)
+    tiering.primary_tier = primary
+    assert tiering.cpu_ready_prefix_stats(
+        (
+            (b"g0-ready-0", b"g0-ready-1", b"g0-pending"),
+            (b"g1-ready-0", b"g1-pending", b"g0-ready-1"),
+        )
+    ) == (1, 3)
 
 
 def test_connector_registers_last_copy_residency_probe_without_gpu_hook():

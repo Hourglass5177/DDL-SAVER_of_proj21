@@ -2,6 +2,23 @@
 
 本页记录当前 checkout 已实现的合同、本地检查和用于下一步决策的阶段性云端证据；单点诊断不写成正式收益。
 
+## 当前收尾阶段（2026-08-17）
+
+- 已完成且不重做：8+2 workload/trace 主体、双专家 `LRU + reuse_prefix`、连续前缀反馈、增长链
+  store admission 修复，以及本机全仓 `682 passed` 后的相关聚焦回归。
+- 当前唯一任务：在两台 RTX 5090D 上用 400-request 候选规模验证 Shared-prefix Fan-out 与
+  Multi-turn RAG；该规模只用于策略正确性和收益筛选，不进入正式报告。
+- 两台新云机的首次启动均在请求执行前被 FlashInfer sampler 拒绝。根因是系统 CUDA 12.8 与
+  Blackwell sampler JIT 的版本组合，attention 后端本身正常；后续运行统一关闭 FlashInfer sampler，
+  保持 FlashAttention，不升级依赖。
+- 队友抢占工作已按当前架构适配：保留请求级 victim-set 规划、真实 scheduler hook 与 active-KV
+  单请求 streaming，并让抢占优先选择拥有更多连续 CPU-ready KV 前缀的候选。正式矩阵仍只有
+  `lru` 和 `regret2_two`；`regret2_preemption` 仅用于抢占密集场景的单变量候选验证。
+- 下一步：同步当前代码与锁定 vLLM patch，重新并行运行上述两个候选点；随后只选择一个抢占密集
+  场景对比 `regret2_two` 与 `regret2_preemption`。没有固定点收益则不扩矩阵。
+- 停止条件：输出或物理恢复不正确立即停止；候选点连续物理复用仍显著低于冻结 LRU 时回到双专家
+  动作/反馈根因；抢占候选不能改善抢断或主要指标时保留原 `sql` 策略并停止该方向。
+
 ## 已实现
 
 - `business_*.py` 已注册 8 个业务场景、2 个退化护栏；active-KV 明确为独立 +1 赛道，不进入 business matrix。

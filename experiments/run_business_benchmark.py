@@ -32,6 +32,7 @@ from src.runtime.business_matrix import (
     validate_matrix_run,
     write_or_validate_matrix_plan,
 )
+from src.runtime.benchmark_arms import BENCHMARK_ARMS
 from src.runtime.native_profile import (
     FORMAL_MAX_CONCURRENCY,
     FORMAL_STORE_ADMISSION_MODE,
@@ -398,8 +399,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="repeat for a subset; default/all selects the formal 8+2 suite",
     )
     parser.add_argument(
-        "--arm", action="append", choices=MATRIX_ARMS,
-        help="repeat for an LRU-containing subset; default selects all arms",
+        "--arm", action="append", choices=tuple(BENCHMARK_ARMS),
+        help=(
+            "repeat for an LRU-containing formal or candidate subset; "
+            "default selects the formal matrix arms"
+        ),
     )
     parser.add_argument(
         "--tier-profile", choices=tuple(TIER_PROFILE_REGISTRY), required=True

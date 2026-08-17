@@ -1,4 +1,4 @@
-"""Focused tests for request-level SQL victim selection."""
+"""Focused tests for native, SQL, and opt-in victim-set selection."""
 
 from __future__ import annotations
 
@@ -23,6 +23,9 @@ def _candidate(
     arrival_time: float | None = None,
     computed_tokens: int = 0,
     releasable_blocks: int = 1,
+    num_preemptions: int = 0,
+    cpu_backed_prefix_blocks: int = 0,
+    cpu_backed_prefix_ratio: float = 0.0,
 ) -> RequestPreemptionCandidate:
     return RequestPreemptionCandidate(
         request_id=request_id,
@@ -31,6 +34,9 @@ def _candidate(
         arrival_time=float(position if arrival_time is None else arrival_time),
         computed_tokens=computed_tokens,
         releasable_blocks=releasable_blocks,
+        num_preemptions=num_preemptions,
+        cpu_backed_prefix_blocks=cpu_backed_prefix_blocks,
+        cpu_backed_prefix_ratio=cpu_backed_prefix_ratio,
     )
 
 
@@ -42,6 +48,21 @@ def _select(
     shortfall_blocks: int = 1,
 ) -> str | None:
     return create_request_preemption_policy("sql").select_victim(
+        candidates,
+        requester_id,
+        scheduling_policy,
+        shortfall_blocks,
+    )
+
+
+def _select_preemption(
+    candidates: tuple[RequestPreemptionCandidate, ...],
+    requester_id: str,
+    *,
+    scheduling_policy: str = "fcfs",
+    shortfall_blocks: int = 1,
+) -> str | None:
+    return create_request_preemption_policy("preemption").select_victim(
         candidates,
         requester_id,
         scheduling_policy,
@@ -122,6 +143,121 @@ def test_sql_uses_max_relief_then_computation_and_native_order(
     assert _select(candidates, "requester", shortfall_blocks=8) == expected
 
 
+def test_native_policy_keeps_the_current_native_order() -> None:
+    candidates = (_candidate("head", 0), _candidate("tail", 1))
+    assert create_request_preemption_policy("native").select_victim(
+        candidates, "requester", "fcfs", 1
+    ) == "tail"
+
+
+def test_preemption_prioritizes_cpu_backed_prefix_over_recompute_cost() -> None:
+    candidates = (
+        _candidate("requester", 0, releasable_blocks=8),
+        _candidate(
+            "cpu-rich",
+            1,
+            computed_tokens=100,
+            releasable_blocks=4,
+            cpu_backed_prefix_blocks=12,
+            cpu_backed_prefix_ratio=0.75,
+        ),
+        _candidate(
+            "cpu-empty",
+            2,
+            computed_tokens=1,
+            releasable_blocks=4,
+        ),
+    )
+    assert _select_preemption(candidates, "requester", shortfall_blocks=4) == (
+        "cpu-rich"
+    )
+
+
+def test_preemption_uses_backed_ratio_after_equal_ready_blocks() -> None:
+    candidates = (
+        _candidate("requester", 0, releasable_blocks=8),
+        _candidate(
+            "wide",
+            1,
+            computed_tokens=1,
+            releasable_blocks=4,
+            cpu_backed_prefix_blocks=8,
+            cpu_backed_prefix_ratio=0.25,
+        ),
+        _candidate(
+            "dense",
+            2,
+            computed_tokens=100,
+            releasable_blocks=4,
+            cpu_backed_prefix_blocks=8,
+            cpu_backed_prefix_ratio=0.8,
+        ),
+    )
+    assert _select_preemption(candidates, "requester", shortfall_blocks=4) == (
+        "dense"
+    )
+
+
+def test_preemption_keeps_priority_cohort_and_prefers_a_covering_plan() -> None:
+    candidates = (
+        _candidate("requester", 0, priority=3, releasable_blocks=8),
+        _candidate(
+            "low-priority",
+            1,
+            priority=1,
+            releasable_blocks=8,
+            cpu_backed_prefix_blocks=20,
+        ),
+        _candidate(
+            "part-a",
+            2,
+            priority=3,
+            releasable_blocks=4,
+            cpu_backed_prefix_blocks=4,
+        ),
+        _candidate(
+            "part-b",
+            3,
+            priority=3,
+            releasable_blocks=4,
+            cpu_backed_prefix_blocks=3,
+        ),
+    )
+    policy = create_request_preemption_policy("preemption")
+    assert policy.plan_victims(
+        candidates, "requester", "priority", 8
+    ) == ("part-a", "part-b")
+
+
+def test_hook_enriches_preemption_candidates_from_cpu_ready_provider() -> None:
+    metrics = _Metrics()
+    calls: list[str] = []
+
+    def provider(request_id: str) -> tuple[int, int]:
+        calls.append(request_id)
+        return {"requester": (0, 8), "cpu": (8, 8), "ssd": (0, 8)}[
+            request_id
+        ]
+
+    hook = InstrumentedRequestPreemptionHook(
+        create_request_preemption_policy("preemption"),
+        metrics,
+        provider,
+    )
+    candidates = (
+        _candidate("requester", 0, releasable_blocks=8),
+        _candidate("ssd", 1, computed_tokens=1, releasable_blocks=4),
+        _candidate("cpu", 2, computed_tokens=50, releasable_blocks=4),
+    )
+    token, selected = hook.select_victim(
+        candidates, "requester", "fcfs", shortfall_blocks=4
+    )
+    assert selected == "cpu"
+    assert calls == ["requester", "ssd", "cpu"]
+    hook.close_selection(token, "cpu")
+    assert metrics.events[0][1]["planned_covers_shortfall"] is True
+
+
 class _Metrics:
     def __init__(self) -> None:
         self.events: list[tuple[str, dict[str, object]]] = []
@@ -178,5 +314,5 @@ def test_connector_and_manager_expose_the_same_request_preemption_hook() -> None
 
 
 def test_request_preemption_policy_rejects_unknown_mode() -> None:
-    with pytest.raises(ValueError, match="native or sql"):
+    with pytest.raises(ValueError, match="native, sql or preemption"):
         create_request_preemption_policy("unknown")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
@@ -351,6 +351,19 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             commit_allowed=commit_allowed,
         )
 
+    def cpu_ready_prefix_blocks(
+        self,
+        keys: Collection[OffloadKey],
+    ) -> int:
+        """Return the ready CPU prefix without changing policy recency."""
+        ready = 0
+        for key in keys:
+            block = self._policy.get(key)
+            if block is None or not block.is_ready:
+                break
+            ready += 1
+        return ready
+
     def reset_cache(self) -> None:
         super().reset_cache()
         if self.counts is not None:
@@ -682,6 +695,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def get_request_preemption_hook(self) -> InstrumentedRequestPreemptionHook:
         return self._request_preemption_hook
+
+    def set_request_preemption_cpu_provider(
+        self,
+        provider: Callable[[str], tuple[int, int]] | None,
+    ) -> None:
+        self._request_preemption_hook.set_cpu_backed_prefix_provider(provider)
+
+    def cpu_ready_prefix_stats(
+        self,
+        key_groups: Sequence[Collection[OffloadKey]],
+    ) -> tuple[int, int]:
+        """Count only the complete continuous CPU prefix across KV groups."""
+        groups = tuple(tuple(keys) for keys in key_groups)
+        if not groups:
+            return 0, 0
+        total_blocks = min(len(keys) for keys in groups)
+        ready_blocks = min(
+            self.primary_tier.cpu_ready_prefix_blocks(keys) for keys in groups
+        )
+        return ready_blocks, total_blocks
 
     @property
     def gpu_apc_hook(self) -> SAVERPolicyCoordinator | None:

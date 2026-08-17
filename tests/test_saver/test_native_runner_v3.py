@@ -41,7 +41,7 @@ class _CharacterTokenizer:
         return [ord(value) % 256 for value in text]
 
 
-def _profile() -> NativeRunProfile:
+def _profile(*, streaming: bool = False) -> NativeRunProfile:
     return NativeRunProfile(
         model_path="/models/test",
         repo_path="/repo",
@@ -72,8 +72,8 @@ def _profile() -> NativeRunProfile:
         ssd_backing_mode="deferred",
         ssd_last_copy_admission=True,
         promotion_destructive_threshold_blocks=0,
-        active_kv_streaming=False,
-        active_kv_scratch_blocks=0,
+        active_kv_streaming=streaming,
+        active_kv_scratch_blocks=64 if streaming else 0,
         allow_gpu_capacity_failure=False,
         regret2_hot_path_profiling=False,
     )
@@ -99,6 +99,15 @@ def test_formal_cli_accepts_only_registered_arm_and_common_profile_fields(tmp_pa
     args = parse_args([*base, "--arm", "regret2_two"])
     assert args.arm == "regret2_two"
     assert args.logical_block_bytes == 256
+    assert args.enable_streaming is False
+
+    candidate_args = parse_args([*base, "--arm", "regret2_preemption"])
+    assert candidate_args.arm == "regret2_preemption"
+
+    streaming_args = parse_args(
+        [*base, "--arm", "regret2_two", "--enable-streaming"]
+    )
+    assert streaming_args.enable_streaming is True
 
     with pytest.raises(SystemExit):
         parse_args([*base, "--policy", "regret2"])
@@ -160,7 +169,7 @@ def test_registered_profiles_fit_real_requests_not_the_model_ceiling(
     )
 
 
-@pytest.mark.parametrize("arm_id", ["lru", "regret2_two"])
+@pytest.mark.parametrize("arm_id", ["lru", "regret2_two", "regret2_preemption"])
 def test_server_command_receives_the_exact_registered_arm(
     tmp_path: Path,
     arm_id: str,
@@ -200,6 +209,29 @@ def test_server_command_receives_the_exact_registered_arm(
     )
 
 
+def test_global_streaming_option_reaches_connector_config(tmp_path: Path):
+    args = argparse.Namespace(
+        model_path=tmp_path / "model",
+        host="127.0.0.1",
+        port=8000,
+    )
+    _bind_formal_runtime_args(
+        args,
+        arm=arm_by_id("lru"),
+        profile=_profile(streaming=True),
+        ssd_root=tmp_path / "ssd",
+    )
+
+    command = build_server_command(
+        args, metrics_dir=tmp_path / "events", run_id="streaming"
+    )
+    transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
+    extra = transfer["kv_connector_extra_config"]
+
+    assert extra["active_kv_streaming"] is True
+    assert extra["active_kv_scratch_blocks"] == 64
+
+
 def test_run_contract_binds_arm_profile_and_workload_without_paths():
     arm = arm_by_id("regret2_two")
     profile = _profile()
@@ -225,6 +257,29 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
     assert contract["request_preemption_policy"] == "sql"
     assert "trace_path" not in contract
     assert "request_rate" not in contract
+
+
+def test_preemption_candidate_run_contract_is_reachable():
+    arm = arm_by_id("regret2_preemption")
+    profile = _profile()
+    manifest = _manifest()
+    snapshot = argparse.Namespace(
+        arm_id=arm.arm_id,
+        point_id=str(manifest["point_id"]),
+        scenario_id="longdoc",
+    )
+
+    contract = build_run_contract(
+        arm=arm,
+        profile=profile,
+        snapshot=snapshot,
+        manifest=manifest,
+    )
+
+    assert contract["benchmark_arm_id"] == "regret2_preemption"
+    assert contract["request_preemption_policy"] == "preemption"
+    assert contract["policy"] == "regret2"
+    assert contract["expert_roster"] == ["lru", "reuse_prefix"]
 
 
 def test_scored_request_ids_come_only_from_frozen_schedule():

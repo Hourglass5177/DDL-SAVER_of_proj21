@@ -97,7 +97,13 @@ _REQUEST_PREEMPTION_FIELDS = (
     "selected_computed_tokens",
     "selected_releasable_blocks",
     "selected_victims_needed",
+    "selected_num_preemptions",
     "selected_relief_excess_blocks",
+    "planned_victim_count",
+    "planned_computed_tokens",
+    "planned_releasable_blocks",
+    "planned_relief_excess_blocks",
+    "planned_covers_shortfall",
     "applied_releasable_blocks",
     "fallback",
 )

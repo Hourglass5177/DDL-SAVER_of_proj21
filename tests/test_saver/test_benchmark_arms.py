@@ -26,13 +26,25 @@ def _bound_contract(arm_id: str) -> dict[str, object]:
 
 
 def test_registry_contains_formal_arms() -> None:
-    assert tuple(BENCHMARK_ARMS) == ("lru", "regret2_two")
+    assert tuple(BENCHMARK_ARMS) == (
+        "lru",
+        "regret2_two",
+        "regret2_preemption",
+    )
     assert all(
-        arm.request_preemption_policy == "sql"
-        for arm in BENCHMARK_ARMS.values()
+        BENCHMARK_ARMS[arm_id].request_preemption_policy == "sql"
+        for arm_id in ("lru", "regret2_two")
     )
     assert BENCHMARK_ARMS["lru"].expert_roster == ()
     assert BENCHMARK_ARMS["regret2_two"].expert_roster == (
+        "lru",
+        "reuse_prefix",
+    )
+    assert (
+        BENCHMARK_ARMS["regret2_preemption"].request_preemption_policy
+        == "preemption"
+    )
+    assert BENCHMARK_ARMS["regret2_preemption"].expert_roster == (
         "lru",
         "reuse_prefix",
     )
@@ -81,6 +93,24 @@ def test_arm_contract_fields_are_compared_directly() -> None:
 
     with pytest.raises(ValueError, match="expected_recovery_mode"):
         validate_bound_arm("regret2_two", contract)
+
+
+def test_preemption_candidate_matches_regret2_two_except_policy() -> None:
+    baseline = arm_by_id("regret2_two")
+    candidate = arm_by_id("regret2_preemption")
+
+    assert candidate.arm_id != baseline.arm_id
+    assert candidate.request_preemption_policy == "preemption"
+    assert candidate.policy == baseline.policy
+    assert (
+        candidate.regret2_selection_semantics
+        == baseline.regret2_selection_semantics
+    )
+    assert candidate.regret2_loss_semantics == baseline.regret2_loss_semantics
+    assert candidate.expert_roster == baseline.expert_roster
+    assert candidate.expected_recovery_mode == baseline.expected_recovery_mode
+    assert candidate.prefix_closure_mode == baseline.prefix_closure_mode
+    candidate.validate()
 
 
 @pytest.mark.parametrize(

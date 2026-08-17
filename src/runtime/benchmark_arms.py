@@ -40,7 +40,7 @@ class BenchmarkArm:
             raise ValueError("benchmark arm identity is invalid")
         if self.policy not in {"lru", "regret2"}:
             raise ValueError("benchmark arm policy is invalid")
-        if self.request_preemption_policy not in {"native", "sql"}:
+        if self.request_preemption_policy not in {"native", "sql", "preemption"}:
             raise ValueError("benchmark arm request-preemption policy is invalid")
         if self.regret2_selection_semantics != "v2":
             raise ValueError("business benchmark requires Regret2 selection v2")
@@ -126,6 +126,21 @@ class BenchmarkArm:
                 ("lru", "reuse_prefix"),
                 "off",
             ),
+            "regret2_preemption": (
+                "Adaptive two-expert Regret2",
+                "regret2",
+                "preemption",
+                "v2",
+                "continuous_prefix_v1",
+                0.0,
+                "off",
+                (),
+                False,
+                0.0,
+                "exact",
+                ("lru", "reuse_prefix"),
+                "off",
+            ),
         }.get(self.arm_id)
         if signature != expected:
             raise ValueError(
@@ -162,6 +177,22 @@ _ARMS = {
         display_name="Adaptive two-expert Regret2",
         policy="regret2",
         request_preemption_policy="sql",
+        regret2_selection_semantics="v2",
+        regret2_loss_semantics="continuous_prefix_v1",
+        regret2_third_expert_prior=0.0,
+        expected_recovery_mode="off",
+        expected_recovery_direct_tiers=(),
+        expected_recovery_direct_pareto=False,
+        expected_recovery_online_risk_budget=0.0,
+        expected_recovery_online_planner="exact",
+        expert_roster=("lru", "reuse_prefix"),
+        prefix_closure_mode="off",
+    ),
+    "regret2_preemption": BenchmarkArm(
+        arm_id="regret2_preemption",
+        display_name="Adaptive two-expert Regret2",
+        policy="regret2",
+        request_preemption_policy="preemption",
         regret2_selection_semantics="v2",
         regret2_loss_semantics="continuous_prefix_v1",
         regret2_third_expert_prior=0.0,
