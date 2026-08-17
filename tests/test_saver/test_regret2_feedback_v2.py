@@ -500,6 +500,42 @@ def test_new_same_tier_action_supersedes_old_content_reference() -> None:
     assert summary["attribution_events"] == 1
 
 
+def test_content_supersession_uses_close_order_not_selection_token() -> None:
+    engine = Regret2Engine()
+    first_plans = (
+        _plan("lru", (b"shared", 2, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"first-other", 2, "recompute", 0.9)),
+    )
+    second_plans = (
+        _plan("lru", (b"shared", 7, "cpu_primary", 0.4)),
+        _plan("reuse_prefix", (b"second-other", 7, "recompute", 0.9)),
+    )
+    first = engine.select("gpu", "first-action", first_plans)
+    second = engine.select("gpu", "second-action", second_plans)
+    assert first is not None and second is not None
+    assert first.token < second.token
+
+    assert engine.close_applied(
+        second.token,
+        second.plan.logical_content_ids,
+        second.plan.release_units,
+    )
+    engine.finish_request("second-action", commit_allowed=True)
+    assert engine.close_applied(
+        first.token,
+        first.plan.logical_content_ids,
+        first.plan.release_units,
+    )
+    engine.finish_request("first-action", commit_allowed=True)
+
+    assert engine._candidate_index[b"shared"] == [first.token]
+    assert b"shared" not in engine._actions[second.token].remaining
+    assert b"shared" in engine._actions[first.token].remaining
+    assert engine.observe_access(
+        "feedback", b"shared", source="gpu_primary", cost=0.0, epoch=2
+    ) == 1
+
+
 def test_erc_shadow_third_only_does_not_supersede_live_reference() -> None:
     engine = Regret2Engine(
         experts=_THREE_EXPERTS,
@@ -814,6 +850,20 @@ def test_continuous_prefix_zero_or_negative_advantage_prefers_lru() -> None:
 
     assert neutral.count("lru") >= neutral.count("reuse_prefix")
     assert negative.count("lru") > negative.count("reuse_prefix")
+
+
+def test_continuous_prefix_zero_advantage_tie_breaks_to_lru() -> None:
+    engine = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    plans = (
+        _plan("lru", (b"tie-lru", 1, "recompute", 1.0)),
+        _plan("reuse_prefix", (b"tie-reuse", 2, "recompute", 1.0)),
+    )
+    decision = engine.select("gpu", "tie", plans)
+    assert decision is not None
+    assert decision.expert == "lru"
+    assert engine.discard(decision.token)
 
 
 def test_continuous_prefix_smooth_selection_is_deterministic() -> None:
@@ -1247,6 +1297,8 @@ def test_continuous_prefix_skips_tuple_when_position_is_unknown() -> None:
     )
     _select_and_close(engine, "action", plans)
     engine.finish_request("action", commit_allowed=True)
+    engine._continuous_paired_advantages["gpu"].primary = 64.0
+    engine._continuous_paired_advantages["gpu"].cost = 4.0
 
     for content_id, epoch, position in (
         (b"known", 1, 2),
@@ -1270,10 +1322,9 @@ def test_continuous_prefix_skips_tuple_when_position_is_unknown() -> None:
     tier = engine.state_summary()["tiers"]["gpu"]
     assert tier["scores"] == pytest.approx((-0.5, 0.0))
     assert tier["paired_advantage_updates"] == {_BASE_V2: 0}
-    assert _continuous_budget(engine) == {
-        "primary_tokens": 0.0,
-        "recovery_cost": 0.0,
-    }
+    assert _continuous_budget(engine) == pytest.approx(
+        {"primary_tokens": 63.0, "recovery_cost": 4.0 * (63.0 / 64.0)}
+    )
 
 
 def test_continuous_prefix_same_request_uses_one_global_owner() -> None:
@@ -1378,6 +1429,149 @@ def test_continuous_prefix_single_tier_pair_updates_once() -> None:
     ] == {_BASE_V2: 1}
 
 
+def test_continuous_prefix_out_of_order_close_uses_latest_paired_owner() -> None:
+    engine = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    first_plans = (
+        _plan("lru", (b"first-lru", 1, "recompute", 7.0)),
+        _plan("reuse_prefix", (b"first-reuse", 2, "recompute", 11.0)),
+    )
+    second_plans = (
+        _plan("lru", (b"second-lru", 3, "recompute", 1.0)),
+        _plan("reuse_prefix", (b"second-reuse", 4, "recompute", 2.0)),
+    )
+    first = engine.select("gpu", "first-action", first_plans)
+    second = engine.select("gpu", "second-action", second_plans)
+    assert first is not None and second is not None
+    assert first.token < second.token
+    assert engine.close_applied(
+        second.token,
+        second.plan.logical_content_ids,
+        second.plan.release_units,
+    )
+    engine.finish_request("second-action", commit_allowed=True)
+    assert engine.close_applied(
+        first.token,
+        first.plan.logical_content_ids,
+        first.plan.release_units,
+    )
+    engine.finish_request("first-action", commit_allowed=True)
+
+    for content_id, epoch, cost in (
+        (b"first-lru", 1, 7.0),
+        (b"first-reuse", 2, 1.0),
+        (b"second-lru", 3, 1.0),
+        (b"second-reuse", 4, 1.0),
+    ):
+        assert engine.observe_access(
+            "feedback",
+            content_id,
+            source="recompute",
+            cost=cost,
+            epoch=epoch,
+            access_tier="gpu",
+            logical_position=1,
+        ) == 1
+    engine.finish_request(
+        "feedback", commit_allowed=True, reusable_prefix_blocks=8
+    )
+
+    assert engine.state_summary()["tiers"]["gpu"][
+        "paired_advantage_updates"
+    ] == {_BASE_V2: 1}
+    assert _continuous_budget(engine) == pytest.approx(
+        {"primary_tokens": 0.0, "recovery_cost": -4.0}
+    )
+
+
+def test_continuous_prefix_missing_owner_still_ages_without_pair_update() -> None:
+    engine = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    plans = (
+        _plan("lru", (b"only-lru", 1, "recompute", 1.0)),
+        _plan("reuse_prefix", (b"only-reuse", 2, "recompute", 1.0)),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+    engine._continuous_paired_advantages["gpu"].primary = 64.0
+    engine._continuous_paired_advantages["gpu"].cost = 4.0
+
+    assert engine.observe_access(
+        "feedback",
+        b"only-lru",
+        source="recompute",
+        cost=1.0,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=1,
+    ) == 1
+    engine.finish_request(
+        "feedback", commit_allowed=True, reusable_prefix_blocks=8
+    )
+
+    assert _continuous_budget(engine) == pytest.approx(
+        {"primary_tokens": 63.0, "recovery_cost": 4.0 * (63.0 / 64.0)}
+    )
+    assert engine.state_summary()["tiers"]["gpu"][
+        "paired_advantage_updates"
+    ] == {_BASE_V2: 0}
+
+
+def test_continuous_prefix_ticked_owner_ages_once_on_next_feedback() -> None:
+    engine = Regret2Engine(
+        loss_semantics="continuous_prefix_v1", block_tokens=16
+    )
+    plans = (
+        _plan(
+            "lru",
+            (b"first-lru", 1, "recompute", 1.0),
+            (b"second-lru", 2, "recompute", 1.0),
+        ),
+        _plan(
+            "reuse_prefix",
+            (b"first-reuse", 3, "recompute", 0.0),
+            (b"second-reuse", 4, "recompute", 0.0),
+        ),
+    )
+    _select_and_close(engine, "action", plans)
+    engine.finish_request("action", commit_allowed=True)
+
+    for request_id, content_ids, epochs in (
+        (
+            "first-feedback",
+            (b"first-lru", b"first-reuse"),
+            (1, 3),
+        ),
+        (
+            "second-feedback",
+            (b"second-lru", b"second-reuse"),
+            (2, 4),
+        ),
+    ):
+        for content_id, epoch in zip(content_ids, epochs):
+            assert engine.observe_access(
+                request_id,
+                content_id,
+                source="recompute",
+                cost=1.0,
+                epoch=epoch,
+                access_tier="gpu",
+                logical_position=1,
+            ) == 1
+        engine.finish_request(
+            request_id, commit_allowed=True, reusable_prefix_blocks=8
+        )
+
+    assert _continuous_budget(engine) == pytest.approx(
+        {"primary_tokens": 0.0, "recovery_cost": 1.0 * (63.0 / 64.0)}
+    )
+    assert engine.state_summary()["tiers"]["gpu"][
+        "paired_advantage_updates"
+    ] == {_BASE_V2: 1}
+
+
 def test_continuous_prefix_cross_tier_owners_do_not_update() -> None:
     engine = Regret2Engine(
         loss_semantics="continuous_prefix_v1", block_tokens=16
@@ -1394,6 +1588,10 @@ def test_continuous_prefix_cross_tier_owners_do_not_update() -> None:
     engine.finish_request("gpu-action", commit_allowed=True)
     _select_and_close(engine, "cpu-action", cpu_plans, tier="cpu")
     engine.finish_request("cpu-action", commit_allowed=True)
+    engine._continuous_paired_advantages["gpu"].primary = 64.0
+    engine._continuous_paired_advantages["gpu"].cost = 4.0
+    engine._continuous_paired_advantages["cpu"].primary = 32.0
+    engine._continuous_paired_advantages["cpu"].cost = 2.0
 
     assert engine.observe_access(
         "cross-feedback",
@@ -1419,11 +1617,16 @@ def test_continuous_prefix_cross_tier_owners_do_not_update() -> None:
         reusable_prefix_blocks=8,
     )
 
-    for tier in ("gpu", "cpu"):
-        assert _continuous_budget(engine, tier) == {
-            "primary_tokens": 0.0,
-            "recovery_cost": 0.0,
+    assert _continuous_budget(engine, "gpu") == pytest.approx(
+        {"primary_tokens": 63.0, "recovery_cost": 4.0 * (63.0 / 64.0)}
+    )
+    assert _continuous_budget(engine, "cpu") == pytest.approx(
+        {
+            "primary_tokens": 32.0 * (63.0 / 64.0),
+            "recovery_cost": 2.0 * (63.0 / 64.0),
         }
+    )
+    for tier in ("gpu", "cpu"):
         assert engine.state_summary()["tiers"][tier][
             "paired_advantage_updates"
         ] == {_BASE_V2: 0}
@@ -1796,7 +1999,7 @@ def test_coordinator_recompute_feedback_uses_pre_rollover_epoch() -> None:
 
     summary = engine.state_summary()
     assert summary["censors"]["epoch_mismatch"] == censors_before
-    assert summary["continuous_prefix_loss_tokens"] == 16.0
+    assert summary["continuous_prefix_loss_tokens"] == 0.0
     assert _continuous_budget(engine) == {
         "primary_tokens": 0.0,
         "recovery_cost": 0.0,

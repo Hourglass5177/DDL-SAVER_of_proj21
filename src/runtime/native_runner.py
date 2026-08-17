@@ -533,45 +533,51 @@ async def run_output_probe(
     requests: list[dict[str, Any]],
     measured_results: list[dict[str, Any]],
     manifest: dict[str, Any],
-    target_selection: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Compare one measured target with its selected GPU reference."""
+    """Compare the manifest target with its fixed-boundary GPU reference."""
     probe = manifest.get("output_probe")
     if not isinstance(probe, dict) or probe.get("required") is not True:
         return None
-    if isinstance(target_selection, dict) and target_selection.get("error"):
-        return target_selection
     by_id = {str(row["request_id"]): row for row in measured_results}
-    target_id = str(
-        (target_selection or {}).get("target_request_id")
-        or probe.get("target_request_id")
-        or ""
-    )
+    target_id = str(probe.get("target_request_id") or "")
+    target_cached_tokens = probe.get("target_cached_tokens")
+    target_cached_blocks = probe.get("target_cached_blocks")
+    probe_contract = {
+        "target_request_id": target_id or None,
+        "target_cached_tokens": target_cached_tokens,
+        "target_cached_blocks": target_cached_blocks,
+    }
     target = next(
         (request for request in requests if str(request["request_id"]) == target_id),
         None,
     )
     if target is None:
-        return {"target_request_id": target_id or None, "error": "probe_target_missing"}
+        return {**probe_contract, "error": "probe_target_missing"}
+    block_tokens = int(target.get("block_tokens") or manifest["block_tokens"])
+    if not (
+        isinstance(target_cached_tokens, int)
+        and not isinstance(target_cached_tokens, bool)
+        and target_cached_tokens > 0
+        and isinstance(target_cached_blocks, int)
+        and not isinstance(target_cached_blocks, bool)
+        and target_cached_blocks > 0
+        and target_cached_tokens == target_cached_blocks * block_tokens
+        and int(target.get("eligible_reuse_tokens") or 0) == target_cached_tokens
+    ):
+        return {**probe_contract, "error": "probe_manifest_boundary_invalid"}
     measured_target = by_id.get(target_id)
     if (
         not isinstance(measured_target, dict)
         or measured_target.get("success") is not True
     ):
         return {
-            "target_request_id": target_id,
+            **probe_contract,
             "error": "measured_probe_target_failed",
-        }
-    cached_tokens = measured_target.get("cached_tokens")
-    if not isinstance(cached_tokens, int) or cached_tokens <= 0:
-        return {
-            "target_request_id": target_id,
-            "error": "target_cache_boundary_missing",
         }
     output_oracle_dir = getattr(args, "output_oracle_dir", None)
     if output_oracle_dir is None and getattr(args, "active_kv_streaming", False):
         return {
-            "target_request_id": target_id,
+            **probe_contract,
             "comparison_mode": "measured_target_vs_inherited_gpu_reference",
             "error": "output_oracle_dir_required",
         }
@@ -605,7 +611,7 @@ async def run_output_probe(
             {},
         )
         return {
-            "target_request_id": target_id,
+            **probe_contract,
             "expected_source": probe.get("expected_source"),
             "comparison_mode": "measured_target_vs_inherited_gpu_reference",
             "measured_target": {
@@ -630,12 +636,12 @@ async def run_output_probe(
 
     model = _model_for_request(args, target)
     if model is None:
-        return {"target_request_id": target_id, "error": "model_route_unmapped"}
+        return {**probe_contract, "error": "model_route_unmapped"}
     prompt_token_ids = _prompt_token_ids(args.model_path, str(target["prompt"]))
     if len(prompt_token_ids) != int(target["prompt_tokens"]):
-        return {"target_request_id": target_id, "error": "probe_prompt_token_mismatch"}
+        return {**probe_contract, "error": "probe_prompt_token_mismatch"}
 
-    prime_token_ids = prompt_token_ids[:cached_tokens]
+    prime_token_ids = prompt_token_ids[:target_cached_tokens]
 
     import aiohttp
 
@@ -665,14 +671,14 @@ async def run_output_probe(
         reset_succeeded = _reset_gpu_prefix_cache(args)
     except OSError as exc:
         return {
-            "target_request_id": target_id,
+            **probe_contract,
             "comparison_mode": ("measured_target_vs_same_boundary_gpu_reference"),
             "error": "gpu_prefix_cache_reset_failed",
             "reset_error": f"{type(exc).__name__}: {exc}",
         }
     if reset_succeeded is not True:
         return {
-            "target_request_id": target_id,
+            **probe_contract,
             "comparison_mode": ("measured_target_vs_same_boundary_gpu_reference"),
             "error": "gpu_prefix_cache_reset_failed",
             "reset_error": "reset_prefix_cache returned false",
@@ -689,10 +695,13 @@ async def run_output_probe(
             if not row["success"]:
                 break
     return {
-        "target_request_id": target_id,
+        **probe_contract,
         "expected_source": probe.get("expected_source"),
         "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
-        "reference_boundary_tokens": cached_tokens,
+        "reference_boundary_tokens": target_cached_tokens,
+        "measured_target_boundary_matches": (
+            measured_target.get("cached_tokens") == target_cached_tokens
+        ),
         "measured_target": {
             key: measured_target.get(key)
             for key in (
@@ -812,7 +821,7 @@ async def run_output_isolation(
     *,
     wait_for_quiescence: Callable[[str, int], Any],
 ) -> dict[str, Any] | None:
-    """Isolate text mismatches or a same-shape cached-boundary mismatch."""
+    """Replay the fixed manifest boundary against external and GPU-only roots."""
     if not isinstance(probe_run, dict):
         return None
     if probe_run.get("comparison_mode") == (
@@ -820,21 +829,6 @@ async def run_output_isolation(
     ):
         return None
     measured = probe_run.get("measured_target", {})
-    reference_rows = probe_run.get("reference_rows", [])
-    reference = reference_rows[1] if len(reference_rows) == 2 else {}
-    text_mismatch = measured.get("text") != reference.get("text")
-    boundary_mismatch = (
-        measured.get("text") == reference.get("text")
-        and measured.get("prompt_tokens") == reference.get("prompt_tokens")
-        and measured.get("output_tokens") == reference.get("output_tokens")
-        and isinstance(measured.get("cached_tokens"), int)
-        and measured.get("cached_tokens", 0) > 0
-        and isinstance(reference.get("cached_tokens"), int)
-        and reference.get("cached_tokens", 0) > 0
-        and measured.get("cached_tokens") != reference.get("cached_tokens")
-    )
-    if not text_mismatch and not boundary_mismatch:
-        return None
     target_id = str(probe_run.get("target_request_id") or "")
     request_by_id = {str(request["request_id"]): request for request in requests}
     target = request_by_id.get(target_id)
@@ -851,9 +845,25 @@ async def run_output_isolation(
     target_token_ids = _prompt_token_ids(
         args.model_path, str(target["prompt"])
     )
-    target_cache_boundary = int(measured["cached_tokens"])
+    target_cached_tokens = probe_run.get("target_cached_tokens")
+    target_cached_blocks = probe_run.get("target_cached_blocks")
     block_tokens = int(target.get("block_tokens") or args.block_size)
-    expected_cached_blocks = target_cache_boundary // block_tokens
+    if not (
+        isinstance(target_cached_tokens, int)
+        and not isinstance(target_cached_tokens, bool)
+        and target_cached_tokens > 0
+        and isinstance(target_cached_blocks, int)
+        and not isinstance(target_cached_blocks, bool)
+        and target_cached_blocks > 0
+        and target_cached_tokens == target_cached_blocks * block_tokens
+    ):
+        return {
+            "comparison_mode": "cold_root_external_vs_same_boundary_gpu_reference",
+            "target_request_id": target_id,
+            "error": "probe_boundary_contract_missing",
+        }
+    expected_cached_blocks = target_cached_blocks
+    target_cache_boundary = target_cached_tokens
     root_id = target_id
     salt_root = f"saver-output-isolation:{target_id}:{root_id}"
     external_salt = f"{salt_root}:external"
@@ -976,9 +986,12 @@ async def run_output_isolation(
             "target_request_id": target_id,
             "root_request_id": root_id,
             "expected_source": expected_source,
-            "expected_cached_tokens": target_cache_boundary,
+            "target_cached_tokens": target_cached_tokens,
+            "target_cached_blocks": target_cached_blocks,
             "block_tokens": block_tokens,
-            "expected_cached_blocks": expected_cached_blocks,
+            "measured_target_boundary_matches": (
+                measured.get("cached_tokens") == target_cached_tokens
+            ),
             "external_reset": True,
             "prime_block_counts": prime_block_counts,
             "prime_prompt_tokens": prime_prompt_tokens,
@@ -1256,13 +1269,8 @@ def qualify_output_isolation(
     target_sources = sources_by_request.get(
         str(measured_target.get("request_id") or ""), set()
     )
-    expected_cached_tokens = isolation.get("expected_cached_tokens")
-    expected_cached_blocks = int(
-        isolation.get("expected_cached_blocks")
-        or (
-            int(expected_cached_tokens) // int(isolation["block_tokens"])
-        )
-    )
+    expected_cached_tokens = int(isolation["target_cached_tokens"])
+    expected_cached_blocks = int(isolation["target_cached_blocks"])
     external_positions = positions_by_request.get(
         str(external_row.get("request_id") or ""), set()
     )
@@ -1406,103 +1414,15 @@ def qualify_output_isolation(
     }
 
 
-def select_output_probe_target(
-    manifest: dict[str, Any],
-    requests: list[dict[str, Any]],
-    measured_results: list[dict[str, Any]],
-    saver_metrics: dict[str, Any],
-) -> dict[str, Any]:
-    """Resolve a scored, successful measured target before issuing the probe."""
-    probe = manifest.get("output_probe")
-    if not isinstance(probe, dict) or probe.get("required") is not True:
-        return {}
-    score_phases = {str(phase) for phase in manifest.get("score_phases") or ()}
-    capacity_contract = manifest.get("capacity_experiment")
-    scored_request_ids = (
-        {
-            str(request_id)
-            for request_id in capacity_contract.get("score_request_ids", ())
-        }
-        if isinstance(capacity_contract, dict)
-        else set()
-    )
-    successful = {
-        str(row.get("request_id") or ""): row
-        for row in measured_results
-        if row.get("success") is True
-    }
-    external = saver_metrics.get("external_gpu_loads", {})
-    initial_sources_by_request: dict[str, set[str]] = {}
-    if isinstance(external, dict) and external.get("valid") is True:
-        for signature in external.get("completed_request_signatures", []):
-            if signature.get("prefill_scope") != "initial":
-                continue
-            request_id = resolve_canonical_request_id(
-                str(signature.get("request_id") or ""), set(successful)
-            )
-            if request_id is None:
-                continue
-            initial_sources_by_request.setdefault(request_id, set()).update(
-                str(item["source"])
-                for item in signature.get("key_sources", [])
-                if isinstance(item, dict)
-                and item.get("source") in {"cpu_primary", "ssd_promotion"}
-            )
-
-    expected_source = str(probe.get("expected_source") or "")
-
-    def observed(request_id: str) -> bool:
-        measured = successful.get(request_id)
-        if measured is None:
-            return False
-        cached = (
-            isinstance(measured.get("cached_tokens"), int)
-            and int(measured["cached_tokens"]) > 0
-        )
-        if not cached:
-            return False
-        sources = initial_sources_by_request.get(request_id, set())
-        if not sources:
-            return False
-        return (
-            expected_source in {"any_reused", "any_external"}
-            or expected_source in sources
-        )
-
-    for request in requests:
-        request_id = str(request["request_id"])
-        if str(request.get("phase") or "") not in score_phases:
-            continue
-        if scored_request_ids and request_id not in scored_request_ids:
-            continue
-        if observed(request_id):
-            return {"target_request_id": request_id}
-    return {"target_request_id": None, "error": "probe_source_target_not_observed"}
-
-
-def _read_reference(path: Path) -> dict[str, str]:
-    if path.is_dir() or path.name == "result.json":
-        path = path / "requests.jsonl" if path.is_dir() else path.with_name(
-            "requests.jsonl"
-        )
-    rows = [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    return {str(row["request_id"]): str(row["text"]) for row in rows}
-
-
-def _reference_artifacts(path: Path) -> tuple[Path | None, Path]:
+def _reference_result_path(path: Path) -> Path:
     if path.is_dir():
-        return path / "result.json", path / "requests.jsonl"
+        return path / "result.json"
     if path.name == "result.json":
-        return path, path.with_name("requests.jsonl")
-    return path.with_name("result.json"), path
+        return path
+    return path.with_name("result.json")
 
 
-def compare_outputs(
-    results: list[dict[str, Any]],
+def compare_common_execution_contract(
     reference_path: Path | None,
     current_contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1510,72 +1430,35 @@ def compare_outputs(
         return {
             "reference": None,
             "comparison_executed": None,
-            "matching_requests": None,
-            "all_match": None,
+            "contract_match": None,
+            "diagnostic_only": True,
         }
-    result_path, requests_path = _reference_artifacts(reference_path)
-    contract_match: bool | None = None
-    if current_contract is not None:
-        if result_path is None or not result_path.is_file():
-            return {
-                "reference": str(reference_path),
-                "comparison_executed": False,
-                "matching_requests": 0,
-                "all_match": False,
-                "contract_match": False,
-                "diagnostic_only": True,
-                "error": "reference_result_missing",
-            }
-        try:
-            reference_summary = json.loads(
-                result_path.read_text(encoding="utf-8")
-            )
-        except (OSError, json.JSONDecodeError) as exc:
-            return {
-                "reference": str(reference_path),
-                "comparison_executed": False,
-                "matching_requests": 0,
-                "all_match": False,
-                "contract_match": False,
-                "diagnostic_only": True,
-                "error": f"reference_result_unreadable: {type(exc).__name__}",
-            }
-        contract_match = (
-            reference_summary.get("common_execution_contract") == current_contract
-        )
-    try:
-        reference = _read_reference(requests_path)
-    except (OSError, json.JSONDecodeError, KeyError) as exc:
+    result_path = _reference_result_path(reference_path)
+    if not result_path.is_file():
         return {
             "reference": str(reference_path),
             "comparison_executed": False,
-            "matching_requests": 0,
-            "all_match": False,
-            "contract_match": contract_match,
+            "contract_match": False,
             "diagnostic_only": True,
-            "error": f"reference_requests_unreadable: {type(exc).__name__}",
+            "error": "reference_result_missing",
         }
-    if current_contract is not None and not contract_match:
+    try:
+        reference_summary = json.loads(
+            result_path.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError) as exc:
         return {
             "reference": str(reference_path),
-            "matching_requests": 0,
-            "all_match": False,
+            "comparison_executed": False,
             "contract_match": False,
-            "comparison_executed": True,
             "diagnostic_only": True,
+            "error": f"reference_result_unreadable: {type(exc).__name__}",
         }
-    matching = 0
-    for result in results:
-        matches = reference.get(result["request_id"]) == result["text"]
-        result["cross_run_text_match"] = matches
-        result["reference_match"] = matches
-        if matches:
-            matching += 1
     return {
         "reference": str(reference_path),
-        "matching_requests": matching,
-        "all_match": matching == len(results) == len(reference),
-        "contract_match": contract_match,
+        "contract_match": (
+            reference_summary.get("common_execution_contract") == current_contract
+        ),
         "comparison_executed": True,
         "diagnostic_only": True,
     }
@@ -1837,6 +1720,25 @@ def _build_inherited_output_qualification(
 
     reference_cached = reference.get("cached_tokens")
     measured_cached = measured.get("cached_tokens")
+    target_cached_tokens = probe.get("target_cached_tokens")
+    target_cached_blocks = probe.get("target_cached_blocks")
+    block_tokens = int(manifest.get("block_tokens") or measured.get("block_tokens") or 0)
+    boundary_contract_valid = (
+        isinstance(target_cached_tokens, int)
+        and not isinstance(target_cached_tokens, bool)
+        and target_cached_tokens > 0
+        and isinstance(target_cached_blocks, int)
+        and not isinstance(target_cached_blocks, bool)
+        and target_cached_blocks > 0
+        and block_tokens > 0
+        and target_cached_tokens == target_cached_blocks * block_tokens
+    )
+    if not boundary_contract_valid:
+        invalid_reasons.append("probe_manifest_boundary_invalid")
+    elif measured_cached != target_cached_tokens:
+        invalid_reasons.append("target_cache_boundary_mismatch")
+    if boundary_contract_valid and reference_cached != target_cached_tokens:
+        invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
     if not isinstance(reference_cached, int) or reference_cached <= 0:
         invalid_reasons.append("gpu_reference_not_cached")
     if (
@@ -1846,9 +1748,6 @@ def _build_inherited_output_qualification(
         or physical.get("gpu_local_prefix_tokens") != reference_cached
     ):
         invalid_reasons.append("gpu_reference_not_gpu_resident")
-    if measured_cached != reference_cached:
-        invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
-
     target_matches_reference = (
         str(reference.get("request_id") or "") == target_id
         and reference.get("text") == measured.get("text")
@@ -1933,6 +1832,9 @@ def _build_inherited_output_qualification(
         "invalid_reasons": invalid_reasons,
         "contract": probe,
         "target_request_id": target_id,
+        "target_cached_tokens": target_cached_tokens,
+        "target_cached_blocks": target_cached_blocks,
+        "target_boundary_matches": measured_cached == target_cached_tokens,
         "reference_cached_tokens": reference_cached,
         "target_matches_reference": target_matches_reference,
         "observed_target_sources": (
@@ -1974,6 +1876,27 @@ def build_output_qualification(
         )
         return qualification
     invalid_reasons: list[str] = []
+    target_id = str(probe.get("target_request_id") or "")
+    target_cached_tokens = probe.get("target_cached_tokens")
+    target_cached_blocks = probe.get("target_cached_blocks")
+    block_tokens = int(manifest.get("block_tokens") or 0)
+    boundary_contract_valid = (
+        isinstance(target_cached_tokens, int)
+        and not isinstance(target_cached_tokens, bool)
+        and target_cached_tokens > 0
+        and isinstance(target_cached_blocks, int)
+        and not isinstance(target_cached_blocks, bool)
+        and target_cached_blocks > 0
+        and block_tokens > 0
+        and target_cached_tokens == target_cached_blocks * block_tokens
+    )
+    if not boundary_contract_valid:
+        invalid_reasons.append("probe_manifest_boundary_invalid")
+    if (
+        isinstance(probe_run, dict)
+        and str(probe_run.get("target_request_id") or "") != target_id
+    ):
+        invalid_reasons.append("probe_target_contract_mismatch")
     reference_rows = (
         probe_run.get("reference_rows", []) if isinstance(probe_run, dict) else []
     )
@@ -2013,12 +1936,16 @@ def build_output_qualification(
         invalid_reasons.append("gpu_reference_not_cached")
     if reference_rows and reference_rows[0].get("cached_tokens") != 0:
         invalid_reasons.append("gpu_reference_prime_not_cold")
-    if (
-        isinstance(probe_run, dict)
-        and "reference_boundary_tokens" in probe_run
-        and reference.get("cached_tokens") != measured_target.get("cached_tokens")
-    ):
-        invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
+    if boundary_contract_valid:
+        if reference.get("cached_tokens") != target_cached_tokens:
+            invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
+        if measured_target.get("cached_tokens") != target_cached_tokens:
+            invalid_reasons.append("target_cache_boundary_mismatch")
+        if (
+            isinstance(probe_run, dict)
+            and probe_run.get("reference_boundary_tokens") != target_cached_tokens
+        ):
+            invalid_reasons.append("probe_reference_boundary_mismatch")
     output_fields = ("text", "prompt_tokens", "output_tokens")
     prime_matches_target = (
         bool(prime)
@@ -2118,7 +2045,7 @@ def build_output_qualification(
         == "cold_root_external_vs_same_boundary_gpu_reference"
         and isolation.get("valid") is True
     ):
-        resolved_reasons = {"gpu_reference_cache_boundary_mismatch"}
+        resolved_reasons: set[str] = set()
         if isolation.get("qualification_path") == "strict_external":
             resolved_reasons.add("target_output_mismatch")
         invalid_reasons = [
@@ -2133,6 +2060,11 @@ def build_output_qualification(
         "contract": probe if isinstance(probe, dict) else None,
         "target_request_id": (
             probe_run.get("target_request_id") if isinstance(probe_run, dict) else None
+        ),
+        "target_cached_tokens": target_cached_tokens,
+        "target_cached_blocks": target_cached_blocks,
+        "target_boundary_matches": (
+            measured_target.get("cached_tokens") == target_cached_tokens
         ),
         "reference_cached_tokens": reference.get("cached_tokens"),
         "target_matches_reference": (
@@ -2590,23 +2522,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             resources = resource_sampler.stop()
             resource_samples = list(resource_sampler.samples)
             resource_sampler = None
-            probe_target = select_output_probe_target(
-                manifest,
-                requests,
-                results,
-                measured_saver_metrics,
-            )
-            if probe_target.get("target_request_id"):
-                assert probe_target["target_request_id"] in {
-                    request["request_id"] for request in requests
-                }
             output_probe_run = asyncio.run(
                 run_output_probe(
                     args,
                     requests,
                     results,
                     manifest,
-                    probe_target,
                 )
             )
 
@@ -2640,8 +2561,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 resource_samples = list(resource_sampler.samples)
             _stop_server(proc)
 
-    output_comparison = compare_outputs(
-        results,
+    common_execution_comparison = compare_common_execution_contract(
         args.reference_result,
         common_execution_contract if args.reference_result else None,
     )
@@ -2753,6 +2673,32 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
             ),
         }
+
+    scored_rows = [row for row in results if row["request_id"] in scored_request_ids]
+    scored_first = min(row["started"] for row in scored_rows)
+    scored_last = max(row["finished"] for row in scored_rows)
+    scored_duration = max(scored_last - scored_first, 1e-9)
+    scored_successful_rows = [row for row in scored_rows if row["success"]]
+    scored_input_tokens = sum(
+        row["prompt_tokens"] for row in scored_successful_rows
+    )
+    scored_output_tokens = sum(
+        row["output_tokens"] for row in scored_successful_rows
+    )
+    scored_total_tokens = scored_input_tokens + scored_output_tokens
+    scored_requests = {
+        "total": len(scored_rows),
+        "successful": len(scored_successful_rows),
+        "failed": len(scored_rows) - len(scored_successful_rows),
+        "duration_s": scored_duration,
+        "request_throughput": len(scored_successful_rows) / scored_duration,
+        "input_token_throughput": scored_input_tokens / scored_duration,
+        "output_token_throughput": scored_output_tokens / scored_duration,
+        "total_token_throughput": scored_total_tokens / scored_duration,
+        "successful_input_tokens": scored_input_tokens,
+        "successful_output_tokens": scored_output_tokens,
+        "successful_total_tokens": scored_total_tokens,
+    }
     first = min(row["started"] for row in results)
     last = max(row["finished"] for row in results)
     duration = max(last - first, 1e-9)
@@ -2840,7 +2786,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "slo_observations_complete": slo_observations_complete,
             "max_dispatch_lag_ms": max(row["dispatch_lag_ms"] for row in results),
         },
-        "output_comparison": output_comparison,
+        "scored_requests": scored_requests,
+        "throughput": {
+            "headline": scored_requests["total_token_throughput"],
+            "headline_window": "all-scored-windows",
+            "all_formal_auxiliary": total_tokens / duration,
+        },
+        "common_execution_comparison": common_execution_comparison,
         "output_qualification": output_qualification,
         "output_isolation": output_isolation_run,
         "physical_prefix_reuse": physical,
@@ -2879,12 +2831,11 @@ def native_result_succeeded(result: dict[str, Any]) -> bool:
         return False
     if result.get("server_process_identity", {}).get("valid") is not True:
         return False
-    comparison = result.get("output_comparison", {})
+    comparison = result.get("common_execution_comparison", {})
     if isinstance(comparison, dict) and comparison.get("reference") is not None:
         if (
             comparison.get("comparison_executed") is not True
             or comparison.get("contract_match") is not True
-            or comparison.get("all_match") is not True
         ):
             return False
     output = result.get("output_qualification", {})

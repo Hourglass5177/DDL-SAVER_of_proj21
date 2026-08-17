@@ -786,6 +786,24 @@ def build_canonical_manifest(
         if point.output_probe
         else None
     )
+    output_probe_target = next(
+        (
+            row
+            for row in rows
+            if row["request_id"] == output_probe_request_id
+        ),
+        None,
+    )
+    output_probe_target_cached_tokens = (
+        int(output_probe_target["eligible_reuse_tokens"])
+        if output_probe_target is not None
+        else None
+    )
+    output_probe_target_cached_blocks = (
+        output_probe_target_cached_tokens // point.block_tokens
+        if output_probe_target_cached_tokens is not None
+        else None
+    )
     manifest = {
         "schema_version": BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION,
         "trace_schema_version": BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION,
@@ -832,6 +850,8 @@ def build_canonical_manifest(
             ),
             "score_phases": list(point.score_phases),
             "target_request_id": output_probe_request_id,
+            "target_cached_tokens": output_probe_target_cached_tokens,
+            "target_cached_blocks": output_probe_target_cached_blocks,
             "expected_source": point.output_probe_expected_source,
         },
         "resource_pool": resource_pool,

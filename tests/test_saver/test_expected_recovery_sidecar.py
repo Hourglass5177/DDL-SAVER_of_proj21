@@ -614,7 +614,7 @@ def test_shadow_does_not_change_v2_online_external_or_gpu_observe(
     assert disabled_calls == enabled_calls
     assert disabled_calls == [
         ("cpu_primary", pytest.approx(0.2), 23, "cpu"),
-        ("recompute", 1.0, 1, "gpu"),
+        ("recompute", 1.0, None, "gpu"),
     ]
 
 

@@ -19,16 +19,19 @@ allocator 和 manager 执行动作。只有候选已从policy map移除后才改
 当前vLLM CPU allocator随后把该`BlockStatus`追加到free list；这条追加路径不失败。上述闭环描述的是策略
 所有权边界，不把它夸大为独立的物理allocator成功回执。
 
-`regret2_two` 为每个 tier 维护 LRU 与 reuse-prefix 两个专家。后者按已观测的复用次数、完成请求归属和逻辑 prefix
-位置排序，保留历史上已验证的连续复用倾向。策略拥有增量 resident index，但 index 只记录逻辑内容、
-完整 group、LRU/value 优先级和 tier，不记录物理 slot 或 block ID。两个专家只有形成相同释放单位的完整终态计划时才进入
+`regret2_two` 为每个 tier 维护 LRU 与 reuse-prefix 两个专家。reuse-prefix 从该 tier 的完整合法 resident
+集合生成 prefix-closure 计划，优先避免淘汰一个前驱后留下不可用的后缀碎片。策略拥有增量 resident index，
+但 index 只记录逻辑内容、完整 group、LRU/value 优先级和 tier，不记录物理 slot 或 block ID。两个专家只有形成相同释放单位的完整终态计划时才进入
 选择；manager 返回的实际应用逻辑 group 必须与选择闭合。exact applied 后立即建立 provisional action；action request
 clean 才允许提交、abort 删除动作。其他 request 的完整 access 形成 factual 或动作时 fallback counterfactual，feedback
 request clean 提交、abort rearm。恢复成本相对 recompute 归一化，缺失成本和逻辑重计算世代失配只 censor，不写成零损失。
 CPU/SSD可以越过最旧64项选择完整group；GPU仍只在vLLM原生hook给出的有界victim集合内排序。
 
-正式二专家使用已验证的 `recovery_cost_v2`：按实际恢复来源区分 GPU、CPU、SSD 与重算成本；`physical_hit_cost_v3`
-保留为实验反馈语义，不进入正式 arm，避免把尚未证明的损失重定义与策略替换同时带入比赛基线。
+正式二专家使用 `continuous_prefix_v1`：主损失是动作导致的连续物理前缀截断位置，恢复成本只在主损失
+相同时作为次级信号。每个 tier 独立维护 LRU 相对 reuse-prefix 的 paired advantage；优势随实际 clean
+feedback 老化，只有同 tier、双 owner 的合法样本才提交差值。仲裁使用平滑加权轮转，平局选择 LRU，
+任何旧式累计 score 都不能覆盖连续前缀目标。`recovery_cost_v2` 与 `physical_hit_cost_v3` 仅保留为实验
+反馈语义，不进入正式 arm。
 
 `expected_recovery_cost` 有 `shadow`、`plan_only`、`online`、`direct` 四种显式模式。`shadow` 保留完整
 clean/abort ledger，只评价不接管；`online` 只在成熟且非深层压力状态下参与 GPU 选择，并不得接管 CPU
@@ -43,13 +46,15 @@ last-copy 或绕过 placement legality；`direct` 仅用于诊断。该实现只
 策略不得使用 phase、scenario、tenant、未来访问、物理 slot ID 或 resident 全表扫描；不得直接修改
 payload、SSD catalog、ref count 或异步任务状态。
 
-默认 prefix-closure `off` 时，`lru` 不注册 GPU APC hook。显式 `shadow` 可为三种模式注册
+纯 `lru` 保持 prefix-closure `off` 且不注册 GPU APC hook。正式 `regret2_two` 使用 `online` closure；
+closure metadata 不可用时，本次动作退回原生 LRU。显式 `shadow` 可为三种模式注册
 adapter-only observation/readiness 回调，但这些回调不得调用 `begin_request/_observe_order/touch` 等 live
 feedback，也不得改变 admission、victim、placement takeover 或专家状态。`regret2_two` 仅在
 `expected_kv_groups == 1`时注册锁定vLLM补丁提供的 live admission/victim hook；hybrid模型保持原生
 victim路径。vLLM仍拥有 allocator、ref count 与 slot 生命周期，策略仅在原生候选集合内选择
 keep/demote/drop并接收实际应用结果。
 
-prefix-closure index 只提交 clean、逻辑位置从 0 连续、KV group 完整的请求。ready 状态必须来自物理完成
+prefix-closure index 只提交 clean、逻辑位置从 0 连续、KV group 完整的请求。GPU、CPU、SSD 都从完整
+合法候选集合构造 closure 计划，不能只在已经截断到所需数量的候选中重排。ready 状态必须来自物理完成
 事件；同一 key 有多个 GPU 物理副本时只在最后一个副本逐出后发布 absent。所有有界 metadata overflow
 都将相关 tier 标为 unknown，并保持不可用直到显式 reset/repopulate；unavailable 值不得进入数值评分。

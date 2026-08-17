@@ -622,6 +622,7 @@ class SAVERPolicyCoordinator:
         self._ready_keys: dict[str, set[OffloadKey]] = {}
         self._ready_groups: dict[str, dict[bytes, set[int]]] = {}
         self._request_reused: dict[str, dict[bytes, bool]] = {}
+        self._request_physical_reuse_positions: dict[str, set[int]] = {}
         self._chain_generations: dict[str, int] = {}
         self._chain_generation_seq = 0
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
@@ -876,15 +877,23 @@ class SAVERPolicyCoordinator:
             if isinstance(tier, Tier)
             else str(tier).lower()
         )
+
+        def build() -> ResidentCandidatePlan | None:
+            if self.prefix_closure_mode == "online":
+                return self._indexed_closure_value_plan(
+                    tier_name,
+                    required_units,
+                    self.resident_candidates.snapshot_legal(tier_name, legal),
+                )
+            return self.resident_candidates.reuse_plan(
+                tier_name, expert_name, required_units, legal
+            )
+
         lock = self._expected_recovery_lock
         if lock is None:
-            return self.resident_candidates.reuse_plan(
-                tier_name, expert_name, required_units, legal
-            )
+            return build()
         with lock:
-            return self.resident_candidates.reuse_plan(
-                tier_name, expert_name, required_units, legal
-            )
+            return build()
 
     @staticmethod
     def _resident_regret2_plan(
@@ -2095,14 +2104,6 @@ class SAVERPolicyCoordinator:
             return None
         lru = baseline
         value = self._resident_regret2_plan(reuse_resident)
-        if self.prefix_closure_mode == "online":
-            closure_value = self._indexed_closure_value_plan(
-                tier_name,
-                required_units,
-                reuse_resident.candidates,
-            )
-            if closure_value is not None:
-                value = self._resident_regret2_plan(closure_value)
         fallback_cache: dict[bytes, tuple[str, float | None]] = {}
         if risk_budget_applies:
             planner_admitted, shadow_sample = (
@@ -3078,24 +3079,25 @@ class SAVERPolicyCoordinator:
                 if group.content_id in copied_content_ids
             )
             unique_units = required_units - copied_units
-            value_parts: list[_Regret2CandidateGroup] = []
-            if copied_units:
-                copied_value = self._take_regret2_groups(
-                    sorted(copied_groups, key=value_priority),
-                    copied_units,
-                )
-                if copied_value is None:
-                    return None
-                value_parts.extend(copied_value)
-            if unique_units:
-                unique_value = self._take_regret2_groups(
-                    sorted(unique_groups, key=value_priority),
-                    unique_units,
-                )
-                if unique_value is None:
-                    return None
-                value_parts.extend(unique_value)
-            value_groups = tuple(value_parts)
+            if value_groups is None:
+                value_parts: list[_Regret2CandidateGroup] = []
+                if copied_units:
+                    copied_value = self._take_regret2_groups(
+                        sorted(copied_groups, key=value_priority),
+                        copied_units,
+                    )
+                    if copied_value is None:
+                        return None
+                    value_parts.extend(copied_value)
+                if unique_units:
+                    unique_value = self._take_regret2_groups(
+                        sorted(unique_groups, key=value_priority),
+                        unique_units,
+                    )
+                    if unique_value is None:
+                        return None
+                    value_parts.extend(unique_value)
+                value_groups = tuple(value_parts)
         if value_groups is None:
             value_groups = self._take_regret2_groups(
                 sorted(groups, key=value_priority),
@@ -3702,6 +3704,10 @@ class SAVERPolicyCoordinator:
             source = next(iter(sources))
             if source not in {"cpu_primary", "ssd_promotion"}:
                 continue
+            if logical_position is not None:
+                self._request_physical_reuse_positions.setdefault(
+                    request_id, set()
+                ).add(logical_position)
             external_groups += 1
             ssd_groups += int(source == "ssd_promotion")
             cost: float | None = None
@@ -4264,6 +4270,19 @@ class SAVERPolicyCoordinator:
             for key, (position, _new) in staged.items()
             if position in completed_positions
         )
+        completed_groups = self._complete_regret2_groups(completed)
+        physical_reuse_positions = (
+            self._request_physical_reuse_positions.setdefault(
+                request_id, set()
+            )
+        )
+        for group in completed_groups:
+            logical_positions = {staged[key][0] for key in group.keys}
+            if (
+                len(logical_positions) == 1
+                and all(not staged[key][1] for key in group.keys)
+            ):
+                physical_reuse_positions.add(next(iter(logical_positions)))
         selection_done_ns = (
             time.perf_counter_ns() if profile is not None else 0
         )
@@ -4285,21 +4304,20 @@ class SAVERPolicyCoordinator:
                 (touch_done_ns - selection_done_ns) / 1_000.0,
             )
         if self._expected_recovery_transaction_tracking:
-            complete_groups = self._complete_regret2_groups(completed)
             request_contents = (
                 self._expected_recovery_request_complete_contents.setdefault(
                     request_id, set()
                 )
             )
             request_contents.update(
-                group.content_id for group in complete_groups
+                group.content_id for group in completed_groups
             )
             external_contents = (
                 self._expected_recovery_request_external_contents.get(
                     request_id, set()
                 )
             )
-            for group in complete_groups:
+            for group in completed_groups:
                 if group.content_id in external_contents:
                     continue
                 sources = {
@@ -4319,7 +4337,7 @@ class SAVERPolicyCoordinator:
                 )
             if self.expected_recovery_mode in _EXPECTED_RECOVERY_ACTIVE_MODES:
                 self._refresh_expected_recovery_contents(
-                    (group.content_id for group in complete_groups),
+                    (group.content_id for group in completed_groups),
                     request_id,
                 )
         feedback_groups = 0
@@ -4377,7 +4395,6 @@ class SAVERPolicyCoordinator:
             recomputed_contents = {
                 group.content_id for group in recomputed_groups
             }
-            completed_groups = self._complete_regret2_groups(completed)
             feedback_groups = len(completed_groups)
             for group in completed_groups:
                 if not self.regret2_engine.tracks(group.content_id):
@@ -4595,7 +4612,10 @@ class SAVERPolicyCoordinator:
         authoritative_positions = self._request_authoritative_positions.get(
             req_id, {}
         )
-        reused_contents = self._request_reused.get(req_id, {})
+        physical_reuse_positions = self._request_physical_reuse_positions.pop(
+            req_id, set()
+        )
+        physical_reuse_positions.update(range(initial_gpu_prefix_blocks))
         content_by_position = {
             position: content
             for content, position in authoritative_positions.items()
@@ -4604,9 +4624,8 @@ class SAVERPolicyCoordinator:
         if 0 in content_by_position:
             reusable_prefix_blocks = 0
             while (
-                (content := content_by_position.get(reusable_prefix_blocks))
-                is not None
-                and reused_contents.get(content, False)
+                reusable_prefix_blocks in content_by_position
+                and reusable_prefix_blocks in physical_reuse_positions
             ):
                 reusable_prefix_blocks += 1
         self._active_request_ids.discard(req_id)
@@ -4781,6 +4800,7 @@ class SAVERPolicyCoordinator:
             self._ready_keys.pop(req_id, None)
             self._ready_groups.pop(req_id, None)
             self._request_reused.pop(req_id, None)
+            self._request_physical_reuse_positions.pop(req_id, None)
             self._gpu_access_staged.pop(req_id, None)
             self._recompute_feedback_epochs.pop(req_id, None)
             self._recompute_started_ns.pop(req_id, None)
@@ -5395,6 +5415,7 @@ class SAVERPolicyCoordinator:
         self._ready_keys.clear()
         self._ready_groups.clear()
         self._request_reused.clear()
+        self._request_physical_reuse_positions.clear()
         self._chain_generations.clear()
         self._gpu_access_staged.clear()
         self._recompute_feedback_epochs.clear()

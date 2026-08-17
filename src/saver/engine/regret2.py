@@ -954,13 +954,19 @@ class Regret2Engine:
                 prior = actions.get(prior_token)
                 if prior is None or prior.tier != action.tier:
                     continue
-                if prior_token > token:
+                if prior.paired_applied_seq > action.paired_applied_seq:
                     action.remaining.discard(logical_content_id)
                     self._maybe_remove_action(
                         token, erc_shadow=erc_shadow
                     )
                     return
                 prior.remaining.discard(logical_content_id)
+                refs = [
+                    candidate_token
+                    for candidate_token in refs
+                    if candidate_token != prior_token
+                ]
+                candidate_index[logical_content_id] = refs
                 self._maybe_remove_action(
                     prior_token, erc_shadow=erc_shadow
                 )
@@ -1919,6 +1925,18 @@ class Regret2Engine:
                 self.decay * earlier_clock.suffix_cost_offset + cost_offset
             )
 
+    def _age_continuous_paired_tier(self, tier: str) -> None:
+        advantage = self._continuous_paired_advantages[tier]
+        advantage.primary *= self.decay
+        advantage.cost *= self.decay
+        for action in self._actions.values():
+            if action.tier != tier or action.continuous_paired_clock is None:
+                continue
+            clock = action.continuous_paired_clock
+            clock.suffix_scale *= self.decay
+            clock.suffix_primary_offset *= self.decay
+            clock.suffix_cost_offset *= self.decay
+
     def _commit_events(self, events: tuple[_AttributionEvent, ...]) -> int:
         if not events:
             return 0
@@ -1968,6 +1986,9 @@ class Regret2Engine:
         continuous_recovery_costs: dict[
             tuple[int, str], dict[int, float]
         ] = {}
+        continuous_tiers: set[str] = set()
+        continuous_updated_tiers: set[str] = set()
+        continuous_ticked_tiers: set[str] = set()
         if self._uses_continuous_paired_advantage():
             lru, reuse = self._paired_base_indices()
         for event_index, (event, action) in enumerate(committed):
@@ -2015,6 +2036,7 @@ class Regret2Engine:
                     action_updates.add(pair_name)
                 continue
             if action.loss_semantics == "continuous_prefix_v1":
+                continuous_tiers.add(action.tier)
                 action_key = (event.token, action.tier)
                 continuous_actions.setdefault(
                     action_key,
@@ -2172,10 +2194,22 @@ class Regret2Engine:
                             action_key
                         ][0].paired_applied_seq,
                     )
+                    owner_action = continuous_actions[owner_action_key][0]
+                    owner_clock = owner_action.continuous_paired_clock
+                    assert owner_clock is not None
+                    if owner_clock.ticked:
+                        continuous_ticked_tiers.add(owner_action.tier)
                     self._update_continuous_paired_action_clock(
-                        continuous_actions[owner_action_key][0],
+                        owner_action,
                         delta,
                     )
+                    continuous_updated_tiers.add(owner_action.tier)
+        for tier in continuous_tiers:
+            if (
+                tier not in continuous_updated_tiers
+                or tier in continuous_ticked_tiers
+            ):
+                self._age_continuous_paired_tier(tier)
         updates = sum(feedback_tier_updates)
 
         for event_index, (event, action) in enumerate(committed):

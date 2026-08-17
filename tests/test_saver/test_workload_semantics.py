@@ -132,12 +132,37 @@ def test_output_probe_is_an_adjacent_materialized_scored_reuse(catalog_id):
     previous = rows[target_index - 1]
     target = rows[target_index]
     assert target["score_window"] in point.score_phases
+    assert probe["target_cached_tokens"] == target["eligible_reuse_tokens"]
+    assert probe["target_cached_blocks"] == (
+        target["eligible_reuse_tokens"] // point.block_tokens
+    )
     assert previous["namespace"] == target["namespace"]
     assert previous["model_route"] == target["model_route"]
     assert _lcp(
         tokenizer.encode(previous["prompt"]),
         tokenizer.encode(target["prompt"]),
     ) >= point.block_tokens
+
+
+@pytest.mark.parametrize(
+    ("catalog_id", "expected_cached_blocks"),
+    (("shared-prefix-fanout", 93), ("multi-turn-rag", 72)),
+)
+def test_output_probe_manifest_uses_each_catalogs_natural_boundary(
+    catalog_id, expected_cached_blocks
+):
+    tokenizer = _CharacterTokenizer()
+    point = build_business_workload(
+        catalog_id,
+        trace_request_count=800,
+        context_limit=8192,
+        working_set_blocks=576,
+    )
+    rows = materialize_canonical_rows(point, tokenizer)
+    probe = build_canonical_manifest(point, rows, tokenizer)["output_probe"]
+
+    assert probe["target_cached_blocks"] == expected_cached_blocks
+    assert probe["target_cached_tokens"] == expected_cached_blocks * point.block_tokens
 
 
 def test_no_reuse_guard_has_no_output_reuse_probe():
@@ -150,6 +175,8 @@ def test_no_reuse_guard_has_no_output_reuse_probe():
 
     assert probe["required"] is False
     assert probe["target_request_id"] is None
+    assert probe["target_cached_tokens"] is None
+    assert probe["target_cached_blocks"] is None
 
 
 def test_root_isolation_hash_rejects_a_complete_cross_root_block_collision():

@@ -52,7 +52,7 @@ def test_registry_contains_formal_arms() -> None:
         BENCHMARK_ARMS["regret2_two"].regret2_loss_semantics
         == "continuous_prefix_v1"
     )
-    assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "off"
+    assert BENCHMARK_ARMS["regret2_two"].prefix_closure_mode == "online"
 
 
 def test_shared_arm_registry_has_full_contracts() -> None:

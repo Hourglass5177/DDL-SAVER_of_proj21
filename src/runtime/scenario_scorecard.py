@@ -473,6 +473,71 @@ def _verify_derived_metrics(
         ):
             raise ValueError("native scored-window external latency is not reproducible")
 
+    scored_rows = [request_by_id[str(request_id)] for request_id in scored_ids]
+    scored_successful_rows = [
+        row for row in scored_rows if row.get("success") is True
+    ]
+    scored_duration = max(
+        max(float(row["finished"]) for row in scored_rows)
+        - min(float(row["started"]) for row in scored_rows),
+        1e-9,
+    )
+    scored_input_tokens = sum(
+        int(row["prompt_tokens"]) for row in scored_successful_rows
+    )
+    scored_output_tokens = sum(
+        int(row["output_tokens"]) for row in scored_successful_rows
+    )
+    scored_total_tokens = scored_input_tokens + scored_output_tokens
+    expected_scored_requests = {
+        "total": len(scored_rows),
+        "successful": len(scored_successful_rows),
+        "failed": len(scored_rows) - len(scored_successful_rows),
+        "duration_s": scored_duration,
+        "request_throughput": len(scored_successful_rows) / scored_duration,
+        "input_token_throughput": scored_input_tokens / scored_duration,
+        "output_token_throughput": scored_output_tokens / scored_duration,
+        "total_token_throughput": scored_total_tokens / scored_duration,
+        "successful_input_tokens": scored_input_tokens,
+        "successful_output_tokens": scored_output_tokens,
+        "successful_total_tokens": scored_total_tokens,
+    }
+    observed_scored_requests = payload.get("scored_requests")
+    if not isinstance(observed_scored_requests, Mapping) or any(
+        (
+            math.isclose(
+                float(observed_scored_requests.get(field)),
+                float(expected),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+            if isinstance(expected, float)
+            else observed_scored_requests.get(field) == expected
+        ) is False
+        for field, expected in expected_scored_requests.items()
+    ):
+        raise ValueError("native scored request summary is not reproducible")
+    expected_throughput = {
+        "headline": expected_scored_requests["total_token_throughput"],
+        "headline_window": "all-scored-windows",
+        "all_formal_auxiliary": request_summary["total_token_throughput"],
+    }
+    observed_throughput = payload.get("throughput")
+    if not isinstance(observed_throughput, Mapping) or any(
+        (
+            math.isclose(
+                float(observed_throughput.get(field)),
+                float(expected),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+            if isinstance(expected, float)
+            else observed_throughput.get(field) == expected
+        ) is False
+        for field, expected in expected_throughput.items()
+    ):
+        raise ValueError("native throughput summary is not reproducible")
+
     resource_interval = _nested(payload, ("run_profile", "resource_sample_interval_s"))
     if not _finite_number(resource_interval) or float(resource_interval) <= 0.0:
         raise ValueError("native resource sample interval is invalid")
@@ -589,11 +654,13 @@ def _run_base_qualification(run: _Run) -> list[str]:
     result = run.result
     reasons: list[str] = []
     requests = result.get("requests")
+    throughput = result.get("throughput")
     if (
         not isinstance(requests, Mapping)
         or requests.get("failed") != 0
-        or not _finite_number(requests.get("total_token_throughput"))
-        or float(requests["total_token_throughput"]) <= 0.0
+        or not isinstance(throughput, Mapping)
+        or not _finite_number(throughput.get("headline"))
+        or float(throughput["headline"]) <= 0.0
     ):
         reasons.append("request_execution_invalid")
     physical = result.get("physical_prefix_reuse")
@@ -647,7 +714,7 @@ def _hit_rate(run: _Run) -> float | None:
 
 
 def _throughput(run: _Run) -> float | None:
-    value = _nested(run.result, ("requests", "total_token_throughput"))
+    value = _nested(run.result, ("throughput", "headline"))
     return float(value) if _finite_number(value) else None
 
 

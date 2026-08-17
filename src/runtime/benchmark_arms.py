@@ -124,7 +124,7 @@ class BenchmarkArm:
                 0.0,
                 "exact",
                 ("lru", "reuse_prefix"),
-                "off",
+                "online",
             ),
             "regret2_preemption": (
                 "Adaptive two-expert Regret2",
@@ -139,7 +139,7 @@ class BenchmarkArm:
                 0.0,
                 "exact",
                 ("lru", "reuse_prefix"),
-                "off",
+                "online",
             ),
         }.get(self.arm_id)
         if signature != expected:
@@ -186,7 +186,7 @@ _ARMS = {
         expected_recovery_online_risk_budget=0.0,
         expected_recovery_online_planner="exact",
         expert_roster=("lru", "reuse_prefix"),
-        prefix_closure_mode="off",
+        prefix_closure_mode="online",
     ),
     "regret2_preemption": BenchmarkArm(
         arm_id="regret2_preemption",
@@ -202,7 +202,7 @@ _ARMS = {
         expected_recovery_online_risk_budget=0.0,
         expected_recovery_online_planner="exact",
         expert_roster=("lru", "reuse_prefix"),
-        prefix_closure_mode="off",
+        prefix_closure_mode="online",
     ),
 }
 

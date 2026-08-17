@@ -315,7 +315,7 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
     assert contract["run_profile"] == profile.as_dict()
     assert contract["expert_roster"] == ["lru", "reuse_prefix"]
     assert contract["expected_recovery_mode"] == "off"
-    assert contract["prefix_closure_mode"] == "off"
+    assert contract["prefix_closure_mode"] == "online"
     assert contract["request_preemption_policy"] == "sql"
     assert "trace_path" not in contract
     assert "request_rate" not in contract
