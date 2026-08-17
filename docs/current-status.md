@@ -907,3 +907,28 @@ full prompt 生成 GPU reference。prime 只负责建立边界，输出为诊断
 资格。当前已删除 `api_cached_tokens_exceed_eligible_lcp` 及其 ordinal cap；GPU-local 继续取 vLLM 首次 native APC
 lookup，continuous 指标仍按 eligible token 上限计数，external 仍要求完整 payload、真实 load、KV group、source
 与位置全部有效。相关 runner bridge 回归为 `79 passed`。下一步在新结果根完成 Tool 的最后一次资格复验。
+
+## 2026-08-17 八场最终锚点与请求级反馈 owner
+
+修正后的 Tool、Long Chat、Multi-doc RAG、Multi-turn RAG、LongDoc、Mixed 六场均完成 800/800 请求并通过
+output、physical、tier、排空和 event barrier；此前 Coding 与 Shared 也已闭合，八个业务场景锚点齐全。相对
+冻结 LRU 的连续物理复用差为：Tool `+0.30pp`、Long Chat `-0.42pp`、Multi-doc `-3.80pp`、Multi-turn
+`+8.15pp`、LongDoc `-0.12pp`、Mixed `-3.43pp`、Coding `+0.48pp`、Shared `-0.38pp`。六个新点的吞吐
+均持平或提高、mean TTFT 均改善；但 Multi-doc 外部访问退化 `83.3%`，Shared 外部访问与 mean TTFT 分别退化
+`202.2%/301.1%`。这些是 WSS=576 锚点，不是有效上下文扩展倍数；容量轴尚未运行。
+
+八场事件与源码结构审计确认共同根因：旧 `continuous_prefix_v1` 只在单 tier/request 内去重，同一业务请求的
+GPU/CPU/SSD action 仍可各获一次 prefix/recovery credit；Multi-doc 有 191 个请求同时出现多 tier 计划选择。
+次级 recovery cost 也按每个 action 累加，使多个 tier 能被同一请求重复授权偏离 LRU。这与 Multi-doc/Mixed 的
+命中损失及 Shared 的深层恢复一致；未发现 selected/applied 生命周期不闭合。
+
+当前实现将连续前缀反馈改为全请求唯一 owner transaction：每个 expert 跨全部 tier 只取最早 recompute cut，
+同 cut 取最新 applied action；只有两专家 owner 同 tier 且两计划都实际参与时才形成一次 paired update。primary
+与 secondary 只使用各自 owner action 的值，合成一次差值并归到较新的 owner clock；跨 tier、缺少任一端或
+non-owner action 均不获 credit。同一 feedback request/tier 只衰减一次，两个独立 request 仍分别学习。
+`recovery_cost_v2`、`physical_hit_cost_v3`、专家、选择阈值、action clock、last-copy 与三级迁移均未改。
+直接反馈回归为 `82 passed, 2 warnings`。
+
+下一步只同步该候选并运行三个固定点：退化场景 Multi-doc、Shared，收益护栏 Multi-turn；三者继续继承冻结 LRU。
+停止条件是任一资格失败，Multi-doc 命中仍低于 LRU `0.5pp` 以上，Shared 外部访问仍高于 LRU `25%` 以上，或
+Multi-turn 命中优势低于 `+5pp`。通过后才决定是否运行容量轴，不追加参数矩阵。
