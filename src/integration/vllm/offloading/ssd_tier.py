@@ -43,6 +43,11 @@ _SLOT_HEADER = struct.Struct("<8sI32sIiII")
 _IOV_MAX = int(os.sysconf("SC_IOV_MAX"))
 
 
+def ssd_backing_capacity_bytes(payload_bytes: int, block_bytes: int) -> int:
+    """Return slab bytes for the physical KV slots in a payload budget."""
+    return (payload_bytes // block_bytes) * (block_bytes + _SLOT_HEADER.size)
+
+
 def _key_parts(key: OffloadKey) -> tuple[bytes, int]:
     return bytes(get_offload_block_hash(key)), int(get_offload_group_idx(key))
 
@@ -104,6 +109,7 @@ class _SourceSlotExchangeResult:
     outcome: _Outcome
     read_bytes: int
     write_bytes: int
+    request_id: str
 
 
 @dataclass(frozen=True)
@@ -344,38 +350,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             self._coordinator is not None
             and self._coordinator.regret2_engine is not None
         )
-        if regret2_active:
-
-            def resident_legal(candidate: Any) -> bool:
-                return all(
-                    (key_id := _key_text(key)) in self._catalog
-                    and key_id not in protected
-                    and key_id not in self._active_key_refs
-                    for key in candidate.physical_keys
-                )
-
-            lru_plan = self._coordinator.resident_candidates.plan(
-                "ssd",
-                "lru",
-                needed,
-                resident_legal,
-            )
-            if lru_plan is None:
-                return None
-            victims: list[tuple[str, int]] = [
-                (_key_text(key), self._catalog[_key_text(key)].slot)
-                for key in lru_plan.physical_keys
-            ]
-        else:
-            victims = []
-            for key_id, entry in self._catalog.items():
-                if key_id in protected or key_id in self._active_key_refs:
-                    continue
-                victims.append((key_id, entry.slot))
-                if len(victims) == needed:
-                    break
-            if len(victims) != needed:
-                return None
+        victims: list[tuple[str, int]] = []
+        for key_id, entry in self._catalog.items():
+            if key_id in protected or key_id in self._active_key_refs:
+                continue
+            victims.append((key_id, entry.slot))
+            if len(victims) == needed:
+                break
+        if len(victims) != needed:
+            return None
 
         intentional_skip_positions: set[int] = set()
         incoming_duplicate_present = False
@@ -453,20 +436,36 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     )
                 )
 
-            selected = self._coordinator.select_indexed_regret2_eviction(
-                needed,
-                tier="ssd",
-                request_id=request_id,
-                legal=legal,
+            baseline_keys = tuple(
+                key
+                for key_id, _slot in victims
+                if (key := self._coordinator.key_by_text(key_id)) is not None
             )
-            if selected is None:
-                return None
-            selected_keys, regret2_token, _reason = selected
-            victims = tuple(
-                (_key_text(key), self._catalog[_key_text(key)].slot)
-                for key in selected_keys
+            baseline = (
+                self._coordinator.make_regret2_baseline_plan(
+                    "lru", baseline_keys
+                )
+                if len(baseline_keys) == len(victims)
+                else None
             )
-            regret2_selected_keys = tuple(selected_keys)
+            if baseline is not None:
+                reuse_plan = self._coordinator.make_regret2_reuse_plan(
+                    "ssd", baseline.release_units, legal
+                )
+                selected = self._coordinator.select_indexed_regret2_eviction(
+                    baseline,
+                    reuse_plan,
+                    tier="ssd",
+                    request_id=request_id,
+                    legal=legal,
+                )
+                if selected is not None:
+                    selected_keys, regret2_token, _reason = selected
+                    victims = tuple(
+                        (_key_text(key), self._catalog[_key_text(key)].slot)
+                        for key in selected_keys
+                    )
+                    regret2_selected_keys = tuple(selected_keys)
         return _StoreReservationPlan(
             rows,
             free_count,
@@ -1645,7 +1644,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             staging_view.release()
         with self._lock:
             self._release_source_slot_result_locked(result)
-
     def rollback_source_slot_exchange(self, job_id: int) -> None:
         with self._lock:
             result = self._source_slot_exchange_results.pop(job_id, None)
@@ -1719,6 +1717,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     else frozenset()
                 )
                 self._release_keys_locked(pending.active_keys - retained)
+                resident_key_ids = frozenset(
+                    key_id
+                    for key_id in pending.keys
+                    if key_id in self._catalog
+                )
                 if pending.origin == "promotion_source_slot_exchange":
                     self._source_slot_exchange_results[job_id] = (
                         _SourceSlotExchangeResult(
@@ -1726,24 +1729,39 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             outcome,
                             pending.read_bytes,
                             pending.write_bytes,
+                            pending.request_id,
                         )
                     )
             finished.append(JobResult(job_id=job_id, success=outcome.success))
             if self._coordinator is not None:
                 if pending.direction == "store":
-                    completed = set(outcome.completed_keys) | set(outcome.existing_keys)
                     skipped = set(outcome.resource_skipped_keys)
                     intentional_skipped = set(outcome.intentional_skipped_keys)
+                    if intentional_skipped:
+                        self._coordinator.consume_urgent_backing(
+                            pending.keys[key_id]
+                            for key_id in intentional_skipped
+                        )
+                    cancelled = str(outcome.failure_code).lower() in {
+                        "canceled",
+                        "cancelled",
+                    }
                     for key_id, key in pending.keys.items():
                         if key_id in intentional_skipped:
                             continue
-                        if key_id in skipped:
+                        if key_id in resident_key_ids:
+                            self._coordinator.mark_ssd_result(
+                                key, success=True
+                            )
+                        elif cancelled:
+                            self._coordinator.mark_ssd_cancelled(key)
+                        elif key_id in skipped:
                             self._coordinator.mark_ssd_skipped(
                                 key, reason=outcome.failure_code
                             )
                         else:
                             self._coordinator.mark_ssd_result(
-                                key, success=key_id in completed
+                                key, success=False
                             )
                 elif exchange is None:
                     self._coordinator.mark_load_result(

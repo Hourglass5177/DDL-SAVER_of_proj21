@@ -67,7 +67,7 @@ index c5a251a..0421423 100644
 +            active_kv_telemetry=active_kv_telemetry,
 +        )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
-index 6ee827f..2b28fe7 100644
+index 6ee827f..aed51ac 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -9,6 +9,7 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
@@ -112,7 +112,59 @@ index 6ee827f..2b28fe7 100644
 
          full_attention_groups: list[int] = []
          sliding_window_groups: list[int] = []
-@@ -534,6 +545,12 @@ class OffloadingConnectorScheduler:
+@@ -299,6 +310,7 @@ class OffloadingConnectorScheduler:
+         # active jobs.
+         self._stale_job_threshold: int = 0
+         self._jobs: dict[int, TransferJobStatus] = {}
++        self._post_completion_drain_pending = False
+-
++
+         # block_id -> pending store job_ids. Used to track jobs that needs
+         # flushing in case a block is re-allocated by the KV cache manager.
+@@ -327,7 +339,22 @@ class OffloadingConnectorScheduler:
+         or None if the backend deferred a lookup."""
+         hit_count = 0
+         defer_lookup = False
+-        for key in keys:
++        position_setter = (
++            self.manager.set_external_lookup_position
++            if getattr(
++                self.manager,
++                "external_position_tracking_enabled",
++                False,
++            )
++            else None
++        )
++        for relative_position, key in enumerate(keys):
++            if position_setter is not None:
++                position_setter(
++                    req_context.req_id,
++                    key,
++                    relative_position,
++                )
+             result = self.manager.lookup(key, req_context)
+             if result is None:
+                 defer_lookup = True
+@@ -350,7 +376,18 @@ class OffloadingConnectorScheduler:
+         Returns 0 on miss, None if the backend deferred a lookup."""
+         defer_lookup = False
+         consecutive_hits = 0
++        position_setter = (
++            self.manager.set_external_lookup_position
++            if getattr(
++                self.manager,
++                "external_position_tracking_enabled",
++                False,
++            )
++            else None
++        )
+         for idx in range(len(keys) - 1, -1, -1):
++            if position_setter is not None:
++                position_setter(req_context.req_id, keys[idx], idx)
+             result = self.manager.lookup(keys[idx], req_context)
+             if result is None:
+                 defer_lookup = True
+@@ -534,6 +571,12 @@ class OffloadingConnectorScheduler:
          )
          self._req_status[request.request_id] = req_status
 
@@ -125,7 +177,7 @@ index 6ee827f..2b28fe7 100644
      def get_num_new_matched_tokens(
          self, request: Request, num_computed_tokens: int
      ) -> tuple[int | None, bool]:
-@@ -563,6 +580,26 @@ class OffloadingConnectorScheduler:
+@@ -563,6 +606,26 @@ class OffloadingConnectorScheduler:
          req_status.update_offload_keys()
          req_status.num_locally_computed_tokens = num_computed_tokens
 
@@ -152,7 +204,7 @@ index 6ee827f..2b28fe7 100644
          num_hit_tokens = self._lookup(req_status)
          req_status.update_num_hit_blocks(num_computed_tokens + (num_hit_tokens or 0))
 
-@@ -578,6 +615,36 @@ class OffloadingConnectorScheduler:
+@@ -578,6 +641,36 @@ class OffloadingConnectorScheduler:
 
          req_status = self._req_status[request.request_id]
 
@@ -189,7 +241,26 @@ index 6ee827f..2b28fe7 100644
          num_locally_computed_tokens = req_status.num_locally_computed_tokens
          num_cached_tokens = num_locally_computed_tokens + num_external_tokens
 
-@@ -934,6 +1001,18 @@ class OffloadingConnectorScheduler:
+@@ -794,7 +892,6 @@ class OffloadingConnectorScheduler:
+             store_output = self.manager.prepare_store(
+                 new_offload_keys, req_status.req_context
+             )
+             if store_output is None:
+-                logger.warning("Request %s: cannot store blocks", req_id)
+                 continue
+
+@@ -897,8 +1009,8 @@ class OffloadingConnectorScheduler:
+     def build_connector_meta(
+         self, scheduler_output: SchedulerOutput
+     ) -> KVConnectorMetadata:
+         self._update_req_states(scheduler_output)
+-        self.manager.on_schedule_end()
++        self._advance_manager()
+-
++
+         # Flush jobs for preempted requests.
+         for req_id in scheduler_output.preempted_req_ids or ():
+@@ -934,6 +1028,18 @@ class OffloadingConnectorScheduler:
              load_jobs=self._current_batch_load_jobs,
              store_jobs=self._build_store_jobs(scheduler_output),
              jobs_to_flush=self._current_batch_jobs_to_flush,
@@ -208,10 +279,12 @@ index 6ee827f..2b28fe7 100644
          )
          self._current_batch_load_jobs = {}
          self._current_batch_jobs_to_flush = set()
-@@ -952,6 +1031,32 @@ class OffloadingConnectorScheduler:
+@@ -952,6 +1058,34 @@ class OffloadingConnectorScheduler:
          if not isinstance(meta, OffloadingWorkerMetadata):
              assert meta is None
              meta = OffloadingWorkerMetadata()
++        if meta.completed_jobs:
++            self._post_completion_drain_pending = True
 +        for req_id, (layers, num_bytes) in meta.active_kv_telemetry.items():
 +            req_status = self._req_status.get(req_id)
 +            if req_status is None or (
@@ -241,7 +314,7 @@ index 6ee827f..2b28fe7 100644
          for job_id, count in meta.completed_jobs.items():
              assert count > 0
              if job_id < self._stale_job_threshold:
-@@ -987,7 +1092,11 @@ class OffloadingConnectorScheduler:
+@@ -987,7 +1118,11 @@ class OffloadingConnectorScheduler:
 
              del self._jobs[job_id]
              req_status.transfer_jobs.remove(job_id)
@@ -254,7 +327,7 @@ index 6ee827f..2b28fe7 100644
                  del self._req_status[job_status.req_id]
 
      def request_finished(
-@@ -1008,23 +1117,51 @@ class OffloadingConnectorScheduler:
+@@ -1008,23 +1143,51 @@ class OffloadingConnectorScheduler:
          # which may have been deferred due to async scheduling
          req_status = self._req_status.get(request.request_id)
 
@@ -310,7 +383,31 @@ index 6ee827f..2b28fe7 100644
 
      def take_events(self) -> Iterable[KVCacheEvent]:
          """Take the KV cache events from the connector.
-@@ -1058,6 +1195,13 @@ class OffloadingConnectorScheduler:
+@@ -937,6 +1101,22 @@ class OffloadingConnectorScheduler:
+         self._current_batch_allocated_block_ids = set()
+         return meta
+-
++
++    def _advance_manager(self) -> None:
++        """Advance manager work, then consume one completion-drain latch."""
++
++        self.manager.on_schedule_end()
++        self._post_completion_drain_pending = False
++
++    def has_pending_transfers(self) -> bool:
++        """Keep empty scheduler steps alive while connector work drains."""
++
++        manager_pending = getattr(self.manager, "has_pending_work", None)
++        return bool(getattr(self, "_post_completion_drain_pending", False)) or bool(
++            self._jobs
++        ) or bool(
++            callable(manager_pending) and manager_pending()
++        )
++
+     def update_connector_output(self, connector_output: KVConnectorOutput):
+         """
+         Update KVConnector state from worker-side connectors output.
+@@ -1058,6 +1237,13 @@ class OffloadingConnectorScheduler:
          # Flush all in-flight jobs
          self._current_batch_jobs_to_flush.update(self._jobs.keys())
 
@@ -543,6 +640,18 @@ index 20888c7..8afd9c7 100644
 
      def wait_for_save(self):
          # Store deferral is handled in get_finished(), which always runs even
+@@ -150,6 +180,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+         assert self.connector_scheduler is not None
+         self.connector_scheduler.update_connector_output(connector_output)
+-
++
++    def has_pending_transfers(self) -> bool:
++        assert self.connector_scheduler is not None
++        return self.connector_scheduler.has_pending_transfers()
++
+     def request_finished(
+         self,
+         request: "Request",
 diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
 index 716d56e..30cf021 100644
 --- a/vllm/v1/attention/backends/triton_attn.py
@@ -1328,7 +1437,7 @@ index 56f1d1c..8d90041 100644
              output_ptr=out,
              segm_output_ptr=softmax_segm_output,
 diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
-index 4202f52..1bb024f 100644
+index 4202f52..941dc06 100644
 --- a/vllm/v1/core/block_pool.py
 +++ b/vllm/v1/core/block_pool.py
 @@ -1,7 +1,7 @@
@@ -1340,7 +1449,7 @@ index 4202f52..1bb024f 100644
 
  from vllm.distributed.kv_events import (
      MEDIUM_GPU,
-@@ -31,6 +31,56 @@ from vllm.v1.request import Request
+@@ -31,6 +31,83 @@ from vllm.v1.request import Request
  logger = init_logger(__name__)
 
 
@@ -1349,7 +1458,9 @@ index 4202f52..1bb024f 100644
 +
 +    admission_enabled: bool
 +    victim_selection_enabled: bool
++    victim_observation_enabled: bool
 +    access_tracking_enabled: bool
++    prefix_closure_tracking_enabled: bool
 +
 +    def admit(
 +        self,
@@ -1378,6 +1489,31 @@ index 4202f52..1bb024f 100644
 +
 +    def complete_access(self, request_id: str, completed_blocks: int) -> None: ...
 +
++    def observe_prefix_closure_access(
++        self,
++        request_id: str,
++        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
++    ) -> None: ...
++
++    def complete_prefix_closure_access(
++        self,
++        request_id: str,
++        completed_blocks: int,
++    ) -> None: ...
++
++    def censor_native_victims(
++        self,
++        request_id: str,
++        candidate_count: int,
++        reason: str,
++    ) -> None: ...
++
++    def evict_gpu_apc(self, key: BlockHashWithGroupId) -> None: ...
++
++    def begin_gpu_apc_reset(self) -> None: ...
++
++    def complete_gpu_apc_reset(self) -> None: ...
++
 +    def prepare_native_victims(
 +        self,
 +        request_id: str,
@@ -1397,7 +1533,7 @@ index 4202f52..1bb024f 100644
  class BlockHashToBlockMap:
      """
      Cache of blocks that are used for prefix caching. It caches blocks
-@@ -180,6 +230,31 @@ class BlockPool:
+@@ -180,6 +257,31 @@ class BlockPool:
          self.kv_event_queue: list[KVCacheEvent] = []
 
          self.metrics_collector = metrics_collector
@@ -1429,7 +1565,7 @@ index 4202f52..1bb024f 100644
 
      def get_cached_block(
          self, block_hash: BlockHash, kv_cache_group_ids: list[int]
-@@ -261,9 +336,39 @@ class BlockPool:
+@@ -261,9 +363,45 @@ class BlockPool:
              )
 
          new_block_hashes = block_hashes[num_cached_blocks:]
@@ -1464,12 +1600,18 @@ index 4202f52..1bb024f 100644
 +        )
 +        bypassed_keys: list[BlockHashWithGroupId] = []
 +        published_blocks: list[tuple[int, BlockHashWithGroupId]] | None = (
-+            [] if hook is not None and hook.access_tracking_enabled else None
++            []
++            if hook is not None
++            and (
++                hook.access_tracking_enabled
++                or hook.prefix_closure_tracking_enabled
++            )
++            else None
 +        )
          for i, blk in enumerate(new_full_blocks):
              # Some blocks may be null or masked out when enabling sparse attention
              # like sliding window attention, or Mamba models with prefix-caching
-@@ -277,11 +382,31 @@ class BlockPool:
+@@ -277,11 +415,37 @@ class BlockPool:
              block_hash_with_group_id = make_block_hash_with_group_id(
                  block_hash, kv_cache_group_id
              )
@@ -1489,7 +1631,13 @@ index 4202f52..1bb024f 100644
 
 +        if published_blocks:
 +            assert hook is not None
-+            hook.stage_new_blocks(request.request_id, published_blocks)
++            if hook.access_tracking_enabled:
++                hook.stage_new_blocks(request.request_id, published_blocks)
++            if hook.prefix_closure_tracking_enabled:
++                hook.observe_prefix_closure_access(
++                    request.request_id,
++                    published_blocks,
++                )
 +
 +        if admission_mask is not None:
 +            assert admitted_keys is not None
@@ -1501,7 +1649,7 @@ index 4202f52..1bb024f 100644
          if self.enable_kv_cache_events:
              if num_cached_blocks == 0:
                  parent_block_hash: ExternalBlockHash | None = None
-@@ -305,6 +430,11 @@ class BlockPool:
+@@ -305,6 +469,11 @@ class BlockPool:
                      continue
                  if block_mask is not None and not block_mask[i - num_cached_blocks]:
                      continue
@@ -1513,7 +1661,7 @@ index 4202f52..1bb024f 100644
                  block_start = i * block_size
                  block_end = block_start + block_size
                  extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-@@ -330,7 +460,9 @@ class BlockPool:
+@@ -330,7 +499,9 @@ class BlockPool:
                  )
              )
 
@@ -1524,7 +1672,7 @@ index 4202f52..1bb024f 100644
          """Get new blocks from the free block pool.
 
          Note that we do not check block cache in this function.
-@@ -344,22 +476,99 @@ class BlockPool:
+@@ -344,22 +515,113 @@ class BlockPool:
          if num_blocks > self.get_num_free_blocks():
              raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
@@ -1534,9 +1682,23 @@ index 4202f52..1bb024f 100644
 -        if self.enable_caching:
 +        hook = self.gpu_apc_hook
 +        if (
++            hook is not None
++            and hook.victim_observation_enabled
++            and self.enable_caching
++            and num_blocks > 64
++        ):
++            hook.censor_native_victims(
++                request_id,
++                num_blocks,
++                "candidate_window_exceeded",
++            )
++        if (
 +            hook is None
-+            or not hook.victim_selection_enabled
 +            or not self.enable_caching
++            or (
++                not hook.victim_selection_enabled
++                and not hook.victim_observation_enabled
++            )
 +            or not 0 < num_blocks <= 64
 +        ):
 +            ret = self.free_block_queue.popleft_n(num_blocks)
@@ -1630,7 +1792,21 @@ index 4202f52..1bb024f 100644
          return ret
 
      def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
-@@ -469,11 +678,12 @@ class BlockPool:
+@@ -387,6 +649,13 @@ class BlockPool:
+             # eviction is not needed
+             return False
+
++        hook = self.gpu_apc_hook
++        if (
++            hook is not None
++            and self.cached_block_hash_to_block.get_one_block(block_hash) is None
++        ):
++            hook.evict_gpu_apc(block_hash)
++
+         block.reset_hash()
+
+         if self.enable_kv_cache_events:
+@@ -469,14 +738,19 @@ class BlockPool:
              False otherwise.
          """
          num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
@@ -1645,7 +1821,24 @@ index 4202f52..1bb024f 100644
              )
              return False
 
-@@ -509,8 +719,10 @@ class BlockPool:
++        hook = self.gpu_apc_hook
++        if hook is not None:
++            hook.begin_gpu_apc_reset()
++
+         # Remove all hashes so that no new blocks will hit.
+         self.cached_block_hash_to_block = BlockHashToBlockMap()
+
+@@ -492,6 +766,9 @@ class BlockPool:
+         if self.enable_kv_cache_events:
+             self.kv_event_queue.append(AllBlocksCleared())
+
++        if hook is not None:
++            hook.complete_gpu_apc_reset()
++
+         return True
+
+     def get_num_free_blocks(self) -> int:
+@@ -509,8 +786,10 @@ class BlockPool:
              The KV cache usage (between 0.0 and 1.0).
          """
 
@@ -1695,33 +1888,40 @@ index 89b1e84..f92f507 100644
 
      def allocate_new_blocks(
 diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index 9f0bfc5..2afb059 100644
+index 9f0bfc5..245065b 100644
 --- a/vllm/v1/core/kv_cache_manager.py
 +++ b/vllm/v1/core/kv_cache_manager.py
-@@ -225,6 +225,22 @@ class KVCacheManager:
+@@ -225,6 +225,29 @@ class KVCacheManager:
              )
          )
 
 +        hook = self.block_pool.gpu_apc_hook
 +        if (
 +            hook is not None
-+            and hook.access_tracking_enabled
++            and (
++                hook.access_tracking_enabled
++                or hook.prefix_closure_tracking_enabled
++            )
 +            and num_new_computed_tokens > 0
 +        ):
-+            hook.stage_hits(
-+                request.request_id,
-+                tuple(
-+                    (logical_position, block.block_hash)
-+                    for blocks in computed_blocks
-+                    for logical_position, block in enumerate(blocks)
-+                    if block.block_hash is not None
-+                ),
++            candidates = tuple(
++                (logical_position, block.block_hash)
++                for blocks in computed_blocks
++                for logical_position, block in enumerate(blocks)
++                if block.block_hash is not None
 +            )
++            if hook.access_tracking_enabled:
++                hook.stage_hits(request.request_id, candidates)
++            if hook.prefix_closure_tracking_enabled:
++                hook.observe_prefix_closure_access(
++                    request.request_id,
++                    candidates,
++                )
 +
          if self.log_stats:
              assert self.prefix_cache_stats is not None
              self.prefix_cache_stats.record(
-@@ -235,6 +251,13 @@ class KVCacheManager:
+@@ -235,6 +258,26 @@ class KVCacheManager:
 
          return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
 
@@ -1729,31 +1929,50 @@ index 9f0bfc5..2afb059 100644
 +        self, request_id: str, completed_blocks: int
 +    ) -> None:
 +        hook = self.block_pool.gpu_apc_hook
-+        if hook is not None and hook.access_tracking_enabled:
-+            hook.complete_access(request_id, completed_blocks)
++        if hook is not None:
++            if hook.access_tracking_enabled:
++                hook.complete_access(request_id, completed_blocks)
++            if hook.prefix_closure_tracking_enabled:
++                hook.complete_prefix_closure_access(
++                    request_id,
++                    completed_blocks,
++                )
++
++    def get_num_releasable_blocks(self, request_id: str) -> int:
++        return sum(
++            block.ref_cnt == 1 and not block.is_null
++            for blocks in self.coordinator.get_blocks(request_id)
++            for block in blocks
++        )
 +
      def allocate_slots(
          self,
          request: Request,
-@@ -350,6 +373,9 @@ class KVCacheManager:
+@@ -350,6 +393,10 @@ class KVCacheManager:
              num_local_computed_tokens + num_external_computed_tokens,
              self.max_model_len,
          )
++        self.last_allocation_shortfall_blocks = 0
 +        active_kv_external_tokens = (
 +            num_external_computed_tokens if request.active_kv_streaming else 0
 +        )
 
          if full_sequence_must_fit:
              # First check and fail if the full request sequence won't fit.
-@@ -363,6 +389,7 @@ class KVCacheManager:
+@@ -363,6 +410,11 @@ class KVCacheManager:
                  total_computed_tokens=total_computed_tokens,
                  num_tokens_main_model=full_num_tokens,
                  apply_admission_cap=True,
 +                active_kv_external_tokens=active_kv_external_tokens,
              )
-             if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
+-            if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
++            free_blocks = self.block_pool.get_num_free_blocks()
++            if num_blocks_to_allocate > free_blocks:
++                self.last_allocation_shortfall_blocks = (
++                    num_blocks_to_allocate - free_blocks
++                )
                  return None
-@@ -390,6 +417,7 @@ class KVCacheManager:
+@@ -390,9 +442,13 @@ class KVCacheManager:
              total_computed_tokens=num_local_computed_tokens
              + num_external_computed_tokens,
              num_tokens_main_model=num_tokens_main_model,
@@ -1761,7 +1980,13 @@ index 9f0bfc5..2afb059 100644
          )
 
          available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-@@ -408,6 +436,7 @@ class KVCacheManager:
+         if num_blocks_to_allocate > available_blocks:
+             # Cannot allocate new blocks
++            self.last_allocation_shortfall_blocks = (
++                num_blocks_to_allocate - available_blocks
++            )
+             return None
+@@ -408,6 +464,7 @@ class KVCacheManager:
                  new_computed_blocks=new_computed_block_list,
                  num_local_computed_tokens=num_local_computed_tokens,
                  num_external_computed_tokens=num_external_computed_tokens,
@@ -1769,7 +1994,7 @@ index 9f0bfc5..2afb059 100644
              )
 
          new_blocks = self.coordinator.allocate_new_blocks(
-@@ -416,6 +445,8 @@ class KVCacheManager:
+@@ -416,6 +473,8 @@ class KVCacheManager:
              num_tokens_main_model,
              num_encoder_tokens,
          )
@@ -1826,7 +2051,129 @@ diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
 index 889232c..5195ea9 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -405,6 +405,9 @@ class Scheduler(SchedulerInterface):
+@@ -3,9 +3,9 @@
+ import itertools
+ import time
+ from collections import defaultdict, deque
+-from collections.abc import Iterable
+-from dataclasses import replace
+-from typing import Any
++from collections.abc import Iterable, Sequence
++from dataclasses import dataclass, replace
++from typing import Any, Protocol
+
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import VllmConfig
+@@ -62,6 +62,37 @@
+ logger = init_logger(__name__)
+
+
++@dataclass(frozen=True)
++class RequestPreemptionCandidate:
++    """Read-only facts for one currently running request."""
++
++    request_id: str
++    position: int
++    priority: int
++    arrival_time: float
++    computed_tokens: int
++    releasable_blocks: int
++    num_preemptions: int
++
++
++class RequestPreemptionHook(Protocol):
++    """Select one victim while the Scheduler retains every side effect."""
++
++    def select_victim(
++        self,
++        candidates: Sequence[RequestPreemptionCandidate],
++        requester_id: str,
++        scheduling_policy: str,
++        shortfall_blocks: int,
++    ) -> tuple[Any, str | None]: ...
++
++    def close_selection(
++        self,
++        token: Any,
++        applied_request_id: str,
++    ) -> None: ...
++
++
+ class Scheduler(SchedulerInterface):
+     def __init__(
+         self,
+@@ -245,6 +275,12 @@ class Scheduler(SchedulerInterface):
+         # Bind GPU block pool to the KV connector. This must happen after
+         # kv_cache_manager is constructed so block_pool is available.
++        self.request_preemption_hook: RequestPreemptionHook | None = None
+         if self.connector is not None:
+             self.connector.bind_gpu_block_pool(self.kv_cache_manager.block_pool)
++            get_hook = getattr(
++                self.connector, "get_request_preemption_hook", None
++            )
++            if get_hook is not None:
++                self.request_preemption_hook = get_hook()
+
+         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+@@ -289,6 +326,57 @@ class Scheduler(SchedulerInterface):
+         # async KV loads). Their remaining-block reservation gates async loads.
+         self._inflight_prefills: set[Request] = set()
+
++    def _select_preemption_victim(
++        self,
++        requester: Request,
++    ) -> tuple[Request, tuple[RequestPreemptionHook, Any] | None]:
++        hook = self.request_preemption_hook
++        if hook is not None:
++            candidates = tuple(
++                RequestPreemptionCandidate(
++                    request_id=candidate.request_id,
++                    position=position,
++                    priority=candidate.priority,
++                    arrival_time=candidate.arrival_time,
++                    computed_tokens=candidate.num_computed_tokens,
++                    releasable_blocks=(
++                        self.kv_cache_manager.get_num_releasable_blocks(
++                            candidate.request_id
++                        )
++                    ),
++                    num_preemptions=candidate.num_preemptions,
++                )
++                for position, candidate in enumerate(self.running)
++            )
++            token, selected_id = hook.select_victim(
++                candidates,
++                requester.request_id,
++                str(self.policy.value),
++                self.kv_cache_manager.last_allocation_shortfall_blocks,
++            )
++            selected = next(
++                (
++                    candidate
++                    for candidate in self.running
++                    if candidate.request_id == selected_id
++                ),
++                None,
++            )
++            if selected is not None:
++                return selected, (hook, token)
++
++        if self.policy == SchedulingPolicy.PRIORITY:
++            selected = max(
++                self.running,
++                key=lambda candidate: (
++                    candidate.priority,
++                    candidate.arrival_time,
++                ),
++            )
++        else:
++            selected = self.running[-1]
++        return selected, ((hook, token) if hook is not None else None)
++
+     def _mamba_block_aligned_split(
+         self,
+         request: Request,
+@@ -405,6 +493,9 @@ class Scheduler(SchedulerInterface):
                  + request.num_output_placeholders
                  - request.num_computed_tokens
              )
@@ -1836,7 +2183,71 @@ index 889232c..5195ea9 100644
              if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                  num_new_tokens = self.scheduler_config.long_prefill_token_threshold
              num_new_tokens = min(num_new_tokens, token_budget)
-@@ -514,6 +517,8 @@ class Scheduler(SchedulerInterface):
+@@ -475,31 +566,36 @@ class Scheduler(SchedulerInterface):
+                     # The request cannot be scheduled.
+-                    # Preempt the lowest-priority request.
+-                    if self.policy == SchedulingPolicy.PRIORITY:
+-                        preempted_req = max(
+-                            self.running,
+-                            key=lambda r: (r.priority, r.arrival_time),
+-                        )
+-                        self.running.remove(preempted_req)
+-                        if preempted_req in scheduled_running_reqs:
+-                            preempted_req_id = preempted_req.request_id
+-                            scheduled_running_reqs.remove(preempted_req)
+-                            token_budget += num_scheduled_tokens.pop(preempted_req_id)
+-                            req_to_new_blocks.pop(preempted_req_id)
+-                            scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+-                            preempted_encoder_inputs = scheduled_encoder_inputs.pop(
+-                                preempted_req_id, None
+-                            )
+-                            if preempted_encoder_inputs:
+-                                # Restore encoder compute budget if the preempted
+-                                # request had encoder inputs scheduled in this step.
+-                                num_embeds_to_restore = sum(
+-                                    preempted_req.get_num_encoder_embeds(i)
+-                                    for i in preempted_encoder_inputs
+-                                )
+-                                encoder_compute_budget += num_embeds_to_restore
+-                            req_index -= 1
+-                    else:
+-                        preempted_req = self.running.pop()
++                    # The selector chooses one victim. The Scheduler still owns
++                    # rollback, queue transitions, allocation and refcounts.
++                    preempted_req, preemption_selection = (
++                        self._select_preemption_victim(request)
++                    )
++                    victim_index = self.running.index(preempted_req)
++                    del self.running[victim_index]
++                    if victim_index < req_index:
++                        req_index -= 1
++                    if preempted_req in scheduled_running_reqs:
++                        preempted_req_id = preempted_req.request_id
++                        scheduled_running_reqs.remove(preempted_req)
++                        token_budget += num_scheduled_tokens.pop(preempted_req_id)
++                        req_to_new_blocks.pop(preempted_req_id)
++                        scheduled_spec_decode_tokens.pop(preempted_req_id, None)
++                        preempted_encoder_inputs = scheduled_encoder_inputs.pop(
++                            preempted_req_id, None
++                        )
++                        if preempted_encoder_inputs:
++                            # Restore encoder compute budget if the preempted
++                            # request had encoder inputs scheduled in this step.
++                            num_embeds_to_restore = sum(
++                                preempted_req.get_num_encoder_embeds(i)
++                                for i in preempted_encoder_inputs
++                            )
++                            encoder_compute_budget += num_embeds_to_restore
+
+                     self._preempt_request(preempted_req, scheduled_timestamp)
++                    if preemption_selection is not None:
++                        preemption_hook, preemption_token = preemption_selection
++                        preemption_hook.close_selection(
++                            preemption_token,
++                            preempted_req.request_id,
++                        )
+                     preempted_reqs.append(preempted_req)
+@@ -514,6 +610,8 @@ class Scheduler(SchedulerInterface):
              req_to_new_blocks[request_id] = new_blocks
              num_scheduled_tokens[request_id] = num_new_tokens
              token_budget -= num_new_tokens
@@ -1845,16 +2256,45 @@ index 889232c..5195ea9 100644
              req_index += 1
 
              # Speculative decode related.
-@@ -572,6 +577,8 @@ class Scheduler(SchedulerInterface):
+@@ -572,6 +670,16 @@ class Scheduler(SchedulerInterface):
 
                  request = request_queue.peek_request()
                  request_id = request.request_id
++                prepare_active_kv = getattr(
++                    self.connector, "prepare_active_kv_request", None
++                )
++                if prepare_active_kv is not None:
++                    prepare_active_kv(
++                        request,
++                        active_request_count=len(self.running) + 1,
++                    )
 +                if request.active_kv_streaming and num_scheduled_tokens:
 +                    break
 
                  # try to promote blocked statuses while traversing skipped queue.
                  if self._is_blocked_waiting_status(
-@@ -793,6 +800,7 @@ class Scheduler(SchedulerInterface):
+@@ -656,5 +756,8 @@ class Scheduler(SchedulerInterface):
+                     # Track first scheduled prefill, not post-preemption repeat prefills
+-                    if request.prefill_stats is not None:
++                    if (
++                        request.prefill_stats is not None
++                        and request.num_preemptions == 0
++                    ):
+                         assert num_computed_tokens <= request.num_prompt_tokens
+                         request.prefill_stats.set(
+                             num_prompt_tokens=request.num_prompt_tokens,
+@@ -779,7 +882,9 @@ class Scheduler(SchedulerInterface):
+                     # manager
+                     if request.has_encoder_inputs:
+                         self.encoder_cache_manager.free(request)
+-                    break
++                    request_queue.pop_request()
++                    step_skipped_waiting.prepend_request(request)
++                    continue
+
+                 # KVTransfer: the connector uses this info to determine
+                 # if a load is needed. Note that
+@@ -793,6 +898,7 @@ class Scheduler(SchedulerInterface):
                      if (
                          self.connector_prefix_cache_stats is not None
                          and connector_prefix_cache_queries != 0
@@ -1862,7 +2302,7 @@ index 889232c..5195ea9 100644
                      ):
                          self.connector_prefix_cache_stats.record(
                              num_tokens=connector_prefix_cache_queries,
-@@ -842,6 +850,8 @@ class Scheduler(SchedulerInterface):
+@@ -842,6 +948,8 @@ class Scheduler(SchedulerInterface):
                  )
                  num_scheduled_tokens[request_id] = num_new_tokens
                  token_budget -= num_new_tokens
@@ -1871,7 +2311,7 @@ index 889232c..5195ea9 100644
                  request.status = RequestStatus.RUNNING
                  request.num_computed_tokens = num_computed_tokens
                  # Only track requests that will still be prefilling after this chunk.
-@@ -1437,6 +1447,10 @@ class Scheduler(SchedulerInterface):
+@@ -1437,6 +1545,10 @@ class Scheduler(SchedulerInterface):
                      request_id=req_id,
                  )
 
@@ -1882,7 +2322,21 @@ index 889232c..5195ea9 100644
              # Free encoder inputs only after the step has actually executed.
              if request.has_encoder_inputs:
                  self._free_encoder_inputs(request)
-@@ -2177,6 +2191,10 @@ class Scheduler(SchedulerInterface):
+@@ -1926,6 +2036,12 @@ class Scheduler(SchedulerInterface):
+         )
+         return num_waiting + len(self.running)
+-
++
++    def has_unfinished_requests(self) -> bool:
++        if super().has_unfinished_requests():
++            return True
++        pending = getattr(self.connector, "has_pending_transfers", None)
++        return bool(callable(pending) and pending())
++
+     def has_finished_requests(self) -> bool:
+         if self.finished_req_ids:
+             return True
+@@ -2177,6 +2293,10 @@ class Scheduler(SchedulerInterface):
              # Now that the blocks are ready, actually cache them.
              # This will cache the blocks iff caching is enabled.
              self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
@@ -2258,3 +2712,77 @@ index 801a857..73fa9bb 100644
 
              (
                  input_ids,
+
+diff --git a/vllm/v1/kv_offload/cpu/shared_offload_region.py b/vllm/v1/kv_offload/cpu/shared_offload_region.py
+--- a/vllm/v1/kv_offload/cpu/shared_offload_region.py
++++ b/vllm/v1/kv_offload/cpu/shared_offload_region.py
+@@ -45,6 +45,7 @@
+         rank: int | None,
+         kv_bytes_per_block: int,
+         cpu_page_size: int,
++        populate_write: bool = True,
+     ) -> None:
+         self.page_size = mmap.PAGESIZE
+         assert kv_bytes_per_block % self.page_size == 0
+@@ -85,33 +86,34 @@
+             prot=mmap.PROT_READ | mmap.PROT_WRITE,
+         )
+
+-        # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
+-        _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+-        if rank is not None:
+-            # Populate only this worker's pages (one slot per block row).
+-            worker_offset = rank * cpu_page_size
+-            _t0 = time.perf_counter()
+-            page_size = self.page_size
+-            for block in range(num_blocks):
+-                raw_offset = block * self._row_stride + worker_offset
+-                aligned_offset = (raw_offset // page_size) * page_size
+-                end = raw_offset + cpu_page_size
+-                aligned_length = end - aligned_offset
+-                self.mmap_obj.madvise(
+-                    _MADV_POPULATE_WRITE, aligned_offset, aligned_length
++        if populate_write:
++            # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
++            _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
++            if rank is not None:
++                # Populate only this worker's pages (one slot per block row).
++                worker_offset = rank * cpu_page_size
++                _t0 = time.perf_counter()
++                page_size = self.page_size
++                for block in range(num_blocks):
++                    raw_offset = block * self._row_stride + worker_offset
++                    aligned_offset = (raw_offset // page_size) * page_size
++                    end = raw_offset + cpu_page_size
++                    aligned_length = end - aligned_offset
++                    self.mmap_obj.madvise(
++                        _MADV_POPULATE_WRITE, aligned_offset, aligned_length
++                    )
++                logger.debug(
++                    "MADV_POPULATE_WRITE loop: %d blocks in %.3f s",
++                    num_blocks,
++                    time.perf_counter() - _t0,
++                )
++            else:
++                # No rank — populate the entire shared region in one call.
++                _t0 = time.perf_counter()
++                self.mmap_obj.madvise(_MADV_POPULATE_WRITE, 0, self.total_size_bytes)
++                logger.debug(
++                    "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
++                )
+-                )
+-            logger.debug(
+-                "MADV_POPULATE_WRITE loop: %d blocks in %.3f s",
+-                num_blocks,
+-                time.perf_counter() - _t0,
+-            )
+-        else:
+-            # No rank — populate the entire shared region in one call.
+-            _t0 = time.perf_counter()
+-            self.mmap_obj.madvise(_MADV_POPULATE_WRITE, 0, self.total_size_bytes)
+-            logger.debug(
+-                "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
+-            )
+
+         self._base = torch.frombuffer(memoryview(self.mmap_obj), dtype=torch.int8)
+         self._views: list[torch.Tensor] = []

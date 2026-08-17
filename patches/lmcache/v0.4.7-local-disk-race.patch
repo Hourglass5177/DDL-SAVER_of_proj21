@@ -1,0 +1,23 @@
+diff --git a/lmcache/v1/storage_backend/local_disk_backend.py b/lmcache/v1/storage_backend/local_disk_backend.py
+--- a/lmcache/v1/storage_backend/local_disk_backend.py
++++ b/lmcache/v1/storage_backend/local_disk_backend.py
+@@ -319,6 +319,11 @@ class LocalDiskBackend(StorageBackendInterface):
+         """
+         assert memory_obj.tensor is not None
+ 
++        with self.disk_lock:
++            if key in self.dict:
++                self.cache_policy.update_on_hit(key, self.dict)
++                return None
++
+         # skip repeated save
+         if self.exists_in_put_tasks(key):
+             logger.debug(f"Put task for {key} is already in progress.")
+@@ -351,6 +356,7 @@ class LocalDiskBackend(StorageBackendInterface):
+                 self.cache_policy.update_on_put(key)
+ 
+         if not evict_success:
++            self.disk_worker.remove_put_task(key)
+             return None
+ 
+         memory_obj.ref_count_up()

@@ -7,11 +7,16 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_offload.base import ReqContext
+
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
 
 
 def _key(content: int, group: int = 0) -> bytes:
@@ -21,12 +26,31 @@ def _key(content: int, group: int = 0) -> bytes:
 class _VictimHook:
     admission_enabled = False
     victim_selection_enabled = True
+    victim_observation_enabled = False
     access_tracking_enabled = False
+    prefix_closure_tracking_enabled = False
 
     def __init__(self, alternate_handles=None) -> None:
         self.alternate_handles = alternate_handles
         self.prepared = []
         self.closed = []
+        self.censored = []
+        self.evicted = []
+        self.resets = []
+
+    def censor_native_victims(
+        self, request_id, candidate_count, reason
+    ) -> None:
+        self.censored.append((request_id, candidate_count, reason))
+
+    def evict_gpu_apc(self, key) -> None:
+        self.evicted.append(key)
+
+    def begin_gpu_apc_reset(self) -> None:
+        self.resets.append("begin")
+
+    def complete_gpu_apc_reset(self) -> None:
+        self.resets.append("complete")
 
     def prepare_native_victims(self, request_id, candidates, native):
         token = f"token-{request_id}"
@@ -46,7 +70,21 @@ class _VictimHook:
 class _FailVictimHook:
     admission_enabled = False
     victim_selection_enabled = True
+    victim_observation_enabled = False
     access_tracking_enabled = False
+    prefix_closure_tracking_enabled = False
+
+    def censor_native_victims(self, *_args, **_kwargs):
+        raise AssertionError("bounded native path unexpectedly censored")
+
+    def evict_gpu_apc(self, _key) -> None:
+        return None
+
+    def begin_gpu_apc_reset(self) -> None:
+        return None
+
+    def complete_gpu_apc_reset(self) -> None:
+        return None
 
     def prepare_native_victims(self, *_args, **_kwargs):
         raise AssertionError("native fast path called the dormant hook")
@@ -59,6 +97,11 @@ class _DormantVictimHook(_FailVictimHook):
     victim_selection_enabled = False
 
 
+class _ObservationHook(_VictimHook):
+    victim_selection_enabled = False
+    victim_observation_enabled = True
+
+
 def test_native_residency_probe_tracks_duplicate_blocks_until_last_evict() -> None:
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     blocks = pool.get_new_blocks(2)
@@ -66,12 +109,16 @@ def test_native_residency_probe_tracks_duplicate_blocks_until_last_evict() -> No
     for block in blocks:
         block.block_hash = key
         pool.cached_block_hash_to_block.insert(key, block)
+    hook = _VictimHook()
+    pool.set_gpu_apc_hook(hook)
 
     assert pool.is_gpu_apc_resident(key) is True
     pool.evict_blocks({blocks[0].block_id})
     assert pool.is_gpu_apc_resident(key) is True
+    assert hook.evicted == []
     pool.evict_blocks({blocks[1].block_id})
     assert pool.is_gpu_apc_resident(key) is False
+    assert hook.evicted == [key]
 
 
 def test_native_residency_probe_tracks_explicit_evict_and_reset() -> None:
@@ -81,6 +128,8 @@ def test_native_residency_probe_tracks_explicit_evict_and_reset() -> None:
     for block, key in zip(blocks, (evicted_key, reset_key)):
         block.block_hash = key
         pool.cached_block_hash_to_block.insert(key, block)
+    hook = _VictimHook()
+    pool.set_gpu_apc_hook(hook)
 
     pool.evict_blocks({blocks[0].block_id})
     assert pool.is_gpu_apc_resident(evicted_key) is False
@@ -88,6 +137,80 @@ def test_native_residency_probe_tracks_explicit_evict_and_reset() -> None:
     pool.free_blocks(blocks)
     assert pool.reset_prefix_cache() is True
     assert pool.is_gpu_apc_resident(reset_key) is False
+    assert hook.evicted == [evicted_key]
+    assert hook.resets == ["begin", "complete"]
+
+
+@pytest.mark.parametrize("candidate_count", (64, 65))
+def test_shadow_candidate_window_is_action_equivalent_and_bounded(
+    candidate_count: int,
+) -> None:
+    pool = BlockPool(
+        num_gpu_blocks=candidate_count + 2,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+    blocks = pool.get_new_blocks(candidate_count)
+    for content, block in enumerate(blocks, 1):
+        key = bytes([content]) * 16 + (0).to_bytes(4, "big")
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    hook = _ObservationHook()
+    pool.set_gpu_apc_hook(hook)
+
+    allocated = pool.get_new_blocks(candidate_count, "shadow-window")
+
+    assert allocated == blocks
+    if candidate_count == 64:
+        assert len(hook.prepared) == 1
+        assert hook.prepared[0][2] == tuple(range(64))
+        assert hook.censored == []
+    else:
+        assert hook.prepared == []
+        assert hook.censored == [
+            (
+                "shadow-window",
+                65,
+                "candidate_window_exceeded",
+            )
+        ]
+
+
+def test_external_lookup_hook_passes_exact_offsets_in_both_scan_orders() -> None:
+    class _Manager:
+        external_position_tracking_enabled = True
+
+        def __init__(self) -> None:
+            self.positions = []
+
+        def set_external_lookup_position(
+            self, request_id, key, relative_position
+        ) -> None:
+            self.positions.append((request_id, key, relative_position))
+
+        def lookup(self, _key, _context):
+            return True
+
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler.manager = _Manager()
+    context = ReqContext("authoritative")
+    repeated = _key(39)
+    keys = (_key(38), repeated, repeated)
+
+    assert scheduler._maximal_prefix_lookup(keys, context) == 3
+    assert scheduler.manager.positions == [
+        ("authoritative", keys[0], 0),
+        ("authoritative", repeated, 1),
+        ("authoritative", repeated, 2),
+    ]
+
+    scheduler.manager.positions.clear()
+    assert scheduler._sliding_window_lookup(keys, 2, context) == 3
+    assert scheduler.manager.positions == [
+        ("authoritative", repeated, 2),
+        ("authoritative", repeated, 1),
+    ]
 
 
 def test_no_hook_uses_native_path_before_window_allocation() -> None:
@@ -210,6 +333,145 @@ def test_hook_can_replace_native_victim_by_free_queue_handle() -> None:
     ]
 
 
+@pytest.mark.parametrize("blank_position", (0, 1, 2))
+def test_policy_logical_native_equivalence_preserves_blank_order_without_token(
+    blank_position: int,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    coordinator._step = 64
+    coordinator._recompute_cost_us = 100.0
+    coordinator._cpu_load_cost_us = 10.0
+    native_keys = iter((_key(60), _key(61)))
+    rows = []
+    for handle in range(3):
+        key = None if handle == blank_position else next(native_keys)
+        rows.append((handle, 100 + handle, key))
+        if key is not None:
+            coordinator.mark_cpu_resident(key, True)
+    extra = _key(62)
+    coordinator.mark_cpu_resident(extra, True)
+    rows.append((3, 103, extra))
+
+    token, alternate = coordinator.prepare_native_victims(
+        f"blank-{blank_position}", tuple(rows), (0, 1, 2)
+    )
+
+    assert token is None
+    assert alternate is None
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+
+
+def test_gpu_native_lru_application_keeps_regret2_feedback_token() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    first, second, tail = _key(78), _key(79), _key(80)
+    coordinator._state(first).reuse_count = 8
+    rows = (
+        (0, 200, first),
+        (1, 201, second),
+        (2, 202, tail),
+    )
+
+    token, alternate = coordinator.prepare_native_victims(
+        "native-lru-feedback", rows, (0,)
+    )
+
+    assert token is not None
+    assert alternate is None
+    coordinator.close_native_victims(
+        "native-lru-feedback", token, rows[:1], rows[:1]
+    )
+    assert coordinator.regret2_engine is not None
+    summary = coordinator.regret2_engine.state_summary()
+    assert summary["selected_pending"] == 0
+    assert summary["applied"] == 1
+
+
+@pytest.mark.parametrize("policy_mode", ("lru", "regret2"))
+def test_gpu_last_copy_victim_order_is_shared_by_both_arms(
+    policy_mode: str,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode=policy_mode,
+    )
+    unique, backed = _key(81), _key(82)
+    coordinator.mark_cpu_resident(backed, True)
+    rows = ((0, 210, unique), (1, 211, backed))
+
+    token, alternate = coordinator.prepare_native_victims(
+        "shared-last-copy", rows, (0,)
+    )
+
+    assert token is None
+    assert alternate == (1,)
+
+
+def test_policy_alternate_mapping_keeps_native_blank_in_physical_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    first, second, replacement, tail = (
+        _key(63),
+        _key(64),
+        _key(65),
+        _key(66),
+    )
+    rows = (
+        (0, 100, first),
+        (1, 101, None),
+        (2, 102, second),
+        (3, 103, replacement),
+        (4, 104, tail),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "select_regret2_eviction",
+        lambda *_args, **_kwargs: ((replacement, tail), None, "test"),
+    )
+
+    token, alternate = coordinator.prepare_native_victims(
+        "blank-alternate", rows, (0, 1, 2)
+    )
+
+    assert token is None
+    assert alternate == (3, 1, 4)
+
+
+@pytest.mark.parametrize(
+    "rows,native",
+    (
+        (((0, 100, _key(67)), (0, 101, _key(68))), (0,)),
+        (((0, 100, _key(67)), (1, 100, _key(68))), (0,)),
+        (((0, 100, _key(67)), (1, 101, _key(67))), (0,)),
+        (((0, 100, _key(67)), (1, 101, _key(68))), (1,)),
+    ),
+)
+def test_policy_invalid_native_mapping_fails_closed(
+    rows: tuple[tuple[int, int, bytes], ...],
+    native: tuple[int, ...],
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+
+    assert coordinator.prepare_native_victims(
+        "invalid-mapping", rows, native
+    ) == (None, None)
+    assert coordinator.regret2_engine is not None
+    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
+
+
 @pytest.mark.parametrize("handles", ((0, 0, 2), (-1, 1, 2), (0, 1, 9)))
 def test_invalid_alternate_handles_leave_allocator_unchanged(handles) -> None:
     pool = BlockPool(num_gpu_blocks=6, enable_caching=True, hash_block_size=16)
@@ -265,6 +527,9 @@ def test_blank_native_batch_does_not_call_or_scan_hook_window() -> None:
 
 
 def test_more_than_64_blocks_stays_entirely_native() -> None:
+    source = inspect.getsource(BlockPool.get_new_blocks)
+    assert "not 0 < num_blocks <= 64" in source
+    assert "len(window) < 64" in source
     pool = BlockPool(num_gpu_blocks=70, enable_caching=True, hash_block_size=16)
     blocks = pool.get_new_blocks(65)
     for index, block in enumerate(blocks):
@@ -284,7 +549,9 @@ def test_selective_admission_hook_keeps_only_admitted_complete_block() -> None:
     class AdmissionHook:
         admission_enabled = True
         victim_selection_enabled = False
+        victim_observation_enabled = False
         access_tracking_enabled = False
+        prefix_closure_tracking_enabled = False
 
         def __init__(self) -> None:
             self.candidates = None
@@ -329,7 +596,9 @@ def test_hit_access_is_staged_then_completed_explicitly() -> None:
     class AccessHook:
         admission_enabled = False
         victim_selection_enabled = False
+        victim_observation_enabled = False
         access_tracking_enabled = True
+        prefix_closure_tracking_enabled = False
 
         def __init__(self) -> None:
             self.staged = []
@@ -371,6 +640,86 @@ def test_hit_access_is_staged_then_completed_explicitly() -> None:
     assert hook.completed == [("lookup-owner", 2)]
 
 
+def test_shadow_access_uses_adapter_callbacks_without_live_feedback() -> None:
+    class ShadowAccessHook:
+        admission_enabled = False
+        victim_selection_enabled = False
+        victim_observation_enabled = False
+        access_tracking_enabled = False
+        prefix_closure_tracking_enabled = True
+
+        def __init__(self) -> None:
+            self.observed = []
+            self.completed = []
+
+        def stage_hits(self, *_args):
+            raise AssertionError("shadow-only hook entered live feedback")
+
+        def stage_new_blocks(self, *_args):
+            raise AssertionError("shadow-only hook staged live new blocks")
+
+        def complete_access(self, *_args):
+            raise AssertionError("shadow-only hook completed live feedback")
+
+        def observe_prefix_closure_access(self, request_id, candidates):
+            self.observed.append((request_id, tuple(candidates)))
+
+        def complete_prefix_closure_access(
+            self, request_id, completed_blocks
+        ):
+            self.completed.append((request_id, completed_blocks))
+
+    hook = ShadowAccessHook()
+    blocks = (KVCacheBlock(1), KVCacheBlock(2))
+    blocks[0].block_hash = _key(54)
+    blocks[1].block_hash = _key(55)
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.enable_caching = True
+    manager.log_stats = False
+    manager.block_pool = SimpleNamespace(gpu_apc_hook=hook)
+    manager.coordinator = SimpleNamespace(
+        find_longest_cache_hit=lambda _hashes, _max_length: (
+            (list(blocks),),
+            32,
+        )
+    )
+    manager.empty_kv_cache_blocks = KVCacheBlocks(((),))
+    request = SimpleNamespace(
+        request_id="shadow-owner",
+        skip_reading_prefix_cache=False,
+        num_tokens=33,
+        block_hashes=(),
+    )
+
+    manager.get_computed_blocks(request)
+    manager.complete_gpu_apc_access("shadow-owner", 2)
+
+    assert hook.observed == [
+        ("shadow-owner", ((0, _key(54)), (1, _key(55))))
+    ]
+    assert hook.completed == [("shadow-owner", 2)]
+
+    pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
+    new_blocks = pool.get_new_blocks(2)
+    pool.set_gpu_apc_hook(hook)
+    block_hashes = (bytes([56]) * 16, bytes([57]) * 16)
+    new_request = SimpleNamespace(
+        request_id="shadow-new-owner",
+        block_hashes=block_hashes,
+    )
+    with patch(
+        "vllm.v1.core.block_pool.make_block_hash_with_group_id",
+        side_effect=lambda block_hash, group_id: block_hash
+        + group_id.to_bytes(4, "big"),
+    ):
+        pool.cache_full_blocks(new_request, new_blocks, 0, 2, 16, 0)
+
+    assert hook.observed[-1] == (
+        "shadow-new-owner",
+        ((0, _key(56)), (1, _key(57))),
+    )
+
+
 def test_access_completion_runs_after_confirmed_model_output() -> None:
     schedule_source = inspect.getsource(Scheduler.schedule)
     update_source = inspect.getsource(Scheduler.update_from_output)
@@ -385,3 +734,50 @@ def test_access_completion_runs_after_confirmed_model_output() -> None:
     assert external_source.rindex(
         "self.kv_cache_manager.cache_blocks"
     ) < external_source.rindex("complete_gpu_apc_access")
+
+
+def test_allocate_failure_exposes_exact_current_shortfall() -> None:
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.max_model_len = 128
+    manager.empty_kv_cache_blocks = KVCacheBlocks(((),))
+    manager.block_pool = SimpleNamespace(get_num_free_blocks=lambda: 3)
+    manager.coordinator = SimpleNamespace(
+        remove_skipped_blocks=lambda *_args: None,
+        get_num_blocks_to_allocate=lambda **_kwargs: 7,
+    )
+    request = SimpleNamespace(
+        request_id="shortfall",
+        num_computed_tokens=0,
+        num_tokens=1,
+        active_kv_streaming=False,
+    )
+
+    assert manager.allocate_slots(request, 1) is None
+    assert manager.last_allocation_shortfall_blocks == 4
+
+
+def test_candidate_relief_counts_only_blocks_preemption_can_free_now() -> None:
+    exclusive = KVCacheBlock(1)
+    shared = KVCacheBlock(2)
+    null = KVCacheBlock(0, is_null=True)
+    exclusive.ref_cnt = 1
+    shared.ref_cnt = 2
+    null.ref_cnt = 1
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.coordinator = SimpleNamespace(
+        get_blocks=lambda _request_id: ([exclusive, shared, null],)
+    )
+
+    assert manager.get_num_releasable_blocks("victim") == 1
+
+
+def test_scheduler_closes_request_preemption_after_execution_and_fixes_index() -> None:
+    source = inspect.getsource(Scheduler.schedule)
+
+    assert "if victim_index < req_index" in source
+    assert source.index("if victim_index < req_index") < source.index(
+        "self._preempt_request"
+    )
+    assert source.index("self._preempt_request") < source.index(
+        "close_selection"
+    )

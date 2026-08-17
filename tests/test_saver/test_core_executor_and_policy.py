@@ -315,9 +315,9 @@ def test_eviction_shortfall_counts_only_exchangeable_complete_groups() -> None:
         "ssd_backed_safe_candidate_blocks": 1,
         "global_ssd_backed_safe_eligible_blocks": 2,
         "droppable_safe_candidate_blocks": 0,
-        "global_droppable_safe_eligible_blocks": 2,
+        "global_droppable_safe_eligible_blocks": 3,
         "retry_exhausted_safe_candidate_blocks": 0,
-        "global_retry_exhausted_safe_eligible_blocks": 1,
+        "global_retry_exhausted_safe_eligible_blocks": 0,
         "exchangeable_complete_blocks": 2,
         "global_exchangeable_complete_blocks": 2,
     }
@@ -514,6 +514,209 @@ def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
     assert offer.victim_keys == (window[0],)
     assert outside not in offer.victim_keys
     assert policy.pop_eviction_shortfall() is None
+
+
+def test_regret2_promotion_passes_native_safe_baseline_to_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(
+        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
+        coordinator,
+    )
+    unsafe = tuple(
+        _key(128 + index)
+        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW)
+    )
+    safe_outside_window = _key(250)
+    for index, key in enumerate((*unsafe, safe_outside_window)):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(unsafe)
+    captured: dict[str, tuple[bytes, ...]] = {}
+
+    def observe_baseline(baseline, *_args, **_kwargs):
+        captured["keys"] = baseline.physical_keys
+        return None
+
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        observe_baseline,
+    )
+    policy.stage_eviction_once("regret2-promotion", promotion=True)
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [safe_outside_window]
+    assert captured["keys"] == (safe_outside_window,)
+    assert all(key in policy.blocks for key in unsafe)
+    assert policy.pop_promotion_source_slot_offer() is None
+    assert policy.pop_eviction_shortfall() is None
+
+
+def test_regret2_cpu_baseline_comes_from_ordered_dict_not_resident_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    policy = SAVERAdvisoryCachePolicy(3, coordinator)
+    oldest, middle, newest = _key(247), _key(248), _key(249)
+    for index, key in enumerate((oldest, middle, newest)):
+        policy.insert(key, _block(index))
+    coordinator._state(oldest).reuse_count = 100
+    coordinator.refresh_resident("cpu", oldest)
+    captured: dict[str, tuple[bytes, ...]] = {}
+
+    def observe_baseline(baseline, *_args, **_kwargs):
+        captured["keys"] = baseline.physical_keys
+        return None
+
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        observe_baseline,
+    )
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [oldest]
+    assert captured["keys"] == (oldest,)
+
+
+def test_finish_feedback_scope_uses_complete_observed_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=1,
+        policy_mode="regret2",
+    )
+    engine = coordinator.regret2_engine
+    assert engine is not None
+    scopes: list[int | None] = []
+    finish = engine.finish_request
+
+    def capture_scope(request_id: str, **kwargs):
+        scopes.append(kwargs.get("prefix_scope_blocks"))
+        return finish(request_id, **kwargs)
+
+    monkeypatch.setattr(engine, "finish_request", capture_scope)
+    first, second, recomputed = _key(252), _key(253), _key(254)
+    coordinator.touch((first, second, recomputed))
+
+    coordinator.stage_new_blocks(
+        "history-is-not-source",
+        ((0, first), (1, second), (2, recomputed)),
+    )
+    coordinator.complete_access("history-is-not-source", 3)
+    coordinator.finish_request("history-is-not-source")
+
+    coordinator.stage_hits("physical-prefix", ((0, first),))
+    coordinator.complete_access("physical-prefix", 1)
+    coordinator.observe_external_load_feedback(
+        (second,),
+        "physical-prefix",
+        {second: {"source": "cpu_primary"}},
+        {second: 1},
+    )
+    coordinator.stage_new_blocks("physical-prefix", ((2, recomputed),))
+    coordinator.complete_access("physical-prefix", 1)
+    coordinator.finish_request("physical-prefix")
+
+    assert scopes == [3, 3]
+
+
+def test_destructive_promotion_rejects_when_no_cold_one_shot_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    victims = (_key(251), _key(252))
+    for index, key in enumerate(victims):
+        policy.insert(key, _block(index))
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_cold_last_copy",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        lambda *_args, **_kwargs: pytest.fail(
+            "irreversible promotion must not use online expert arbitration"
+        ),
+    )
+    policy.stage_eviction_once(
+        "destructive-disagreement",
+        promotion=True,
+        destructive_promotion=True,
+    )
+
+    assert policy.evict(2, set()) is None
+    assert tuple(policy.blocks) == victims
+
+
+def test_sleeping_regret2_expert_yields_to_cpu_lru(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+    )
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    oldest, newest = _key(254), _key(255)
+    policy.insert(oldest, _block(0))
+    policy.insert(newest, _block(1))
+    monkeypatch.setattr(
+        coordinator,
+        "select_indexed_regret2_eviction",
+        lambda *_args, **_kwargs: None,
+    )
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [oldest]
+    assert tuple(policy.blocks) == (newest,)
+
+
+def test_destructive_promotion_selects_cold_one_shot_before_reused_group() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    reused, cold = _key(253), _key(254)
+    coordinator._state(reused).reuse_count = 1
+    policy.insert(reused, _block(0))
+    policy.insert(cold, _block(1))
+    policy.stage_eviction_once(
+        "destructive-cold",
+        promotion=True,
+        destructive_promotion=True,
+    )
+
+    victims = policy.evict(1, set())
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == [cold]
+    assert reused in policy.blocks
 
 
 def test_active_chain_promotion_offers_lru_victim_without_ranking_unsafe(
@@ -869,6 +1072,59 @@ def test_adaptive_store_frontier_expands_on_second_request() -> None:
     assert second[keys[1]].admit is True
 
 
+def test_adaptive_store_frontier_starts_after_initial_gpu_prefix() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        store_admission_mode="adaptive",
+        store_probation_tokens=16 * 64,
+        store_frontier_growth_factor=4,
+    )
+    large_request = tuple(_key(100 + index) for index in range(93))
+    coordinator.observe_request(large_request, "cold-large")
+    cold = coordinator.decide_store_prefix(large_request, req_id="cold-large")
+    assert sum(decision.admit for decision in cold.values()) == 64
+    assert all(not cold[key].admit for key in large_request[64:])
+    coordinator.finish_request("cold-large")
+
+    prefix = tuple(_key(index) for index in range(64))
+    suffix = tuple(_key(64 + index) for index in range(29))
+    coordinator.observe_request(prefix, "prime")
+    prime = coordinator.decide_store_prefix(prefix, req_id="prime")
+    assert all(decision.admit for decision in prime.values())
+    coordinator.finish_request("prime")
+
+    coordinator.record_initial_gpu_prefix("growth", 64)
+    full_request = (*prefix, *suffix)
+    coordinator.observe_request(full_request, "growth")
+    growth = coordinator.decide_store_prefix(full_request, req_id="growth")
+
+    assert all(growth[key].admit for key in suffix)
+    assert [coordinator.snapshot(key).token_start for key in suffix] == [
+        16 * position for position in range(64, 93)
+    ]
+
+
+def test_adaptive_store_frontier_keeps_absolute_limit_without_initial_prefix() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        store_admission_mode="adaptive",
+        store_probation_tokens=16 * 64,
+        store_frontier_growth_factor=4,
+    )
+    prefix = tuple(_key(120 + index) for index in range(64))
+    suffix = tuple(_key(184 + index) for index in range(29))
+    coordinator.observe_request(prefix, "prefix")
+    coordinator.finish_request("prefix")
+
+    full_request = (*prefix, *suffix)
+    coordinator.observe_request(full_request, "unmarked")
+    decisions = coordinator.decide_store_prefix(full_request, req_id="unmarked")
+
+    assert all(not decisions[key].admit for key in suffix)
+
+
 def test_backing_reserve_counts_backed_and_inflight_cpu_blocks() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16, policy_mode="lru", ssd_enabled=True
@@ -896,10 +1152,61 @@ def test_successful_backing_can_be_evicted_and_staged_again() -> None:
         coordinator.request_urgent_backing((key,))
         assert coordinator.should_schedule_backing(key) is True
         coordinator.mark_ssd_pending(key)
+        coordinator.request_urgent_backing((key,))
+        assert coordinator.urgent_backing_keys() == (key,)
+        assert coordinator.should_schedule_backing(key) is False
         coordinator.mark_ssd_result(key, success=True)
+        assert coordinator.urgent_backing_keys() == ()
         coordinator.mark_ssd_absent(key)
 
     assert coordinator._states[key].ssd_backing_attempts == 0
     coordinator.request_urgent_backing((key,))
     assert coordinator.should_schedule_backing(key) is True
     assert coordinator.can_evict_without_backing(key) is False
+
+
+@pytest.mark.parametrize("terminal", ("failure", "cancel", "resource_skip"))
+def test_urgent_backing_retries_failures_until_limit(terminal: str) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_retry_limit=2,
+    )
+    key = _key(44)
+    coordinator.mark_cpu_resident(key, True)
+    coordinator.request_urgent_backing((key,))
+
+    for attempt in range(2):
+        coordinator.mark_ssd_pending(key)
+        assert coordinator.urgent_backing_keys() == (key,)
+        assert coordinator.should_schedule_backing(key) is False
+        if terminal == "failure":
+            coordinator.mark_ssd_result(key, success=False)
+        elif terminal == "cancel":
+            coordinator.mark_ssd_cancelled(key)
+        else:
+            coordinator.mark_ssd_skipped(key, reason="write_backpressure")
+        assert coordinator._states[key].ssd_backing_attempts == attempt + 1
+        assert coordinator.urgent_backing_keys() == (
+            (key,) if attempt == 0 else ()
+        )
+
+    assert coordinator.should_schedule_backing(key) is False
+
+
+def test_urgent_backing_is_removed_with_cpu_content() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    policy = SAVERAdvisoryCachePolicy(1, coordinator)
+    key = _key(45)
+    policy.insert(key, _block(0))
+    coordinator.request_urgent_backing((key,))
+
+    policy.remove(key)
+
+    assert coordinator.urgent_backing_keys() == ()
+    assert coordinator.should_persist(key) is False

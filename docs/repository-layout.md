@@ -2,19 +2,27 @@
 
 | 路径 | 用途 |
 |---|---|
-| `src/integration/vllm/offloading/` | OffloadingSpec、CPU/SSD manager、策略 adapter、I/O 与事件 |
-| `src/saver/engine/` | chain survival、regret2在线专家、逻辑resident index与tier exchange |
-| `src/runtime/native_runner.py` | canonical 原生服务、arrival replay、结果与物理指标 |
-| `src/runtime/competition_metrics.py` | 容量/RPS 边界、SLO goodput 与比赛汇总 |
-| `src/runtime/prefix_reuse_metrics.py` | 连续 prefix / scatter reducer |
-| `experiments/run_competition_metrics.py` | 只编排同一 native runner 的固定点和正式边界 |
-| `experiments/workload_generation/` | parent-chain IR 与 canonical tokenizer 物化 |
-| `patches/vllm/` | 锁定 vLLM 版本的最窄 GPU APC hook 补丁 |
-| `tests/test_saver/` | 当前活跃状态机的聚焦测试 |
-| `docs/contest/` | 比赛原始材料 |
+| `src/integration/vllm/offloading/` | OffloadingSpec、CPU/SSD manager、策略 adapter、生命周期与原始事件 |
+| `src/saver/engine/` | LRU/Regret2 专家、expected recovery、逻辑 resident index 与 tier 事务 |
+| `src/runtime/native_runner.py` | 单点 canonical 原生服务、arrival replay、formal event barrier、结果封存 |
+| `src/runtime/native_profile.py` | 从注册 workload/模型/环境构造和复核 common runtime profile |
+| `src/runtime/registered_workload.py` | 代码重生成注册 point，并绑定 trace/manifest/event identity |
+| `src/runtime/native_inputs.py` | 输入 snapshot、注册 workload 与直接对象比较 |
+| `src/runtime/benchmark_arms.py` | `lru`、`regret2_two` 的唯一 arm registry |
+| `src/runtime/business_matrix.py` | 8+2 × 10 点 × 两臂计划与直接字段 resume |
+| `src/runtime/scenario_scorecard.py` | 逐场景五指标 scorecard、连续容量边界与 raw recomputation |
+| `src/runtime/native_diagnostics.py` | 单次 native run 的延迟与 GPU hook 辅助诊断 |
+| `src/runtime/workload_identity.py` | tokenizer/APC/data-plane 精确身份与高基数落盘聚合 |
+| `experiments/run_business_benchmark.py` | 唯一 business matrix driver；scratch、执行顺序、pin 和 scorecard |
+| `experiments/workload_generation/business_*.py` | 8+2 注册 IR、拓扑、压力注入、容量轴与 compiler |
+| `experiments/workload_generation/materialize.py` | v3 canonical tokenizer 物化与流式 event 输出 |
+| `experiments/traces/README.md` | trace 生成、输入 bytes 和 formal/probe 边界说明 |
+| `patches/vllm/` | 锁定 vLLM 版本的窄 GPU APC hook 补丁 |
+| `tests/test_saver/` | 当前 runtime、矩阵、scorecard 与数据面的聚焦测试 |
+| `docs/benchmark-evidence.md` | 正式输入、事件、运行记录与原始指标重算合同 |
+| `docs/business-workloads.md` | 8+2 场景、五指标、10 点容量轴与矩阵命令 |
 
-工作树不保存 legacy、archive、analysis、handoff、可再生结果、模型或临时日志；历史过程由 Git 保存。
-`AGENTS.md` 与 `CLAUDE.md` 是忽略的本地协作规范。
+结果、模型、临时 workload 和 scratch 不提交到仓库；矩阵 output root 必须位于仓库外。新增代码应归入
+上述所有权，不创建第二套 runner、catalog、profile、payload store 或 scorecard authority。
 
-新增代码应进入上述现有所有权，不创建第二套 runner、catalog、payload store、策略 adapter 或指标
-authority。GPU hook 的 vLLM 补丁单独放在明确的 vendor/patch 边界，避免把整份上游源码混入主包。
+active-KV 是独立 +1 赛道，不作为 business matrix 的隐藏 arm、场景或容量倍率。
