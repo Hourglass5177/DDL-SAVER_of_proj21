@@ -10,6 +10,10 @@
     "shared-prefix-fanout",
     "mixed-production"
   ],
+  "guardrail_order": [
+    "guardrail-symmetric",
+    "guardrail-seeded-no-reuse"
+  ],
   "system_order": [
     "saver",
     "lmcache",
@@ -1636,8 +1640,451 @@
       "capacity_reference_blocks": 160,
       "capacity_reference_kind": "gpu_physical_capacity_anchor",
       "capacity_reference": "vllm_apc"
+    },
+    "guardrail-symmetric": {
+      "label": "Symmetric LRU-friendly guardrail",
+      "short_label": "Symmetric",
+      "systems": {
+        "saver": {
+          "status": "qualified",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": 0.24661452785977298,
+          "throughput_tokens_per_second": 4381.665599198643,
+          "mean_ttft_ms": 315.7966888451483,
+          "external_access_latency_us": 938.4933839435049,
+          "cpu_cores_mean": 0.7701534511523782,
+          "rss_peak_bytes": 4864704512,
+          "gpu_memory_peak_bytes": 9686745088,
+          "ssd_allocated_peak_bytes": 528498688,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.25972415930574927,
+              "throughput_tokens_per_second": 4516.591685371464,
+              "mean_ttft_ms": 340.2320043014532
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.28408495018353436,
+              "throughput_tokens_per_second": 4407.950122296478,
+              "mean_ttft_ms": 285.7119732249815
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.2292169958789257,
+              "throughput_tokens_per_second": 4373.542144954085,
+              "mean_ttft_ms": 327.6222301957508
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.22208455939290692,
+              "throughput_tokens_per_second": 4516.55833531716,
+              "mean_ttft_ms": 346.722667359493
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.22966326144532728,
+              "throughput_tokens_per_second": 4421.349535913077,
+              "mean_ttft_ms": 312.790208734158
+            }
+          ],
+          "effective_context_boundary_blocks": null,
+          "effective_context_factor": null
+        },
+        "lmcache": {
+          "status": "qualified",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": 0.25686984571376403,
+          "throughput_tokens_per_second": 4381.685564982663,
+          "mean_ttft_ms": 401.72121356939897,
+          "external_access_latency_us": null,
+          "cpu_cores_mean": 0.9410136644564295,
+          "rss_peak_bytes": 4273348608,
+          "gpu_memory_peak_bytes": 9642704896,
+          "ssd_allocated_peak_bytes": 562040832,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.26065395939872926,
+              "throughput_tokens_per_second": 4502.1614721728065,
+              "mean_ttft_ms": 409.94150260124695
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.25026219192448873,
+              "throughput_tokens_per_second": 4403.554505525488,
+              "mean_ttft_ms": 404.20422349125147
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.2502486855193975,
+              "throughput_tokens_per_second": 4379.405385181907,
+              "mean_ttft_ms": 406.11585245157283
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.2735016261421713,
+              "throughput_tokens_per_second": 4503.4360037383185,
+              "mean_ttft_ms": 441.7054361071099
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.25028376844494893,
+              "throughput_tokens_per_second": 4416.823242418969,
+              "mean_ttft_ms": 393.51976333806914
+            }
+          ],
+          "effective_context_boundary_blocks": null,
+          "effective_context_factor": null
+        },
+        "native": {
+          "status": "qualified",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": 0.0,
+          "throughput_tokens_per_second": 4381.627338383127,
+          "mean_ttft_ms": 440.8772943855729,
+          "external_access_latency_us": null,
+          "cpu_cores_mean": 0.7164000059786411,
+          "rss_peak_bytes": 3826860032,
+          "gpu_memory_peak_bytes": 9537847296,
+          "ssd_allocated_peak_bytes": 0,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.0,
+              "throughput_tokens_per_second": 4472.75575898398,
+              "mean_ttft_ms": 455.4813160899688
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.0,
+              "throughput_tokens_per_second": 4405.953784068948,
+              "mean_ttft_ms": 442.00809282752186
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.0,
+              "throughput_tokens_per_second": 4379.373561260177,
+              "mean_ttft_ms": 448.8681675322975
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.0,
+              "throughput_tokens_per_second": 4474.193613305035,
+              "mean_ttft_ms": 457.57969129322606
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.0,
+              "throughput_tokens_per_second": 4420.477824614903,
+              "mean_ttft_ms": 439.906621672627
+            }
+          ],
+          "effective_context_boundary_blocks": null,
+          "effective_context_factor": null
+        },
+        "vllm_apc": {
+          "status": "qualified",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": 0.2502662730896808,
+          "throughput_tokens_per_second": 4381.5612156950365,
+          "mean_ttft_ms": 287.0908198726829,
+          "external_access_latency_us": null,
+          "cpu_cores_mean": 0.5601157408427723,
+          "rss_peak_bytes": 3807281152,
+          "gpu_memory_peak_bytes": 9615441920,
+          "ssd_allocated_peak_bytes": 0,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.2502711916937858,
+              "throughput_tokens_per_second": 4518.366635675482,
+              "mean_ttft_ms": 299.95875345035034
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.25026219192448873,
+              "throughput_tokens_per_second": 4408.484465199535,
+              "mean_ttft_ms": 286.7392010628604
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.2502486855193975,
+              "throughput_tokens_per_second": 4379.230530944371,
+              "mean_ttft_ms": 295.67728880792856
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.2502710236952145,
+              "throughput_tokens_per_second": 4520.994584537042,
+              "mean_ttft_ms": 302.127980500121
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 704,
+              "cache_hit_rate": 0.25028376844494893,
+              "throughput_tokens_per_second": 4423.837911468273,
+              "mean_ttft_ms": 286.52054382902054
+            }
+          ],
+          "effective_context_boundary_blocks": 160,
+          "effective_context_factor": 1.0
+        }
+      },
+      "capacity_reference_blocks": 160,
+      "capacity_reference_kind": "gpu_physical_capacity_anchor",
+      "capacity_reference": "vllm_apc"
+    },
+    "guardrail-seeded-no-reuse": {
+      "label": "Seeded no-reuse guardrail",
+      "short_label": "No reuse",
+      "systems": {
+        "saver": {
+          "status": "overhead-only",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": null,
+          "throughput_tokens_per_second": 252.10468904486567,
+          "mean_ttft_ms": 14.57192400819622,
+          "external_access_latency_us": null,
+          "cpu_cores_mean": 0.8546690000975233,
+          "rss_peak_bytes": 4273844224,
+          "gpu_memory_peak_bytes": 9458155520,
+          "ssd_allocated_peak_bytes": 0,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.5115446245488,
+              "mean_ttft_ms": 17.34245809811083
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.46311064656433,
+              "mean_ttft_ms": 17.014683625445915
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.4842420255814,
+              "mean_ttft_ms": 14.59633931517601
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.52999647949767,
+              "mean_ttft_ms": 14.64876529167999
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.65763220412472,
+              "mean_ttft_ms": 15.058826872458061
+            }
+          ],
+          "effective_context_boundary_blocks": null,
+          "effective_context_factor": null
+        },
+        "lmcache": {
+          "status": "overhead-only",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": null,
+          "throughput_tokens_per_second": 252.10531619322782,
+          "mean_ttft_ms": 13.758137238910422,
+          "external_access_latency_us": null,
+          "cpu_cores_mean": 0.8499940114101887,
+          "rss_peak_bytes": 4290887680,
+          "gpu_memory_peak_bytes": 9500098560,
+          "ssd_allocated_peak_bytes": 0,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.5459875406034,
+              "mean_ttft_ms": 15.36232496357777
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.45782576376234,
+              "mean_ttft_ms": 13.557699150764025
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.4941112110929,
+              "mean_ttft_ms": 14.930747263133526
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.5375499554044,
+              "mean_ttft_ms": 15.25032277303663
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.66225079130683,
+              "mean_ttft_ms": 14.974821069174343
+            }
+          ],
+          "effective_context_boundary_blocks": null,
+          "effective_context_factor": null
+        },
+        "native": {
+          "status": "overhead-only",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": null,
+          "throughput_tokens_per_second": 252.11036738333087,
+          "mean_ttft_ms": 13.042485151672736,
+          "external_access_latency_us": null,
+          "cpu_cores_mean": 0.8459327383102767,
+          "rss_peak_bytes": 3822575616,
+          "gpu_memory_peak_bytes": 9458155520,
+          "ssd_allocated_peak_bytes": 0,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.56470561929555,
+              "mean_ttft_ms": 13.162948987023396
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.4797658280722,
+              "mean_ttft_ms": 13.965687657204958
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.5188376717802,
+              "mean_ttft_ms": 13.781503067972759
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.5546801723278,
+              "mean_ttft_ms": 13.830930307846177
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.70585148436857,
+              "mean_ttft_ms": 13.461454564498531
+            }
+          ],
+          "effective_context_boundary_blocks": null,
+          "effective_context_factor": null
+        },
+        "vllm_apc": {
+          "status": "overhead-only",
+          "successful_requests": 800,
+          "scored_requests": 560,
+          "cache_hit_rate": null,
+          "throughput_tokens_per_second": 252.10639808211366,
+          "mean_ttft_ms": 14.497410943731666,
+          "external_access_latency_us": null,
+          "cpu_cores_mean": 0.8519293316440274,
+          "rss_peak_bytes": 3811155968,
+          "gpu_memory_peak_bytes": 9458155520,
+          "ssd_allocated_peak_bytes": 0,
+          "gpu_capacity_blocks": 160,
+          "windows": [
+            {
+              "window_id": "w02",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.53478263629754,
+              "mean_ttft_ms": 16.80737164887515
+            },
+            {
+              "window_id": "w03",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.46002618895457,
+              "mean_ttft_ms": 14.592191118460436
+            },
+            {
+              "window_id": "w04",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.50493334101554,
+              "mean_ttft_ms": 14.220014330931008
+            },
+            {
+              "window_id": "w05",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.52761648707343,
+              "mean_ttft_ms": 14.239967275749553
+            },
+            {
+              "window_id": "w06",
+              "working_set_blocks": 0,
+              "cache_hit_rate": null,
+              "throughput_tokens_per_second": 252.66744261358426,
+              "mean_ttft_ms": 14.920377648539013
+            }
+          ],
+          "effective_context_boundary_blocks": 160,
+          "effective_context_factor": 1.0
+        }
+      },
+      "capacity_reference_blocks": 160,
+      "capacity_reference_kind": "gpu_physical_capacity_anchor",
+      "capacity_reference": "vllm_apc"
     }
   },
-  "qualified_result_count": 29,
-  "expected_result_count": 32
+  "qualified_result_count": 33,
+  "observed_result_count": 37,
+  "expected_result_count": 40
 }

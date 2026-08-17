@@ -103,9 +103,30 @@ def _available_count(summary: dict) -> tuple[int, int]:
     saver = 0
     for scenario in summary["scenarios"].values():
         systems = scenario["systems"]
-        total += sum(item.get("status") == "qualified" for item in systems.values())
-        saver += int(systems.get("saver", {}).get("status") == "qualified")
+        total += sum(
+            item.get("status") in {"qualified", "overhead-only"}
+            for item in systems.values()
+        )
+        saver += int(
+            systems.get("saver", {}).get("status")
+            in {"qualified", "overhead-only"}
+        )
     return saver, total
+
+
+def _find_slide(prs: Presentation, text: str):
+    for slide in prs.slides:
+        if any(text in getattr(shape, "text", "") for shape in slide.shapes):
+            return slide
+    return None
+
+
+def _renumber(prs: Presentation) -> None:
+    _set_text(prs.slides[1].shapes[25], f"26—{len(prs.slides):02d}")
+    for index, slide in enumerate(prs.slides, start=1):
+        for shape in slide.shapes:
+            if shape.top > Inches(6.3) and getattr(shape, "text", "").isdigit():
+                _set_text(shape, f"{index:02d}", 10, MUTED)
 
 
 def main() -> int:
@@ -121,8 +142,8 @@ def main() -> int:
     rows = (
         ("实验平台", "4 × RTX 5090D 32GB；Qwen3-4B；vLLM 0.23.0"),
         ("容量配置", "GPU / CPU / SSD = 160 / 192 / 224 blocks；每场 800 requests"),
-        ("系统矩阵", f"SAVER、LMCache、Native、vLLM-APC；已获得 {total_count} 条合格结果"),
-        ("报告原则", f"SAVER {saver_count}/8 场；逐场展示绝对值与 N/A，不跨场景平均"),
+        ("系统矩阵", f"8+2 × 4 系统；已获得 {total_count}/40 条可报告结果"),
+        ("报告原则", f"SAVER 共 {saver_count}/10 场；no-reuse 仅报告开销，不跨场景平均"),
     )
     for index, (left, right) in enumerate(rows):
         _set_text(evidence.shapes[8 + index * 2], left)
@@ -142,6 +163,33 @@ def main() -> int:
     _picture(performance, args.figures / "throughput.png", 0.55, 1.38, 6.15, 4.85)
     _picture(performance, args.figures / "mean-ttft.png", 6.72, 1.38, 6.02, 4.85)
 
+    if len(prs.slides) > 31:
+        guardrail = _find_slide(prs, "退化护栏：无信息差与无复用")
+        if guardrail is None:
+            before = _find_slide(prs, "请求抢占：集合规划降低无效重算") or prs.slides[-1]
+            slide = _new_slide(prs, "退化护栏：无信息差与无复用", "27 · PERFORMANCE GUARDRAILS")
+            _picture(slide, args.figures / "guardrail-overhead.png", 1.15, 1.30, 10.9, 5.65)
+            _move_before(prs, slide, before)
+            guardrail = slide
+        for title, kicker in (
+            ("退化护栏：无信息差与无复用", "27 · PERFORMANCE GUARDRAILS"),
+            ("请求抢占：集合规划降低无效重算", "28 · PREEMPTION-AWARE SET PLANNING"),
+            ("两个有效上下文指标必须分开", "29 · EFFECTIVE CONTEXT"),
+            ("总结与展望", "30 · CONCLUSION"),
+        ):
+            slide = _find_slide(prs, title)
+            if slide is not None:
+                shape_index = 3 if title == "总结与展望" else 2
+                _set_text(slide.shapes[shape_index], kicker)
+                if title != "总结与展望" and len(slide.shapes) > 3:
+                    duplicate = slide.shapes[3]
+                    if getattr(duplicate, "text", "") == kicker:
+                        duplicate._element.getparent().remove(duplicate._element)
+        _renumber(prs)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        prs.save(args.output)
+        return 0
+
     conclusion = prs.slides[-1]
     additions = []
     slide = _new_slide(prs, "外部访问延迟与资源占用", "25 · COST OF HIERARCHICAL REUSE")
@@ -154,7 +202,11 @@ def main() -> int:
     _picture(slide, args.figures / "saver-relative-gain.png", 7.87, 1.30, 4.98, 5.55)
     additions.append(slide)
 
-    slide = _new_slide(prs, "请求抢占：集合规划降低无效重算", "27 · PREEMPTION-AWARE SET PLANNING")
+    slide = _new_slide(prs, "退化护栏：无信息差与无复用", "27 · PERFORMANCE GUARDRAILS")
+    _picture(slide, args.figures / "guardrail-overhead.png", 1.15, 1.30, 10.9, 5.65)
+    additions.append(slide)
+
+    slide = _new_slide(prs, "请求抢占：集合规划降低无效重算", "28 · PREEMPTION-AWARE SET PLANNING")
     _picture(slide, args.figures / "preemption-strategy.png", 0.68, 1.36, 8.0, 5.25)
     _text(slide, 9.0, 1.65, 3.35, 0.65, "总重算量", 16, MUTED, True)
     _text(slide, 9.0, 2.20, 3.35, 0.70, "7811 → 6445", 28, TEAL, True)
@@ -164,7 +216,7 @@ def main() -> int:
     _text(slide, 9.0, 5.46, 3.35, 0.66, "Agent：4460 → 2149 tokens", 16, TEAL, True)
     additions.append(slide)
 
-    slide = _new_slide(prs, "两个有效上下文指标必须分开", "28 · EFFECTIVE CONTEXT")
+    slide = _new_slide(prs, "两个有效上下文指标必须分开", "29 · EFFECTIVE CONTEXT")
     _text(slide, 0.85, 1.65, 5.65, 0.55, "跨请求有效上下文扩展倍数", 22, TEAL, True)
     _text(slide, 0.85, 2.30, 5.65, 1.05, "同场景最大合格 reusable WSS\n÷ GPU-only vLLM APC 边界", 19, INK, True)
     _text(slide, 0.85, 3.68, 5.65, 1.10, "Progressive trace 一次覆盖从 GPU 内\n到三级容量与 overflow 的完整压力轴", 16, MUTED)
@@ -182,11 +234,7 @@ def main() -> int:
     _set_text(conclusion.shapes[10], "评测能力\n8+2 场景 + Progressive WSS\n真实物理事件")
     _set_text(conclusion.shapes[11], "证据边界：单模型、单卡 5090D、固定 tier geometry；失败与 N/A 不用跨场景平均掩盖。")
 
-    _set_text(prs.slides[1].shapes[25], f"26—{len(prs.slides):02d}")
-    for index, slide in enumerate(prs.slides, start=1):
-        for shape in slide.shapes:
-            if shape.top > Inches(6.3) and getattr(shape, "text", "").isdigit():
-                _set_text(shape, f"{index:02d}", 10, MUTED)
+    _renumber(prs)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     prs.save(args.output)
     return 0

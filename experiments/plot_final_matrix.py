@@ -210,10 +210,46 @@ def _preemption_strategy(output: Path) -> None:
     plt.close(fig)
 
 
+def _guardrails(data: dict, scenarios: list[str], output: Path) -> None:
+    fields = (
+        ("cache_hit_rate", "Continuous physical reuse (%)", 100.0),
+        ("throughput_tokens_per_second", "Total-token throughput (tok/s)", 1.0),
+        ("mean_ttft_ms", "Mean TTFT (ms)", 1.0),
+        ("rss_peak_bytes", "Peak RSS (GiB)", 1 / 2**30),
+    )
+    x = np.arange(len(scenarios))
+    width = 0.19
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.2))
+    for ax, (metric, title, scale) in zip(axes.flat, fields, strict=True):
+        for index, system in enumerate(SYSTEMS):
+            values = [
+                _value(data, scenario, system, metric) * scale
+                for scenario in scenarios
+            ]
+            ax.bar(
+                x + (index - 1.5) * width,
+                values,
+                width,
+                color=COLORS[system],
+                label=LABELS[system],
+            )
+        ax.set_xticks(
+            x,
+            [data["scenarios"][item]["short_label"] for item in scenarios],
+        )
+        ax.set_title(title)
+    axes[0, 0].legend(ncol=4, frameon=False, fontsize=8)
+    fig.suptitle("LRU-friendly and no-reuse guardrails", y=1.01)
+    fig.tight_layout()
+    fig.savefig(output, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main() -> int:
     args = _args()
     data = json.loads(args.input.read_text(encoding="utf-8"))
     scenarios = list(data["scenario_order"])
+    guardrails = list(data.get("guardrail_order", ()))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     _style()
     _grouped_bars(data, scenarios, "cache_hit_rate", "Continuous physical reuse (%)", "Cache hit rate by business scenario", args.output_dir / "cache-hit-rate.png", 100)
@@ -225,6 +261,8 @@ def main() -> int:
     _progressive(data, scenarios, args.output_dir / "progressive-pressure.png")
     _gain_heatmap(data, scenarios, args.output_dir / "saver-relative-gain.png")
     _preemption_strategy(args.output_dir / "preemption-strategy.png")
+    if guardrails:
+        _guardrails(data, guardrails, args.output_dir / "guardrail-overhead.png")
     return 0
 
 
