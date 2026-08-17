@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Iterator
 from typing import Any
 
@@ -69,8 +68,8 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.prefix_closure_mode = str(
             self.extra_config.get("prefix_closure_mode", "off")
         ).lower()
-        if self.prefix_closure_mode not in {"off", "shadow", "online"}:
-            raise ValueError("prefix_closure_mode must be off, shadow or online")
+        if self.prefix_closure_mode not in {"off", "online"}:
+            raise ValueError("prefix_closure_mode must be off or online")
         self.request_preemption_policy = str(
             self.extra_config.get("request_preemption_policy", "native")
         ).lower()
@@ -102,174 +101,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(
             self.extra_config.get("policy_mode", "chain")
         ).lower()
-        configured_regret2_experts = self.extra_config.get("regret2_experts")
-        self.regret2_experts = (
-            None
-            if configured_regret2_experts is None
-            else tuple(configured_regret2_experts)
-        )
-        self.regret2_selection_semantics = str(
-            self.extra_config.get("regret2_selection_semantics", "v2")
-        ).lower()
-        self.regret2_loss_semantics = str(
-            self.extra_config.get(
-                "regret2_loss_semantics", "recovery_cost_v2"
-            )
-        ).lower()
-        if self.regret2_loss_semantics not in {
-            "recovery_cost_v2",
-            "physical_hit_cost_v3",
-            "continuous_prefix_v1",
-        }:
-            raise ValueError(
-                "regret2_loss_semantics must be recovery_cost_v2, "
-                "physical_hit_cost_v3 or continuous_prefix_v1"
-            )
-        if (
-            self.regret2_loss_semantics == "physical_hit_cost_v3"
-            and self.regret2_selection_semantics != "v2"
-        ):
-            raise ValueError(
-                "physical_hit_cost_v3 requires regret2_selection_semantics=v2"
-            )
-        raw_third_expert_prior = self.extra_config.get(
-            "regret2_third_expert_prior", 0.0
-        )
-        if isinstance(raw_third_expert_prior, bool) or not isinstance(
-            raw_third_expert_prior, (int, float)
-        ):
-            raise TypeError("regret2_third_expert_prior must be numeric")
-        self.regret2_third_expert_prior = float(raw_third_expert_prior)
-        if (
-            not math.isfinite(self.regret2_third_expert_prior)
-            or not 0.0 <= self.regret2_third_expert_prior <= 8.0
-        ):
-            raise ValueError("regret2_third_expert_prior must be in [0, 8]")
         self.regret2_hot_path_profiling = bool(
             self.extra_config.get("regret2_hot_path_profiling", False)
         )
-        legacy_shadow = bool(
-            self.extra_config.get("expected_recovery_shadow", False)
-        )
-        configured_recovery_mode = self.extra_config.get(
-            "expected_recovery_mode"
-        )
-        self.expected_recovery_mode = str(
-            configured_recovery_mode
-            if configured_recovery_mode is not None
-            else "shadow" if legacy_shadow else "off"
-        ).lower()
-        if self.expected_recovery_mode not in {
-            "off",
-            "shadow",
-            "plan_only",
-            "online",
-            "direct",
-        }:
-            raise ValueError(
-                "expected_recovery_mode must be off, shadow, plan_only, online or direct"
-            )
-        configured_direct_tiers = self.extra_config.get(
-            "expected_recovery_direct_tiers", ()
-        )
-        if configured_direct_tiers is None:
-            configured_direct_tiers = ()
-        if isinstance(configured_direct_tiers, str):
-            raise TypeError("expected_recovery_direct_tiers must be a sequence")
-        self.expected_recovery_direct_tiers = frozenset(
-            str(tier).lower() for tier in configured_direct_tiers
-        )
-        invalid_direct_tiers = self.expected_recovery_direct_tiers.difference(
-            {"gpu", "cpu", "ssd"}
-        )
-        if invalid_direct_tiers:
-            raise ValueError(
-                "expected_recovery_direct_tiers must contain only gpu, cpu or ssd"
-            )
-        if (
-            self.expected_recovery_direct_tiers
-            and self.expected_recovery_mode != "direct"
-        ):
-            raise ValueError(
-                "expected_recovery_direct_tiers requires expected_recovery_mode=direct"
-            )
-        self.expected_recovery_direct_pareto = bool(
-            self.extra_config.get("expected_recovery_direct_pareto", False)
-        )
-        if (
-            self.expected_recovery_direct_pareto
-            and self.expected_recovery_mode != "direct"
-        ):
-            raise ValueError(
-                "expected_recovery_direct_pareto requires "
-                "expected_recovery_mode=direct"
-            )
-        if (
-            self.expected_recovery_direct_pareto
-            and "gpu" in self.expected_recovery_direct_tiers
-        ):
-            raise ValueError(
-                "expected_recovery_direct_pareto does not support an explicit "
-                "gpu direct tier"
-            )
-        if (
-            configured_recovery_mode is not None
-            and legacy_shadow
-            and self.expected_recovery_mode != "shadow"
-        ):
-            raise ValueError(
-                "expected_recovery_shadow conflicts with expected_recovery_mode"
-            )
-        if self.expected_recovery_mode in {"plan_only", "online", "direct"} and (
-            self.policy_mode != "regret2"
-            or self.regret2_selection_semantics != "v2"
-        ):
-            raise ValueError(
-                "expected recovery active modes require regret2 v2"
-            )
-        self.expected_recovery_shadow = self.expected_recovery_mode == "shadow"
-        raw_online_risk_budget = self.extra_config.get(
-            "expected_recovery_online_risk_budget", 0.0
-        )
-        if isinstance(raw_online_risk_budget, bool) or not isinstance(
-            raw_online_risk_budget, (int, float)
-        ):
-            raise TypeError(
-                "expected_recovery_online_risk_budget must be numeric"
-            )
-        self.expected_recovery_online_risk_budget = float(
-            raw_online_risk_budget
-        )
-        if (
-            not math.isfinite(self.expected_recovery_online_risk_budget)
-            or not 0.0 <= self.expected_recovery_online_risk_budget <= 0.25
-        ):
-            raise ValueError(
-                "expected_recovery_online_risk_budget must be in [0, 0.25]"
-            )
-        if (
-            self.expected_recovery_online_risk_budget != 0.0
-            and self.expected_recovery_mode != "online"
-        ):
-            raise ValueError(
-                "expected_recovery_online_risk_budget requires "
-                "expected_recovery_mode=online"
-            )
-        self.expected_recovery_online_planner = str(
-            self.extra_config.get("expected_recovery_online_planner", "exact")
-        ).lower()
-        if self.expected_recovery_online_planner not in {"exact", "greedy"}:
-            raise ValueError(
-                "expected_recovery_online_planner must be exact or greedy"
-            )
-        if (
-            self.expected_recovery_online_planner != "exact"
-            and self.expected_recovery_online_risk_budget <= 0.0
-        ):
-            raise ValueError(
-                "expected_recovery_online_planner=greedy requires a positive "
-                "expected_recovery_online_risk_budget"
-            )
         if self.policy_mode not in {"chain", "lru", "regret2"}:
             raise ValueError("policy_mode must be chain, lru or regret2")
         self.promotion_max_owners = int(
@@ -456,25 +290,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_probation_tokens=self.store_probation_tokens,
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
-            regret2_selection_semantics=self.regret2_selection_semantics,
-            regret2_loss_semantics=self.regret2_loss_semantics,
-            regret2_third_expert_prior=self.regret2_third_expert_prior,
-            regret2_experts=self.regret2_experts,
             regret2_hot_path_profiling=self.regret2_hot_path_profiling,
-            expected_recovery_mode=self.expected_recovery_mode,
-            expected_recovery_shadow=self.expected_recovery_shadow,
-            expected_recovery_direct_tiers=(
-                self.expected_recovery_direct_tiers
-            ),
-            expected_recovery_direct_pareto=(
-                self.expected_recovery_direct_pareto
-            ),
-            expected_recovery_online_risk_budget=(
-                self.expected_recovery_online_risk_budget
-            ),
-            expected_recovery_online_planner=(
-                self.expected_recovery_online_planner
-            ),
             prefix_closure_mode=self.prefix_closure_mode,
             logical_group_bytes=(
                 self.kv_bytes_per_offloaded_block

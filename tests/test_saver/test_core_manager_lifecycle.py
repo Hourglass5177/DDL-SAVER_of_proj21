@@ -1086,7 +1086,7 @@ def test_owner_limit_bypasses_without_second_reservation_or_io():
     manager._release_promotion_plan("first", "test_cleanup")
 
 
-def test_cpu_reserve_unavailable_retries_while_promotion_plan_is_active():
+def test_cpu_reserve_unavailable_bypasses_while_promotion_plan_is_active():
     active_key = _key(33)
     ready_key = _key(34)
     retry_key = _key(35)
@@ -1106,28 +1106,19 @@ def test_cpu_reserve_unavailable_retries_while_promotion_plan_is_active():
 
     manager._finalize_promotion_scans()
 
-    assert manager._promotion_scans == {"retry": retry_scan}
-    assert "retry" not in manager._promotion_bypass
+    assert manager._promotion_scans == {}
+    assert "retry" in manager._promotion_bypass
     assert "overflow" in manager._promotion_bypass
-    assert (
-        len(manager._promotion_plans) + len(manager._promotion_scans)
-        == manager._promotion_max_owners
-    )
     assert primary.pins[ready_key] == 0
 
     tier.finish(True)
     manager._process_finished_jobs()
     manager._release_promotion_plan("active", "gpu_load_prepared")
     primary.prepare_write = prepare_write
-    manager._finalize_promotion_scans()
-
-    assert manager._promotion_scans == {}
-    assert "retry" in manager._promotion_plans
-    assert "retry" not in manager._promotion_bypass
-    assert primary.pins[ready_key] == 1
+    assert "retry" not in manager._promotion_plans
 
 
-def test_cpu_reserve_unavailable_retries_while_gpu_load_is_active(monkeypatch):
+def test_cpu_reserve_unavailable_bypasses_while_gpu_load_is_active(monkeypatch):
     load_key = _key(39)
     ready_key = _key(40)
     retry_key = _key(41)
@@ -1166,8 +1157,8 @@ def test_cpu_reserve_unavailable_retries_while_gpu_load_is_active(monkeypatch):
     primary.prepare_write = lambda _keys, _context: None
     manager._finalize_promotion_scans()
 
-    assert manager._promotion_scans == {"retry": retry_scan}
-    assert "retry" not in manager._promotion_bypass
+    assert manager._promotion_scans == {}
+    assert "retry" in manager._promotion_bypass
     assert primary.pins[ready_key] == 0
 
     manager.complete_load([load_key], load_context)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from types import SimpleNamespace
 
 import pytest
 
@@ -11,7 +10,6 @@ from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 
 from src.integration.vllm.offloading.io_executor import DualPriorityBlockExecutor
 from src.integration.vllm.offloading.policy import (
-    _Regret2CandidateGroup,
     PromotionSourceSlotOffer,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
@@ -22,7 +20,6 @@ from src.saver.engine.chain_survival import (
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
 )
-from src.saver.engine.resident_index import ResidentCandidate, ResidentValue
 
 
 def _key(content: int, group: int = 0) -> bytes:
@@ -595,193 +592,13 @@ def test_regret2_cpu_baseline_comes_from_ordered_dict_not_resident_index(
     assert captured["keys"] == (oldest,)
 
 
-def test_gpu_regret2_reuse_priority_uses_expected_closure_loss() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    early, late = _key(240), _key(241)
-    coordinator.prefix_closure_mode = "online"
-    coordinator.prefix_closure_index = SimpleNamespace(
-        closure_externality=lambda content_id, _tier: SimpleNamespace(
-            available=True,
-            successor_tokens=160 if content_id == b"early" else 0,
-        )
-    )
-    coordinator._state(late).reuse_count = 9
-    coordinator._state(late).finished_owners = 9
-    groups = (
-        _Regret2CandidateGroup(b"early", (early,), 1, 1),
-        _Regret2CandidateGroup(b"late", (late,), 1, 2),
-    )
-
-    priorities = coordinator._regret2_closure_priorities(groups, "gpu")
-
-    assert priorities is not None
-    assert priorities[b"late"] < priorities[b"early"]
-
-
-def test_indexed_regret2_reuse_plan_uses_expected_closure_loss() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    coordinator.prefix_closure_mode = "online"
-    coordinator.prefix_closure_index = SimpleNamespace(
-        closure_externality=lambda content_id, _tier: SimpleNamespace(
-            available=True,
-            successor_tokens=160 if content_id == b"early" else 0,
-        )
-    )
-    early, late = _key(242), _key(243)
-    candidates = (
-        ResidentCandidate(
-            "cpu",
-            b"early",
-            (early,),
-            1,
-            1,
-            ResidentValue(0, 0, 0, 0),
-            1,
-            1,
-        ),
-        ResidentCandidate(
-            "cpu",
-            b"late",
-            (late,),
-            1,
-            2,
-            ResidentValue(9, 9, 0, 1),
-            2,
-            2,
-        ),
-    )
-    plan = coordinator._indexed_closure_value_plan("cpu", 1, candidates)
-
-    assert plan is not None
-    assert plan.logical_content_ids == (b"late",)
-
-
-@pytest.mark.parametrize("tier", ("cpu", "ssd"))
-def test_indexed_closure_can_select_outside_plain_reuse_top_k(
-    tier: str,
-) -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    plain_top, closure_safe = _key(244), _key(245)
-    if tier == "cpu":
-        coordinator.mark_cpu_resident(plain_top, True)
-        coordinator.mark_cpu_resident(closure_safe, True)
-    else:
-        coordinator.mark_ssd_result(plain_top, success=True)
-        coordinator.mark_ssd_result(closure_safe, success=True)
-    coordinator._state(closure_safe).reuse_count = 9
-    coordinator._state(closure_safe).finished_owners = 9
-    coordinator.refresh_resident(tier, closure_safe)
-    legal = lambda _candidate: True
-
-    plain = coordinator.resident_candidates.reuse_plan(
-        tier, "reuse_prefix", 1, legal
-    )
-    assert plain is not None
-    assert plain.physical_keys == (plain_top,)
-
-    coordinator.prefix_closure_mode = "online"
-    coordinator.prefix_closure_index = SimpleNamespace(
-        closure_externality=lambda content_id, _tier: SimpleNamespace(
-            available=True,
-            successor_tokens=(
-                160
-                if content_id == coordinator.content_id(plain_top)
-                else 0
-            ),
-        )
-    )
-    closure = coordinator.make_regret2_reuse_plan(tier, 1, legal)
-
-    assert closure is not None
-    assert closure.physical_keys == (closure_safe,)
-
-
-def test_gpu_closure_unavailable_uses_exact_lru_plan() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    coordinator.prefix_closure_mode = "online"
-    coordinator.prefix_closure_index = SimpleNamespace(
-        closure_externality=lambda _content_id, _tier: SimpleNamespace(
-            available=False,
-            successor_tokens=0,
-        )
-    )
-    lru, plain_reuse = _key(246), _key(247)
-    coordinator._state(lru).reuse_count = 100
-    baseline = coordinator.make_regret2_baseline_plan("lru", (lru,))
-    assert baseline is not None
-
-    selected = coordinator.select_regret2_eviction(
-        baseline,
-        (lru, plain_reuse),
-        tier="gpu",
-        request_id="closure-unavailable",
-    )
-
-    assert selected == ((lru,), None, "regret2_experts_agree")
-
-
-def test_gpu_online_closure_preserves_copied_unique_quota() -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-    )
-    coordinator.prefix_closure_mode = "online"
-    copied = (_key(248), _key(249))
-    unique = (_key(250), _key(251))
-    for key in copied:
-        coordinator.mark_cpu_resident(key, True)
-    coordinator._state(unique[0]).reuse_count = 9
-    coordinator._state(unique[0]).finished_owners = 9
-    copied_content_ids = {coordinator.content_id(key) for key in copied}
-    coordinator.prefix_closure_index = SimpleNamespace(
-        closure_externality=lambda content_id, _tier: SimpleNamespace(
-            available=True,
-            successor_tokens=(
-                160 if content_id in copied_content_ids else 0
-            ),
-        )
-    )
-    engine = coordinator.regret2_engine
-    assert engine is not None
-    engine._continuous_paired_advantages["gpu"].primary = 16.0
-    baseline = coordinator.make_regret2_baseline_plan(
-        "lru", (*copied, unique[0])
-    )
-    assert baseline is not None
-
-    selected = coordinator.select_regret2_eviction(
-        baseline,
-        (*copied, *unique),
-        tier="gpu",
-        request_id="closure-quota",
-    )
-
-    assert selected is not None
-    assert set(copied).issubset(selected[0])
-    assert sum(key in copied for key in selected[0]) == 2
-    assert sum(key in unique for key in selected[0]) == 1
-
-
-def test_finish_feedback_scope_uses_completed_physical_sources(
+def test_finish_feedback_scope_uses_complete_observed_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         expected_kv_groups=1,
         policy_mode="regret2",
-        regret2_loss_semantics="continuous_prefix_v1",
     )
     engine = coordinator.regret2_engine
     assert engine is not None
@@ -789,7 +606,7 @@ def test_finish_feedback_scope_uses_completed_physical_sources(
     finish = engine.finish_request
 
     def capture_scope(request_id: str, **kwargs):
-        scopes.append(kwargs.get("reusable_prefix_blocks"))
+        scopes.append(kwargs.get("prefix_scope_blocks"))
         return finish(request_id, **kwargs)
 
     monkeypatch.setattr(engine, "finish_request", capture_scope)
@@ -815,7 +632,7 @@ def test_finish_feedback_scope_uses_completed_physical_sources(
     coordinator.complete_access("physical-prefix", 1)
     coordinator.finish_request("physical-prefix")
 
-    assert scopes == [0, 2]
+    assert scopes == [3, 3]
 
 
 def test_destructive_promotion_rejects_when_no_cold_one_shot_plan(

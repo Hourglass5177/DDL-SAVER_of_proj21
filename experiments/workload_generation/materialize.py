@@ -6,7 +6,6 @@ import json
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict
-from itertools import pairwise
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -78,37 +77,52 @@ def _lcp(left: list[int], right: list[int]) -> int:
     return count
 
 
+def _row_prompt_token_ids(
+    row: dict[str, Any], tokenizer: TokenizerLike
+) -> list[int]:
+    recorded = row.get("prompt_token_ids")
+    if isinstance(recorded, list):
+        return [int(value) for value in recorded]
+    return list(tokenizer.encode(str(row["prompt"]), add_special_tokens=False))
+
+
+def _registered_output_probe_target(point: WorkloadPointSpec) -> str:
+    contract = point.business_workload
+    if contract is None:
+        raise ValueError("scenario output probe needs a business workload contract")
+    candidates = [
+        item.request_id
+        for item in contract.analysis_mapping
+        if dict(item.labels).get("output_probe_target") == "true"
+    ]
+    if len(candidates) != 1:
+        raise ValueError("scenario must register exactly one output probe target")
+    return candidates[0]
+
+
 def _select_output_probe_request_id(
     rows: list[dict[str, Any]],
-    tokenizer: TokenizerLike,
     *,
     block_tokens: int,
     score_phases: tuple[str, ...],
+    semantic_target_request_id: str,
 ) -> str:
     score = set(score_phases)
-    best_request_id: str | None = None
-    best_lcp = 0
-    for previous, target in pairwise(rows):
-        if target["score_window"] not in score:
-            continue
-        if (
-            previous["namespace"] != target["namespace"]
-            or previous["model_route"] != target["model_route"]
-        ):
-            continue
-        previous_tokens = tokenizer.encode(
-            str(previous["prompt"]), add_special_tokens=False
-        )
-        target_tokens = tokenizer.encode(
-            str(target["prompt"]), add_special_tokens=False
-        )
-        lcp = _lcp(previous_tokens, target_tokens)
-        if lcp >= block_tokens and lcp > best_lcp:
-            best_request_id = str(target["request_id"])
-            best_lcp = lcp
-    if best_request_id is not None:
-        return best_request_id
-    raise ValueError("reusable workload has no adjacent scored output probe")
+    target = next(
+        (
+            row
+            for row in rows
+            if str(row["request_id"]) == semantic_target_request_id
+        ),
+        None,
+    )
+    if target is None:
+        raise ValueError("scenario output probe target is not materialized")
+    if target["score_window"] not in score:
+        raise ValueError("scenario output probe target must be in a score window")
+    if int(target["eligible_reuse_tokens"]) < block_tokens:
+        raise ValueError("scenario output probe target has no complete reusable block")
+    return semantic_target_request_id
 
 
 class _PrefixTrieIndex:
@@ -199,7 +213,7 @@ def tokenizer_prefix_measurement(
     prefixes = _CompletePrefixIndex()
     for row in rows:
         window = str(row["score_window"])
-        token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
+        token_ids = _row_prompt_token_ids(row, tokenizer)
         path = prefixes.path(
             namespace=str(row["namespace"]),
             model_route=str(row["model_route"]),
@@ -242,7 +256,7 @@ def _tokenized_footprint(
     complete_blocks_by_request: dict[str, int] = {}
     cumulative_by_phase: dict[str, int] = {}
     for row in rows:
-        token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
+        token_ids = _row_prompt_token_ids(row, tokenizer)
         block_count = len(token_ids) // block_tokens
         complete_blocks_by_request[str(row["request_id"])] = block_count
         seen_paths.update(
@@ -312,44 +326,17 @@ def materialize_canonical_rows(
     rows: list[dict[str, Any]] = []
     reuse_indices: dict[tuple[str, str, str], _PrefixTrieIndex] = {}
     first_block_owner: dict[tuple[int, ...], str] = {}
-    prompts_by_request: dict[str, str] = {}
+    prompt_token_ids_by_request: dict[str, list[int]] = {}
     seen_validation_groups: set[str] = set()
     for request_index, request in enumerate(point.requests):
         node = nodes[request.leaf_id]
         parent_token_ids: list[int] | None = None
         if request.parent_request_id is not None:
             try:
-                parent_prompt = prompts_by_request[request.parent_request_id]
+                parent_token_ids = prompt_token_ids_by_request[request.parent_request_id]
             except KeyError as exc:
                 raise ValueError("request parent prompt was not materialized") from exc
-            parent_token_ids = tokenizer.encode(
-                parent_prompt, add_special_tokens=False
-            )
-            prefix_target = (
-                sum(item.block_count for item in point.content_path(request.leaf_id))
-                * point.block_tokens
-            )
-            extension_seed = _content_seed(
-                "frozen-assistant-turn",
-                request.namespace,
-                request.leaf_id,
-                ordinal=next(
-                    index
-                    for index, item in enumerate(nodes.values(), start=1)
-                    if item.content_id == request.leaf_id
-                ),
-            )
-            extension_semantics = _semantic_seed(node.prompt_segments)
-            if extension_semantics:
-                extension_seed += extension_semantics + " "
-            extension, prefix_tokens = _fit_suffix_to_prompt(
-                tokenizer,
-                parent_prompt,
-                extension_seed,
-                prefix_target,
-            )
-            prefix = parent_prompt + extension
-            node_text[node.content_id] = (prefix, prefix_tokens)
+            prefix, prefix_tokens = materialize_node(node)
         else:
             prefix, prefix_tokens = materialize_node(node)
         suffix_tokens = (
@@ -389,7 +376,9 @@ def materialize_canonical_rows(
         if prompt_tokens != prompt_target:
             raise ValueError("canonical request did not reach its target length")
         prompt = prefix + suffix
-        prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        prompt_ids = list(tokenizer.encode(prompt, add_special_tokens=False))
+        if len(prompt_ids) != prompt_target:
+            raise ValueError("materialized prompt token IDs disagree with its target length")
         parent_lcp = (
             _lcp(parent_token_ids, prompt_ids)
             if parent_token_ids is not None
@@ -423,7 +412,8 @@ def materialize_canonical_rows(
             "request_id": request.request_id,
             "arrival_offset_ms": request.timestamp,
             "prompt": prompt,
-            "prompt_tokens": prompt_tokens,
+            "prompt_token_ids": list(prompt_ids),
+            "prompt_tokens": len(prompt_ids),
             "prefix_tokens": prefix_tokens,
             "suffix_tokens": suffix_tokens,
             "output_tokens": request.output_tokens,
@@ -476,7 +466,7 @@ def materialize_canonical_rows(
             "event_time_us": round(request.timestamp * 1000.0),
         }
         rows.append(row)
-        prompts_by_request[request.request_id] = prompt
+        prompt_token_ids_by_request[request.request_id] = prompt_ids
     return rows
 
 
@@ -779,9 +769,9 @@ def build_canonical_manifest(
     output_probe_request_id = (
         _select_output_probe_request_id(
             rows,
-            tokenizer,
             block_tokens=point.block_tokens,
             score_phases=point.score_phases,
+            semantic_target_request_id=_registered_output_probe_target(point),
         )
         if point.output_probe
         else None

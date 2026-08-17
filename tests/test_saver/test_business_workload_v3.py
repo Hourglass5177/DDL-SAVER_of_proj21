@@ -257,8 +257,178 @@ def test_rag_tool_and_repository_semantics_exist_as_graph_structure_not_labels()
     repository = build_business_workload(
         "coding-repository-agent", trace_request_count=160
     )
-    assert max(_request_depths(repository)) == 8
+    assert max(_request_depths(repository)) >= 7
     assert sum(request.parent_request_id is not None for request in repository.requests) >= 48
+
+
+def test_longdoc_growth_revision_and_old_return_are_real_graph_and_token_edges():
+    graph = _graph_for("longdoc")
+    nodes = graph.node_map()
+    assert nodes["doc-0-section-1"].parent_key == "doc-0-root"
+    assert nodes["doc-0-old-section-2"].parent_key == "doc-0-section-1"
+    assert nodes["doc-0-revised-section-2"].parent_key == "doc-0-section-1"
+    assert nodes["doc-0-revised-section-3"].parent_key == "doc-0-revised-section-2"
+
+    focus = {
+        (dict(request.labels).get("operation"), request.window_index): index
+        for index, request in enumerate(graph.requests)
+        if request.tenant_index == 0 and not request.pressure_only
+    }
+    old_return = graph.requests[focus[("old_return", 4)]]
+    revision = graph.requests[focus[("revision", 2)]]
+    section = graph.requests[focus[("section", 0)]]
+    assert old_return.parent_index == focus[("section", 0)]
+    assert old_return.dependency_index == focus[("revision", 2)]
+    assert graph.requests[old_return.parent_index].leaf_key == "doc-0-section-1"
+    assert graph.requests[old_return.dependency_index].leaf_key == revision.leaf_key
+
+    point = build_business_workload("longdoc", trace_request_count=160)
+    rows = materialize_canonical_rows(point, _CharacterTokenizer())
+    assert len(point.content_path(point.requests[focus[("revision_growth", 3)]].leaf_id)) > len(
+        point.content_path(point.requests[focus[("old", 1)]].leaf_id)
+    )
+    old_row = rows[focus[("old_return", 4)]]
+    revision_row = rows[focus[("revision", 2)]]
+    assert old_row["prompt_token_ids"] != revision_row["prompt_token_ids"]
+    assert old_row["parent_token_lcp_tokens"] >= point.block_tokens
+    assert rows[focus[("section", 0)]]["prompt_token_ids"][: point.block_tokens] == old_row[
+        "prompt_token_ids"
+    ][: point.block_tokens]
+    assert section.leaf_key != revision.leaf_key
+
+
+def test_multi_turn_keeps_history_parent_chain_and_paused_retrieval_changes():
+    graph = _graph_for("multi-turn-rag")
+    session_requests = [
+        (index, request)
+        for index, request in enumerate(graph.requests)
+        if request.tenant_index == 0 and not request.pressure_only
+    ]
+    by_window = {
+        window: next(
+            (index, request)
+            for index, request in session_requests
+            if request.leaf_key == f"rag-session-0-turn-{window}"
+        )
+        for window in (0, 1, 2)
+    }
+    paused_index, paused = next(
+        item for item in session_requests
+        if item[1].semantic_role == "paused_session_return"
+    )
+    source_index = paused.parent_index
+    assert source_index == paused.dependency_index
+    assert source_index is not None
+    source = graph.requests[source_index]
+    assert source.window_index == 2
+    assert paused.window_index == 5
+    assert paused.leaf_key != source.leaf_key
+    assert graph.node_map()[paused.leaf_key].parent_key == source.leaf_key
+    assert [by_window[window][1].parent_index for window in (1, 2)] == [
+        by_window[window - 1][0] for window in (1, 2)
+    ]
+
+    point = build_business_workload("multi-turn-rag", trace_request_count=160)
+    rows = materialize_canonical_rows(point, _CharacterTokenizer())
+    assert point.requests[paused_index].parent_request_id
+    assert point.requests[paused_index].depends_on_request_id == point.requests[paused_index].parent_request_id
+    assert point.requests[paused_index].timestamp > point.requests[source_index].timestamp
+    assert rows[paused_index]["prompt_token_ids"] != rows[source_index]["prompt_token_ids"]
+    assert rows[paused_index]["parent_token_lcp_tokens"] >= point.block_tokens
+
+
+def test_tool_waits_and_failure_recovery_are_real_arrival_and_branch_edges():
+    graph = _graph_for("tool-agent")
+    nodes = graph.node_map()
+    assert nodes["tool-0-tool-wait"].parent_key == "tool-0-plan"
+    assert nodes["tool-0-tool-long-wait"].parent_key == "tool-0-failure"
+    assert nodes["tool-0-retry"].parent_key == "tool-0-failure"
+    assert nodes["tool-0-rollback"].parent_key == "tool-0-failure"
+    retry = next(request for request in graph.requests if request.leaf_key == "tool-0-retry")
+    rollback = next(request for request in graph.requests if request.leaf_key == "tool-0-rollback")
+    failure = next(request for request in graph.requests if request.leaf_key == "tool-0-failure")
+    assert retry.parent_index is not None
+    assert graph.requests[retry.parent_index].leaf_key == "tool-0-failure"
+    assert retry.dependency_index is not None
+    assert graph.requests[retry.dependency_index].leaf_key == "tool-0-tool-long-wait"
+    assert rollback.parent_index is not None
+    assert graph.requests[rollback.parent_index].leaf_key == failure.leaf_key
+    assert rollback.dependency_index == rollback.parent_index
+
+    point = build_business_workload("tool-agent", trace_request_count=160)
+    by_id = {request.request_id: request for request in point.requests}
+    wait_rows = []
+    long_wait_rows = []
+    for request in point.requests:
+        role = point.node_map()[request.leaf_id].prompt_segments[-1].semantic_role
+        parent = by_id.get(request.parent_request_id)
+        if parent is None:
+            continue
+        duration = request.timestamp - parent.timestamp
+        if role == "tool_tool-wait":
+            wait_rows.append(duration)
+        elif role == "tool_tool-long-wait":
+            long_wait_rows.append(duration)
+    assert point.arrival_process.kind == "session-think"
+    assert wait_rows and long_wait_rows
+    assert min(long_wait_rows) > max(wait_rows)
+
+
+def test_coding_failure_rolls_back_to_old_parent_before_verified_success():
+    graph = _graph_for("coding-repository-agent")
+    nodes = graph.node_map()
+    assert nodes["repo-0-rollback"].parent_key == "repo-0-file-read"
+    assert nodes["repo-0-early-file-revisit"].parent_key == "repo-0-rollback"
+    assert nodes["repo-0-verified-edit"].parent_key == "repo-0-early-file-revisit"
+    assert nodes["repo-0-test-pass"].parent_key == "repo-0-verified-edit"
+    rollback = next(
+        request for request in graph.requests
+        if request.leaf_key == "repo-0-rollback" and request.window_index == 4
+    )
+    compile_fail = next(
+        request for request in graph.requests
+        if request.leaf_key == "repo-0-compile-fail" and request.window_index == 3
+    )
+    assert rollback.parent_index is not None
+    assert graph.requests[rollback.parent_index].leaf_key == "repo-0-file-read"
+    assert rollback.dependency_index == graph.requests.index(compile_fail)
+
+    point = build_business_workload("coding-repository-agent", trace_request_count=160)
+    rows = materialize_canonical_rows(point, _CharacterTokenizer())
+    test_pass = next(
+        index for index, request in enumerate(point.requests)
+        if point.node_map()[request.leaf_id].prompt_segments[-1].semantic_role
+        == "repository_test-pass"
+    )
+    compile_index = next(
+        index for index, request in enumerate(point.requests)
+        if point.node_map()[request.leaf_id].prompt_segments[-1].semantic_role
+        == "repository_compile-fail"
+    )
+    assert rows[test_pass]["prompt_token_ids"] != rows[compile_index]["prompt_token_ids"]
+    assert point.requests[test_pass].parent_request_id
+    assert point.requests[test_pass].depends_on_request_id == point.requests[test_pass].parent_request_id
+
+
+def test_shared_prefix_transition_is_fixed_and_changes_content_parentage():
+    graph = _graph_for("shared-prefix-fanout")
+    nodes = graph.node_map()
+    assert nodes["prefix-old-version"].parent_key == "common-system-schema-examples"
+    assert nodes["prefix-new-version"].parent_key == "prefix-old-version"
+    for request in graph.requests:
+        if request.pressure_only:
+            continue
+        version = "new" if request.window_index >= 4 else "old"
+        assert request.leaf_key.startswith(f"prefix-{version}-private-")
+    target = next(
+        request for request in graph.requests
+        if dict(request.labels).get("output_probe_target") == "true"
+    )
+    assert target.window_index == 4
+    assert target.leaf_key == "prefix-new-private-0"
+    assert [node.key for node in graph.node_map().values() if node.key in {
+        "prefix-old-version", "prefix-new-version"
+    }] == ["prefix-old-version", "prefix-new-version"]
 
 
 def test_mixed_production_is_a_real_remap_of_multiturn_rag_tool_and_repository():
@@ -282,7 +452,7 @@ def test_mixed_production_is_a_real_remap_of_multiturn_rag_tool_and_repository()
 
     assert len(parent_edges) >= 20
     assert dependency_edges
-    assert max(_request_depths(point)) >= 8
+    assert max(_request_depths(point)) >= 7
     assert max(map(len, children.values())) >= 2
     assert any(not node.parent_id and node.sharing_scope == "public_shared" for node in point.nodes)
     assert all(parent.tenant_id == child.tenant_id for parent, child in parent_edges)
@@ -307,6 +477,24 @@ def test_burst_scenarios_materialize_real_w02_arrival_cohorts(catalog_id):
         if request.score_window == "w02"
     ]
 
+    if catalog_id == "tool-agent":
+        assert point.arrival_process.kind == "session-think"
+        by_id = {request.request_id: request for request in point.requests}
+        wait_durations = []
+        long_wait_durations = []
+        for request in point.requests:
+            role = point.node_map()[request.leaf_id].prompt_segments[-1].semantic_role
+            if role not in {"tool_tool-wait", "tool_tool-long-wait"}:
+                continue
+            parent = by_id.get(request.parent_request_id)
+            if parent is None:
+                continue
+            duration = request.timestamp - parent.timestamp
+            (long_wait_durations if role == "tool_tool-long-wait" else wait_durations).append(duration)
+        assert wait_durations and long_wait_durations
+        assert min(long_wait_durations) > max(wait_durations)
+        return
+
     assert any(
         offsets[index + 5] - offsets[index] <= 60.0
         for index in range(len(offsets) - 5)
@@ -322,8 +510,10 @@ def test_paused_sessions_resume_exact_leaf_after_two_empty_windows(catalog_id):
         if not resumed.depends_on_request_id:
             continue
         source = by_id[resumed.depends_on_request_id]
+        if resumed.score_window != "w05" or source.score_window != "w02":
+            continue
         gap = _window_number(resumed.score_window) - _window_number(source.score_window)
-        if resumed.leaf_id == source.leaf_id and gap >= 2:
+        if gap >= 2:
             candidates.append((index, source, resumed, gap))
     assert candidates
     for resumed_index, source, resumed, gap in candidates:
@@ -331,6 +521,13 @@ def test_paused_sessions_resume_exact_leaf_after_two_empty_windows(catalog_id):
         assert gap == 3
         assert source.tenant_id == resumed.tenant_id
         assert source.session_id == resumed.session_id
+        if catalog_id == "multi-turn-rag":
+            assert resumed.parent_request_id == source.request_id
+            assert resumed.leaf_id != source.leaf_id
+            assert point.node_map()[resumed.leaf_id].parent_id == source.leaf_id
+            assert resumed.timestamp > source.timestamp
+        else:
+            assert resumed.leaf_id == source.leaf_id
         assert all(
             candidate.session_id != resumed.session_id
             for candidate in point.requests[source_index + 1 : resumed_index]

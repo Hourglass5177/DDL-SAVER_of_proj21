@@ -302,7 +302,6 @@ def _verify_derived_metrics(
     recomputed_saver = aggregate_metrics(
         result_path.parent / "events",
         run_id,
-        expected_recovery_scored_request_ids=set(map(str, scored_ids)),
         expected_worker_world_size=worker_world_size,
     )
     if recomputed_saver != saver:

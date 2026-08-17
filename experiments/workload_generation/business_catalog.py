@@ -452,7 +452,7 @@ _TEMPLATE_ROWS = (
         "Never claim an external action before observing success; failed plans require explicit retry or rollback.",
         "Agent state records plans, tool waits, observations, failures, retry constraints, and final evidence.",
         "Select the next dependency-safe action and explain whether to retry, roll back, or answer.",
-        "fanout", "reuse-probability-cost",
+        "session-think", "reuse-probability-cost",
     ),
     (
         "coding-repository-agent", "Repository work with compile/test rollback branches.",
@@ -578,7 +578,7 @@ _CATALOG_ROWS = tuple(
     for key, template in BUSINESS_TEMPLATE_REGISTRY.items()
 ) + (
     ("guardrail-symmetric", "shared-prefix-fanout", "symmetric-guard", "symmetric", "guardrail"),
-    ("guardrail-seeded-no-reuse", "long-chat", "no-reuse-guard", "seeded-random", "guardrail"),
+    ("guardrail-seeded-no-reuse", "coding-repository-agent", "no-reuse-guard", "seeded-random", "guardrail"),
 )
 BUSINESS_WORKLOAD_CATALOG: Mapping[str, BusinessCatalogEntrySpec] = MappingProxyType(
     {row[0]: _entry(row) for row in _CATALOG_ROWS}

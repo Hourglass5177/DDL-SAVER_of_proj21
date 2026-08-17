@@ -340,13 +340,10 @@ def test_policy_logical_native_equivalence_preserves_blank_order_without_token(
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="regret2",
-        expected_recovery_mode="online",
-        expected_recovery_online_risk_budget=0.05,
     )
     coordinator._step = 64
     coordinator._recompute_cost_us = 100.0
     coordinator._cpu_load_cost_us = 10.0
-    coordinator._expected_recovery_source_samples = 48
     native_keys = iter((_key(60), _key(61)))
     rows = []
     for handle in range(3):
@@ -414,39 +411,6 @@ def test_gpu_last_copy_victim_order_is_shared_by_both_arms(
 
     assert token is None
     assert alternate == (1,)
-
-
-@pytest.mark.parametrize(
-    ("epsilon", "cpu_ready"),
-    ((0.0, True), (0.05, False)),
-)
-def test_policy_zero_epsilon_or_unavailable_erc_keeps_native_handles(
-    epsilon: float,
-    cpu_ready: bool,
-) -> None:
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="regret2",
-        expected_recovery_mode="online",
-        expected_recovery_online_risk_budget=epsilon,
-    )
-    coordinator._step = 64
-    coordinator._recompute_cost_us = 100.0
-    coordinator._cpu_load_cost_us = 10.0
-    coordinator._expected_recovery_source_samples = 48
-    keys = (_key(75), _key(76), _key(77))
-    if cpu_ready:
-        for key in keys:
-            coordinator.mark_cpu_resident(key, True)
-    rows = tuple(
-        (handle, 200 + handle, key) for handle, key in enumerate(keys)
-    )
-
-    assert coordinator.prepare_native_victims(
-        "native-fallback", rows, (0, 1)
-    ) == (None, None)
-    assert coordinator.regret2_engine is not None
-    assert coordinator.regret2_engine.state_summary()["selected_pending"] == 0
 
 
 def test_policy_alternate_mapping_keeps_native_blank_in_physical_slot(

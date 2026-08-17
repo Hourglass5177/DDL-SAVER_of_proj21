@@ -255,14 +255,6 @@ def test_server_command_receives_the_exact_registered_arm(
 
     assert extra["policy_mode"] == arm.policy
     assert extra["request_preemption_policy"] == arm.request_preemption_policy
-    assert extra["regret2_selection_semantics"] == arm.regret2_selection_semantics
-    assert extra["regret2_loss_semantics"] == arm.regret2_loss_semantics
-    assert extra["regret2_third_expert_prior"] == arm.regret2_third_expert_prior
-    assert extra["regret2_experts"] == list(arm.expert_roster)
-    assert extra["expected_recovery_mode"] == arm.expected_recovery_mode
-    assert extra["expected_recovery_online_risk_budget"] == (
-        arm.expected_recovery_online_risk_budget
-    )
     assert extra["prefix_closure_mode"] == arm.prefix_closure_mode
     assert extra["cpu_bytes_to_use"] == profile.cpu_bytes
     assert extra["ssd_bytes_to_use"] == profile.ssd_bytes
@@ -314,8 +306,7 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
     assert contract["benchmark_arm_id"] == "regret2_two"
     assert contract["run_profile"] == profile.as_dict()
     assert contract["expert_roster"] == ["lru", "reuse_prefix"]
-    assert contract["expected_recovery_mode"] == "off"
-    assert contract["prefix_closure_mode"] == "online"
+    assert contract["prefix_closure_mode"] == "off"
     assert contract["request_preemption_policy"] == "sql"
     assert "trace_path" not in contract
     assert "request_rate" not in contract
@@ -471,7 +462,6 @@ def test_native_event_barrier_waits_for_flushed_terminal_callbacks(monkeypatch):
         "run",
         ("one", "two"),
         aggregate,
-        scored_request_ids={"two"},
     )
 
     assert calls == 5
@@ -513,7 +503,6 @@ def test_native_event_barrier_rejects_two_raw_ids_for_one_canonical_id(monkeypat
             "run",
             ("one", "two"),
             aggregate,
-            scored_request_ids={"two"},
             timeout_s=0.0,
         )
 

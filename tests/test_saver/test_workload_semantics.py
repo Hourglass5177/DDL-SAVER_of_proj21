@@ -55,7 +55,7 @@ def _lcp(left: list[int], right: list[int]) -> int:
 
 
 def _exhaustive_reuse_oracle(rows, tokenizer):
-    token_ids = [tokenizer.encode(str(row["prompt"])) for row in rows]
+    token_ids = [list(row["prompt_token_ids"]) for row in rows]
     result = []
     for index, row in enumerate(rows):
         best_source = None
@@ -112,7 +112,7 @@ def test_trie_lcp_matches_independent_exhaustive_oracle(catalog_id):
 @pytest.mark.parametrize(
     "catalog_id", (*BUSINESS_SCENARIO_IDS, "guardrail-symmetric")
 )
-def test_output_probe_is_an_adjacent_materialized_scored_reuse(catalog_id):
+def test_output_probe_resolves_registered_semantic_request_and_real_reuse(catalog_id):
     tokenizer = _CharacterTokenizer()
     point = build_business_workload(
         catalog_id,
@@ -129,27 +129,37 @@ def test_output_probe_is_an_adjacent_materialized_scored_reuse(catalog_id):
         if row["request_id"] == probe["target_request_id"]
     )
     assert target_index > 0
-    previous = rows[target_index - 1]
     target = rows[target_index]
+    labels = {
+        item.request_id: dict(item.labels)
+        for item in point.business_workload.analysis_mapping
+    }
+    assert labels[target["request_id"]]["output_probe_target"] == "true"
     assert target["score_window"] in point.score_phases
     assert probe["target_cached_tokens"] == target["eligible_reuse_tokens"]
     assert probe["target_cached_blocks"] == (
         target["eligible_reuse_tokens"] // point.block_tokens
     )
-    assert previous["namespace"] == target["namespace"]
-    assert previous["model_route"] == target["model_route"]
+    source = next(
+        row for row in rows
+        if row["request_id"] == target["reuse_source_request_id"]
+    )
+    assert target_index > rows.index(source)
     assert _lcp(
-        tokenizer.encode(previous["prompt"]),
-        tokenizer.encode(target["prompt"]),
+        source["prompt_token_ids"],
+        target["prompt_token_ids"],
     ) >= point.block_tokens
 
 
 @pytest.mark.parametrize(
-    ("catalog_id", "expected_cached_blocks"),
-    (("shared-prefix-fanout", 93), ("multi-turn-rag", 72)),
+    ("catalog_id", "semantic_target"),
+    (
+        ("shared-prefix-fanout", "shared-prefix-old-to-new"),
+        ("multi-turn-rag", "multi-turn-paused-return"),
+    ),
 )
 def test_output_probe_manifest_uses_each_catalogs_natural_boundary(
-    catalog_id, expected_cached_blocks
+    catalog_id, semantic_target
 ):
     tokenizer = _CharacterTokenizer()
     point = build_business_workload(
@@ -160,9 +170,16 @@ def test_output_probe_manifest_uses_each_catalogs_natural_boundary(
     )
     rows = materialize_canonical_rows(point, tokenizer)
     probe = build_canonical_manifest(point, rows, tokenizer)["output_probe"]
-
-    assert probe["target_cached_blocks"] == expected_cached_blocks
-    assert probe["target_cached_tokens"] == expected_cached_blocks * point.block_tokens
+    expected_request_id = next(
+        item.request_id
+        for item in point.business_workload.analysis_mapping
+        if dict(item.labels).get("semantic_target") == semantic_target
+    )
+    assert probe["target_request_id"] == expected_request_id
+    assert probe["target_cached_blocks"] > 0
+    assert probe["target_cached_tokens"] == (
+        probe["target_cached_blocks"] * point.block_tokens
+    )
 
 
 def test_no_reuse_guard_has_no_output_reuse_probe():
@@ -179,7 +196,36 @@ def test_no_reuse_guard_has_no_output_reuse_probe():
     assert probe["target_cached_blocks"] is None
 
 
-def test_root_isolation_hash_rejects_a_complete_cross_root_block_collision():
+def test_materialization_emits_authoritative_prompt_token_ids_for_execution():
+    tokenizer = _CharacterTokenizer()
+    point = build_business_workload("multi-turn-rag", trace_request_count=160)
+    rows = materialize_canonical_rows(point, tokenizer)
+    assert all(
+        row["prompt_token_ids"] == tokenizer.encode(row["prompt"])
+        and len(row["prompt_token_ids"]) == row["prompt_tokens"]
+        for row in rows
+    )
+    events = iter_event_stream(rows, tokenizer=tokenizer, block_tokens=point.block_tokens)
+    first_event = next(events)
+    assert first_event["token_source"] == "recorded"
+
+
+def test_no_reuse_has_unique_prompt_footprint_and_strict_real_arrivals():
+    tokenizer = _CharacterTokenizer()
+    point = build_business_workload(
+        "guardrail-seeded-no-reuse", trace_request_count=160
+    )
+    rows = materialize_canonical_rows(point, tokenizer)
+    assert point.arrival_process.kind == "fixed"
+    offsets = [row["arrival_offset_ms"] for row in rows]
+    assert offsets == sorted(offsets)
+    assert len(set(offsets)) == len(offsets)
+    assert len({tuple(row["prompt_token_ids"]) for row in rows}) == len(rows)
+    assert len({row["content_path"][0] for row in rows}) == len(rows)
+    assert all(not row["parent_request_id"] and not row["depends_on_request_id"] for row in rows)
+
+
+def test_root_isolation_rejects_a_complete_cross_root_block_collision():
     point = build_business_workload(
         "guardrail-seeded-no-reuse", trace_request_count=160
     )
@@ -208,10 +254,9 @@ def test_event_iterator_is_repeatable_and_summary_is_single_pass():
 
 def test_manifest_regeneration_detects_tokenizer_output_drift():
     point = build_business_workload("longdoc", trace_request_count=160)
-    rows = materialize_canonical_rows(point, _CharacterTokenizer())
 
-    with pytest.raises(ValueError, match="code-regenerated point"):
-        build_canonical_manifest(point, rows, _TerminalTokenTokenizer())
+    with pytest.raises(ValueError, match="canonical request|materialized prompt"):
+        materialize_canonical_rows(point, _TerminalTokenTokenizer())
 
 
 def test_loader_fails_closed_when_authoritative_offsets_are_tampered(tmp_path):
@@ -305,4 +350,7 @@ def test_write_bundle_streams_a_large_profile_and_emits_loadable_v3_envelope(tmp
     assert manifest["business_workload"]["working_set_grid"][
         "cross_tier_profile_ratio_allowed"
     ] is False
-    assert manifest["event_stream"]["event_count"] > 50_000
+    assert manifest["event_stream"]["event_count"] == sum(
+        len(row["prompt_token_ids"]) // point.block_tokens
+        for row in materialize_canonical_rows(point, _CharacterTokenizer())
+    )

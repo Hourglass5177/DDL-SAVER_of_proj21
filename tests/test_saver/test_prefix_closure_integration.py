@@ -1,4 +1,4 @@
-"""Production bridge tests for prefix-closure shadow mode."""
+"""Production bridge tests for optional prefix-closure diagnostics."""
 
 from __future__ import annotations
 
@@ -49,15 +49,15 @@ def _coordinator(
     *,
     groups: int = 1,
     policy_mode: str = "chain",
-    shadow: bool = True,
+    diagnostic: bool = True,
 ) -> SAVERPolicyCoordinator:
     return SAVERPolicyCoordinator(
         block_tokens=16,
         expected_kv_groups=groups,
         policy_mode=policy_mode,
         metrics=metrics,
-        prefix_closure_mode="shadow" if shadow else "off",
-        logical_group_bytes=4096 if shadow else None,
+        prefix_closure_mode="online" if diagnostic else "off",
+        logical_group_bytes=4096 if diagnostic else None,
     )
 
 
@@ -363,8 +363,8 @@ def test_candidate_shadow_is_censored_for_multi_group_and_unbounded_batch() -> N
 def test_external_prefix_position_observation_is_adapter_only(
     policy_mode: str,
 ) -> None:
-    off = _coordinator(policy_mode=policy_mode, shadow=False)
-    shadow = _coordinator(policy_mode=policy_mode, shadow=True)
+    off = _coordinator(policy_mode=policy_mode, diagnostic=False)
+    shadow = _coordinator(policy_mode=policy_mode, diagnostic=True)
     key = _key(79)
 
     shadow.observe_prefix_lookup(key, "external", logical_position=7)
@@ -386,8 +386,8 @@ def test_production_hook_shadow_is_live_state_and_action_equivalent(
         lambda: 1_000_000,
     )
     metrics = _Metrics()
-    off = _coordinator(policy_mode=policy_mode, shadow=False)
-    shadow = _coordinator(metrics, policy_mode=policy_mode, shadow=True)
+    off = _coordinator(policy_mode=policy_mode, diagnostic=False)
+    shadow = _coordinator(metrics, policy_mode=policy_mode, diagnostic=True)
     rows = tuple((index, 200 + index, _key(index + 80)) for index in range(3))
     staged = tuple((index, key) for index, (_h, _b, key) in enumerate(rows))
     for coordinator in (off, shadow):
@@ -448,7 +448,7 @@ def test_production_hook_shadow_is_live_state_and_action_equivalent(
     assert off._prefix_closure is None
 
 
-def test_request_metadata_overflow_is_global_and_sticky_until_reset() -> None:
+def test_request_metadata_overflow_is_request_local() -> None:
     metrics = _Metrics()
     adapter = _adapter(metrics)
     adapter.index.membership_capacity = 2
@@ -474,12 +474,12 @@ def test_request_metadata_overflow_is_global_and_sticky_until_reset() -> None:
     after_release = adapter.telemetry_summary()
     assert after_release is not None
     assert after_release["candidate_records"] == 2
-    assert after_release["available_candidate_records"] == 1
-    assert after_release["censored_candidate_records"] == 1
+    assert after_release["available_candidate_records"] == 2
+    assert after_release["censored_candidate_records"] == 0
     assert after_release["censor_reasons"][
         "request_metadata_capacity"
     ] >= 1
-    assert adapter.index.closure_externality(anchor_content, "gpu").available is False
+    assert adapter.index.closure_externality(anchor_content, "gpu").available is True
 
     adapter.reset()
     assert adapter.index.closure_externality(anchor_content, "gpu").available is False
@@ -490,7 +490,7 @@ def test_request_metadata_overflow_is_global_and_sticky_until_reset() -> None:
     after_reset = adapter.telemetry_summary()
     assert after_reset is not None
     assert after_reset["candidate_records"] == 3
-    assert after_reset["available_candidate_records"] == 2
+    assert after_reset["available_candidate_records"] == 3
     assert adapter.index.closure_externality(anchor_content, "gpu").available is True
     assert metrics.events == []
 

@@ -108,19 +108,7 @@ def _bind_formal_runtime_args(
 
     args.policy = arm.policy
     args.request_preemption_policy = arm.request_preemption_policy
-    args.regret2_selection_semantics = arm.regret2_selection_semantics
-    args.regret2_loss_semantics = arm.regret2_loss_semantics
-    args.regret2_third_expert_prior = arm.regret2_third_expert_prior
     args.expert_roster = list(arm.expert_roster)
-    args.expected_recovery_mode = arm.expected_recovery_mode
-    args.expected_recovery_direct_tiers = list(
-        arm.expected_recovery_direct_tiers
-    )
-    args.expected_recovery_direct_pareto = arm.expected_recovery_direct_pareto
-    args.expected_recovery_online_risk_budget = (
-        arm.expected_recovery_online_risk_budget
-    )
-    args.expected_recovery_online_planner = arm.expected_recovery_online_planner
     args.prefix_closure_mode = arm.prefix_closure_mode
     args.gpu_blocks = profile.gpu_blocks
     args.cpu_bytes = profile.cpu_bytes
@@ -169,19 +157,7 @@ def build_server_command(
         "policy_mode": args.policy,
         "request_preemption_policy": args.request_preemption_policy,
         "prefix_closure_mode": str(args.prefix_closure_mode),
-        "regret2_selection_semantics": args.regret2_selection_semantics,
-        "regret2_loss_semantics": args.regret2_loss_semantics,
-        "regret2_third_expert_prior": float(args.regret2_third_expert_prior),
-        "regret2_experts": list(args.expert_roster),
         "regret2_hot_path_profiling": bool(args.regret2_hot_path_profiling),
-        "expected_recovery_mode": str(args.expected_recovery_mode),
-        "expected_recovery_direct_tiers": list(args.expected_recovery_direct_tiers),
-        "expected_recovery_direct_pareto": bool(args.expected_recovery_direct_pareto),
-        "expected_recovery_online_risk_budget": float(
-            args.expected_recovery_online_risk_budget
-        ),
-        "expected_recovery_online_planner": str(args.expected_recovery_online_planner),
-        "expected_recovery_shadow": args.expected_recovery_mode == "shadow",
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -314,9 +290,12 @@ async def _completion(
     finish_reason = ""
     body = {
         "model": model,
-        "prompt": request["prompt"],
+        "prompt": request["prompt_token_ids"],
         "max_tokens": int(request["output_tokens"]),
         "temperature": 0.0,
+        "top_p": 1.0,
+        "top_k": -1,
+        "seed": 0,
         "ignore_eos": True,
         # Canonical materialization and execution-time identity both tokenize
         # without implicit BOS/EOS tokens.  Pin the OpenAI API behavior instead
@@ -521,11 +500,41 @@ def _model_for_request(args: argparse.Namespace, request: dict[str, Any]) -> str
     return None
 
 
-def _prompt_token_ids(model_path: Path, prompt: str) -> list[int]:
-    from transformers import AutoTokenizer
+def _materialize_prompt_token_ids(
+    requests: list[dict[str, Any]], tokenizer: Any
+) -> None:
+    for request in requests:
+        if "prompt_token_ids" not in request:
+            request["prompt_token_ids"] = list(
+                tokenizer.encode(
+                    str(request["prompt"]),
+                    add_special_tokens=False,
+                )
+            )
+        else:
+            request["prompt_token_ids"] = list(request["prompt_token_ids"])
 
-    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
-    return list(tokenizer.encode(prompt, add_special_tokens=False))
+
+def _request_prompt_token_ids(request: dict[str, Any]) -> list[int]:
+    return list(request["prompt_token_ids"])
+
+
+def _request_with_prompt_token_ids(
+    request: dict[str, Any],
+    prompt_token_ids: list[int],
+    **fields: Any,
+) -> dict[str, Any]:
+    result = dict(request)
+    materialized = list(prompt_token_ids)
+    result.update(
+        {
+            "prompt": materialized,
+            "prompt_token_ids": materialized,
+            "prompt_tokens": len(materialized),
+            **fields,
+        }
+    )
+    return result
 
 
 async def run_output_probe(
@@ -574,95 +583,28 @@ async def run_output_probe(
             **probe_contract,
             "error": "measured_probe_target_failed",
         }
-    output_oracle_dir = getattr(args, "output_oracle_dir", None)
-    if output_oracle_dir is None and getattr(args, "active_kv_streaming", False):
-        return {
-            **probe_contract,
-            "comparison_mode": "measured_target_vs_inherited_gpu_reference",
-            "error": "output_oracle_dir_required",
-        }
-    if output_oracle_dir is not None:
-        oracle_rows = [
-            json.loads(line)
-            for line in (output_oracle_dir / "requests.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line.strip()
-        ]
-        oracle_result = json.loads(
-            (output_oracle_dir / "result.json").read_text(encoding="utf-8")
-        )
-        oracle_target = next(
-            (
-                row
-                for row in oracle_rows
-                if str(row.get("request_id") or "") == target_id
-            ),
-            {},
-        )
-        oracle_physical_target = next(
-            (
-                row
-                for row in oracle_result.get("physical_prefix_reuse", {}).get(
-                    "per_request", []
-                )
-                if str(row.get("request_id") or "") == target_id
-            ),
-            {},
-        )
-        return {
-            **probe_contract,
-            "expected_source": probe.get("expected_source"),
-            "comparison_mode": "measured_target_vs_inherited_gpu_reference",
-            "measured_target": {
-                **{
-                    key: measured_target.get(key)
-                    for key in (
-                        "request_id",
-                        "success",
-                        "error",
-                        "text",
-                        "prompt_tokens",
-                        "output_tokens",
-                        "cached_tokens",
-                    )
-                },
-                "block_tokens": int(target["block_tokens"]),
-            },
-            "reference_target": oracle_target,
-            "reference_physical_target": oracle_physical_target,
-            "output_oracle_dir": str(output_oracle_dir),
-        }
-
     model = _model_for_request(args, target)
     if model is None:
         return {**probe_contract, "error": "model_route_unmapped"}
-    prompt_token_ids = _prompt_token_ids(args.model_path, str(target["prompt"]))
-    if len(prompt_token_ids) != int(target["prompt_tokens"]):
-        return {**probe_contract, "error": "probe_prompt_token_mismatch"}
+    prompt_token_ids = _request_prompt_token_ids(target)
 
     prime_token_ids = prompt_token_ids[:target_cached_tokens]
 
     import aiohttp
 
     salt = f"saver-output-reference:{manifest.get('point_id', 'point')}:{target_id}"
-    prime = dict(target)
-    prime.update(
-        {
-            "request_id": f"probe-prime-{target_id}",
-            "prompt": prime_token_ids,
-            "prompt_tokens": len(prime_token_ids),
-            "output_tokens": 1,
-            "cache_salt": salt,
-        }
+    prime = _request_with_prompt_token_ids(
+        target,
+        prime_token_ids,
+        request_id=f"probe-prime-{target_id}",
+        output_tokens=1,
+        cache_salt=salt,
     )
-    reference = dict(target)
-    reference.update(
-        {
-            "request_id": f"probe-reference-{target_id}",
-            "prompt": prompt_token_ids,
-            "cache_salt": salt,
-        }
+    reference = _request_with_prompt_token_ids(
+        target,
+        prompt_token_ids,
+        request_id=f"probe-reference-{target_id}",
+        cache_salt=salt,
     )
     probe_requests = [prime, reference]
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
@@ -760,7 +702,6 @@ async def wait_for_native_request_quiescence(
     request_id: str,
     aggregate: Callable[..., dict[str, Any]],
     *,
-    scored_request_ids: set[str],
     expected_worker_world_size: int,
     started_ns: int,
     timeout_s: float,
@@ -774,7 +715,6 @@ async def wait_for_native_request_quiescence(
         summary = aggregate(
             metrics_dir,
             run_id,
-            expected_recovery_scored_request_ids=scored_request_ids,
             expected_worker_world_size=expected_worker_world_size,
         )
         terminal = summary.get("native_request_terminals", {})
@@ -824,10 +764,6 @@ async def run_output_isolation(
     """Replay the fixed manifest boundary against external and GPU-only roots."""
     if not isinstance(probe_run, dict):
         return None
-    if probe_run.get("comparison_mode") == (
-        "measured_target_vs_inherited_gpu_reference"
-    ):
-        return None
     measured = probe_run.get("measured_target", {})
     target_id = str(probe_run.get("target_request_id") or "")
     request_by_id = {str(request["request_id"]): request for request in requests}
@@ -842,9 +778,7 @@ async def run_output_isolation(
 
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     expected_source = probe_run.get("expected_source")
-    target_token_ids = _prompt_token_ids(
-        args.model_path, str(target["prompt"])
-    )
+    target_token_ids = _request_prompt_token_ids(target)
     target_cached_tokens = probe_run.get("target_cached_tokens")
     target_cached_blocks = probe_run.get("target_cached_blocks")
     block_tokens = int(target.get("block_tokens") or args.block_size)
@@ -904,78 +838,54 @@ async def run_output_isolation(
             for token_offset in range(prompt_tokens)
         ]
         filler_token_offset += prompt_tokens
-        filler = dict(target)
-        filler.update(
-            {
-                "request_id": f"probe-filler-{index}-{target_id}-{root_id}",
-                "prompt": filler_token_ids,
-                "prompt_tokens": prompt_tokens,
-                "output_tokens": 1,
-                "cache_salt": f"{salt_root}:filler:{index}",
-            }
+        filler = _request_with_prompt_token_ids(
+            target,
+            filler_token_ids,
+            request_id=f"probe-filler-{index}-{target_id}-{root_id}",
+            output_tokens=1,
+            cache_salt=f"{salt_root}:filler:{index}",
         )
         fillers.append(filler)
 
     external_prime_steps = []
     reference_prime_steps = []
     for index, prompt_tokens in enumerate(prime_prompt_tokens):
-        external_prime = dict(target)
-        external_prime.update(
-            {
-                "request_id": (
-                    f"probe-external-prime-{index}-{target_id}-{root_id}"
-                ),
-                "prompt": target_token_ids[:prompt_tokens],
-                "prompt_tokens": prompt_tokens,
-                "output_tokens": 1,
-                "cache_salt": external_salt,
-            }
+        external_prime = _request_with_prompt_token_ids(
+            target,
+            target_token_ids[:prompt_tokens],
+            request_id=f"probe-external-prime-{index}-{target_id}-{root_id}",
+            output_tokens=1,
+            cache_salt=external_salt,
         )
         external_prime_steps.append(external_prime)
-        reference_prime = dict(target)
-        reference_prime.update(
-            {
-                "request_id": (
-                    f"probe-reference-prime-{index}-{target_id}-{root_id}"
-                ),
-                "prompt": target_token_ids[:prompt_tokens],
-                "prompt_tokens": prompt_tokens,
-                "output_tokens": 1,
-                "cache_salt": reference_salt,
-            }
+        reference_prime = _request_with_prompt_token_ids(
+            target,
+            target_token_ids[:prompt_tokens],
+            request_id=f"probe-reference-prime-{index}-{target_id}-{root_id}",
+            output_tokens=1,
+            cache_salt=reference_salt,
         )
         reference_prime_steps.append(reference_prime)
-    external = dict(target)
-    external.update(
-        {
-            "request_id": f"probe-external-{target_id}-{root_id}",
-            "prompt": target_token_ids,
-            "prompt_tokens": len(target_token_ids),
-            "cache_salt": external_salt,
-        }
+    external = _request_with_prompt_token_ids(
+        target,
+        target_token_ids,
+        request_id=f"probe-external-{target_id}-{root_id}",
+        cache_salt=external_salt,
     )
-    gpu_reference = dict(target)
-    gpu_reference.update(
-        {
-            "request_id": f"probe-gpu-reference-{target_id}-{root_id}",
-            "prompt": target_token_ids,
-            "prompt_tokens": len(target_token_ids),
-            "cache_salt": reference_salt,
-        }
+    gpu_reference = _request_with_prompt_token_ids(
+        target,
+        target_token_ids,
+        request_id=f"probe-gpu-reference-{target_id}-{root_id}",
+        cache_salt=reference_salt,
     )
     external_reuse: dict[str, Any] = {}
     if len(prime_block_counts) > 1:
-        external_reuse = dict(target)
-        external_reuse.update(
-            {
-                "request_id": (
-                    f"probe-external-reuse-{target_id}-{root_id}"
-                ),
-                "prompt": target_token_ids[:target_cache_boundary],
-                "prompt_tokens": target_cache_boundary,
-                "output_tokens": 1,
-                "cache_salt": external_salt,
-            }
+        external_reuse = _request_with_prompt_token_ids(
+            target,
+            target_token_ids[:target_cache_boundary],
+            request_id=f"probe-external-reuse-{target_id}-{root_id}",
+            output_tokens=1,
+            cache_salt=external_salt,
         )
 
     rows: dict[str, Any] = {}
@@ -1169,7 +1079,7 @@ def qualify_output_isolation(
     isolation: dict[str, Any] | None,
     saver_metrics: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Qualify an isolation result without changing diagnostic semantics."""
+    """Qualify only the independent external recovery comparison."""
     if isolation is None:
         return None
     external_prime_steps = isolation.get("external_prime_steps", [])
@@ -1187,94 +1097,126 @@ def qualify_output_isolation(
         if isinstance(reference_prime_steps, list)
         else []
     )
+    fillers = fillers if isinstance(fillers, list) else []
     request_ids = {
         str(row.get("request_id") or "")
         for row in (
             external_row,
             reference,
             measured_target,
-        )
-        if row.get("request_id")
-    }
-    request_ids.update(
-        str(row.get("request_id") or "")
-        for row in (
             *external_prime_steps,
             external_reuse,
             *reference_prime_steps,
+            *fillers,
         )
-        if row.get("request_id")
-    )
-    request_ids.update(
-        str(row.get("request_id") or "")
-        for row in fillers
-        if row.get("request_id")
-    )
+        if isinstance(row, dict) and row.get("request_id")
+    }
+    expected_cached_tokens = int(isolation["target_cached_tokens"])
+    expected_cached_blocks = int(isolation["target_cached_blocks"])
+    expected_positions = set(range(expected_cached_blocks))
+    expected_source = isolation.get("expected_source")
     sources_by_request: dict[str, set[str]] = {}
     positions_by_request: dict[str, set[int]] = {}
+    signatures_by_request: dict[str, list[dict[str, Any]]] = {}
     external = saver_metrics.get("external_gpu_loads", {})
     telemetry_valid = isinstance(external, dict) and external.get("valid") is True
+
+    def record_signature(signature: dict[str, Any]) -> None:
+        request_id = resolve_canonical_request_id(
+            str(signature.get("request_id") or ""), request_ids
+        )
+        if request_id is None:
+            return
+        signatures_by_request.setdefault(request_id, []).append(signature)
+        positions = positions_by_request.setdefault(request_id, set())
+        for field in ("key_sources", "key_position_pairs"):
+            for item in signature.get(field, []):
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("logical_position"), int)
+                    and not isinstance(item.get("logical_position"), bool)
+                ):
+                    positions.add(int(item["logical_position"]))
+        sources_by_request.setdefault(request_id, set()).update(
+            str(item["source"])
+            for item in signature.get("key_sources", [])
+            if isinstance(item, dict) and item.get("source")
+        )
+
     if telemetry_valid:
         for signature in external.get("completed_request_signatures", []):
-            request_id = resolve_canonical_request_id(
-                str(signature.get("request_id") or ""), request_ids
+            record_signature(signature)
+
+    def complete_external_signature(signature: dict[str, Any]) -> bool:
+        if signature.get("position_scope") != "full_prefix":
+            return False
+        expected_groups = int(signature.get("expected_kv_groups", 0) or 0)
+        if expected_groups <= 0:
+            return False
+        groups_by_position: dict[int, set[int]] = {}
+        for item in signature.get("key_sources", []):
+            if not isinstance(item, dict):
+                return False
+            position = item.get("logical_position")
+            group = item.get("group_index")
+            if (
+                not isinstance(position, int)
+                or isinstance(position, bool)
+                or not isinstance(group, int)
+                or isinstance(group, bool)
+                or item.get("source") not in {"cpu_primary", "ssd_promotion"}
+            ):
+                return False
+            groups_by_position.setdefault(position, set()).add(group)
+        return (
+            set(groups_by_position) == expected_positions
+            and all(
+                groups == set(range(expected_groups))
+                for groups in groups_by_position.values()
             )
-            if request_id is None:
-                continue
-            positions = positions_by_request.setdefault(request_id, set())
-            for field in ("key_sources", "key_position_pairs"):
-                for item in signature.get(field, []):
-                    if (
-                        isinstance(item, dict)
-                        and isinstance(item.get("logical_position"), int)
-                        and not isinstance(item.get("logical_position"), bool)
-                    ):
-                        positions.add(int(item["logical_position"]))
-            sources_by_request.setdefault(request_id, set()).update(
-                str(item["source"])
-                for item in signature.get("key_sources", [])
-                if isinstance(item, dict)
-                and item.get("source") in {"cpu_primary", "ssd_promotion"}
-            )
+        )
+
+    def signatures_for(row: Any) -> list[dict[str, Any]]:
+        if not isinstance(row, dict):
+            return []
+        return signatures_by_request.get(str(row.get("request_id") or ""), [])
+
+    def complete_external_load(row: Any) -> bool:
+        return any(complete_external_signature(signature) for signature in signatures_for(row))
+
     external_sources = sources_by_request.get(
         str(external_row.get("request_id") or ""), set()
     )
-    external_prime_sources = set()
-    for row in external_prime_steps:
-        external_prime_sources.update(
+    external_prime_sources = set().union(
+        *(
             sources_by_request.get(str(row.get("request_id") or ""), set())
+            for row in external_prime_steps
         )
-    filler_sources = set()
-    for filler in fillers:
-        filler_sources.update(
-            sources_by_request.get(str(filler.get("request_id") or ""), set())
-        )
-    reference_prime_sources = set()
-    for row in reference_prime_steps:
-        reference_prime_sources.update(
+    )
+    filler_sources = set().union(
+        *(
             sources_by_request.get(str(row.get("request_id") or ""), set())
+            for row in fillers
         )
+    )
+    reference_prime_sources = set().union(
+        *(
+            sources_by_request.get(str(row.get("request_id") or ""), set())
+            for row in reference_prime_steps
+        )
+    )
     external_reuse_sources = sources_by_request.get(
         str(external_reuse.get("request_id") or ""), set()
     )
     reference_sources = sources_by_request.get(
         str(reference.get("request_id") or ""), set()
     )
-    prime_sources = (
+    unexpected_sources = (
         external_prime_sources
         | filler_sources
         | reference_prime_sources
+        | reference_sources
     )
-    non_external_sources = prime_sources | reference_sources
-    target_sources = sources_by_request.get(
-        str(measured_target.get("request_id") or ""), set()
-    )
-    expected_cached_tokens = int(isolation["target_cached_tokens"])
-    expected_cached_blocks = int(isolation["target_cached_blocks"])
-    external_positions = positions_by_request.get(
-        str(external_row.get("request_id") or ""), set()
-    )
-    expected_positions = set(range(expected_cached_blocks))
     observed_external_positions = {
         str(row.get("request_id") or ""): sorted(
             positions_by_request.get(str(row.get("request_id") or ""), set())
@@ -1287,22 +1229,19 @@ def qualify_output_isolation(
             *reference_prime_steps,
             reference,
         )
-        if row.get("request_id")
+        if isinstance(row, dict) and row.get("request_id")
     }
     planned_filler_prompt_tokens = isolation.get("filler_prompt_tokens")
     fillers_qualified = (
-        isinstance(fillers, list)
+        len(fillers) == len(planned_filler_prompt_tokens or [])
         and isinstance(planned_filler_prompt_tokens, list)
-        and len(fillers) == len(planned_filler_prompt_tokens)
         and [row.get("prompt_tokens") for row in fillers]
         == planned_filler_prompt_tokens
         and all(
-            row.get("success") is True
-            and row.get("cached_tokens") == 0
+            row.get("success") is True and row.get("cached_tokens") == 0
             for row in fillers
         )
     )
-
     planned_prime_prompt_tokens = isolation.get("prime_prompt_tokens")
     growth_reuse_required = len(isolation.get("prime_block_counts") or []) > 1
 
@@ -1318,6 +1257,7 @@ def qualify_output_isolation(
             and positions_by_request.get(str(row.get("request_id") or ""), set())
             == expected_positions
             and bool(external_reuse_sources)
+            and complete_external_load(row)
         )
 
     def growth_prime_qualified(steps: Any) -> bool:
@@ -1345,7 +1285,7 @@ def qualify_output_isolation(
             previous_tokens = prompt_tokens
         return previous_tokens == expected_cached_tokens
 
-    prime_reference_qualified = (
+    prelude_qualified = (
         growth_prime_qualified(external_prime_steps)
         and external_reuse_qualified(external_reuse)
         and fillers_qualified
@@ -1355,62 +1295,63 @@ def qualify_output_isolation(
     )
     external_boundary_qualified = (
         external_row.get("success") is True
-        and prime_reference_qualified
+        and prelude_qualified
         and external_row.get("cached_tokens") == expected_cached_tokens
         and external_row.get("prompt_tokens") == reference.get("prompt_tokens")
         and external_row.get("output_tokens") == reference.get("output_tokens")
         and external_row.get("text") == reference.get("text")
     )
-    target_reference_qualified = (
-        measured_target.get("success") is True
-        and prime_reference_qualified
-        and measured_target.get("cached_tokens") == expected_cached_tokens
-        and measured_target.get("prompt_tokens") == reference.get("prompt_tokens")
-        and measured_target.get("output_tokens") == reference.get("output_tokens")
-        and measured_target.get("text") == reference.get("text")
+    external_positions = positions_by_request.get(
+        str(external_row.get("request_id") or ""), set()
     )
     external_qualified = (
         telemetry_valid
         and external_boundary_qualified
         and external_positions == expected_positions
         and bool(external_sources)
-        and not non_external_sources
+        and complete_external_load(external_row)
+        and (
+            expected_source not in {"cpu_primary", "ssd_promotion"}
+            or external_sources == {expected_source}
+        )
+        and not unexpected_sources
     )
-    gpu_local_source_qualified = (
-        telemetry_valid
-        and isolation.get("expected_source") in {"any_reused", "gpu_local"}
-        and not target_sources
+    source_matches_expected = (
+        expected_source not in {"cpu_primary", "ssd_promotion"}
+        or external_sources == {expected_source}
     )
-    gpu_local_target_qualified = (
-        gpu_local_source_qualified
-        and target_reference_qualified
-        and not non_external_sources
-    )
-    qualification_path = (
-        "gpu_local_target"
-        if gpu_local_target_qualified
-        else "strict_external"
-        if external_qualified
-        else None
-    )
+    invalid_reasons: list[str] = []
+    if not telemetry_valid:
+        invalid_reasons.append("external_load_telemetry_invalid")
+    if not prelude_qualified:
+        invalid_reasons.append("isolation_prelude_invalid")
+    if not external_boundary_qualified:
+        invalid_reasons.append("external_gpu_reference_mismatch")
+    if external_boundary_qualified and not complete_external_load(external_row):
+        invalid_reasons.append("external_gpu_load_incomplete")
+    if not source_matches_expected:
+        invalid_reasons.append("external_source_mismatch")
+    if unexpected_sources:
+        invalid_reasons.append("gpu_reference_used_external_load")
+    if not external_positions == expected_positions:
+        invalid_reasons.append("external_positions_incomplete")
     return {
         **isolation,
         "observed_external_sources": sorted(external_sources),
         "observed_external_positions": observed_external_positions,
-        "observed_prime_sources": sorted(prime_sources),
-        "observed_reference_sources": sorted(
-            reference_prime_sources | reference_sources
+        "observed_prime_sources": sorted(
+            external_prime_sources | filler_sources | reference_prime_sources
         ),
-        "observed_target_sources": sorted(target_sources),
+        "observed_reference_sources": sorted(reference_prime_sources | reference_sources),
+        "observed_target_sources": [],
         "telemetry_valid": telemetry_valid,
-        "boundary_qualified": (
-            external_boundary_qualified or target_reference_qualified
-        ),
-        "source_qualified": bool(external_sources) or gpu_local_source_qualified,
+        "boundary_qualified": external_boundary_qualified,
+        "source_qualified": complete_external_load(external_row)
+        and source_matches_expected,
         "external_qualified": external_qualified,
-        "gpu_local_target_qualified": gpu_local_target_qualified,
-        "qualification_path": qualification_path,
-        "valid": qualification_path is not None,
+        "qualification_path": "strict_external" if external_qualified else None,
+        "invalid_reasons": invalid_reasons,
+        "valid": external_qualified,
     }
 
 
@@ -1536,14 +1477,6 @@ def build_run_contract(
     for field in (
         "policy",
         "request_preemption_policy",
-        "regret2_selection_semantics",
-        "regret2_loss_semantics",
-        "regret2_third_expert_prior",
-        "expected_recovery_mode",
-        "expected_recovery_direct_tiers",
-        "expected_recovery_direct_pareto",
-        "expected_recovery_online_risk_budget",
-        "expected_recovery_online_planner",
         "expert_roster",
         "prefix_closure_mode",
     ):
@@ -1695,166 +1628,13 @@ def evaluate_tier_pressure_qualification(
     }
 
 
-def _build_inherited_output_qualification(
-    manifest: dict[str, Any],
-    probe_run: dict[str, Any],
-    saver_metrics: dict[str, Any],
-) -> dict[str, Any]:
-    probe = manifest["output_probe"]
-    invalid_reasons: list[str] = []
-    if probe_run.get("error"):
-        invalid_reasons.append("probe_request_failed")
-    measured = probe_run.get("measured_target", {})
-    reference = probe_run.get("reference_target", {})
-    physical = probe_run.get("reference_physical_target", {})
-    target_id = str(probe_run.get("target_request_id") or "")
-    if measured.get("success") is not True:
-        invalid_reasons.append("measured_target_failed")
-    if reference.get("success") is not True:
-        invalid_reasons.append("gpu_reference_target_failed")
-    if (
-        str(measured.get("request_id") or "") != target_id
-        or str(reference.get("request_id") or "") != target_id
-    ):
-        invalid_reasons.append("gpu_reference_target_id_mismatch")
-
-    reference_cached = reference.get("cached_tokens")
-    measured_cached = measured.get("cached_tokens")
-    target_cached_tokens = probe.get("target_cached_tokens")
-    target_cached_blocks = probe.get("target_cached_blocks")
-    block_tokens = int(manifest.get("block_tokens") or measured.get("block_tokens") or 0)
-    boundary_contract_valid = (
-        isinstance(target_cached_tokens, int)
-        and not isinstance(target_cached_tokens, bool)
-        and target_cached_tokens > 0
-        and isinstance(target_cached_blocks, int)
-        and not isinstance(target_cached_blocks, bool)
-        and target_cached_blocks > 0
-        and block_tokens > 0
-        and target_cached_tokens == target_cached_blocks * block_tokens
-    )
-    if not boundary_contract_valid:
-        invalid_reasons.append("probe_manifest_boundary_invalid")
-    elif measured_cached != target_cached_tokens:
-        invalid_reasons.append("target_cache_boundary_mismatch")
-    if boundary_contract_valid and reference_cached != target_cached_tokens:
-        invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
-    if not isinstance(reference_cached, int) or reference_cached <= 0:
-        invalid_reasons.append("gpu_reference_not_cached")
-    if (
-        physical.get("valid") is not True
-        or str(physical.get("request_id") or "") != target_id
-        or physical.get("external_tokens") != 0
-        or physical.get("gpu_local_prefix_tokens") != reference_cached
-    ):
-        invalid_reasons.append("gpu_reference_not_gpu_resident")
-    target_matches_reference = (
-        str(reference.get("request_id") or "") == target_id
-        and reference.get("text") == measured.get("text")
-        and reference.get("prompt_tokens") == measured.get("prompt_tokens")
-        and reference.get("output_tokens") == measured.get("output_tokens")
-    )
-    if not target_matches_reference:
-        invalid_reasons.append("target_output_mismatch")
-
-    active_signature: dict[str, Any] | None = None
-    resident_signatures: list[dict[str, Any]] = []
-    if probe.get("expected_source") == "active_cpu_stream":
-        active = saver_metrics.get("active_kv_streaming", {})
-        if isinstance(active, dict) and active.get("valid") is True:
-            active_signature = next(
-                (
-                    signature
-                    for signature in active.get("completed_request_signatures", [])
-                    if resolve_canonical_request_id(
-                        str(signature.get("request_id") or ""), {target_id}
-                    )
-                    == target_id
-                ),
-                None,
-            )
-            block_tokens = int(measured.get("block_tokens", 0) or 0)
-            source_blocks = (
-                measured_cached // block_tokens
-                if isinstance(measured_cached, int) and block_tokens > 0
-                else -1
-            )
-            if (
-                active_signature is None
-                or active_signature.get("success") is not True
-                or not isinstance(measured_cached, int)
-                or block_tokens <= 0
-                or measured_cached % block_tokens
-                or active_signature.get("source_blocks") != source_blocks
-                or int(active_signature.get("completed_layers", 0) or 0) <= 0
-                or int(active_signature.get("h2d_bytes", 0) or 0) <= 0
-            ):
-                active_signature = None
-
-        external = saver_metrics.get("external_gpu_loads", {})
-        if isinstance(external, dict) and external.get("valid") is True:
-            resident_signatures = [
-                signature
-                for signature in external.get("completed_request_signatures", [])
-                if resolve_canonical_request_id(
-                    str(signature.get("request_id") or ""), {target_id}
-                )
-                == target_id
-            ]
-        resident_sources = [
-            item
-            for signature in resident_signatures
-            for item in signature.get("key_sources", [])
-            if isinstance(item, dict)
-        ]
-        resident_positions = {
-            int(item["logical_position"])
-            for item in resident_sources
-            if isinstance(item.get("logical_position"), int)
-        }
-        block_tokens = int(measured.get("block_tokens", 0) or 0)
-        resident_complete = (
-            bool(resident_signatures)
-            and all(
-                signature.get("position_scope") == "full_prefix"
-                for signature in resident_signatures
-            )
-            and all(item.get("source") == "cpu_primary" for item in resident_sources)
-            and isinstance(measured_cached, int)
-            and len(resident_positions) * block_tokens == measured_cached
-        )
-        if active_signature is None and not resident_complete:
-            invalid_reasons.append("active_streaming_target_not_completed")
-
-    return {
-        "required": True,
-        "valid": not invalid_reasons,
-        "invalid_reasons": invalid_reasons,
-        "contract": probe,
-        "target_request_id": target_id,
-        "target_cached_tokens": target_cached_tokens,
-        "target_cached_blocks": target_cached_blocks,
-        "target_boundary_matches": measured_cached == target_cached_tokens,
-        "reference_cached_tokens": reference_cached,
-        "target_matches_reference": target_matches_reference,
-        "observed_target_sources": (
-            ["active_cpu_stream"]
-            if active_signature is not None
-            else (["cpu_primary"] if resident_complete else [])
-        ),
-        "active_streaming_signature": active_signature,
-        "resident_external_signatures": resident_signatures,
-        "reference_physical_target": physical,
-    }
-
-
 def build_output_qualification(
     manifest: dict[str, Any],
     probe_run: dict[str, Any] | None = None,
     saver_metrics: dict[str, Any] | None = None,
     isolation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a measured target against its selected GPU reference."""
+    """Qualify the independent controlled output isolation only."""
     probe = manifest.get("output_probe")
     required = isinstance(probe, dict) and probe.get("required") is True
     if not required:
@@ -1864,226 +1644,43 @@ def build_output_qualification(
             "invalid_reasons": [],
             "contract": probe if isinstance(probe, dict) else None,
         }
-    if (
-        isinstance(probe_run, dict)
-        and probe_run.get("comparison_mode")
-        == "measured_target_vs_inherited_gpu_reference"
-    ):
-        qualification = _build_inherited_output_qualification(
-            manifest,
-            probe_run,
-            saver_metrics or {},
-        )
-        return qualification
-    invalid_reasons: list[str] = []
+
     target_id = str(probe.get("target_request_id") or "")
     target_cached_tokens = probe.get("target_cached_tokens")
     target_cached_blocks = probe.get("target_cached_blocks")
-    block_tokens = int(manifest.get("block_tokens") or 0)
-    boundary_contract_valid = (
-        isinstance(target_cached_tokens, int)
-        and not isinstance(target_cached_tokens, bool)
-        and target_cached_tokens > 0
-        and isinstance(target_cached_blocks, int)
-        and not isinstance(target_cached_blocks, bool)
-        and target_cached_blocks > 0
-        and block_tokens > 0
-        and target_cached_tokens == target_cached_blocks * block_tokens
-    )
-    if not boundary_contract_valid:
-        invalid_reasons.append("probe_manifest_boundary_invalid")
-    if (
-        isinstance(probe_run, dict)
-        and str(probe_run.get("target_request_id") or "") != target_id
-    ):
-        invalid_reasons.append("probe_target_contract_mismatch")
-    reference_rows = (
-        probe_run.get("reference_rows", []) if isinstance(probe_run, dict) else []
-    )
-    measured_target = (
-        probe_run.get("measured_target", {}) if isinstance(probe_run, dict) else {}
-    )
-    if len(reference_rows) != 2 or not all(
-        row.get("success") is True for row in reference_rows
-    ):
-        invalid_reasons.append("probe_request_failed")
-    if (
-        not isinstance(measured_target, dict)
-        or measured_target.get("success") is not True
-    ):
-        invalid_reasons.append("measured_target_failed")
-        measured_target = {}
-    prime = reference_rows[0] if reference_rows else {}
-    reference = reference_rows[1] if len(reference_rows) > 1 else {}
-    capacity_contract = manifest.get("capacity_experiment")
-    fixed_precision_relative = (
-        probe.get("qualification_mode") == "fixed_precision_relative"
-        and isinstance(capacity_contract, dict)
-        and capacity_contract.get("schema_version")
-        == "saver.capacity-single-variable.v1"
-        and capacity_contract.get("invariant_id")
-        == "fixed-6-score-roots-equal-pressure-5-phases-v5"
-    )
-    boundary_prime = (
-        isinstance(probe_run, dict)
-        and probe_run.get("comparison_mode")
-        == "measured_target_vs_same_boundary_gpu_reference"
-    )
-    if (
-        not isinstance(reference.get("cached_tokens"), int)
-        or reference.get("cached_tokens", 0) <= 0
-    ):
-        invalid_reasons.append("gpu_reference_not_cached")
-    if reference_rows and reference_rows[0].get("cached_tokens") != 0:
-        invalid_reasons.append("gpu_reference_prime_not_cold")
-    if boundary_contract_valid:
-        if reference.get("cached_tokens") != target_cached_tokens:
-            invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
-        if measured_target.get("cached_tokens") != target_cached_tokens:
-            invalid_reasons.append("target_cache_boundary_mismatch")
-        if (
-            isinstance(probe_run, dict)
-            and probe_run.get("reference_boundary_tokens") != target_cached_tokens
-        ):
-            invalid_reasons.append("probe_reference_boundary_mismatch")
-    output_fields = ("text", "prompt_tokens", "output_tokens")
-    prime_matches_target = (
-        bool(prime)
-        and bool(measured_target)
-        and all(
-            prime.get(field) == measured_target.get(field) for field in output_fields
-        )
-    )
-    prime_matches_reference = (
-        bool(prime)
-        and bool(reference)
-        and all(prime.get(field) == reference.get(field) for field in output_fields)
-    )
-    target_output_matches_reference = (
-        bool(measured_target)
-        and bool(reference)
-        and all(
-            measured_target.get(field) == reference.get(field)
-            for field in output_fields
-        )
-    )
-    relative_target_matches_reference = (
-        target_output_matches_reference
-        and measured_target.get("cached_tokens") == reference.get("cached_tokens")
-    )
-    if fixed_precision_relative:
-        if measured_target and reference and not relative_target_matches_reference:
-            invalid_reasons.append("target_output_mismatch")
-    elif boundary_prime:
-        if measured_target and reference and not target_output_matches_reference:
-            invalid_reasons.append("target_output_mismatch")
-    else:
-        if prime and measured_target and not prime_matches_target:
-            invalid_reasons.append("target_output_mismatch")
-        if prime and reference and not prime_matches_reference:
-            invalid_reasons.append("gpu_reference_output_mismatch")
-
-    source_by_request: dict[str, set[str]] = {}
-    expected_source = probe.get("expected_source")
-    external = (saver_metrics or {}).get("external_gpu_loads")
-    if not isinstance(external, dict) or external.get("valid") is not True:
-        invalid_reasons.append("external_load_telemetry_invalid")
-    else:
-        probe_ids = {
-            str(row.get("request_id") or "")
-            for row in (*reference_rows, measured_target)
-            if row.get("request_id")
+    if not isinstance(isolation, dict):
+        return {
+            "required": True,
+            "valid": False,
+            "invalid_reasons": ["output_isolation_missing"],
+            "contract": probe,
+            "target_request_id": target_id,
+            "target_cached_tokens": target_cached_tokens,
+            "target_cached_blocks": target_cached_blocks,
         }
-        for signature in external.get("completed_request_signatures", []):
-            request_id = resolve_canonical_request_id(
-                str(signature.get("request_id") or ""), probe_ids
-            )
-            if request_id is None:
-                continue
-            source_by_request.setdefault(request_id, set()).update(
-                str(item["source"])
-                for item in signature.get("key_sources", [])
-                if isinstance(item, dict)
-                and item.get("source") in {"cpu_primary", "ssd_promotion"}
-            )
-        reference_sources = source_by_request.get(
-            str(reference.get("request_id") or ""), set()
-        )
-        prime_sources = source_by_request.get(str(prime.get("request_id") or ""), set())
-        target_sources = source_by_request.get(
-            str(measured_target.get("request_id") or ""), set()
-        )
-        if reference_sources:
-            invalid_reasons.append("gpu_reference_used_external_load")
-        if prime_sources:
-            invalid_reasons.append("gpu_reference_prime_used_external_load")
-        if expected_source == "gpu_local":
-            if target_sources:
-                invalid_reasons.append("gpu_target_used_external_load")
-            if (
-                not isinstance(measured_target.get("cached_tokens"), int)
-                or measured_target.get("cached_tokens", 0) <= 0
-            ):
-                invalid_reasons.append("gpu_target_not_cached")
-        elif expected_source == "any_reused":
-            if not target_sources and (
-                not isinstance(measured_target.get("cached_tokens"), int)
-                or measured_target.get("cached_tokens", 0) <= 0
-            ):
-                invalid_reasons.append("target_reuse_not_observed")
-        elif expected_source == "any_external":
-            if not target_sources:
-                invalid_reasons.append("target_external_load_not_observed")
-        else:
-            if not target_sources:
-                invalid_reasons.append("target_external_load_not_observed")
-            if expected_source and expected_source not in target_sources:
-                invalid_reasons.append("target_external_source_mismatch")
-    if (
-        isolation is not None
-        and isolation.get("comparison_mode")
-        == "cold_root_external_vs_same_boundary_gpu_reference"
-        and isolation.get("valid") is True
-    ):
-        resolved_reasons: set[str] = set()
-        if isolation.get("qualification_path") == "strict_external":
-            resolved_reasons.add("target_output_mismatch")
-        invalid_reasons = [
-            reason
-            for reason in invalid_reasons
-            if reason not in resolved_reasons
-        ]
+
+    qualified = isolation
+    invalid_reasons = list(qualified.get("invalid_reasons", []))
+    if qualified.get("valid") is not True and not invalid_reasons:
+        invalid_reasons.append("output_isolation_invalid")
+    measured_target = qualified.get("measured_target", {})
+    reference = qualified.get("gpu_reference", {})
     return {
         "required": True,
-        "valid": not invalid_reasons,
+        "valid": qualified.get("valid") is True and not invalid_reasons,
         "invalid_reasons": invalid_reasons,
-        "contract": probe if isinstance(probe, dict) else None,
-        "target_request_id": (
-            probe_run.get("target_request_id") if isinstance(probe_run, dict) else None
-        ),
+        "contract": probe,
+        "target_request_id": target_id,
         "target_cached_tokens": target_cached_tokens,
         "target_cached_blocks": target_cached_blocks,
         "target_boundary_matches": (
             measured_target.get("cached_tokens") == target_cached_tokens
         ),
         "reference_cached_tokens": reference.get("cached_tokens"),
-        "target_matches_reference": (
-            relative_target_matches_reference
-            if fixed_precision_relative
-            else target_output_matches_reference
-        ),
-        "cold_prime_output_diagnostic": {
-            "diagnostic_only": fixed_precision_relative or boundary_prime,
-            "matches_measured_target": prime_matches_target,
-            "matches_gpu_reference": prime_matches_reference,
-        },
-        "observed_target_sources": sorted(
-            source_by_request.get(str(measured_target.get("request_id") or ""), set())
-        ),
-        "external_sources": {
-            request_id: sorted(sources)
-            for request_id, sources in source_by_request.items()
-        },
+        "external_matches_reference": qualified.get("boundary_qualified") is True,
+        "observed_external_sources": qualified.get("observed_external_sources", []),
+        "observed_external_positions": qualified.get("observed_external_positions", {}),
+        "isolation": qualified,
     }
 
 
@@ -2235,7 +1832,6 @@ def wait_for_native_event_barrier(
     expected_request_ids: Iterable[str],
     aggregate: Callable[..., dict[str, Any]],
     *,
-    scored_request_ids: set[str],
     expected_worker_world_size: int = 1,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
@@ -2252,7 +1848,6 @@ def wait_for_native_event_barrier(
         summary = aggregate(
             metrics_dir,
             run_id,
-            expected_recovery_scored_request_ids=scored_request_ids,
             expected_worker_world_size=expected_worker_world_size,
         )
         terminal = summary.get("native_request_terminals")
@@ -2391,6 +1986,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         tokenizer=tokenizer,
     )
     requests, manifest = snapshot.execution_inputs()
+    _materialize_prompt_token_ids(requests, tokenizer)
     inputs_dir = output_dir / "inputs"
     inputs_dir.mkdir()
     _write_bytes(inputs_dir / "requests.jsonl", snapshot.trace_bytes)
@@ -2403,7 +1999,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         for request_ids in scored_ids_by_window.values()
         for request_id in request_ids
     )
-    expected_recovery_scored_request_ids = set(scored_request_ids)
     validate_native_geometry(args, requests)
     command = build_server_command(args, metrics_dir=metrics_dir, run_id=run_id)
     run_contract = build_run_contract(
@@ -2473,16 +2068,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 run_id,
                 (request["request_id"] for request in requests),
                 aggregate_metrics,
-                scored_request_ids=expected_recovery_scored_request_ids,
                 expected_worker_world_size=profile.worker_world_size,
             )
             _copy_stable_metric_cut(metrics_dir, formal_metrics_dir)
             measured_saver_metrics = aggregate_metrics(
                 formal_metrics_dir,
                 run_id,
-                expected_recovery_scored_request_ids=(
-                    expected_recovery_scored_request_ids
-                ),
                 expected_worker_world_size=profile.worker_world_size,
             )
             if any(
@@ -2541,7 +2132,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     run_id,
                     request_id,
                     aggregate_metrics,
-                    scored_request_ids=expected_recovery_scored_request_ids,
                     expected_worker_world_size=profile.worker_world_size,
                     started_ns=started_ns,
                     timeout_s=args.request_timeout,
@@ -2568,7 +2158,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     probe_saver_metrics = aggregate_metrics(
         metrics_dir,
         run_id,
-        expected_recovery_scored_request_ids=(expected_recovery_scored_request_ids),
         expected_worker_world_size=profile.worker_world_size,
     )
     output_isolation_run = qualify_output_isolation(
@@ -2808,12 +2397,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "request_preemption", {}
         ),
     }
-    expected_recovery_shadow = measured_saver_metrics.get("expected_recovery_shadow")
-    if isinstance(expected_recovery_shadow, dict):
-        shadow_path = output_dir / "expected-recovery-shadow.json"
-        _write_json(shadow_path, expected_recovery_shadow)
-        summary["expected_recovery_shadow"] = expected_recovery_shadow
-        summary["artifacts"]["expected_recovery_shadow"] = str(shadow_path.resolve())
     summary["request_performance"] = summarize_request_performance(results)
     summary["gpu_apc_hooks"] = summarize_gpu_apc_hooks(measured_saver_metrics)
     if tier_pressure is not None:

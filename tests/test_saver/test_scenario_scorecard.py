@@ -300,7 +300,6 @@ def _native_run(
     saver = aggregate_metrics(
         events,
         run_id,
-        expected_recovery_scored_request_ids={"score"},
     )
 
     physical = build_native_physical_prefix_reuse(
@@ -711,7 +710,6 @@ def test_non_integer_quiescence_is_rejected(tmp_path):
     saver = aggregate_metrics(
         event_path.parent,
         result["saver"]["metrics_run_id"],
-        expected_recovery_scored_request_ids={"score"},
         expected_worker_world_size=1,
     )
     result["saver"] = saver
@@ -743,7 +741,6 @@ def test_uniform_worker_module_path_mismatch_is_rejected(tmp_path):
     saver = aggregate_metrics(
         event_path.parent,
         result["saver"]["metrics_run_id"],
-        expected_recovery_scored_request_ids={"score"},
         expected_worker_world_size=1,
     )
     result["saver"] = saver
@@ -785,7 +782,6 @@ def test_uniform_process_field_mismatch_is_rejected(
     saver = aggregate_metrics(
         event_path.parent,
         result["saver"]["metrics_run_id"],
-        expected_recovery_scored_request_ids={"score"},
         expected_worker_world_size=1,
     )
     result["saver"] = saver

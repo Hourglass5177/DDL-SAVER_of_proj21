@@ -1,67 +1,182 @@
-# DDL-SAVER 当前状态（2026-08-17）
+# DDL-SAVER 当前状态与双专家收尾计划（2026-08-17）
 
-本页只保存当前可恢复状态；历史过程由 Git 保存。
+本页是唯一动态状态来源；历史过程由 Git 保存。
 
 ## 已完成且不重做
 
-- 8 个业务场景、2 个退化护栏和独立 active-KV 赛道已经进入统一 workload/trace 生成与原生 runner。
-- 正式策略收敛为 `LRU + reuse_prefix` 双专家 Regret2；第三专家已放弃，不进入正式 arm 或矩阵。
-- 双专家反馈已改为连续物理前缀目标，并保持 tier-local paired advantage、last-copy 放置和三级迁移。
-- growth prime、外部恢复归因、首次 prefill/抢占恢复区分、权威 lookup position、事件排空和资源采样
-  已闭合。本轮策略、runner 与测量合同批量修复后的全仓复跑为 `832 passed`。
-- 候选 trace 规模 `400` 只用于策略筛选；正式报告仍要求每场景至少 `800` 请求和完整容量轴。
-- 队友抢占工作已适配当前架构：真实 scheduler hook、请求级 victim-set 规划、active-KV 单请求 streaming，
-  以及优先选择拥有更多连续 CPU-ready KV 前缀的抢占候选。
-- 正式矩阵只包含 `lru`、`regret2_two`。`regret2_preemption` 是单变量候选，不会自动进入正式矩阵。
+- 8 个业务场景、2 个退化护栏和独立 active-KV 赛道已进入统一生成与原生 runner。
+- 正式策略已冻结为 `LRU + reuse_prefix` 双专家 Regret2；第三专家不进入正式 arm。
+- last-copy、source-slot、三级迁移、完整 KV group、真实 GPU load、exact-applied 事务和连续物理前缀反馈继续保留。
+- 两台 RTX 5090D 云机环境已闭合，原生运行使用 conda 环境中的 CUDA 13.2 compiler。
+- 上一批本机完整回归为 `832 passed`；本轮结构重构后必须重新验证，不能直接继承。
+- 队友抢占实现已适配当前架构，但不是当前 Shared 结果的根因；只作为后续单变量候选。
 
-## 5090D 环境结论
+## 当前证据与根因
 
-- 两台云机均为 RTX 5090D 32GB、90GB 可用内存、250GB 数据盘，模型和仓库已迁移。
-- PyTorch 使用 CUDA 13.0，FlashInfer 为 0.6.12；系统默认 `nvcc` 是 CUDA 12.8，但 conda 环境已包含
-  CUDA 13.2 compiler。
-- FlashInfer 0.6.12 在 SM120 上要求实际选择的 compiler 至少为 CUDA 12.9。默认 CUDA 12.8 会让目标
-  架构集合为空，随后产生误导性的 `sm75` 报错。
-- 原生运行必须把 `CUDA_HOME` 和 `PATH` 指向 conda 内 CUDA 13.2。该配置已经验证 FlashInfer 识别
-  `120f`、vLLM 使用 FlashAttention 2、HTTP health 成功且真实推理请求返回成功。
-- `VLLM_USE_FLASHINFER_SAMPLER=0` 只关闭 sampler，不能替代正确选择 CUDA 13.2 compiler。
+### 已确认收益
+
+Shared-prefix 的 400-request 诊断结果：
+
+- LRU 连续物理命中：`312064 / 398960 = 78.2194%`
+- Regret2 连续物理命中：`327344 / 398960 = 82.0493%`
+- Regret2 提升：`+15280 tokens / +3.82996pp`
+- 后段窗口提升：`+7.18pp / +8.67pp / +7.69pp`
+- 吞吐变化：约 `-0.09%`
+- mean TTFT：`227.04 -> 277.50 ms`，退化 `22.2%`
+- 平均外部访问延迟：退化 `6.1%`
+
+收益来自真实 CPU/SSD 到 GPU 的完整恢复，不是普通目录或 counter 计数。GPU-local 基本持平，新增收益主要来自 external physical reuse。
+
+历史 `main` 的可复核固定点中，Regret2 相对 LRU 连续物理前缀提升 `7904 tokens / 19.296%`，吞吐为 LRU 的 `100.044%`。该证据说明应恢复历史 `reuse_prefix` 的复用价值语义，而不是放弃双专家。
+
+### 已确认缺陷
+
+1. runner 把理论完整 LCP 强制等同于正式压力轨迹中的实际命中边界。Multi-turn 的理论边界为 72 blocks，LRU 实际命中 64 blocks，因此被错误判为正确性失败；这应是性能结果。
+2. formal 请求使用字符串，probe/isolation 使用 token ID，采样参数也没有完全统一，导致输出对照条件不一致。
+3. strict isolation 通过后会删除 formal output mismatch，造成 `valid=true` 与 `target_matches_reference=false` 同时出现。
+4. 当前 online closure 完全覆盖了历史 `reuse_prefix` 排序，第二专家已经从复用价值专家变成另一套 closure 专家。
+5. closure 候选 36735 条中只有 1140 条可用，覆盖率仅 `3.10%`；每内容八 membership 和 sticky taint 使 Shared-prefix 大面积永久失效。
+6. closure 在 live policy 与 telemetry 中重复逐候选计算，是明确热路径浪费。
+7. promotion 在 CPU 槽不可用且存在其他在途任务时会保留无关请求等待，存在 convoy 风险。
+8. LongDoc 缺少真实 section growth、revision/revert；Coding Agent rollback 仍接近线性路径；no-reuse 的十点工作集轴不改变真实 footprint。
+9. `context_limit` 同时被误读为 trace 预算、runtime 上限和有效上下文，需要拆清。
+10. 第三专家、ERC、reuse_recency、legacy feedback 和旧 runner 兼容路径仍残留大量无效复杂性。
+11. continuous-prefix 正式调用把“实际连续物理命中长度”当作反馈 scope；首个缺失事件的位置恰好等于该长度，导致 `scope - cut` 恒为零。主反馈因此没有学习到前缀断裂，只剩恢复成本影响仲裁。这是本轮最关键的策略根因。
+
+抢占不是 Shared 本轮收益或 TTFT 退化的首因：Regret2 的抢断次数反而更少，且两臂使用同一 `sql/fcfs` 路径。
 
 ## 当前唯一任务
 
-上一轮 400-request 固定验证只作为失败诊断，不作为性能结论：Shared-prefix 的 Regret2 连续物理命中
-相对同轮 LRU 为 `-2.2017pp`，Multi-turn RAG 为 `-6.0876pp`。两场景均表现为保留更多 GPU-local
-散片，却丢失更多跨层连续可恢复前缀；Multi-turn 的恢复进一步下沉到 SSD。
+runner、双专家、workload、promotion 和 continuous-prefix scope 的结构性批量修复已落盘，第三专家死链已经清除。本机合并验证已闭合；当前提交推送后，并行运行 Shared-prefix 与 Multi-turn 固定点。禁止追加零碎本机实验。
 
-三条独立静态审计确认了共同根因，并已一次性批量修复：
+本机证据：
 
-- 正式反馈目标是连续物理前缀，但正式 arm 曾关闭 prefix closure；reuse-prefix 实际按独立内容热度
-  选 victim，可能淘汰前驱并留下不可用后缀。现在 GPU、CPU、SSD 均从完整合法候选集合生成 closure 计划；
-- CPU/SSD 原 online 路径只在已经截断到 required units 的集合上重排，无法替换 victim；现在直接从完整
-  resident snapshot 选取，同时保持完整 group、backing、copied/unique 配额和 last-copy 规则；
-- paired advantage 曾只在合法双 owner 更新时衰减，旧阶段优势可跨窗口滞留；现在按实际 clean feedback
-  的 tier 老化，action supersession 按实际应用顺序归属；
-- feedback 的可复用前缀曾由历史访问次数推导；现在只使用初始 GPU prefix 和已完成的 CPU/SSD/GPU
-  物理恢复位置；
-- output probe 曾按每臂运行结果动态替换 target 和边界。现在 manifest 固定 target 与完整 block boundary，
-  Shared-prefix 为 93 blocks，Multi-turn 为 72 blocks；每臂都执行固定边界 external isolation 和独立 GPU
-  reference；
-- 跨臂只比较公共执行合同，不再要求两个不同缓存轨迹的全部生成文本逐字相同。每臂输出正确性只与自己的
-  同边界 GPU-resident reference 比较；headline throughput 与命中率、外部延迟统一使用 scored window。
+- 合并失败集修复后：`95 passed`。
+- 全仓首轮：`494 passed / 2 failed`；两项失败均为旧 promotion retry 断言，与已确认的 fail-open convoy 修复冲突。
+- 更新这两项断言后：`2 passed`，未重复运行 13 分钟全仓。
+- `compileall` 与 `git diff --check` 通过；仓库当前无 `scripts/` 目录。
 
-本机完整回归为 `832 passed`，compileall 与 `git diff --check` 通过。当前唯一任务是提交、同步两台
-5090D，然后并行执行一次 Shared-prefix 与 Multi-turn 的固定双臂验证；验证前不再改策略或参数。
+## 实施方案
+
+### A. Runner 与指标语义
+
+- 正式压力请求只记录实际 `cached_tokens` 和 GPU/CPU/SSD 来源，不要求其等于理论完整 LCP。
+- 每场景固定一个有业务含义的正确性目标；正确性由独立的同边界 external recovery 与 GPU-resident reference 判定。
+- external 与 GPU reference 必须使用相同 token ID、完整 block 边界、输出长度和采样参数，并验证完整 group、位置、来源与真实 GPU load completion。
+- 所有执行请求统一使用 token ID；固定 `temperature=0`、`top_p=1`、`top_k=-1`、`seed=0`、`ignore_eos=true`、`add_special_tokens=false`。
+- 删除 inherited oracle、fixed-precision-relative、isolation 消除 formal mismatch 等业务兼容路径。
+- transport、工件完整性、原生运行资格和 `400/800` reportability 分开记录。
+- hit、吞吐、外部访问延迟和资源 headline 使用 scored window；有效上下文按完整容量轴计算。
+
+### B. 正式 Regret2 收缩
+
+正式实现只保留：
+
+- `lru` 与 `reuse_prefix`；
+- 每 tier 独立 continuous paired advantage；
+- 历史 `main` deterministic smooth WRR；
+- exact-applied、clean feedback、逐请求衰减；
+- last-copy、source-slot、三级迁移和 chain survival。
+
+`reuse_prefix` 计划固定为：
+
+1. 先执行 copied/unique/backed 与 last-copy 分区。
+2. 恢复历史 `main` 的复用价值排序作为基础顺序。
+3. 两专家只有在完整合法 group 且释放单位完全相同时才进入仲裁。
+4. continuous-prefix 反馈使用“请求完整可评分前缀长度减首个反事实缺口位置”，恢复成本仅作弱次级信号。
+5. smooth WRR 保留 LRU 曝光，不允许正优势触发二值全量接管。
+
+直接删除且不保留兼容路径：第三专家、ERC、risk-budget、shadow ledger、reuse_recency、legacy loss、旧反馈模式、二值 takeover，以及对应配置、遥测、测试和废弃源码。
+
+### C. Closure 与恢复热路径
+
+- closure 已改成最近 256 条 clean committed chains 的简单滑动索引；移除旧链时同步移除反向成员。
+- 已删除每内容八成员限制和 sticky/global taint。正式 Regret2 不依赖 closure 排序，正式 arm 关闭该诊断 telemetry，避免纯观测热路径影响 TTFT。
+- `prepare_load()` 一次生成 recovery batch 描述，completion、SSD recency 和指标直接复用。
+- 相同在途块继续加入 shared flight；无相同 flight 且 CPU 无法分配时 fail-open recompute，不因无关 promotion 阻塞整个请求。
+- 本轮不做 C++ 重写；先消除已确认的重复计算和调度等待。
+
+### D. Workload、trace 与 scorecard
+
+- LongDoc：加入真实 section growth、revision、旧版本回归和冷热文档竞争。
+- Multi-doc RAG：保持真实排列变化，并强化 hot corpus 与冷检索污染。
+- Multi-turn RAG：完整历史增长、检索文档增加/替换/重排、暂停返回。
+- Long chat：活跃、间歇、休眠会话和共享 system prefix。
+- Tool Agent：真实等待时间、失败、重试和 rollback dependency。
+- Coding Agent：失败分支从旧父节点继续，不再用线性标签代替 rollback。
+- Shared-prefix：固定 old-to-new 过渡和多租户 fan-out。
+- Mixed production：八类请求在同一资源池按固定阶段比例混合。
+- `context_limit` 改为 `request_context_budget`；native `max_model_len` 从实际最长请求生成并单独记录。
+- 跨请求有效上下文只表示 reusable working-set 边界；单请求 active-KV 独立报告。
+- 对称护栏保留十点容量轴；no-reuse 只运行一个 overflow 锚点，有效上下文为 `N/A`。
+- 场景测试直接检查 tokenized parent、branch、revision、reorder、dependency 和 pause/return，不依赖标签自证。
+
+## 实施工作流
+
+- 主 Agent：Regret2、closure、promotion 热路径与最终集成。
+- Luna-max coder A：runner、output qualification、scorecard 和对应测试。
+- Luna-max coder B：workload/trace 场景语义、no-reuse 和对应测试。
+- Luna-max tester：集中本机回归；候选通过后固定管理两台云机与结果汇总。
+- 各 Agent 写入范围不得重叠；主 Agent 对重要交付做一次必要集成检查，不重复全面审计。
+- 所有实现合并后统一测试，不在中途启动原生性能实验。
+
+## 验证顺序
+
+### 本机集中验证
+
+1. Regret2 smooth WRR、exact-applied、clean/abort、衰减和 closure fallback。
+2. closure 滑动链、前缀破坏排序和缺失信息回退。
+3. runner 的实际命中边界与固定正确性边界解耦。
+4. 8+2 的真实 token/graph 行为。
+5. 完整仓库 pytest、compileall 和 diff 检查各一次。
+
+### 5090D 固定验证
+
+runner 与 workload 语义将变化，因此两场景的 LRU 和 Regret2 均重跑；此后冻结 LRU。
+
+- cloud-1：Shared-prefix，400 requests，WSS 576。
+- cloud-2：Multi-turn RAG，400 requests，WSS 576。
+
+继续条件：
+
+- 两臂零失败，正确性探针、真实 GPU load 和事件排空通过。
+- 每场景 Regret2 聚合连续物理命中不低于 LRU 超过 `0.5pp`。
+- 两场景后半段学习窗口均高于 LRU，且至少一个场景聚合提升 `2pp`。
+- 吞吐不低于 LRU 的 `97%`。
+- mean TTFT 与平均外部访问延迟均不超过 LRU 的 `115%`。
+- 资源完整报告；除失控增长外不作为当前停止项。
+
+失败后立即冻结，只根据同轮证据完成一次静态根因修复，不做参数扫描。
+
+### 正式矩阵
+
+固定验证通过后再执行：
+
+- 8 个业务场景和对称护栏：十点容量轴；
+- no-reuse：一个 overflow 点；
+- 每点至少 800 请求；
+- 每场景分别报告有效上下文倍数、连续物理命中率、吞吐、平均外部访问延迟和资源占用，并附 mean TTFT；
+- 不跨场景平均；
+- LMCache 与原生 vLLM APC 留到双专家冻结后的后续矩阵。
+
+抢占候选只在双专家通过后运行一个高抢断固定点；不能改善抢断或主要指标便删除可选 arm，正式策略保持现有 `sql/fcfs`。
 
 ## 下一步
 
-1. 同轮重跑 Multi-turn 与 Shared 两臂，验证三级 prefix closure 是否消除连续物理命中退化，并验证
-   固定 72/93-block external isolation、同边界 GPU reference 和事件排空。
-2. 若仍退化，冻结实验并依据同轮 closure plan、tier source 和 paired advantage 事件做一次静态根因审计，
-   不做权重或阈值参数扫描。
-3. 若双专家闭合，选择一个实际发生较多抢占的场景，对比 `regret2_two` 与
-   `regret2_preemption`；无明确收益即保留原 `sql` 抢占策略。
-4. 策略候选冻结后再执行 8+2 正式大规模矩阵，并按场景分别报告五项指标，不跨场景平均。
+1. 提交并推送 `gzy`，同步两台 5090D。
+2. 由固定 Luna-max tester 并行运行两个固定点并汇总证据。
+3. 若固定点通过，冻结策略并进入正式 8 场景矩阵；若失败，按同轮证据只做一次针对性静态修复。
 
 ## 停止条件
 
-- 输出、真实 GPU load、事件排空或同边界公平性失败：立即停止性能解读。
-- 候选连续物理复用显著退化：先修双专家目标或实现，不用 TTFT/吞吐掩盖有效上下文损失。
-- 抢占候选不能改善抢断次数或主要指标：停止该方向，不增加参数矩阵。
+- 输出、真实 GPU load、完整 group、事件排空或同边界公平性失败：停止性能解读。
+- 连续物理前缀相对 LRU 明显退化：冻结实验并回到策略/closure 静态根因。
+- TTFT 或外部访问延迟超过固定 guardrail：先修热路径，不用命中收益掩盖严重延迟。
+- 不为无收益候选追加 seed、rate、参数或矩阵。
+
+## 工件与仓库
+
+- 每个方向只保留冻结 LRU、最佳候选和最后失败工件。
+- 实验前后检查云端进程、数据盘和工作树；不高频轮询。
+- 阶段完成后更新本页与直接相关稳定文档，conventional commit 并推送 `gzy`。
+- 任何 Git 或仓库级操作前后检查本地 `AGENTS.md`、`CLAUDE.md` 存在、可读且逐字一致。

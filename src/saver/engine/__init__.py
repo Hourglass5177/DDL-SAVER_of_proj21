@@ -45,7 +45,6 @@ __all__ = [
 
 from .prefix_closure import (
     PREFIX_CLOSURE_CHAIN_CAPACITY,
-    PREFIX_CLOSURE_CONTENT_MEMBERSHIP_CAPACITY,
     PREFIX_CLOSURE_MEMBERSHIP_CAPACITY,
     PREFIX_CLOSURE_TIERS,
     CommittedPrefixIndex,
@@ -58,7 +57,6 @@ from .prefix_closure import (
 
 __all__ += [
     "PREFIX_CLOSURE_CHAIN_CAPACITY",
-    "PREFIX_CLOSURE_CONTENT_MEMBERSHIP_CAPACITY",
     "PREFIX_CLOSURE_MEMBERSHIP_CAPACITY",
     "PREFIX_CLOSURE_TIERS",
     "CommittedPrefixIndex",

@@ -70,9 +70,7 @@ class PrefixClosureAdapter:
         self.residency_versions: dict[tuple[str, bytes], int] = {}
 
         self._requests: dict[str, _RequestState] = {}
-        self._request_table_overflow = False
         self._request_metadata_count = 0
-        self._request_metadata_unavailable_reason: str | None = None
         self._tier_states: OrderedDict[tuple[str, bytes], _TierContentState] = (
             OrderedDict()
         )
@@ -106,16 +104,10 @@ class PrefixClosureAdapter:
         }
 
     def _request_state(self, request_id: str) -> _RequestState | None:
-        if self._request_metadata_unavailable_reason is not None:
-            return None
         request = self._requests.get(request_id)
         if request is not None:
             return request
         if len(self._requests) >= self.index.membership_capacity:
-            self._request_table_overflow = True
-            self._mark_request_metadata_unavailable(
-                "request_table_capacity"
-            )
             self._record_censor("request_table_capacity", position=True)
             return None
         request = _RequestState()
@@ -225,12 +217,6 @@ class PrefixClosureAdapter:
             self.index.mark_tier_epoch_unknown(tier)
         self._record_censor(reason, generic=True)
 
-    def _mark_request_metadata_unavailable(self, reason: str) -> None:
-        if self._request_metadata_unavailable_reason is not None:
-            return
-        self._request_metadata_unavailable_reason = str(reason)
-        self._fail_tiers_unknown(str(reason))
-
     def _drain_deferred_events(self) -> None:
         with self._deferred_lock:
             pending = tuple(self._deferred_events)
@@ -251,13 +237,13 @@ class PrefixClosureAdapter:
     ) -> None:
         tier_name = str(tier).lower()
         if tier_name not in self._tier_epochs:
-            self._fail_tiers_unknown("invalid_lifecycle_tier")
+            self._record_censor("invalid_lifecycle_tier", generic=True)
             return
         try:
             content_id = self.content_id(key)
             group_index = int(get_offload_group_idx(key))
         except (TypeError, ValueError):
-            self._fail_tiers_unknown("invalid_lifecycle_key")
+            self._record_censor("invalid_lifecycle_key", generic=True)
             return
         if not 0 <= group_index < self.expected_group_count:
             self.index.mark_tier_epoch_unknown(tier_name)
@@ -269,8 +255,18 @@ class PrefixClosureAdapter:
         if content_state is None:
             capacity = self.index.membership_capacity * len(self.index.tiers)
             if len(self._tier_states) >= capacity:
-                self._fail_tiers_unknown("residency_metadata_capacity")
-                return
+                old_key, _old_state = self._tier_states.popitem(last=False)
+                old_tier, old_content = old_key
+                old_version = self.residency_versions.get(old_key, -1) + 1
+                self.residency_versions[old_key] = old_version
+                self.index.update_ready_state(
+                    old_tier,
+                    old_content,
+                    content_residency_version=old_version,
+                    ready=False,
+                    complete=False,
+                    state="not_ready",
+                )
             content_state = _TierContentState(self._tier_epochs[tier_name])
             self._tier_states[state_key] = content_state
         else:
@@ -384,9 +380,6 @@ class PrefixClosureAdapter:
                     >= self.index.membership_capacity
                 ):
                     request.censor_reason = "request_metadata_capacity"
-                    self._mark_request_metadata_unavailable(
-                        request.censor_reason
-                    )
                     break
                 group = _RequestGroup(position)
                 request.groups[content_id] = group
@@ -408,7 +401,6 @@ class PrefixClosureAdapter:
         if (
             request is None
             or request.censor_reason is not None
-            or self._request_metadata_unavailable_reason is not None
         ):
             return
         staged = self._gpu_access_staged.setdefault(
@@ -491,11 +483,6 @@ class PrefixClosureAdapter:
         if request is None:
             return
         self._request_metadata_count -= len(request.groups)
-        if self._request_metadata_unavailable_reason is not None:
-            self._record_commit(
-                False, self._request_metadata_unavailable_reason
-            )
-            return
         if not commit_allowed:
             self.index.commit_chain(
                 (),
@@ -604,7 +591,6 @@ class PrefixClosureAdapter:
             externality = (
                 self.index.closure_externality(content_id, "gpu")
                 if geometry_supported
-                and self._request_metadata_unavailable_reason is None
                 else None
             )
             available = bool(externality is not None and externality.available)
@@ -622,7 +608,7 @@ class PrefixClosureAdapter:
                     externality.successor_bytes
                 ] += 1
             else:
-                reason = self._request_metadata_unavailable_reason or (
+                reason = (
                     "unsupported_group_geometry"
                     if externality is None
                     else externality.reason
@@ -662,9 +648,7 @@ class PrefixClosureAdapter:
         self.index.reset()
         self.residency_versions.clear()
         self._requests.clear()
-        self._request_table_overflow = False
         self._request_metadata_count = 0
-        self._request_metadata_unavailable_reason = None
         self._tier_states.clear()
         self._tier_epochs.update({"gpu": 0, "cpu": 0, "ssd": 0})
         self._pending_gpu_decisions.clear()

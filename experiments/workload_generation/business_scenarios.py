@@ -45,22 +45,104 @@ def _longdoc(windows: WindowContractSpec, template: BusinessTemplateSpec) -> Sce
         "risk-register", "compliance-review", "incident-dossier", "research-brief",
     )
     for index, name in enumerate(documents):
+        root = f"doc-{index}-root"
+        section = f"doc-{index}-section-1"
+        old_version = f"doc-{index}-old-section-2"
+        revision = f"doc-{index}-revised-section-2"
+        revision_growth = f"doc-{index}-revised-section-3"
         graph.node(_node(
-            f"doc-{index}", None, 1,
-            "tenant_private", index, "long_document",
-            f"The {name} is a long structured document with dated sections, definitions, evidence tables, exceptions, and revision notes.",
+            root, None, 1,
+            "tenant_private", index, "long_document_root",
+            f"The {name} has a dated title page, source authority, scope, and an evidence index that anchor every later section.",
+            reference,
+        ))
+        graph.node(_node(
+            section, root, 1,
+            "tenant_private", index, "document_section_growth",
+            f"The {name} first section records definitions, methods, and provenance before any revision is applied.",
+            reference,
+        ))
+        graph.node(_node(
+            old_version, section, 1,
+            "tenant_private", index, "document_old_version",
+            f"The {name} second section is the archived version with the original dated findings and exception table.",
+            reference,
+        ))
+        graph.node(_node(
+            revision, section, 1,
+            "tenant_private", index, "document_revision",
+            f"The {name} second section is revised in place: the evidence date, exception decision, and recommendation are replaced by the audited update.",
+            reference,
+        ))
+        graph.node(_node(
+            revision_growth, revision, 1,
+            "tenant_private", index, "document_revision_growth",
+            f"The revised {name} grows with a new third section containing follow-up evidence, unresolved caveats, and the post-revision recommendation.",
             reference,
         ))
     task_roles = ("question_answer", "summarize", "extract")
+    focus_requests: dict[str, int] = {}
+    focus_stages = (
+        "section",
+        "old",
+        "revision",
+        "revision_growth",
+        "old_return",
+        "revision",
+        "revision_growth",
+        "old_return",
+    )
     for window_index, _window in enumerate(windows.windows):
-        for slot, role in enumerate(task_roles):
+        focus_stage = focus_stages[window_index]
+        focus_leaf = {
+            "section": "doc-0-section-1",
+            "old": "doc-0-old-section-2",
+            "revision": "doc-0-revised-section-2",
+            "revision_growth": "doc-0-revised-section-3",
+            "old_return": "doc-0-old-section-2",
+        }[focus_stage]
+        focus_parent = focus_requests.get("section")
+        focus_dependency = None
+        if focus_stage == "old":
+            focus_parent = focus_requests["section"]
+        elif focus_stage == "revision":
+            focus_parent = focus_requests["section"]
+            if window_index == 5:
+                focus_dependency = focus_requests["old_return"]
+        elif focus_stage == "revision_growth":
+            focus_parent = focus_requests["revision"]
+        elif focus_stage == "old_return":
+            focus_parent = focus_requests["section"]
+            if "revision" in focus_requests:
+                focus_dependency = focus_requests["revision"]
+        focus_request = _request(
+            focus_leaf, window_index, 0,
+            "old_version_return" if focus_stage == "old_return" else "long_document_review",
+            f"Review document {documents[0]} at the {focus_stage.replace('_', ' ')} stage and cite the exact section version supporting the answer.",
+            document=documents[0], operation=focus_stage,
+            version="old" if focus_stage in {"old", "old_return"} else "revised",
+            section_growth="true" if focus_stage in {"section", "revision_growth"} else "false",
+            revision="true" if focus_stage in {"revision", "revision_growth"} else "false",
+            old_version_return="true" if focus_stage == "old_return" else "false",
+            semantic_target=("longdoc-old-version-return" if window_index == 4 else ""),
+            output_probe_target=("true" if window_index == 4 else "false"),
+        )
+        focus_index = graph.request(ScenarioRequest(
+            **{
+                **focus_request.__dict__,
+                "parent_index": focus_parent,
+                "dependency_index": focus_dependency,
+            }
+        ))
+        focus_requests[focus_stage] = focus_index
+        for slot, role in enumerate(task_roles[1:], start=1):
             document = (window_index + slot) % len(documents)
             graph.request(_request(
-                f"doc-{document}", window_index, document, role,
-                f"Perform a {role.replace('_', ' ')} operation over the selected long document and cite the exact section supporting the result.",
+                f"doc-{document}-revised-section-3", window_index, document, role,
+                f"Perform a {role.replace('_', ' ')} operation over the revised {documents[document]} and cite the exact section supporting the result.",
                 document=documents[document], operation=role,
+                version="revised", section_growth="true", revision="true",
                 popularity="hot" if document < 2 else "low_frequency",
-                drift="revised" if window_index >= 4 and document == 1 else "stable",
             ))
         if 2 <= window_index <= 6:
             cold = f"cold-scan-{window_index}"
@@ -75,10 +157,13 @@ def _longdoc(windows: WindowContractSpec, template: BusinessTemplateSpec) -> Sce
                 "Inspect the one-time appendix and report only the newly introduced evidence with its local provenance.",
                 document="one_shot_scan", operation="extract", popularity="cold",
             ))
-        popularity_cycle = (
-            "doc-0", "doc-0", "doc-0", "doc-0",
-            "doc-1", "doc-1", "doc-1",
-            *(f"doc-{index}" for index in range(2, len(documents))),
+        popularity_cycle = tuple(
+            leaf
+            for document in range(len(documents))
+            for leaf in (
+                f"doc-{document}-old-section-2",
+                f"doc-{document}-revised-section-3",
+            )
         )
         graph.fill(
             window_index,
@@ -118,6 +203,13 @@ def _multi_doc_rag(windows: WindowContractSpec, template: BusinessTemplateSpec) 
                 leaf, window_index, window_index % 8, "ordered_rag_synthesis",
                 f"Synthesize the retrieved evidence in the explicit order {order}, preserving source attribution and contradictions.",
                 document_order=order, retrieval_temperature="hot",
+                semantic_target=(
+                    "multi-doc-ordered-retrieval"
+                    if window_index == 4 and leaf == "b-a-c" else ""
+                ),
+                output_probe_target=(
+                    "true" if window_index == 4 and leaf == "b-a-c" else "false"
+                ),
             ))
         if 2 <= window_index <= 6:
             cold = f"cold-retrieval-{window_index}"
@@ -149,60 +241,99 @@ def _multi_turn_rag(windows: WindowContractSpec, template: BusinessTemplateSpec)
     active_sessions = tuple(range(4, sessions))
     for session in range(sessions):
         parent = None
-        actions = (
-            ("initial", "add", "replace")
+        stages = (
+            (
+                ("initial", "doc-alpha"),
+                ("add", "doc-alpha+doc-beta"),
+                ("replace", "doc-gamma+doc-beta"),
+            )
             if session in paused_sessions
-            else ("initial", "add", "replace", "reorder", "return")
+            else (
+                ("initial", "doc-alpha"),
+                ("add", "doc-alpha+doc-beta"),
+                ("replace", "doc-gamma+doc-beta"),
+                ("reorder", "doc-beta+doc-gamma"),
+                ("return", "doc-beta+doc-gamma+doc-delta"),
+            )
         )
-        for turn, action in enumerate(actions):
+        for turn, (action, document_set) in enumerate(stages):
             key = f"rag-session-{session}-turn-{turn}"
             graph.node(_node(
                 key, parent, 1, "tenant_private", session,
-                "retrieval_session_history",
-                f"Session {session} turn {turn} preserves full grounded history while retrieved documents undergo the {action} operation.",
+                f"retrieval_document_set_{action}",
+                f"Session {session} turn {turn} retains every prior question and grounded answer while the retrieved set becomes {document_set} through a real {action} operation.",
                 reference,
             ))
             parent = key
+        if session in paused_sessions:
+            graph.node(_node(
+                f"rag-session-{session}-paused-return",
+                f"rag-session-{session}-turn-2", 1, "tenant_private", session,
+                "retrieval_document_set_paused_return",
+                f"Session {session} returns after a think interval with its complete prior history and a refreshed doc-gamma plus doc-delta evidence set.",
+                reference,
+            ))
     prior_request: list[int | None] = [None] * sessions
     prior_leaf: list[str | None] = [None] * sessions
-    pause_sources: dict[int, int] = {}
-    actions = ("initial", "add", "replace", "reorder", "return")
     for window_index, _window in enumerate(windows.windows):
         if window_index <= 2:
-            scheduled_sessions = tuple(range(sessions))
+            scheduled = tuple(
+                (
+                    session,
+                    f"rag-session-{session}-turn-{window_index}",
+                    ("initial", "add", "replace")[window_index],
+                )
+                for session in range(sessions)
+            )
         elif window_index in {3, 4}:
-            scheduled_sessions = active_sessions
+            scheduled = tuple(
+                (
+                    session,
+                    f"rag-session-{session}-turn-{window_index}",
+                    ("reorder", "return")[window_index - 3],
+                )
+                for session in active_sessions
+            )
+        elif window_index == 5:
+            scheduled = tuple(
+                (session, f"rag-session-{session}-paused-return", "paused_return")
+                for session in paused_sessions
+            )
         else:
-            scheduled_sessions = ()
-        if scheduled_sessions:
-            for session in scheduled_sessions:
-                leaf = f"rag-session-{session}-turn-{window_index}"
-                request = _request(
-                    leaf, window_index, session, "multi_turn_retrieval",
-                    f"Continue session {session} from complete history and apply the {actions[window_index]} retrieved-document update.",
-                    retrieval_change=actions[window_index], session_state="full_history",
-                )
-                if prior_request[session] is not None:
-                    request = ScenarioRequest(
-                        **{**request.__dict__, "parent_index": prior_request[session]}
-                    )
-                current = graph.request(request)
-                prior_request[session], prior_leaf[session] = current, leaf
-                if window_index == 2 and session in paused_sessions:
-                    pause_sources[session] = current
-        if window_index == 5:
-            for session in paused_sessions:
-                paused_index = pause_sources[session]
-                paused_leaf = graph.requests[paused_index].leaf_key
-                request = _request(
-                    paused_leaf, window_index, session, "paused_session_return",
-                    "Resume the paused retrieval session from its retained full history after an explicit multi-window think delay.",
-                    retrieval_change="paused_return", delay_windows="3",
-                )
-                current = graph.request(ScenarioRequest(
-                    **{**request.__dict__, "dependency_index": pause_sources[session]}
-                ))
-                prior_request[session], prior_leaf[session] = current, paused_leaf
+            scheduled = ()
+        for session, leaf, action in scheduled:
+            parent_index = prior_request[session]
+            retrieval_documents = {
+                "initial": "doc-alpha",
+                "add": "doc-alpha+doc-beta",
+                "replace": "doc-gamma+doc-beta",
+                "reorder": "doc-beta+doc-gamma",
+                "return": "doc-beta+doc-gamma+doc-delta",
+                "paused_return": "doc-gamma+doc-delta",
+            }[action]
+            request = _request(
+                leaf, window_index, session,
+                "paused_session_return" if action == "paused_return" else "multi_turn_retrieval",
+                f"Continue session {session} from its complete history and apply the actual {action.replace('_', ' ')} retrieval update.",
+                retrieval_change=action,
+                retrieval_documents=retrieval_documents,
+                session_state="full_history",
+                delay_windows="3" if action == "paused_return" else "0",
+                semantic_target=(
+                    "multi-turn-paused-return" if window_index == 5 and session == 0 else ""
+                ),
+                output_probe_target=(
+                    "true" if window_index == 5 and session == 0 else "false"
+                ),
+            )
+            current = graph.request(ScenarioRequest(
+                **{
+                    **request.__dict__,
+                    "parent_index": parent_index,
+                    "dependency_index": parent_index,
+                }
+            ))
+            prior_request[session], prior_leaf[session] = current, leaf
         available_sessions = (
             active_sessions if window_index in {3, 4} else tuple(range(sessions))
         )
@@ -272,6 +403,10 @@ def _long_chat(windows: WindowContractSpec, template: BusinessTemplateSpec) -> S
                     paused_leaf, window_index, session, "wake_return",
                     f"Wake intermittent private session {session} and resume from its last committed conversational state.",
                     activity="wake", delay_windows="3",
+                    semantic_target=(
+                        "long-chat-wake-return" if session == 3 else ""
+                    ),
+                    output_probe_target=("true" if session == 3 else "false"),
                 )
                 prior[session] = graph.request(ScenarioRequest(
                     **{**request.__dict__, "dependency_index": source_index}
@@ -299,50 +434,78 @@ def _tool_agent(windows: WindowContractSpec, template: BusinessTemplateSpec) -> 
     graph = GraphAssembly("tool-agent", windows)
     reference = template.design_reference_ids[0]
     tasks = 6
-    steps = ("plan", "tool-wait", "observation", "failure", "retry", "answer")
     for task in range(tasks):
-        parent = None
-        for step in steps:
+        parent_by_step = {
+            "plan": None,
+            "tool-wait": "plan",
+            "observation": "tool-wait",
+            "failure": "observation",
+            "tool-long-wait": "failure",
+            "retry": "failure",
+            "rollback": "failure",
+            "answer": "retry",
+            "rollback-answer": "rollback",
+        }
+        for step, parent_step in parent_by_step.items():
             key = f"tool-{task}-{step}"
             graph.node(_node(
-                key, parent, 1, "tenant_private", task, f"tool_{step}",
-                f"Concurrent task {task} records the {step} stage with exact tool arguments, waiting state, observed result, and dependency evidence.",
+                key,
+                None if parent_step is None else f"tool-{task}-{parent_step}",
+                1, "tenant_private", task, f"tool_{step}",
+                f"Concurrent task {task} records the {step} stage with exact tool arguments, timing state, observed result, and dependency evidence.",
                 reference,
+                stable=step != "tool-long-wait",
             ))
-            parent = key
-        graph.node(_node(
-            f"tool-{task}-rollback", f"tool-{task}-failure", 1,
-            "tenant_private", task, "tool_rollback",
-            f"Concurrent task {task} abandons the failed branch and records the compensating rollback before any final answer.",
-            reference,
-        ))
-        graph.node(_node(
-            f"tool-{task}-rollback-answer", f"tool-{task}-rollback", 1,
-            "tenant_private", task, "rollback_answer",
-            f"Concurrent task {task} answers from the rolled-back safe state and reports that the failed action was not committed.",
-            reference,
-        ))
     last: dict[tuple[int, str], int] = {}
-    schedule = (("plan", "tool-wait"), ("observation", "failure"), ("retry", "rollback"), ("answer", "rollback-answer"))
+    schedule = (
+        ("plan", "tool-wait"),
+        ("observation", "failure"),
+        ("tool-long-wait", "retry", "rollback"),
+        ("answer", "rollback-answer"),
+    )
     for window_index, _window in enumerate(windows.windows):
         if window_index < len(schedule):
             for task in range(tasks):
                 for step in schedule[window_index]:
                     parent_step = {
                         "tool-wait": "plan", "observation": "tool-wait", "failure": "observation",
-                        "retry": "failure", "rollback": "failure", "answer": "retry",
+                        "tool-long-wait": "failure", "retry": "failure", "rollback": "failure", "answer": "retry",
                         "rollback-answer": "rollback",
                     }.get(step)
+                    dependency_step = (
+                        "tool-long-wait" if step == "retry"
+                        else "failure" if step == "rollback" else parent_step
+                    )
                     request = _request(
                         f"tool-{task}-{step}", window_index, task, f"tool_{step}",
-                        f"Execute the {step} stage for concurrent task {task} only after its declared dependency has completed.",
+                        f"Execute the {step} stage for concurrent task {task} only after its declared dependency has completed; preserve the measured wait before proceeding.",
                         agent_step=step, branch="rollback" if "rollback" in step else "primary",
+                        wait_class=(
+                            "long" if step == "tool-long-wait"
+                            else "short" if step == "tool-wait" else "none"
+                        ),
                         output_size="long" if step in {"observation", "answer"} else "short",
+                        semantic_target=(
+                            "tool-rollback-answer"
+                            if window_index == 3 and task == 0 and step == "rollback-answer"
+                            else ""
+                        ),
+                        output_probe_target=(
+                            "true"
+                            if window_index == 3 and task == 0 and step == "rollback-answer"
+                            else "false"
+                        ),
                     )
                     if step in {"observation", "answer"}:
                         request = ScenarioRequest(**{**request.__dict__, "output_scale": 2})
                     if parent_step is not None:
-                        request = ScenarioRequest(**{**request.__dict__, "parent_index": last[(task, parent_step)]})
+                        request = ScenarioRequest(
+                            **{
+                                **request.__dict__,
+                                "parent_index": last[(task, parent_step)],
+                                "dependency_index": last[(task, dependency_step)],
+                            }
+                        )
                     last[(task, step)] = graph.request(request)
         active_leaves = (
             ("tool-wait",) if window_index == 0
@@ -362,19 +525,33 @@ def _tool_agent(windows: WindowContractSpec, template: BusinessTemplateSpec) -> 
 def _coding_agent(windows: WindowContractSpec, template: BusinessTemplateSpec) -> ScenarioGraph:
     graph = GraphAssembly("coding-repository-agent", windows)
     reference = template.design_reference_ids[0]
-    stages = ("repo", "search", "file-read", "edit", "compile-fail", "rollback", "early-file-revisit", "test-pass")
+    stages = (
+        "repo", "search", "file-read", "edit", "compile-fail", "rollback",
+        "early-file-revisit", "verified-edit", "test-pass",
+    )
     repositories = 8
     for repo in range(repositories):
-        parent = None
+        parent_by_stage = {
+            "repo": None,
+            "search": "repo",
+            "file-read": "search",
+            "edit": "file-read",
+            "compile-fail": "edit",
+            "rollback": "file-read",
+            "early-file-revisit": "rollback",
+            "verified-edit": "early-file-revisit",
+            "test-pass": "verified-edit",
+        }
         for stage in stages:
             key = f"repo-{repo}-{stage}"
             graph.node(_node(
-                key, parent, 1, "tenant_private", repo, f"repository_{stage}",
+                key,
+                None if parent_by_stage[stage] is None else f"repo-{repo}-{parent_by_stage[stage]}",
+                1, "tenant_private", repo, f"repository_{stage}",
                 f"Repository task {repo} records the {stage} state including exact files, symbols, edit intent, compiler output, and test evidence.",
                 reference,
+                stable=stage != "test-pass",
             ))
-            parent = key
-    last: list[int | None] = [None] * repositories
     schedule = (
         ("repo", "search"),
         ("file-read",),
@@ -382,22 +559,56 @@ def _coding_agent(windows: WindowContractSpec, template: BusinessTemplateSpec) -
         ("compile-fail",),
         ("rollback",),
         ("early-file-revisit",),
-        ("test-pass",),
+        ("verified-edit", "test-pass"),
         (),
     )
+    last_stage: dict[tuple[int, str], int] = {}
     for window_index, _window in enumerate(windows.windows):
         for stage in schedule[window_index]:
             for repo in range(repositories):
+                parent_stage = {
+                    "repo": None, "search": "repo", "file-read": "search",
+                    "edit": "file-read", "compile-fail": "edit",
+                    "rollback": "file-read", "early-file-revisit": "rollback",
+                    "verified-edit": "early-file-revisit", "test-pass": "verified-edit",
+                }[stage]
                 request = _request(
                     f"repo-{repo}-{stage}", window_index, repo, f"repository_{stage}",
-                    f"Advance repository task {repo} through {stage} and preserve the failure evidence needed for rollback and retesting.",
+                    f"Advance repository task {repo} through {stage}; keep the failed edit evidence, restore the old parent, and continue only on the verified branch.",
                     repository_stage=stage,
-                    branch="failed_then_rollback" if stage in {"compile-fail", "rollback"} else "verified",
+                    branch=(
+                        "failed_edit" if stage == "compile-fail"
+                        else "rollback_from_old_parent" if stage == "rollback"
+                        else "verified_after_rollback"
+                    ),
+                    semantic_target=(
+                        "coding-agent-success-after-rollback"
+                        if window_index == 6 and repo == 0 and stage == "test-pass" else ""
+                    ),
+                    output_probe_target=(
+                        "true"
+                        if window_index == 6 and repo == 0 and stage == "test-pass" else "false"
+                    ),
                 )
-                if last[repo] is not None:
-                    request = ScenarioRequest(**{**request.__dict__, "parent_index": last[repo]})
-                last[repo] = graph.request(request)
-        current_stage = schedule[window_index][-1] if schedule[window_index] else "test-pass"
+                parent_index = (
+                    None if parent_stage is None else last_stage[(repo, parent_stage)]
+                )
+                dependency_index = (
+                    last_stage.get((repo, "compile-fail"))
+                    if stage == "rollback" else parent_index
+                )
+                current = graph.request(ScenarioRequest(
+                    **{
+                        **request.__dict__,
+                        "parent_index": parent_index,
+                        "dependency_index": dependency_index,
+                    }
+                ))
+                last_stage[(repo, stage)] = current
+        current_stage = (
+            "verified-edit" if window_index == 6
+            else schedule[window_index][-1] if schedule[window_index] else "test-pass"
+        )
         leaves = (
             f"repo-0-{current_stage}",
             *(f"repo-{repo}-{current_stage}" for repo in range(repositories)),
@@ -424,9 +635,15 @@ def _shared_fanout(windows: WindowContractSpec, template: BusinessTemplateSpec) 
     for version in ("old", "new"):
         version_key = f"prefix-{version}-version"
         graph.node(_node(
-            version_key, "common-system-schema-examples", 1, "public_shared", 0,
+            version_key,
+            "common-system-schema-examples" if version == "old" else "prefix-old-version",
+            1, "public_shared", 0,
             "prefix_version",
-            f"The {version} registered prefix version extends the common schema with its own fields, examples, and response contract.",
+            (
+                "The old registered prefix version carries the baseline schema, examples, and response contract."
+                if version == "old"
+                else "The new registered prefix version is the fixed old-to-new transition: it keeps the old contract and adds revised schema fields, examples, and response rules."
+            ),
             reference,
         ))
         version_leaves = []
@@ -445,7 +662,16 @@ def _shared_fanout(windows: WindowContractSpec, template: BusinessTemplateSpec) 
             graph.request(_request(
                 leaf, window_index, tenant, "shared_prefix_private_fanout",
                 f"Apply the {version} system, schema, and few-shot prefix to this tenant-private suffix.",
-                prefix_version=version, transition="before" if version == "old" else "after",
+                prefix_version=version,
+                transition="old" if version == "old" else "old-to-new",
+                transition_window="w04",
+                semantic_target=(
+                    "shared-prefix-old-to-new"
+                    if window_index == 4 and tenant == 0 else ""
+                ),
+                output_probe_target=(
+                    "true" if window_index == 4 and tenant == 0 else "false"
+                ),
             ))
         graph.fill(
             window_index,
@@ -542,6 +768,10 @@ def _mixed(windows: WindowContractSpec, template: BusinessTemplateSpec) -> Scena
                     if request.dependency_index is not None
                     else None
                 )
+                labels = dict(request.labels)
+                if family != "multi-turn-rag":
+                    labels.pop("semantic_target", None)
+                    labels.pop("output_probe_target", None)
                 mixed_index = graph.request(
                     ScenarioRequest(
                         key_maps[family][request.leaf_key],
@@ -549,7 +779,7 @@ def _mixed(windows: WindowContractSpec, template: BusinessTemplateSpec) -> Scena
                         (request.tenant_index + tenant_offsets[family]) % 8,
                         request.semantic_role,
                         request.text,
-                        tuple(sorted((*request.labels, ("subgraph", family)))),
+                        tuple(sorted((*labels.items(), ("subgraph", family)))),
                         parent_index=parent_index,
                         dependency_index=dependency_index,
                         output_scale=request.output_scale,
@@ -608,6 +838,13 @@ def _symmetric_guard(windows: WindowContractSpec, template: BusinessTemplateSpec
                 f"guard-{pair}-{side}", window_index, (pair + (side == "right")) % 8, "symmetric_guard_access",
                 "Apply the neutral guard operation with identical topology and timing on the selected side.",
                 guardrail_side=side, symmetry_pair=str(slot // 2),
+                semantic_target=(
+                    "symmetric-guard-paired-access"
+                    if window_index == 4 and slot == 0 else ""
+                ),
+                output_probe_target=(
+                    "true" if window_index == 4 and slot == 0 else "false"
+                ),
             ))
     return graph.finish()
 

@@ -1939,9 +1939,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     self.primary_tier.complete_read(
                         ready_keys, scan.req_context
                     )
-                if self._promotion_plans or self.primary_tier.has_inflight_blocks():
-                    return False
-                self._mark_promotion_bypass(req_id, "cpu_allocation_unavailable")
+                # Existing promotion jobs cannot create capacity for this
+                # unrelated request without first allowing scheduler progress.
+                # Retaining the scan here convoyed recompute-capable requests
+                # behind another owner's CPU/SSD transfer.
+                self._mark_promotion_bypass(req_id, "cpu_allocation_busy")
                 return True
         allocated = list(reserve.keys_to_store) if reserve is not None else []
         if set(allocated) != set(missing_keys):

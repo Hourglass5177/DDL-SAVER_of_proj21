@@ -621,7 +621,6 @@ def aggregate_metrics(
     root: str | Path,
     expected_run_id: str,
     *,
-    expected_recovery_scored_request_ids: set[str] | None = None,
     expected_worker_world_size: int | None = None,
 ) -> dict[str, Any]:
     """Reduce raw events into counters, latency distributions and GPU loads."""
@@ -863,65 +862,6 @@ def aggregate_metrics(
         if latest_quiescence is not None
         else None
     )
-    erc_decision_funnel = (
-        latest_quiescence.get("erc_decision_funnel")
-        if latest_quiescence is not None
-        else None
-    )
-    if erc_decision_funnel is None:
-        erc_decision_funnel = {
-            "available": False,
-            "valid": True,
-            "opportunities": 0,
-            "eligible": 0,
-            "source_safe": 0,
-            "backing_safe": 0,
-            "strict_new": 0,
-            "selected": 0,
-            "application_join_required": 0,
-            "joined_applications": 0,
-            "exact_applied": 0,
-            "missing_applications": 0,
-            "eligibility_reasons": {},
-            "duplicate_opportunities": 0,
-            "duplicate_applications": 0,
-            "orphan_applications": 0,
-        }
-    expected_recovery_events = [
-        event
-        for event in events
-        if str(event.get("event") or "").startswith("expected_recovery_")
-    ]
-    expected_recovery_shadow: dict[str, Any] | None = None
-    if expected_recovery_events:
-        from src.saver.engine.expected_recovery import (
-            evaluate_expected_recovery_events,
-        )
-
-        expected_recovery_shadow = evaluate_expected_recovery_events(
-            expected_recovery_events,
-            scored_request_ids=expected_recovery_scored_request_ids,
-        )
-        checks = dict(expected_recovery_shadow["gate"]["checks"])
-        checks["event_stream_parse_errors==0"] = not parse_errors
-        expected_recovery_shadow["event_stream"] = {
-            "event_count": len(expected_recovery_events),
-            "max_timestamp_ns": max(
-                (
-                    int(event.get("timestamp_ns", 0) or 0)
-                    for event in expected_recovery_events
-                ),
-                default=0,
-            ),
-            "parse_errors": tuple(parse_errors),
-        }
-        expected_recovery_shadow["gate"] = {
-            "passes": all(checks.values()),
-            "checks": checks,
-            "failures": tuple(
-                name for name, passed in checks.items() if not passed
-            ),
-        }
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
     phase_latency_us = {
         name: {field: _distribution(samples) for field, samples in fields.items()}
@@ -975,7 +915,6 @@ def aggregate_metrics(
             "external_kv_access_latency_us"
         ],
         "active_kv_streaming": active_kv_streaming,
-        "erc_decision_funnel": erc_decision_funnel,
         "native_request_terminals": {
             "available": bool(terminal_ids),
             "valid": bool(terminal_ids)
@@ -1030,8 +969,6 @@ def aggregate_metrics(
             ),
         },
     }
-    if expected_recovery_shadow is not None:
-        summary["expected_recovery_shadow"] = expected_recovery_shadow
     if prefix_closure_shadow is not None:
         summary["prefix_closure_shadow"] = prefix_closure_shadow
     return summary
