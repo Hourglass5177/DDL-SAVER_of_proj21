@@ -950,3 +950,18 @@ CPU/SSD source 与 telemetry 有效，其他 prime/filler/reference 均无 exter
 停止，不能计为合格候选。现按每个请求可容纳的完整 block 数拆分 filler；当前 geometry 为 89+71 blocks，合计
 压力仍精确等于 160 个 GPU blocks，且不保留旧单 filler 格式。下一步只重跑 Multi-doc 请求级 owner 固定点；
 资格通过后继续 Shared 与 Multi-turn。
+
+拆分后的 Multi-doc 重跑全部资格通过，但共同 w02--w06 连续物理复用相对旧冻结 LRU 为 `-2.08pp`；吞吐
+`+0.14%`、mean TTFT 改善 `66.7%`，external 平均访问延迟退化 `48.1%`。同一候选三次正式段曾分别为
+`+2.09pp/+1.13pp/-2.08pp`，因此按停止条件未启动 Shared 与 Multi-turn，并转入执行语义对账。
+
+对账确认三轮 trace、manifest、events、argv、geometry、模型与 800/800 请求一致，但不是同一源码版本；更关键的
+benchmark 缺陷位于 `replay()` 的客户端 semaphore。请求到达 canonical deadline 后仍等待前序请求完成才真正
+提交，导致慢臂反向改变后续 arrival 和 batch composition：旧冻结 LRU 最大 dispatch lag 约 26.9 秒，候选约
+0.34 秒，实际并发和 terminal 顺序也不同。plan selected/applied 始终成对，1085--1299 次计划波动来自不同执行
+轨迹，不是 transaction 丢失。output isolation 在 formal metrics 快照之后运行，不会回写正式命中。
+
+当前已移除客户端 semaphore，请求在 canonical deadline 直接提交；依赖等待、phase barrier 和服务端
+`max-num-seqs` 保留。聚焦 runner 回归为 `85 passed`。该修改改变了 LRU 可见执行语义，因此旧冻结 LRU 与三轮
+候选仅保留为历史诊断，下一步在同一修复版本、同一输入上只运行一次 LRU 与一次请求级 owner Regret2，再决定
+是否继续 Shared 与 Multi-turn。

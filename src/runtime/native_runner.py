@@ -420,7 +420,6 @@ async def replay(
 
     requests = [dict(row) for row in schedule.rows]
     started = time.monotonic()
-    semaphore = asyncio.Semaphore(args.max_concurrency)
     results: list[dict[str, Any] | None] = [None] * len(requests)
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     offset_by_id = {
@@ -479,14 +478,13 @@ async def replay(
                     "finished": dispatched,
                 }
             else:
-                async with semaphore:
-                    dispatched = time.monotonic()
-                    result = await _completion(
-                        session,
-                        url=f"http://{args.host}:{args.port}/v1/completions",
-                        model=str(model),
-                        request=request,
-                    )
+                dispatched = time.monotonic()
+                result = await _completion(
+                    session,
+                    url=f"http://{args.host}:{args.port}/v1/completions",
+                    model=str(model),
+                    request=request,
+                )
             queue_s = max(0.0, dispatched - queued)
             dispatch_lag_s = max(0.0, dispatched - deadline)
             result["scheduled_offset_s"] = deadline - started

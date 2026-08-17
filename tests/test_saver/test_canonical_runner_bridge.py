@@ -2056,7 +2056,7 @@ def test_reference_contract_must_match_correctness_contract(tmp_path):
     assert results[0]["error"] == ""
 
 
-def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
+def test_replay_keeps_arrival_dispatch_open_and_enforces_phase_barrier(monkeypatch):
     timeline = []
 
     async def fake_completion(_session, *, request, **_kwargs):
@@ -2160,8 +2160,19 @@ def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
         served_model_name="test",
     )
     rows = asyncio.run(replay(args, schedule))
+    start_learn_one = min(
+        time
+        for event, rid, time in timeline
+        if event == "start" and rid == "learn-1"
+    )
+    finish_learn_zero = max(
+        time
+        for event, rid, time in timeline
+        if event == "finish" and rid == "learn-0"
+    )
     finish_learn = max(time for event, rid, time in timeline if event == "finish" and rid.startswith("learn"))
     start_shift = min(time for event, rid, time in timeline if event == "start" and rid.startswith("shift"))
+    assert start_learn_one < finish_learn_zero
     assert start_shift >= finish_learn
     assert all(row["slo_ttft_s"] >= row["ttft_s"] for row in rows)
     assert rows[2]["window_index"] == 1
