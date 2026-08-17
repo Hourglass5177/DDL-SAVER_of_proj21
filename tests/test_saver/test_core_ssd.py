@@ -215,6 +215,7 @@ def test_final_request_terminal_records_quiescence_without_schedule_step() -> No
             "tier_pending_jobs": 0,
             "primary_inflight_blocks": 0,
             "promotion_work": 0,
+            "deferred_backing_blocks": 0,
         }
     ]
 
@@ -523,6 +524,7 @@ def test_terminal_connector_output_drain_emits_one_late_quiescence(
         "tier_pending_jobs": 1,
         "primary_inflight_blocks": 1,
         "promotion_work": 1,
+        "deferred_backing_blocks": 0,
     }
     assert manager.has_pending_work() is True
     assert not any(

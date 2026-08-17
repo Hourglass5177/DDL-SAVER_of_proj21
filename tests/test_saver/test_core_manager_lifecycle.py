@@ -183,7 +183,7 @@ def test_inactive_chain_overflow_keeps_base_admission() -> None:
     )
 
 
-def test_manager_admits_new_suffix_after_initial_gpu_prefix() -> None:
+def test_growth_suffix_uses_reuse_for_natural_deferred_backing() -> None:
     manager = _admission_manager()
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -204,20 +204,38 @@ def test_manager_admits_new_suffix_after_initial_gpu_prefix() -> None:
     manager._policy = SAVERAdvisoryCachePolicy(128, coordinator)
 
     prefix = tuple(_key(index) for index in range(64))
+    suffix = tuple(_key(64 + index) for index in range(29))
     first = manager.prepare_store(prefix, ReqContext("prime"))
     assert first is not None
-    assert tuple(first.keys_to_store) == prefix
-    manager.complete_store(prefix, ReqContext("prime"), True)
+    manager.complete_store(first.keys_to_store, ReqContext("prime"), True)
 
-    suffix = tuple(_key(64 + index) for index in range(29))
     coordinator.record_initial_gpu_prefix("growth", 64)
-    second = manager.prepare_store(
-        (*prefix, *suffix), ReqContext("growth")
+    growth = manager.prepare_store(
+        (*prefix, *suffix),
+        ReqContext("growth"),
     )
+    assert growth is not None
+    assert tuple(growth.keys_to_store) == suffix
+    manager.complete_store(growth.keys_to_store, ReqContext("growth"), True)
+    assert coordinator.urgent_backing_keys() == ()
 
-    assert second is not None
-    assert tuple(second.keys_to_store) == suffix
+    manager.touch(suffix, ReqContext("growth"))
+    coordinator.finish_request("growth")
+    manager.touch(suffix, ReqContext("growth-reuse"))
     assert coordinator.urgent_backing_keys() == suffix
+
+    for key in suffix:
+        coordinator.mark_ssd_pending(key)
+        assert key in coordinator.urgent_backing_keys()
+        coordinator.mark_ssd_result(key, success=True)
+    assert coordinator.urgent_backing_keys() == ()
+
+    manager.touch(suffix, ReqContext("growth-reuse-again"))
+    assert coordinator.urgent_backing_keys() == ()
+    coordinator.finish_request("prime")
+    coordinator.finish_request("growth-reuse")
+    coordinator.finish_request("growth-reuse-again")
+    assert coordinator.active_request_count() == 0
 
 
 def test_strictly_colder_overflow_vetoes_complete_new_tail_once(
@@ -863,6 +881,165 @@ def test_deferred_backing_foreground_budget_skips_tier_stats():
             {"active_requests": 2, "limit": 1},
         )
     ]
+
+
+def test_unactionable_urgent_backing_is_consumed() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary._coordinator = coordinator
+    primary._policy = SAVERAdvisoryCachePolicy(4, coordinator)
+    incomplete = _key(90, 0)
+    oversized = (_key(91, 0), _key(91, 1))
+    for index, key in enumerate((incomplete, *oversized)):
+        block = BlockStatus(index)
+        block.ref_cnt = 0
+        primary._policy.insert(key, block)
+    coordinator.request_urgent_backing((incomplete, oversized[0]))
+
+    assert primary.actionable_urgent_backing_blocks(1) == 0
+    assert coordinator.urgent_backing_keys() == ()
+
+
+def test_terminal_urgent_backing_retries_are_bounded_before_quiescence() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=1,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+        backing_retry_limit=2,
+    )
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary._coordinator = coordinator
+    primary._policy = SAVERAdvisoryCachePolicy(2, coordinator)
+    primary._metrics = _Metrics()
+    primary._backing_group_defer_signature = None
+    key = _key(92)
+    block = BlockStatus(0)
+    block.ref_cnt = 0
+    primary._policy.insert(key, block)
+    coordinator.request_urgent_backing((key,))
+    primary.cpu_pressure = lambda: 0.1
+    primary.backing_reserve_target = lambda _ratio: 1
+    primary.has_inflight_blocks = lambda: block.ref_cnt != 0
+
+    def prepare_read(keys, _context):
+        assert tuple(keys) == (key,)
+        block.ref_cnt += 1
+        return CPULoadStoreSpec(np.asarray([block.block_id]))
+
+    def complete_read(keys, _context):
+        assert tuple(keys) == (key,)
+        assert block.ref_cnt == 1
+        block.ref_cnt -= 1
+
+    primary.prepare_read = prepare_read
+    primary.complete_read = complete_read
+
+    class BackingTier:
+        def __init__(self):
+            self.jobs = []
+            self.finished = []
+            self.submissions = 0
+            self.mark_pending_on_submit = True
+
+        def stats(self):
+            return {
+                "pending_jobs": len(self.jobs),
+                "pending_read_jobs": 0,
+                "pending_write_jobs": 0,
+                "capacity_blocks": 8,
+            }
+
+        def submit_store(self, metadata):
+            self.submissions += 1
+            self.jobs.append(metadata)
+            if self.mark_pending_on_submit:
+                for submitted_key in metadata.keys:
+                    coordinator.mark_ssd_pending(submitted_key)
+
+        def finish(self, outcome):
+            metadata = self.jobs.pop(0)
+            for submitted_key in metadata.keys:
+                if outcome == "failure":
+                    coordinator.mark_ssd_result(
+                        submitted_key,
+                        success=False,
+                    )
+                else:
+                    coordinator.mark_ssd_skipped(
+                        submitted_key,
+                        reason="write_backpressure",
+                    )
+            self.finished.append(JobResult(metadata.job_id, False))
+
+        def get_finished_jobs(self):
+            finished, self.finished = self.finished, []
+            return finished
+
+    tier = BackingTier()
+    manager = _manager(primary, tier)
+    manager._coordinator = coordinator
+    manager._backing_mode = "deferred"
+    manager._backing_low_watermark = 0.2
+    manager._backing_high_watermark = 0.8
+    manager._backing_reserve_ratio = 0.5
+    manager._backing_step_bytes = 10
+    manager._backing_block_bytes = 10
+    manager._backing_max_active_requests = 0
+    manager._backing_max_inflight_jobs = 1
+    manager._backing_context = ReqContext("__saver_deferred_backing__")
+    manager._backing_pressure_active = False
+    manager._backing_pressure_episode = 0
+    manager._backing_pressure_credit_blocks = 0
+    manager._backing_pressure_initial_deficit = 0
+    manager._backing_pressure_best_deficit = 0
+    manager._backing_defer_reason = None
+
+    assert manager._native_run_work_state()["deferred_backing_blocks"] == 1
+    manager._maybe_record_native_run_quiescence()
+    assert not any(
+        event == "native_run_quiescent"
+        for event, _fields in manager._saver_metrics.events
+    )
+
+    manager._submit_deferred_backing()
+    manager._submit_deferred_backing()
+    assert tier.submissions == 1
+    assert coordinator.urgent_backing_keys() == (key,)
+    assert block.ref_cnt == 1
+
+    tier.finish("failure")
+    manager._process_finished_jobs()
+    assert coordinator.urgent_backing_keys() == (key,)
+    assert manager._native_run_work_state()["deferred_backing_blocks"] == 1
+
+    tier.mark_pending_on_submit = False
+    manager._submit_deferred_backing()
+    assert tier.submissions == 2
+    manager._submit_deferred_backing()
+    assert tier.submissions == 2
+    tier.finish("resource_skip")
+    manager._process_finished_jobs()
+
+    assert coordinator.urgent_backing_keys() == ()
+    assert coordinator._states[key].ssd_backing_attempts == 2
+    assert manager.has_pending_work() is False
+    manager._maybe_record_native_run_quiescence()
+    for _ in range(3):
+        manager._submit_deferred_backing()
+        manager._maybe_record_native_run_quiescence()
+    assert tier.submissions == 2
+    assert sum(
+        event == "native_run_quiescent"
+        for event, _fields in manager._saver_metrics.events
+    ) == 1
 
 
 def test_complete_prefix_reserves_loads_pins_and_releases():

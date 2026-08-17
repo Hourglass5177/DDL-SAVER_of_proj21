@@ -1221,6 +1221,7 @@ def test_output_isolation_grows_large_prime_and_waits_for_store(
     assert [call["prompt_tokens"] for call in calls] == [
         1024,
         1488,
+        1488,
         1024,
         1024,
         512,
@@ -1232,10 +1233,12 @@ def test_output_isolation_grows_large_prime_and_waits_for_store(
     target_token_ids = list(range(1503))
     assert calls[0]["prompt"] == target_token_ids[:1024]
     assert calls[1]["prompt"] == target_token_ids[:1488]
-    assert calls[5]["prompt"] == target_token_ids
-    assert calls[6]["prompt"] == target_token_ids[:1024]
-    assert calls[7]["prompt"] == target_token_ids[:1488]
-    assert calls[8]["prompt"] == target_token_ids
+    assert calls[2]["prompt"] == target_token_ids[:1488]
+    assert calls[6]["prompt"] == target_token_ids
+    assert calls[7]["prompt"] == target_token_ids[:1024]
+    assert calls[8]["prompt"] == target_token_ids[:1488]
+    assert calls[2]["prompt_tokens"] == 1488
+    assert calls[9]["prompt"] == target_token_ids
     assert [row["cached_tokens"] for row in isolation["external_prime_steps"]] == [
         0,
         1024,
@@ -1244,19 +1247,22 @@ def test_output_isolation_grows_large_prime_and_waits_for_store(
         0,
         1024,
     ]
-    assert resets == [{"reset_external": True}, {}]
+    assert isolation["external_reuse"]["success"] is True
+    assert isolation["external_reuse"]["prompt_tokens"] == 1488
+    assert resets == [{"reset_external": True}, {}, {}]
     assert [request_id for request_id, _started in waited] == [
         call["request_id"] for call in calls
     ]
     assert (
         calls[0]["cache_salt"]
         == calls[1]["cache_salt"]
-        == calls[5]["cache_salt"]
+        == calls[2]["cache_salt"]
+        == calls[6]["cache_salt"]
     )
     assert (
-        calls[6]["cache_salt"]
-        == calls[7]["cache_salt"]
+        calls[7]["cache_salt"]
         == calls[8]["cache_salt"]
+        == calls[9]["cache_salt"]
     )
 
     saver_metrics = {
@@ -1271,6 +1277,10 @@ def test_output_isolation_grows_large_prime_and_waits_for_store(
                     "probe-external-shared-target-shared-target",
                     [(position, "ssd_promotion") for position in range(93)],
                 ),
+                _signature(
+                    "probe-external-reuse-shared-target-shared-target",
+                    [(position, "ssd_promotion") for position in range(93)],
+                ),
             ],
         }
     }
@@ -1281,6 +1291,9 @@ def test_output_isolation_grows_large_prime_and_waits_for_store(
     assert qualified["observed_external_sources"] == ["ssd_promotion"]
     assert qualified["observed_external_positions"][
         isolation["external_row"]["request_id"]
+    ] == list(range(93))
+    assert qualified["observed_external_positions"][
+        isolation["external_reuse"]["request_id"]
     ] == list(range(93))
     assert qualified["observed_prime_sources"] == []
     assert qualified["observed_reference_sources"] == []
@@ -2245,6 +2258,25 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
         "tier_pressure_qualification": {"valid": True},
     }
     assert native_result_succeeded(result) is True
+    matched_reference = {
+        **result,
+        "output_comparison": {
+            "reference": "/tmp/lru/result.json",
+            "comparison_executed": True,
+            "contract_match": True,
+            "all_match": True,
+        },
+    }
+    assert native_result_succeeded(matched_reference) is True
+    for field in ("comparison_executed", "contract_match", "all_match"):
+        failed_comparison = {
+            **matched_reference,
+            "output_comparison": {
+                **matched_reference["output_comparison"],
+                field: False,
+            },
+        }
+        assert native_result_succeeded(failed_comparison) is False
     for section in (
         "scored_physical_prefix_reuse",
         "event_barrier",
@@ -2258,7 +2290,7 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
         assert native_result_succeeded(failed) is False
 
 
-def test_reference_contract_must_match_correctness_contract(tmp_path):
+def test_reference_result_file_uses_sibling_requests_and_common_contract(tmp_path):
     reference = tmp_path / "reference"
     reference.mkdir()
     (reference / "requests.jsonl").write_text(
@@ -2268,9 +2300,9 @@ def test_reference_contract_must_match_correctness_contract(tmp_path):
     (reference / "result.json").write_text(
         json.dumps(
             {
-                "correctness_contract": {
-                    "registered_workload": {"point_id": "reference"},
-                }
+                "arm_id": "lru",
+                "git": {"commit": "reference", "dirty": False},
+                "common_execution_contract": {"point_id": "shared"},
             }
         )
         + "\n",
@@ -2280,11 +2312,13 @@ def test_reference_contract_must_match_correctness_contract(tmp_path):
 
     comparison = compare_outputs(
         results,
-        reference,
-        {"registered_workload": {"point_id": "current"}},
+        reference / "result.json",
+        {"point_id": "shared"},
     )
 
-    assert comparison["contract_match"] is False
+    assert comparison["contract_match"] is True
+    assert comparison["comparison_executed"] is True
+    assert comparison["all_match"] is True
     assert results[0]["success"] is True
     assert results[0]["error"] == ""
 

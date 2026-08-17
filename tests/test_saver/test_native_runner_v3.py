@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,12 +19,14 @@ from src.runtime.native_profile import (
     NativeModelRoute,
     NativeRunProfile,
     registered_runtime_geometry,
+    runtime_environment,
     validate_native_server_process_identity,
 )
 from src.runtime.native_runner import (
     _bind_formal_runtime_args,
     _copy_stable_metric_cut,
     _scored_request_ids,
+    build_common_execution_contract,
     build_run_contract,
     build_server_command,
     native_result_succeeded,
@@ -129,6 +133,64 @@ def test_registered_geometry_converts_exact_logical_blocks_to_bytes():
         "actual_geometry"
     ]["max_request_tokens"]
     assert geometry.max_model_len <= geometry.gpu_blocks * geometry.block_tokens
+
+
+def test_runtime_environment_records_cuda_toolchain_evidence(monkeypatch):
+    monkeypatch.setenv("CUDA_HOME", "/conda/cuda")
+    monkeypatch.setenv("PATH", "/conda/cuda/bin:/usr/bin")
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    monkeypatch.setattr(
+        "src.runtime.native_profile.shutil.which",
+        lambda name: "/conda/cuda/bin/nvcc" if name == "nvcc" else None,
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_profile._runtime_module_paths",
+        lambda _repo: {"saver_repo_path": "/repo"},
+    )
+
+    def fake_run(command, **_kwargs):
+        if command[0] == "/conda/cuda/bin/nvcc":
+            return SimpleNamespace(
+                returncode=0,
+                stdout="Cuda compilation tools, release 13.2",
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="5090D", stderr="")
+
+    monkeypatch.setattr("src.runtime.native_profile.subprocess.run", fake_run)
+
+    evidence = runtime_environment(repo=Path("/repo"))
+
+    assert evidence["cuda_home"] == "/conda/cuda"
+    assert evidence["path_first"] == "/conda/cuda/bin"
+    assert evidence["nvcc_path"] == "/conda/cuda/bin/nvcc"
+    assert evidence["nvcc_version"] == "Cuda compilation tools, release 13.2"
+    assert evidence["vllm_use_flashinfer_sampler"] == "0"
+
+
+def test_common_execution_contract_ignores_commit_and_policy_arm():
+    manifest = _manifest()
+    geometry = registered_runtime_geometry(manifest, logical_block_bytes=256)
+    snapshot = SimpleNamespace(
+        rows=({"request_id": "one", "prompt": "same"},),
+        events=({"event": "request"},),
+        measurement=SimpleNamespace(as_dict=lambda: {"prompt_tokens": 16}),
+    )
+    first = build_common_execution_contract(
+        profile=replace(_profile(), git_commit="first", git_dirty=False),
+        geometry=geometry,
+        snapshot=snapshot,
+        manifest=manifest,
+    )
+    second = build_common_execution_contract(
+        profile=replace(_profile(), git_commit="second", git_dirty=True),
+        geometry=geometry,
+        snapshot=snapshot,
+        manifest=manifest,
+    )
+
+    assert first == second
+    assert "benchmark_arms" not in first["manifest"]["business_workload"]
 
 
 @pytest.mark.parametrize(

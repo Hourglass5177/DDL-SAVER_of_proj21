@@ -38,10 +38,21 @@ current 的 smooth WRR，权重只由连续前缀 paired advantage 产生；旧 
 
 Shared-prefix 的 LRU 完成 400/400，但 output isolation 只恢复 93-block growth target 的前 64 blocks。
 静态根因是新增 29-block suffix 只有一次 owner，未进入 deferred SSD backing，随后被 filler 压力丢失。
-当前工作树已让真实 initial GPU prefix 后的新 suffix 立即进入 urgent backing，不降低 93-block 资格。
+首版把所有 growth suffix 直接加入 urgent backing，污染了正式数据面并造成数万次重复 SSD 提交；该方向
+已撤回，相关失败结果不用于性能判断。
 
-两项合并聚焦回归为 `316 passed`。当前唯一任务是提交、同步两台 5090D，然后冻结 Multi-turn 合格 LRU，
-只重跑该场景的 Regret2；Shared 因数据面 backing 修复影响两臂，必须重新运行 LRU 与 Regret2。
+完整静态审计后已经批量闭合：
+
+- output isolation 在 GPU-only reset 后精确重放 93-block boundary，通过既有
+  `touch → upgrade_backing_for_reuse` 自然获得 SSD backing，不修改正式 growth 放置；
+- urgent backing 保留到成功或重试耗尽，inflight 防止重复提交；可行动 backing 进入 quiescence work state，
+  terminal 不再提前 quiet；
+- output comparison 接受 driver 传入的 `result.json`，使用不含 arm/代码身份的公共执行合同，并进入运行成功判定；
+- 结果环境直接记录 `CUDA_HOME`、PATH 首项、实际 nvcc 和 FlashInfer sampler 开关。
+
+runner/measurement 与 backing/quiescence 的合并聚焦回归为 `405 passed`。当前唯一任务是提交、同步两台
+5090D，然后只做一次固定验证：Shared 两臂同时验证 93-block probe 与排空；Multi-turn 冻结合格 LRU，
+只运行 smooth WRR Regret2。
 
 ## 下一步
 

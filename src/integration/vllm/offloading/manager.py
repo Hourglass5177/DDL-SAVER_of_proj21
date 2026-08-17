@@ -274,10 +274,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             key_list,
             req_id=req_context.req_id,
         )
-        self._coordinator.request_growth_backing(
-            req_context.req_id,
-            key_list,
-        )
         for (accepted, reason, target_tier, backing_tier), count in (
             admission_batches.items()
         ):
@@ -597,6 +593,60 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             if len(selected) >= max_blocks:
                 break
         return selected
+
+    def actionable_urgent_backing_blocks(self, max_blocks: int) -> int:
+        urgent = self._coordinator.urgent_backing_keys()
+        if not urgent:
+            return 0
+        groups: OrderedDict[bytes, tuple[OffloadKey, ...]] = OrderedDict()
+        stale: list[OffloadKey] = []
+        for key in urgent:
+            content = self._coordinator.content_id(key)
+            if content in groups:
+                continue
+            complete = self._coordinator.complete_content_keys(key)
+            if complete is None:
+                stale.extend(
+                    candidate
+                    for candidate in urgent
+                    if self._coordinator.content_id(candidate) == content
+                )
+                continue
+            groups[content] = complete
+
+        actionable = 0
+        for group_keys in groups.values():
+            needed: list[OffloadKey] = []
+            blocked = False
+            invalid = False
+            for key in group_keys:
+                if self._coordinator.backing_is_satisfied(key):
+                    continue
+                block = self._policy.get(key)
+                if (
+                    block is None
+                    or not self._coordinator.should_schedule_backing(key)
+                ):
+                    invalid = True
+                    break
+                if not block.is_ready or block.ref_cnt != 0:
+                    blocked = True
+                    break
+                needed.append(key)
+            if invalid:
+                stale.extend(group_keys)
+                continue
+            if blocked or not needed:
+                continue
+            if len(needed) > max_blocks:
+                stale.extend(group_keys)
+                continue
+            if actionable + len(needed) > max_blocks:
+                continue
+            actionable += len(needed)
+
+        self._coordinator.consume_urgent_backing(stale)
+        return actionable
 
 
 class SAVERTieringOffloadingManager(TieringOffloadingManager):
@@ -1995,12 +2045,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 getattr(self, "_promotion_reserved_refs", {}),
             )
         )
+        deferred_backing_blocks = 0
+        if (
+            getattr(self, "_backing_mode", "eager") == "deferred"
+            and isinstance(
+                self.primary_tier, SAVERPrimaryTierOffloadingManager
+            )
+        ):
+            step_limit = max(
+                1, self._backing_step_bytes // self._backing_block_bytes
+            )
+            deferred_backing_blocks = (
+                self.primary_tier.actionable_urgent_backing_blocks(step_limit)
+            )
         return {
             "active_requests": active_requests,
             "transfer_jobs": transfer_jobs,
             "tier_pending_jobs": tier_pending_jobs,
             "primary_inflight_blocks": primary_inflight_blocks,
             "promotion_work": promotion_work,
+            "deferred_backing_blocks": deferred_backing_blocks,
         }
 
     def has_pending_work(self) -> bool:
@@ -2398,6 +2462,13 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         pending_writes = sum(
             int(stats.get("pending_write_jobs", 0) or 0) for stats in tier_stats
         )
+        pending_writes = max(
+            pending_writes,
+            sum(
+                not metadata.is_promotion
+                for metadata in self._transfer_jobs.values()
+            ),
+        )
         if pending_reads:
             self._record_backing_deferred(
                 "foreground_read_priority",
@@ -2508,9 +2579,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 req_context=self._backing_context,
             )
             self._transfer_jobs[job_id] = metadata
-            tier.submit_store(metadata)
+            try:
+                tier.submit_store(metadata)
+            except Exception:
+                self._transfer_jobs.pop(job_id, None)
+                self.primary_tier.complete_read(keys, self._backing_context)
+                for key in keys:
+                    self._coordinator.mark_ssd_result(key, success=False)
+                raise
             submitted.extend(keys)
-        self._coordinator.consume_urgent_backing(submitted)
         if not urgent:
             self._backing_pressure_credit_blocks = max(
                 0,

@@ -7,6 +7,7 @@ import importlib.util
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -264,6 +265,17 @@ def runtime_environment(*, repo: Path | None = None) -> dict[str, Any]:
         capture_output=True,
         check=False,
     )
+    nvcc_path = shutil.which("nvcc")
+    nvcc_version = "unavailable"
+    if nvcc_path is not None:
+        nvcc = subprocess.run(
+            [nvcc_path, "--version"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        nvcc_version = (nvcc.stdout or nvcc.stderr).strip() or "unavailable"
+    path_first = os.environ.get("PATH", "").split(os.pathsep, 1)[0]
     repository = (repo or Path(__file__).resolve().parents[2]).resolve()
     return {
         "platform": platform.platform(),
@@ -273,6 +285,15 @@ def runtime_environment(*, repo: Path | None = None) -> dict[str, Any]:
         "packages": packages,
         "gpu": gpu.stdout.strip() if gpu.returncode == 0 else "unavailable",
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "cuda_home": os.environ.get("CUDA_HOME"),
+        "path_first": path_first,
+        "nvcc_path": (
+            str(Path(nvcc_path).resolve()) if nvcc_path is not None else "unavailable"
+        ),
+        "nvcc_version": nvcc_version,
+        "vllm_use_flashinfer_sampler": os.environ.get(
+            "VLLM_USE_FLASHINFER_SAMPLER"
+        ),
         "runtime_module_paths": _runtime_module_paths(repository),
     }
 

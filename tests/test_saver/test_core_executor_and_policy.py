@@ -318,9 +318,9 @@ def test_eviction_shortfall_counts_only_exchangeable_complete_groups() -> None:
         "ssd_backed_safe_candidate_blocks": 1,
         "global_ssd_backed_safe_eligible_blocks": 2,
         "droppable_safe_candidate_blocks": 0,
-        "global_droppable_safe_eligible_blocks": 2,
+        "global_droppable_safe_eligible_blocks": 3,
         "retry_exhausted_safe_candidate_blocks": 0,
-        "global_retry_exhausted_safe_eligible_blocks": 1,
+        "global_retry_exhausted_safe_eligible_blocks": 0,
         "exchangeable_complete_blocks": 2,
         "global_exchangeable_complete_blocks": 2,
     }
@@ -1179,10 +1179,61 @@ def test_successful_backing_can_be_evicted_and_staged_again() -> None:
         coordinator.request_urgent_backing((key,))
         assert coordinator.should_schedule_backing(key) is True
         coordinator.mark_ssd_pending(key)
+        coordinator.request_urgent_backing((key,))
+        assert coordinator.urgent_backing_keys() == (key,)
+        assert coordinator.should_schedule_backing(key) is False
         coordinator.mark_ssd_result(key, success=True)
+        assert coordinator.urgent_backing_keys() == ()
         coordinator.mark_ssd_absent(key)
 
     assert coordinator._states[key].ssd_backing_attempts == 0
     coordinator.request_urgent_backing((key,))
     assert coordinator.should_schedule_backing(key) is True
     assert coordinator.can_evict_without_backing(key) is False
+
+
+@pytest.mark.parametrize("terminal", ("failure", "cancel", "resource_skip"))
+def test_urgent_backing_retries_failures_until_limit(terminal: str) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_retry_limit=2,
+    )
+    key = _key(44)
+    coordinator.mark_cpu_resident(key, True)
+    coordinator.request_urgent_backing((key,))
+
+    for attempt in range(2):
+        coordinator.mark_ssd_pending(key)
+        assert coordinator.urgent_backing_keys() == (key,)
+        assert coordinator.should_schedule_backing(key) is False
+        if terminal == "failure":
+            coordinator.mark_ssd_result(key, success=False)
+        elif terminal == "cancel":
+            coordinator.mark_ssd_cancelled(key)
+        else:
+            coordinator.mark_ssd_skipped(key, reason="write_backpressure")
+        assert coordinator._states[key].ssd_backing_attempts == attempt + 1
+        assert coordinator.urgent_backing_keys() == (
+            (key,) if attempt == 0 else ()
+        )
+
+    assert coordinator.should_schedule_backing(key) is False
+
+
+def test_urgent_backing_is_removed_with_cpu_content() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+    )
+    policy = SAVERAdvisoryCachePolicy(1, coordinator)
+    key = _key(45)
+    policy.insert(key, _block(0))
+    coordinator.request_urgent_backing((key,))
+
+    policy.remove(key)
+
+    assert coordinator.urgent_backing_keys() == ()
+    assert coordinator.should_persist(key) is False

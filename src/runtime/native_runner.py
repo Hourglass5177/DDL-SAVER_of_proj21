@@ -953,6 +953,20 @@ async def run_output_isolation(
             "cache_salt": reference_salt,
         }
     )
+    external_reuse: dict[str, Any] = {}
+    if len(prime_block_counts) > 1:
+        external_reuse = dict(target)
+        external_reuse.update(
+            {
+                "request_id": (
+                    f"probe-external-reuse-{target_id}-{root_id}"
+                ),
+                "prompt": target_token_ids[:target_cache_boundary],
+                "prompt_tokens": target_cache_boundary,
+                "output_tokens": 1,
+                "cache_salt": external_salt,
+            }
+        )
 
     rows: dict[str, Any] = {}
 
@@ -972,6 +986,7 @@ async def run_output_isolation(
             "filler_prompt_tokens": filler_prompt_tokens,
             "measured_target": dict(measured),
             "external_prime_steps": rows.get("external_prime_steps", []),
+            "external_reuse": rows.get("external_reuse", {}),
             "fillers": rows.get("fillers", []),
             "external_row": rows.get("external", {}),
             "reference_prime_steps": rows.get("reference_prime_steps", []),
@@ -983,6 +998,7 @@ async def run_output_isolation(
 
     isolation_requests = (
         *external_prime_steps,
+        *(item for item in (external_reuse,) if item),
         *fillers,
         external,
         *reference_prime_steps,
@@ -1015,6 +1031,33 @@ async def run_output_isolation(
                 request=prime_step,
             )
             rows["external_prime_steps"].append(row)
+            if not row["success"]:
+                return result("external_isolation_request_failed")
+            try:
+                await wait_for_quiescence(row["request_id"], started_ns)
+            except Exception as exc:  # noqa: BLE001
+                return result(
+                    "external_isolation_quiescence_failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+
+        if external_reuse:
+            try:
+                reset_succeeded = _reset_gpu_prefix_cache(args)
+            except OSError as exc:
+                return result(
+                    f"gpu_prefix_cache_reset_failed: {type(exc).__name__}: {exc}"
+                )
+            if reset_succeeded is not True:
+                return result("gpu_prefix_cache_reset_failed")
+            started_ns = time.time_ns()
+            row = await _completion(
+                session,
+                url=f"http://{args.host}:{args.port}/v1/completions",
+                model=model,
+                request=external_reuse,
+            )
+            rows["external_reuse"] = row
             if not row["success"]:
                 return result("external_isolation_request_failed")
             try:
@@ -1117,6 +1160,7 @@ def qualify_output_isolation(
     if isolation is None:
         return None
     external_prime_steps = isolation.get("external_prime_steps", [])
+    external_reuse = isolation.get("external_reuse", {})
     fillers = isolation.get("fillers", [])
     external_row = isolation.get("external_row", {})
     reference_prime_steps = isolation.get("reference_prime_steps", [])
@@ -1141,7 +1185,11 @@ def qualify_output_isolation(
     }
     request_ids.update(
         str(row.get("request_id") or "")
-        for row in (*external_prime_steps, *reference_prime_steps)
+        for row in (
+            *external_prime_steps,
+            external_reuse,
+            *reference_prime_steps,
+        )
         if row.get("request_id")
     )
     request_ids.update(
@@ -1193,11 +1241,16 @@ def qualify_output_isolation(
         reference_prime_sources.update(
             sources_by_request.get(str(row.get("request_id") or ""), set())
         )
+    external_reuse_sources = sources_by_request.get(
+        str(external_reuse.get("request_id") or ""), set()
+    )
     reference_sources = sources_by_request.get(
         str(reference.get("request_id") or ""), set()
     )
     prime_sources = (
-        external_prime_sources | filler_sources | reference_prime_sources
+        external_prime_sources
+        | filler_sources
+        | reference_prime_sources
     )
     non_external_sources = prime_sources | reference_sources
     target_sources = sources_by_request.get(
@@ -1222,6 +1275,7 @@ def qualify_output_isolation(
             *fillers,
             external_row,
             *external_prime_steps,
+            external_reuse,
             *reference_prime_steps,
             reference,
         )
@@ -1242,6 +1296,21 @@ def qualify_output_isolation(
     )
 
     planned_prime_prompt_tokens = isolation.get("prime_prompt_tokens")
+    growth_reuse_required = len(isolation.get("prime_block_counts") or []) > 1
+
+    def external_reuse_qualified(row: Any) -> bool:
+        if not growth_reuse_required:
+            return True
+        return bool(
+            isinstance(row, dict)
+            and row.get("success") is True
+            and row.get("prompt_tokens") == expected_cached_tokens
+            and row.get("cached_tokens") == expected_cached_tokens
+            and row.get("output_tokens") == 1
+            and positions_by_request.get(str(row.get("request_id") or ""), set())
+            == expected_positions
+            and bool(external_reuse_sources)
+        )
 
     def growth_prime_qualified(steps: Any) -> bool:
         if (
@@ -1270,6 +1339,7 @@ def qualify_output_isolation(
 
     prime_reference_qualified = (
         growth_prime_qualified(external_prime_steps)
+        and external_reuse_qualified(external_reuse)
         and fillers_qualified
         and growth_prime_qualified(reference_prime_steps)
         and reference.get("success") is True
@@ -1411,8 +1481,10 @@ def select_output_probe_target(
 
 
 def _read_reference(path: Path) -> dict[str, str]:
-    if path.is_dir():
-        path = path / "requests.jsonl"
+    if path.is_dir() or path.name == "result.json":
+        path = path / "requests.jsonl" if path.is_dir() else path.with_name(
+            "requests.jsonl"
+        )
     rows = [
         json.loads(line)
         for line in path.read_text(encoding="utf-8").splitlines()
@@ -1421,34 +1493,77 @@ def _read_reference(path: Path) -> dict[str, str]:
     return {str(row["request_id"]): str(row["text"]) for row in rows}
 
 
+def _reference_artifacts(path: Path) -> tuple[Path | None, Path]:
+    if path.is_dir():
+        return path / "result.json", path / "requests.jsonl"
+    if path.name == "result.json":
+        return path, path.with_name("requests.jsonl")
+    return path.with_name("result.json"), path
+
+
 def compare_outputs(
     results: list[dict[str, Any]],
     reference_path: Path | None,
     current_contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if reference_path is None:
-        return {"reference": None, "matching_requests": None, "all_match": None}
+        return {
+            "reference": None,
+            "comparison_executed": None,
+            "matching_requests": None,
+            "all_match": None,
+        }
+    result_path, requests_path = _reference_artifacts(reference_path)
     contract_match: bool | None = None
     if current_contract is not None:
-        result_path = (
-            reference_path / "result.json" if reference_path.is_dir() else None
-        )
-        if result_path is None or not result_path.exists():
-            contract_match = False
-        else:
-            reference_summary = json.loads(result_path.read_text(encoding="utf-8"))
-            contract_match = (
-                reference_summary.get("correctness_contract") == current_contract
-            )
-        if not contract_match:
+        if result_path is None or not result_path.is_file():
             return {
                 "reference": str(reference_path),
+                "comparison_executed": False,
                 "matching_requests": 0,
                 "all_match": False,
                 "contract_match": False,
                 "diagnostic_only": True,
+                "error": "reference_result_missing",
             }
-    reference = _read_reference(reference_path)
+        try:
+            reference_summary = json.loads(
+                result_path.read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            return {
+                "reference": str(reference_path),
+                "comparison_executed": False,
+                "matching_requests": 0,
+                "all_match": False,
+                "contract_match": False,
+                "diagnostic_only": True,
+                "error": f"reference_result_unreadable: {type(exc).__name__}",
+            }
+        contract_match = (
+            reference_summary.get("common_execution_contract") == current_contract
+        )
+    try:
+        reference = _read_reference(requests_path)
+    except (OSError, json.JSONDecodeError, KeyError) as exc:
+        return {
+            "reference": str(reference_path),
+            "comparison_executed": False,
+            "matching_requests": 0,
+            "all_match": False,
+            "contract_match": contract_match,
+            "diagnostic_only": True,
+            "error": f"reference_requests_unreadable: {type(exc).__name__}",
+        }
+    if current_contract is not None and not contract_match:
+        return {
+            "reference": str(reference_path),
+            "matching_requests": 0,
+            "all_match": False,
+            "contract_match": False,
+            "comparison_executed": True,
+            "diagnostic_only": True,
+        }
     matching = 0
     for result in results:
         matches = reference.get(result["request_id"]) == result["text"]
@@ -1461,7 +1576,46 @@ def compare_outputs(
         "matching_requests": matching,
         "all_match": matching == len(results) == len(reference),
         "contract_match": contract_match,
+        "comparison_executed": True,
         "diagnostic_only": True,
+    }
+
+
+def build_common_execution_contract(
+    *,
+    profile: NativeRunProfile,
+    geometry: Any,
+    snapshot: NativeInputSnapshot,
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Describe only inputs shared by all arms and code revisions."""
+    profile.validate()
+    common_manifest = json.loads(json.dumps(dict(manifest), ensure_ascii=False))
+    business = common_manifest.get("business_workload")
+    if isinstance(business, dict):
+        business.pop("benchmark_arms", None)
+    return {
+        "schema_version": "saver.native-common-execution-contract.v1",
+        "trace": list(snapshot.rows),
+        "manifest": common_manifest,
+        "events": list(snapshot.events),
+        "model": {
+            "model_path": profile.model_path,
+            "served_model_name": profile.served_model_name,
+            "vllm_version": profile.vllm_version,
+            "model_routes": [route.as_dict() for route in profile.model_routes],
+        },
+        "geometry": {
+            **geometry.as_dict(),
+            "max_concurrency": profile.max_concurrency,
+            "worker_world_size": profile.worker_world_size,
+            "gpu_memory_utilization": profile.gpu_memory_utilization,
+            "active_kv_streaming": profile.active_kv_streaming,
+            "active_kv_scratch_blocks": profile.active_kv_scratch_blocks,
+        },
+        "arrival": manifest.get("arrival_process"),
+        "sampling": manifest.get("sampling"),
+        "tokenized_measurement": snapshot.measurement.as_dict(),
     }
 
 
@@ -2332,6 +2486,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "run_profile": profile.as_dict(),
         "tokenized_trace_measurement": snapshot.measurement.as_dict(),
     }
+    common_execution_contract = build_common_execution_contract(
+        profile=profile,
+        geometry=geometry,
+        snapshot=snapshot,
+        manifest=manifest,
+    )
 
     env = os.environ.copy()
     # The formal server must import the repository under test, not an arbitrary
@@ -2483,7 +2643,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     output_comparison = compare_outputs(
         results,
         args.reference_result,
-        correctness_contract if args.reference_result else None,
+        common_execution_contract if args.reference_result else None,
     )
     probe_saver_metrics = aggregate_metrics(
         metrics_dir,
@@ -2617,6 +2777,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "request_preemption_policy": arm.request_preemption_policy,
         "run_contract": run_contract,
         "correctness_contract": correctness_contract,
+        "common_execution_contract": common_execution_contract,
         "registered_workload": registered_workload.as_dict(),
         "run_profile": profile.as_dict(),
         "runtime_geometry": geometry.as_dict(),
@@ -2718,6 +2879,14 @@ def native_result_succeeded(result: dict[str, Any]) -> bool:
         return False
     if result.get("server_process_identity", {}).get("valid") is not True:
         return False
+    comparison = result.get("output_comparison", {})
+    if isinstance(comparison, dict) and comparison.get("reference") is not None:
+        if (
+            comparison.get("comparison_executed") is not True
+            or comparison.get("contract_match") is not True
+            or comparison.get("all_match") is not True
+        ):
+            return False
     output = result.get("output_qualification", {})
     if output.get("required") is True and output.get("valid") is not True:
         return False

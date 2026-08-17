@@ -783,6 +783,7 @@ class SAVERPolicyCoordinator:
                     and not state.active_requests
                     and not state.cpu_resident
                     and not state.ssd_resident
+                    and key not in self._inflight_backing
                 ),
                 None,
             )
@@ -790,6 +791,8 @@ class SAVERPolicyCoordinator:
                 return
             self._states.pop(victim)
             self._cpu_blocks.pop(victim, None)
+            self._urgent_backing.pop(victim, None)
+            self._inflight_backing.discard(victim)
             self._keys_by_text.pop(self._key_text(victim), None)
             content = self.content_id(victim)
             keys = self._keys_by_content.get(content)
@@ -4458,23 +4461,6 @@ class SAVERPolicyCoordinator:
     def record_initial_gpu_prefix(self, req_id: str, blocks: int) -> None:
         self._initial_gpu_prefix_blocks.setdefault(req_id, blocks)
 
-    def request_growth_backing(
-        self, req_id: str, keys: Iterable[OffloadKey]
-    ) -> None:
-        initial_gpu_prefix_blocks = self._initial_gpu_prefix_blocks.get(
-            req_id, 0
-        )
-        if (
-            self.backing_mode != "deferred"
-            or not self.ssd_enabled
-            or not initial_gpu_prefix_blocks
-        ):
-            return
-        prefix_tokens = initial_gpu_prefix_blocks * self.block_tokens
-        for key in keys:
-            if self._state(key).token_start >= prefix_tokens:
-                self._urgent_backing[key] = None
-
     def observe_request(
         self,
         keys: Iterable[OffloadKey],
@@ -4987,9 +4973,11 @@ class SAVERPolicyCoordinator:
         del req_id
         if not self.ssd_enabled or self.backing_mode != "deferred":
             return
-        for key in keys:
-            if self.should_persist(key) and not self.backing_is_satisfied(key):
-                self._urgent_backing[key] = None
+        self.request_urgent_backing(
+            key
+            for key in keys
+            if self.should_persist(key) and not self.ssd_is_ready(key)
+        )
 
     def complete_content_keys(
         self, key: OffloadKey
@@ -5048,11 +5036,34 @@ class SAVERPolicyCoordinator:
         return "unsafe"
 
     def request_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
+        requested: OrderedDict[OffloadKey, None] = OrderedDict()
         for key in keys:
-            if self._state(key).cpu_resident:
+            complete = self.complete_content_keys(key)
+            for group_key in complete or (key,):
+                requested[group_key] = None
+        for key in requested:
+            state = self._states.get(key)
+            if (
+                state is not None
+                and state.cpu_resident
+                and not state.ssd_resident
+                and state.ssd_backing_attempts < self.backing_retry_limit
+            ):
                 self._urgent_backing[key] = None
 
     def urgent_backing_keys(self) -> tuple[OffloadKey, ...]:
+        for key in tuple(self._urgent_backing):
+            state = self._states.get(key)
+            if (
+                state is None
+                or not state.cpu_resident
+                or state.ssd_resident
+                or (
+                    key not in self._inflight_backing
+                    and state.ssd_backing_attempts >= self.backing_retry_limit
+                )
+            ):
+                self._urgent_backing.pop(key, None)
         return tuple(self._urgent_backing)
 
     def consume_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
@@ -5162,6 +5173,8 @@ class SAVERPolicyCoordinator:
         else:
             self.retire_resident(Tier.SSD, key)
             state.ssd_backing_attempts += 1
+            if state.ssd_backing_attempts >= self.backing_retry_limit:
+                self._urgent_backing.pop(key, None)
         self._publish_prefix_physical_event(
             "ssd",
             key,
@@ -5175,6 +5188,8 @@ class SAVERPolicyCoordinator:
         state.ssd_backing_state = "failed"
         self.retire_resident(Tier.SSD, key)
         state.ssd_backing_attempts += 1
+        if state.ssd_backing_attempts >= self.backing_retry_limit:
+            self._urgent_backing.pop(key, None)
         self._publish_prefix_physical_event(
             "ssd", key, ready=False, state="cancelled"
         )
@@ -5189,15 +5204,19 @@ class SAVERPolicyCoordinator:
         state.ssd_backing_state = "failed"
         self.retire_resident(Tier.SSD, key)
         state.ssd_backing_attempts += 1
+        if state.ssd_backing_attempts >= self.backing_retry_limit:
+            self._urgent_backing.pop(key, None)
         self._publish_prefix_physical_event(
             "ssd", key, ready=False, state="failed"
         )
 
     def observe_ssd_resident(self, key: OffloadKey) -> None:
         state = self._state(key)
+        self._inflight_backing.discard(key)
         state.ssd_resident = True
         state.ssd_backing_state = "resident"
         state.ssd_backing_attempts = 0
+        self._urgent_backing.pop(key, None)
         self.publish_resident(Tier.SSD, key)
         self._publish_prefix_physical_event(
             "ssd", key, ready=True, state="ready"
