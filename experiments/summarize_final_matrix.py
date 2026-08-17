@@ -9,7 +9,7 @@ from typing import Any
 
 
 SYSTEMS = ("saver", "lmcache", "native", "vllm_apc")
-SCENARIOS = (
+MAIN_SCENARIOS = (
     "longdoc",
     "multi-doc-rag",
     "multi-turn-rag",
@@ -19,6 +19,11 @@ SCENARIOS = (
     "shared-prefix-fanout",
     "mixed-production",
 )
+GUARDRAILS = (
+    "guardrail-symmetric",
+    "guardrail-seeded-no-reuse",
+)
+SCENARIOS = (*MAIN_SCENARIOS, *GUARDRAILS)
 LABELS = {
     "longdoc": ("LongDoc repeated QA and summary", "LongDoc"),
     "multi-doc-rag": ("Multi-document RAG", "Multi-doc RAG"),
@@ -28,6 +33,8 @@ LABELS = {
     "coding-repository-agent": ("Agentic coding and repository", "Coding Agent"),
     "shared-prefix-fanout": ("Shared-prefix fan-out", "Shared prefix"),
     "mixed-production": ("Mixed multi-tenant production", "Mixed"),
+    "guardrail-symmetric": ("Symmetric LRU-friendly guardrail", "Symmetric"),
+    "guardrail-seeded-no-reuse": ("Seeded no-reuse guardrail", "No reuse"),
 }
 
 
@@ -78,8 +85,14 @@ def _metric(result: dict[str, Any], arm: str) -> dict[str, Any]:
             "mean",
         )
     )
+    scenario = _nested(result, "workload_contract", "catalog_id")
+    status = (
+        "overhead-only"
+        if scenario == "guardrail-seeded-no-reuse"
+        else "qualified"
+    )
     return {
-        "status": "qualified",
+        "status": status,
         "successful_requests": _nested(result, "request_performance", "successful_request_count"),
         "scored_requests": _nested(result, "scored_requests", "successful"),
         "cache_hit_rate": _nested(
@@ -143,7 +156,8 @@ def main() -> int:
     args = _args()
     summary: dict[str, Any] = {
         "schema_version": "ddl-saver.final-business-matrix.v1",
-        "scenario_order": list(SCENARIOS),
+        "scenario_order": list(MAIN_SCENARIOS),
+        "guardrail_order": list(GUARDRAILS),
         "system_order": list(SYSTEMS),
         "cross_scenario_averaging": False,
         "single_request_max_effective_context_factor": 287 / 159,
@@ -190,6 +204,11 @@ def main() -> int:
             systems.setdefault(system, {"status": "N/A"})
     summary["qualified_result_count"] = sum(
         metrics.get("status") == "qualified"
+        for scenario in summary["scenarios"].values()
+        for metrics in scenario["systems"].values()
+    )
+    summary["observed_result_count"] = sum(
+        metrics.get("status") in {"qualified", "overhead-only"}
         for scenario in summary["scenarios"].values()
         for metrics in scenario["systems"].values()
     )

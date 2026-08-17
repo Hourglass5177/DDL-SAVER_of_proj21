@@ -209,7 +209,7 @@ RTX 5090D、arrival、trace、GPU blocks、输出长度和采样配置。
 LMCache 0.4.7、16-token vLLM block；固定逻辑容量为 GPU/CPU/SSD = `160/192/224` blocks，
 每场 800 requests，其中 560 个 scored requests。
 
-当前主场景矩阵共获得 29/32 条合格结果：SAVER、native 与 vLLM-APC 的 8 个主场景全部闭合；LMCache 的 LongDoc、Multi-doc RAG、Tool Agent、Coding Agent 与 Shared-prefix Fan-out 合格，Multi-turn RAG、Long chat、Mixed Production 因 LMCache 进程生命周期失败记为 N/A，不将失败请求转成性能数字。
+当前 8 个主场景矩阵获得 29/32 条合格结果：SAVER、native 与 vLLM-APC 的 8 个主场景全部闭合；LMCache 的 LongDoc、Multi-doc RAG、Tool Agent、Coding Agent 与 Shared-prefix Fan-out 合格，Multi-turn RAG、Long chat、Mixed Production 因 LMCache 进程生命周期失败记为 N/A，不将失败请求转成性能数字。另有 4 个对称护栏结果合格、4 个 no-reuse 护栏结果完成开销测量；后者按定义没有 reusable token，因此命中率和容量倍率为 N/A。
 
 跨请求倍率的分母是同场景 GPU-only vLLM APC；`1.000×` 是 APC 自身。容量边界必须连续通过命中率、吞吐和 mean TTFT 资格条件，因此命中率有收益但没有通过完整容量窗口的场景仍显示 `N/A`。
 
@@ -267,7 +267,26 @@ LMCache 0.4.7、16-token vLLM block；固定逻辑容量为 GPU/CPU/SSD = `160/1
 
 ![SAVER相对收益热图](figures/final-matrix/saver-relative-gain.png)
 
-### 7.3 单请求最高有效上下文
+### 7.3 退化护栏与纯管理开销
+
+对称护栏用于检查信息差消失时策略是否仍接近原生基线；no-reuse 护栏没有跨请求复用，只报告正常请求路径的
+吞吐、mean TTFT 和资源开销，不把零样本写成 0% 命中。对称护栏中 SAVER 的吞吐为 `4381.7 tok/s`，
+与 vLLM APC 的 `4381.6 tok/s` 基本一致；no-reuse 中四系统吞吐均约 `252.1 tok/s`。
+
+| 护栏 | 系统 | 连续物理命中 | 吞吐 tok/s | mean TTFT ms | CPU cores | RSS GiB |
+|---|---|---:|---:|---:|---:|---:|
+| Symmetric | saver | 24.66% | 4381.7 | 315.8 | 0.77 | 4.53 |
+| Symmetric | LMCache | 25.69% | 4381.7 | 401.7 | 0.94 | 3.98 |
+| Symmetric | native | 0.00% | 4381.6 | 440.9 | 0.72 | 3.56 |
+| Symmetric | vLLM APC | 25.03% | 4381.6 | 287.1 | 0.56 | 3.55 |
+| No reuse | saver | N/A | 252.1 | 14.6 | 0.85 | 3.98 |
+| No reuse | LMCache | N/A | 252.1 | 13.8 | 0.85 | 4.00 |
+| No reuse | native | N/A | 252.1 | 13.0 | 0.85 | 3.56 |
+| No reuse | vLLM APC | N/A | 252.1 | 14.5 | 0.85 | 3.55 |
+
+![退化护栏](figures/final-matrix/guardrail-overhead.png)
+
+### 7.4 单请求最高有效上下文
 
 独立 active-KV 原生实验已闭合的容量边界为：
 
@@ -279,7 +298,7 @@ LMCache 0.4.7、16-token vLLM block；固定逻辑容量为 GPU/CPU/SSD = `160/1
 
 该结果属于单请求数据面能力，不归因于 Regret2，也不与跨请求有效上下文倍率相乘。
 
-### 7.4 请求抢占专项实验
+### 7.5 请求抢占专项实验
 
 队友完成的抢占压力实验比较 native、旧策略与集合规划。集合规划在会话分支、RAG 和 Agent 三类
 请求中统一考虑可释放块集合与 CPU 中已有 KV，最终将总重算量从 native 的 `7811` tokens 降至
