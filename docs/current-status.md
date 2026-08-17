@@ -975,3 +975,12 @@ demotion，external replay 因而为 cold；这不是 target payload、salt 或�
 isolation filler 现同时受 `max_model_len` 与 64-block victim window 限制，160-block geometry 拆为
 64+64+32 blocks，总压力仍精确不变且每片都进入正常 victim hook。聚焦 runner 回归仍为 `85 passed`。下一步
 重新启动同版本 Multi-doc LRU/Regret2 公平 A/B；这次 LRU 故障工件仅用于诊断，不作为冻结基线。
+
+同版本 canonical-arrival Multi-doc 公平 A/B 已全部合格。两臂均为 800/800 请求，正式 output、physical、tier、
+barrier、quiescence 与 process identity 通过；普通 GPU reference 已闭合，因此 `output_isolation=null` 是预期
+路径。Regret2 相对 LRU 的共同 w02--w06 连续物理复用为 `32.3680% vs 24.4001%`，提升 `+7.9678pp`
+（相对 `+32.65%`）；全程为 `+5.1975pp`。吞吐提高 `0.10%`，external KV 平均访问延迟降低 `4.79%`，
+mean TTFT 退化 `6.30%`；RSS、CPU、write、GPU 分别降低 `2.61%/5.74%/6.88%/0.84%`，storage 相同，
+preemption 均为 38。逐窗口差为 `+12.01/+5.21/+13.44/+12.50/-5.92pp`，最终 w06 仍是后续优化线索。
+两臂 dispatch lag mean 仅差 0.221ms、p95 基本相同，旧客户端闭环已消失。下一步在同一版本运行 Shared-prefix
+新 LRU/Regret2 A/B；因 arrival 语义已改变，不继承旧 Shared LRU。
