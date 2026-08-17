@@ -40,7 +40,7 @@
 
 - 8+2 汇总、10 张图表、README、答辩 PPT（36 页）和录制讲解稿已经更新。
 - 本轮只做了脚本编译、JSON/图表生成、PPT 重开和路径检查；完整 `tests/test_saver` 曾在此前运行中无新输出而被停止，不能声称本轮全量通过。
-- 下一步是按用户授权完成 gzy → develop → main 的提交、合并和推送，并再次确认 `AGENTS.md`/`CLAUDE.md` 存在且逐字一致。
+- 本轮成果已按用户授权完成 gzy → develop → main 的提交、合并和推送；分支操作前后均确认 `AGENTS.md`/`CLAUDE.md` 存在、可读且逐字一致。
 
 ## 证据边界
 
