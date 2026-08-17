@@ -254,6 +254,7 @@ def test_completion_accepts_complete_sse_and_rejects_incomplete_stream():
         "prompt_token_ids": [23],
         "prompt_tokens": 1,
         "output_tokens": 1,
+        "kv_transfer_params": {"max_offload_tokens": 0},
     }
     complete = (
         b'data: {"choices":[{"text":"y","finish_reason":"length"}]}\n\n'
@@ -275,6 +276,7 @@ def test_completion_accepts_complete_sse_and_rejects_incomplete_stream():
     assert body["seed"] == 0
     assert body["ignore_eos"] is True
     assert body["add_special_tokens"] is False
+    assert body["kv_transfer_params"] == {"max_offload_tokens": 0}
 
     incomplete = asyncio.run(
         _completion(
@@ -691,6 +693,10 @@ def test_output_isolation_uses_fixed_manifest_boundary(
     assert calls[0]["cache_salt"] == calls[4]["cache_salt"]
     assert calls[5]["cache_salt"] == calls[6]["cache_salt"]
     assert len({calls[index]["cache_salt"] for index in (0, 1, 2, 3, 5)}) == 5
+    assert all(
+        calls[index]["kv_transfer_params"] == {"max_offload_tokens": 0}
+        for index in (1, 2, 3)
+    )
     assert isolation["target_cached_tokens"] == 208
     assert isolation["block_tokens"] == 16
     assert isolation["target_cached_blocks"] == 13

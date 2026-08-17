@@ -137,6 +137,13 @@ runner 与 workload 语义将变化，因此两场景的 LRU 和 Regret2 均重�
 - cloud-1：Shared-prefix，400 requests，WSS 576。
 - cloud-2：Multi-turn RAG，400 requests，WSS 576。
 
+首次运行在两台机器的 LRU arm 同时完成 400/400 请求后，被 output isolation 拒绝；策略性能尚未开始比较。
+Shared-prefix 的 62-block 目标和 Multi-turn RAG 的 48-block 目标都只恢复了前 32 blocks，但恢复输出与
+同边界 GPU reference 完全一致。根因是 isolation 用 160 blocks filler 清空 GPU 时仍允许 filler 写入
+CPU；目标与 filler 合计超过 192-block CPU 容量，probe 自己淘汰了目标的一部分。当前修复只让 filler
+通过 vLLM 原生 `max_offload_tokens=0` 跳过外部存储，目标 prime、完整外部 GPU load 和同边界 reference
+要求保持不变。对应 runner 聚焦回归 `65 passed`，下一次运行只复验这一合并修复。
+
 继续条件：
 
 - 两臂零失败，正确性探针、真实 GPU load 和事件排空通过。
@@ -163,9 +170,9 @@ runner 与 workload 语义将变化，因此两场景的 LRU 和 Regret2 均重�
 
 ## 下一步
 
-1. 提交并推送 `gzy`，同步两台 5090D。
-2. 由固定 Luna-max tester 并行运行两个固定点并汇总证据。
-3. 若固定点通过，冻结策略并进入正式 8 场景矩阵；若失败，按同轮证据只做一次针对性静态修复。
+1. 提交并推送 output isolation filler 修复，同步两台 5090D。
+2. 由固定 Luna-max tester 并行复验两个固定点并汇总证据。
+3. 若固定点通过，冻结策略并进入正式 8 场景矩阵；若仍失败，按同轮证据只做一次针对性静态修复。
 
 ## 停止条件
 

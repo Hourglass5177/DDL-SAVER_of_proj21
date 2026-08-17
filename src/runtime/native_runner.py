@@ -306,6 +306,8 @@ async def _completion(
     }
     if request.get("cache_salt"):
         body["cache_salt"] = str(request["cache_salt"])
+    if request.get("kv_transfer_params"):
+        body["kv_transfer_params"] = dict(request["kv_transfer_params"])
     try:
         async with session.post(
             url,
@@ -844,6 +846,7 @@ async def run_output_isolation(
             request_id=f"probe-filler-{index}-{target_id}-{root_id}",
             output_tokens=1,
             cache_salt=f"{salt_root}:filler:{index}",
+            kv_transfer_params={"max_offload_tokens": 0},
         )
         fillers.append(filler)
 
