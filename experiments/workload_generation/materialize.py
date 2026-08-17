@@ -207,12 +207,19 @@ def tokenizer_prefix_measurement(
         raise ValueError("token prefix measurement needs geometry and scores")
     score_set = set(score_windows)
     observations_in_score: Counter[int] = Counter()
+    cumulative_observations: Counter[int] = Counter()
+    cumulative_reusable_by_window: dict[str, int] = {}
     unique_by_window: dict[str, set[int]] = {}
     cold_by_window: dict[str, set[int]] = {}
     seen_before: set[int] = set()
     prefixes = _CompletePrefixIndex()
+    prior_window: str | None = None
     for row in rows:
         window = str(row["score_window"])
+        if prior_window is not None and window != prior_window:
+            cumulative_reusable_by_window[prior_window] = sum(
+                count >= 2 for count in cumulative_observations.values()
+            )
         token_ids = _row_prompt_token_ids(row, tokenizer)
         path = prefixes.path(
             namespace=str(row["namespace"]),
@@ -224,8 +231,14 @@ def tokenizer_prefix_measurement(
         unique_by_window.setdefault(window, set()).update(prefix_nodes)
         cold_by_window.setdefault(window, set()).update(prefix_nodes - seen_before)
         seen_before.update(prefix_nodes)
+        cumulative_observations.update(path)
         if window in score_set:
             observations_in_score.update(path)
+        prior_window = window
+    if prior_window is not None:
+        cumulative_reusable_by_window[prior_window] = sum(
+            count >= 2 for count in cumulative_observations.values()
+        )
     repeated = {
         identity
         for identity, count in observations_in_score.items()
@@ -236,6 +249,10 @@ def tokenizer_prefix_measurement(
         "event_logical_content_id_used": False,
         "score_reuse_threshold": 2,
         "repeated_unique_complete_blocks": len(repeated),
+        "progressive_reusable_blocks_by_window": {
+            window: cumulative_reusable_by_window.get(window, 0)
+            for window in unique_by_window
+        },
         "instantaneous_unique_blocks_by_window": {
             window: len(unique_by_window.get(window, set()))
             for window in unique_by_window

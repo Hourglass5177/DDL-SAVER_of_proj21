@@ -24,21 +24,22 @@
 
 ## 正式矩阵
 
-每个场景在同一组固定轴上都运行两臂：
+每个场景在同一组固定轴上运行四个系统：
 
 | arm ID | 注册合同 |
 |---|---|
-| `lru` | Common last-copy LRU |
-| `regret2_two` | 二专家 Regret2：`lru` + `reuse_prefix`，selection v2、loss `recovery_cost_v2` |
+| `saver` | 三级 last-copy + `lru/reuse_prefix` 双专家 Regret2 |
+| `lmcache` | LMCache CPU + local-disk offload |
+| `native` | 关闭 prefix caching 的纯 vLLM |
+| `vllm_apc` | GPU-only vLLM APC；跨请求容量分母 |
 
-每个场景、每个容量点都记录同一组五个 headline 指标，不跨场景平均：
+每个场景都记录同一组五个 headline 指标，不跨场景平均：
 
-1. `cross_request_effective_context`：从最小容量点起连续通过后，在边界点由 tokenizer 实测的最大可复用完整
-   prefix blocks，并给出同组 LRU 倍率。注册 `working_set_blocks` 控制内容预算；增长链和分支形成的真实历史块
-   由 manifest 单独测量，不能用内容预算替代。
+1. `cross_request_effective_context`：在同一长 trace 的 progressive scored windows 中连续通过后，取 tokenizer
+   实测的最大可复用完整 prefix blocks，并给出相对 GPU-only vLLM APC 的倍率。
 2. `cache_hit_rate`：score windows 内的连续物理 prefix reuse fraction；首个物理缺口即停止。
 3. `total_token_throughput`：成功请求的 input+output token / 实测运行时长。
-4. `external_kv_access_latency`：按物理 key block 加权的外部 KV 访问延迟；没有外部物理负载时为合法 N/A。
+4. `external_kv_access_latency`：外部 retrieval 的平均访问延迟；没有外部物理负载时为合法 N/A。
 5. `resource_usage`：CPU cores、RSS、进程读写字节、GPU memory 和 SSD footprint。
 
 `runtime_qualification`（请求成功、输出资格、tier 资格、event barrier、runtime identity 等）是准入门槛，
@@ -48,15 +49,15 @@
 
 ## 容量与请求轴
 
-每个 tier profile 都使用有序的 10 点 `working_set_blocks` 容量轴，覆盖 GPU、GPU+CPU、GPU+CPU+SSD
-三个边界的 before/at/after，并附一个 overflow 点：
+每个 tier profile 保留 10 个注册容量锚点，正式运行使用最大锚点生成一条长 trace，并在 scored windows
+内逐步增加实际可复用工作集：
 
 | tier profile | 10 点容量轴 |
 |---|---|
 | `tier-b16-g160-c192-s224` | `144, 160, 176, 336, 352, 368, 560, 576, 592, 704` |
 | `tier-b16-g512-c1024-s2048` | `480, 512, 544, 1472, 1536, 1600, 3456, 3584, 3712, 3840` |
 
-`at` 点是注册 anchor；anchor 是几何标签，不是结果。容量边界只能由每臂在这 10 点上的连续运行资格得到。
+`at` 点是注册 anchor；anchor 是几何标签，不是结果。容量边界只由每个系统同一条长 trace 的连续窗口资格得到。
 
 其他注册轴为：
 
@@ -65,8 +66,7 @@
 - `pressure_intensity`：`0.5 / 1.0 / 2.0`。
 
 `160` 只用于 smoke 和退化诊断，不能进入正式 scorecard；`>=800` 才是 `reportable`。矩阵 driver 在一个
-固定轴组合内跑完所有场景、10 个容量点和两臂；默认顺序为 LRU、二专家，候选臂必须先有同点 LRU
-结果；完整矩阵在一个固定 tier/轴组合为 10 × 10 × 2 = 200 个 native run。
+固定轴组合内按 `saver → lmcache → native → vllm_apc` 跑完每个场景；完整 8+2 为 40 个长 run。
 
 全局 arrival offset、warmup/score/cooldown 窗口和 phase barrier 都属于 canonical manifest；窗口不能重置
 trace 时钟。只有 manifest 绑定的 score request IDs 进入 headline 物理指标。
@@ -101,6 +101,6 @@ python -m experiments.run_business_benchmark \
 ```
 
 `--catalog` 和 `--arm` 可重复以运行注册子集；省略时分别选择完整 8+2 与
-`lru/regret2_two`。输出根目录必须在仓库外。矩阵完成后才生成 `scorecard.json`；中断恢复必须
-保留完整结果目录；恢复时直接核对场景、容量点、arm、profile 和完成状态。`--logical-block-bytes` 应替换为
+`saver/lmcache/native/vllm_apc`。输出根目录必须在仓库外。矩阵完成后才生成 `scorecard.json`；中断恢复必须
+保留完整结果目录；恢复时直接核对场景、arm、profile 和完成状态。`--logical-block-bytes` 应替换为
 实际校准的单个完整逻辑 KV block 字节数。

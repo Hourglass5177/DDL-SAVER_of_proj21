@@ -157,9 +157,10 @@ def _longdoc(windows: WindowContractSpec, template: BusinessTemplateSpec) -> Sce
                 "Inspect the one-time appendix and report only the newly introduced evidence with its local provenance.",
                 document="one_shot_scan", operation="extract", popularity="cold",
             ))
+        active_documents = (1, 2, 3, 4, 6, 8, 8, 8)[window_index]
         popularity_cycle = tuple(
             leaf
-            for document in range(len(documents))
+            for document in range(active_documents)
             for leaf in (
                 f"doc-{document}-old-section-2",
                 f"doc-{document}-revised-section-3",
@@ -223,7 +224,12 @@ def _multi_doc_rag(windows: WindowContractSpec, template: BusinessTemplateSpec) 
                 "Evaluate the query-specific passage as cold evidence and avoid merging it with unsupported corpus facts.",
                 document_order="cold-only", retrieval_temperature="cold",
             ))
-        leaves = (orders[0][0],) + tuple(leaf for leaf, _ in orders) + auxiliary
+        active_auxiliary = (2, 4, 6, 8, 10, 12, 12, 12)[window_index]
+        leaves = (
+            (orders[0][0],)
+            + tuple(leaf for leaf, _ in orders)
+            + auxiliary[:active_auxiliary]
+        )
         graph.fill(
             window_index,
             leaves,

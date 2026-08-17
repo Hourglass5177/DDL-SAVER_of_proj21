@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from src.runtime.adaptive_metrics import (
+    build_api_physical_prefix_reuse,
     build_native_external_kv_access_latency,
     build_native_physical_prefix_reuse,
     resolve_canonical_request_id,
@@ -74,7 +75,7 @@ def git_identity() -> dict[str, Any]:
 
 def environment_summary() -> dict[str, Any]:
     packages = {}
-    for name in ("vllm", "torch"):
+    for name in ("vllm", "torch", "lmcache"):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -106,6 +107,7 @@ def _bind_formal_runtime_args(
 ) -> None:
     """Expose typed registry values to the vLLM command/probe helpers."""
 
+    args.arm = arm.arm_id
     args.policy = arm.policy
     args.request_preemption_policy = arm.request_preemption_policy
     args.expert_roster = list(arm.expert_roster)
@@ -141,6 +143,50 @@ def build_server_command(
     metrics_dir: Path,
     run_id: str,
 ) -> list[str]:
+    arm = arm_by_id(args.arm)
+    command = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        str(args.model_path),
+        "--served-model-name",
+        args.served_model_name,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--max-model-len",
+        str(args.max_model_len),
+        "--max-num-seqs",
+        str(args.max_concurrency),
+        "--tensor-parallel-size",
+        "1",
+        "--gpu-memory-utilization",
+        str(args.gpu_memory_utilization),
+        "--block-size",
+        str(args.block_size),
+        "--enable-prompt-tokens-details",
+        "--enable-request-id-headers",
+    ]
+    if arm.prefix_caching:
+        command.append("--enable-prefix-caching")
+    if args.gpu_blocks is not None:
+        command.extend(["--num-gpu-blocks-override", str(args.gpu_blocks)])
+    if arm.backend == "lmcache":
+        command.extend(
+            [
+                "--kv-transfer-config",
+                json.dumps(
+                    {"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both"},
+                    separators=(",", ":"),
+                ),
+            ]
+        )
+        return command
+    if arm.backend != "saver":
+        return command
+
     extra_config = {
         "spec_name": "SAVEROffloadingSpec",
         "spec_module_path": "src.integration.vllm.offloading.spec",
@@ -170,36 +216,9 @@ def build_server_command(
         "kv_role": "kv_both",
         "kv_connector_extra_config": extra_config,
     }
-    command = [
-        sys.executable,
-        "-m",
-        "vllm.entrypoints.openai.api_server",
-        "--model",
-        str(args.model_path),
-        "--served-model-name",
-        args.served_model_name,
-        "--host",
-        args.host,
-        "--port",
-        str(args.port),
-        "--max-model-len",
-        str(args.max_model_len),
-        "--max-num-seqs",
-        str(args.max_concurrency),
-        "--tensor-parallel-size",
-        "1",
-        "--gpu-memory-utilization",
-        str(args.gpu_memory_utilization),
-        "--block-size",
-        str(args.block_size),
-        "--enable-prefix-caching",
-        "--enable-prompt-tokens-details",
-        "--enable-request-id-headers",
-        "--kv-transfer-config",
-        json.dumps(transfer_config, separators=(",", ":")),
-    ]
-    if args.gpu_blocks is not None:
-        command.extend(["--num-gpu-blocks-override", str(args.gpu_blocks)])
+    command.extend(
+        ["--kv-transfer-config", json.dumps(transfer_config, separators=(",", ":"))]
+    )
     return command
 
 
@@ -263,6 +282,56 @@ def _ensure_server_port_free(host: str, port: int) -> None:
         f"native runner port {host}:{port} is already in use; "
         "refusing to reuse an unowned server"
     )
+
+
+def read_backend_metrics(host: str, port: int) -> dict[str, Any]:
+    with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=5) as response:
+        lines = response.read().decode("utf-8").splitlines()
+    values: dict[str, float] = {}
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        name, value = line.split(None, 1)
+        name = name.split("{", 1)[0].replace(":", "_")
+        try:
+            values[name] = values.get(name, 0.0) + float(value)
+        except ValueError:
+            continue
+
+    def total(suffixes: tuple[str, ...]) -> float | None:
+        matches = [value for name, value in values.items() if name.endswith(suffixes)]
+        return sum(matches) if matches else None
+
+    local_hits = total(("vllm_prefix_cache_hits_total", "vllm_prefix_cache_hits"))
+    local_queries = total(("vllm_prefix_cache_queries_total", "vllm_prefix_cache_queries"))
+    external_hits = total(
+        ("vllm_external_prefix_cache_hits_total", "vllm_external_prefix_cache_hits")
+    )
+    external_queries = total(
+        ("vllm_external_prefix_cache_queries_total", "vllm_external_prefix_cache_queries")
+    )
+    hit_tokens = total(("lmcache_num_hit_tokens_total", "lmcache_num_hit_tokens"))
+    requested_tokens = total(("num_requested_tokens_total", "num_requested_tokens"))
+    retrieve_sum = total(("time_to_retrieve_seconds_sum", "time_to_retrieve_sum"))
+    retrieve_count = total(("time_to_retrieve_seconds_count", "time_to_retrieve_count"))
+    return {
+        "available": True,
+        "vllm_local_prefix_hits": local_hits,
+        "vllm_local_prefix_queries": local_queries,
+        "vllm_external_prefix_hits": external_hits,
+        "vllm_external_prefix_queries": external_queries,
+        "hit_tokens": hit_tokens,
+        "requested_tokens": requested_tokens,
+        "external_hit_rate": (
+            hit_tokens / requested_tokens if requested_tokens else None
+        ),
+        "retrieve_count": retrieve_count,
+        "mean_retrieve_latency_us": (
+            retrieve_sum * 1_000_000.0 / retrieve_count
+            if retrieve_sum is not None and retrieve_count
+            else None
+        ),
+    }
 
 
 def _stop_server(proc: subprocess.Popen) -> None:
@@ -1408,6 +1477,53 @@ def compare_common_execution_contract(
     }
 
 
+def compare_reference_outputs(
+    reference_path: Path | None,
+    rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if reference_path is None:
+        return {
+            "required": False,
+            "valid": all(row.get("success") is True for row in rows),
+            "invalid_reasons": [],
+            "comparison_mode": "native_successful_completions",
+        }
+    request_path = _reference_result_path(reference_path).parent / "requests.jsonl"
+    if not request_path.is_file():
+        return {
+            "required": True,
+            "valid": False,
+            "invalid_reasons": ["reference_requests_missing"],
+            "comparison_mode": "same_trace_native_reference",
+        }
+    reference_rows = {
+        str(row["request_id"]): row
+        for row in (
+            json.loads(line)
+            for line in request_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+    }
+    mismatches = [
+        str(row["request_id"])
+        for row in rows
+        if str(row["request_id"]) not in reference_rows
+        or row.get("success") is not True
+        or row.get("text") != reference_rows[str(row["request_id"])].get("text")
+        or row.get("prompt_tokens")
+        != reference_rows[str(row["request_id"])].get("prompt_tokens")
+        or row.get("output_tokens")
+        != reference_rows[str(row["request_id"])].get("output_tokens")
+    ]
+    return {
+        "required": True,
+        "valid": not mismatches and len(reference_rows) == len(rows),
+        "invalid_reasons": [] if not mismatches else ["output_mismatch"],
+        "comparison_mode": "same_trace_native_reference",
+        "mismatch_request_ids": mismatches,
+    }
+
+
 def build_common_execution_contract(
     *,
     profile: NativeRunProfile,
@@ -1478,6 +1594,8 @@ def build_run_contract(
         "reportable": business.get("reportable") is True,
     }
     for field in (
+        "backend",
+        "prefix_caching",
         "policy",
         "request_preemption_policy",
         "expert_roster",
@@ -1684,6 +1802,59 @@ def build_output_qualification(
         "observed_external_sources": qualified.get("observed_external_sources", []),
         "observed_external_positions": qualified.get("observed_external_positions", {}),
         "isolation": qualified,
+    }
+
+
+def qualify_output_probe(
+    manifest: dict[str, Any], probe_run: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Qualify one arm against its own same-boundary GPU-resident probe."""
+    probe = manifest.get("output_probe")
+    required = isinstance(probe, dict) and probe.get("required") is True
+    if not required:
+        return {
+            "required": False,
+            "valid": True,
+            "invalid_reasons": [],
+            "contract": probe if isinstance(probe, dict) else None,
+        }
+    if not isinstance(probe_run, dict):
+        return {
+            "required": True,
+            "valid": False,
+            "invalid_reasons": ["output_probe_missing"],
+            "contract": probe,
+        }
+    measured = probe_run.get("measured_target")
+    reference_rows = probe_run.get("reference_rows")
+    reference = (
+        reference_rows[-1]
+        if isinstance(reference_rows, list) and reference_rows
+        else None
+    )
+    valid = bool(
+        probe_run.get("error") is None
+        and isinstance(measured, dict)
+        and isinstance(reference, dict)
+        and measured.get("success") is True
+        and reference.get("success") is True
+        and measured.get("text") == reference.get("text")
+        and measured.get("prompt_tokens") == reference.get("prompt_tokens")
+        and measured.get("output_tokens") == reference.get("output_tokens")
+    )
+    return {
+        "required": True,
+        "valid": valid,
+        "invalid_reasons": [] if valid else ["gpu_reference_output_mismatch"],
+        "contract": probe,
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
+        "target_request_id": probe_run.get("target_request_id"),
+        "measured_cached_tokens": (
+            measured.get("cached_tokens") if isinstance(measured, dict) else None
+        ),
+        "reference_cached_tokens": (
+            reference.get("cached_tokens") if isinstance(reference, dict) else None
+        ),
     }
 
 
@@ -2036,12 +2207,34 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "VLLM_SERVER_DEV_MODE": "1",
         }
     )
+    backend_configuration: dict[str, Any] = {}
+    if arm.backend == "lmcache":
+        for name in tuple(env):
+            if name.startswith("LMCACHE_"):
+                del env[name]
+        env.update(
+            {
+                "LMCACHE_CHUNK_SIZE": "256",
+                "LMCACHE_LOCAL_CPU": "True",
+                "LMCACHE_MAX_LOCAL_CPU_SIZE": f"{args.cpu_bytes / 1024**3:.9f}",
+                "LMCACHE_LOCAL_DISK": f"file://{args.ssd_root}",
+                "LMCACHE_MAX_LOCAL_DISK_SIZE": f"{args.ssd_bytes / 1024**3:.9f}",
+            }
+        )
+        backend_configuration = {
+            "connector": "LMCacheConnectorV1",
+            "chunk_size_tokens": 256,
+            "cpu_capacity_bytes": args.cpu_bytes,
+            "local_disk": str(args.ssd_root),
+            "disk_capacity_bytes": args.ssd_bytes,
+        }
     resources: dict[str, Any] = {}
     resource_samples: list[dict[str, Any]] = []
     resource_sampler: SystemMetricsSampler | None = None
     output_probe_run: dict[str, Any] | None = None
     output_isolation_run: dict[str, Any] | None = None
     measured_saver_metrics: dict[str, Any] = {}
+    backend_metrics: dict[str, Any] = {}
     event_barrier: dict[str, Any] = {}
     from src.integration.vllm.offloading.metrics import aggregate_metrics
 
@@ -2065,6 +2258,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             )
             resource_sampler.start()
             results = asyncio.run(replay(args, schedule))
+            backend_metrics = read_backend_metrics(args.host, args.port)
             barrier_metrics = wait_for_native_event_barrier(
                 proc,
                 metrics_dir,
@@ -2072,14 +2266,23 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 (request["request_id"] for request in requests),
                 aggregate_metrics,
                 expected_worker_world_size=profile.worker_world_size,
-            )
-            _copy_stable_metric_cut(metrics_dir, formal_metrics_dir)
-            measured_saver_metrics = aggregate_metrics(
+            ) if arm.backend == "saver" else None
+            saver_formal = arm.backend == "saver"
+            if not saver_formal:
+                event_barrier = {
+                    "schema_version": "saver.client-completion-barrier.v1",
+                    "valid": proc.poll() is None and len(results) == len(requests),
+                    "request_count": len(requests),
+                    "terminal_request_ids": [row["request_id"] for row in results],
+                }
+            if saver_formal:
+                _copy_stable_metric_cut(metrics_dir, formal_metrics_dir)
+                measured_saver_metrics = aggregate_metrics(
                 formal_metrics_dir,
                 run_id,
                 expected_worker_world_size=profile.worker_world_size,
-            )
-            if any(
+                )
+            if saver_formal and any(
                 measured_saver_metrics.get(field) != barrier_metrics.get(field)
                 for field in (
                     "native_request_terminals",
@@ -2089,7 +2292,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError("formal event cut changed the terminal barrier")
             raw_terminal_ids = measured_saver_metrics[
                 "native_request_terminals"
-            ]["request_ids"]
+            ]["request_ids"] if saver_formal else []
             canonical_request_ids = {
                 str(request["request_id"]) for request in requests
             }
@@ -2103,7 +2306,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 canonical_terminal_ids.append(canonical_request_id)
             if len(canonical_terminal_ids) != len(set(canonical_terminal_ids)):
                 raise RuntimeError("formal terminal request IDs are not one-to-one")
-            event_barrier = {
+            if saver_formal:
+                event_barrier = {
                 "schema_version": "saver.native-event-barrier.v1",
                 "valid": True,
                 "request_count": len(requests),
@@ -2140,14 +2344,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     timeout_s=args.request_timeout,
                 )
 
-            output_isolation_run = asyncio.run(
+            if saver_formal:
+                output_isolation_run = asyncio.run(
                 run_output_isolation(
                     args,
                     requests,
                     output_probe_run,
                     wait_for_quiescence=wait_for_probe_quiescence,
                 )
-            )
+                )
         finally:
             if resource_sampler is not None:
                 resources = resource_sampler.stop()
@@ -2158,20 +2363,36 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         args.reference_result,
         common_execution_contract if args.reference_result else None,
     )
-    probe_saver_metrics = aggregate_metrics(
-        metrics_dir,
-        run_id,
-        expected_worker_world_size=profile.worker_world_size,
+    probe_saver_metrics = (
+        aggregate_metrics(
+            metrics_dir,
+            run_id,
+            expected_worker_world_size=profile.worker_world_size,
+        )
+        if arm.backend == "saver"
+        else {}
     )
-    output_isolation_run = qualify_output_isolation(
-        output_isolation_run, probe_saver_metrics
+    output_isolation_run = (
+        qualify_output_isolation(output_isolation_run, probe_saver_metrics)
+        if arm.backend == "saver"
+        else None
     )
-    server_process_identity = validate_native_server_process_identity(
-        measured_saver_metrics.get("identity") or {},
-        model_path=args.model_path,
-        repo=repo,
-        server_port=args.port,
-        git=identity,
+    server_process_identity = (
+        validate_native_server_process_identity(
+            measured_saver_metrics.get("identity") or {},
+            model_path=args.model_path,
+            repo=repo,
+            server_port=args.port,
+            git=identity,
+        )
+        if arm.backend == "saver"
+        else {
+            "valid": True,
+            "backend": arm.backend,
+            "server_argv": command,
+            "model_path": str(args.model_path),
+            "server_port": args.port,
+        }
     )
     _write_jsonl(output_dir / "requests.jsonl", results)
     _write_jsonl(output_dir / "resource-samples.jsonl", resource_samples)
@@ -2179,20 +2400,22 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         _write_json(output_dir / "output-probe.json", output_probe_run)
     if output_isolation_run is not None:
         _write_json(output_dir / "output-isolation.json", output_isolation_run)
-    output_qualification = build_output_qualification(
-        manifest,
-        output_probe_run,
-        probe_saver_metrics,
-        output_isolation_run,
+    output_qualification = (
+        build_output_qualification(
+            manifest, output_probe_run, probe_saver_metrics, output_isolation_run
+        )
+        if arm.backend == "saver"
+        else qualify_output_probe(manifest, output_probe_run)
     )
     # The scored denominator comes from the loaded v3 trace. Runtime outputs
     # can schedule dependent turns but must never rewrite reuse eligibility.
     metric_requests = requests
-    tier_pressure = evaluate_tier_pressure_qualification(
-        manifest,
-        metric_requests,
-        measured_saver_metrics,
-        scored_request_ids,
+    tier_pressure = (
+        evaluate_tier_pressure_qualification(
+            manifest, metric_requests, measured_saver_metrics, scored_request_ids
+        )
+        if arm.backend == "saver"
+        else None
     )
     raw = {
         "cached_tokens": [row["cached_tokens"] for row in results],
@@ -2200,11 +2423,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "input_lens": [row["prompt_tokens"] for row in results],
         "output_lens": [row["output_tokens"] for row in results],
     }
-    physical = build_native_physical_prefix_reuse(
-        raw,
-        metric_requests,
-        measured_saver_metrics,
-        active_kv_streaming=profile.active_kv_streaming,
+    physical = (
+        build_native_physical_prefix_reuse(
+            raw,
+            metric_requests,
+            measured_saver_metrics,
+            active_kv_streaming=profile.active_kv_streaming,
+        )
+        if arm.backend == "saver"
+        else build_api_physical_prefix_reuse(raw, metric_requests)
     )
     scored_physical = select_physical_prefix_reuse(
         physical,
@@ -2212,9 +2439,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         window_id="all-scored-windows",
     )
     scored_external_kv_access_latency_us = build_native_external_kv_access_latency(
-        metric_requests,
-        measured_saver_metrics,
-        request_ids=scored_request_ids,
+        metric_requests, measured_saver_metrics, request_ids=scored_request_ids
     )
     scored_windows: dict[str, Any] = {}
     for window_id, request_ids in scored_ids_by_window.items():
@@ -2311,6 +2536,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     summary = {
         "schema_version": "saver.native-run.v3",
         "arm_id": arm.arm_id,
+        "backend": arm.backend,
         "policy": arm.policy,
         "request_preemption_policy": arm.request_preemption_policy,
         "run_contract": run_contract,
@@ -2328,6 +2554,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "axis_selection",
                 "tier_profile",
                 "working_set_grid",
+                "working_set",
                 "static_eligibility",
                 "benchmark_arms",
             )
@@ -2396,6 +2623,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "resources": resources,
         "event_barrier": event_barrier,
         "saver": measured_saver_metrics,
+        "backend_metrics": backend_metrics,
+        "backend_configuration": backend_configuration,
         "request_preemption": measured_saver_metrics.get(
             "request_preemption", {}
         ),

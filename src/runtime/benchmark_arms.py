@@ -1,4 +1,4 @@
-"""Registry-owned policy arms for the benchmark."""
+"""Exact system arms used by the cross-system business benchmark."""
 
 from __future__ import annotations
 
@@ -13,61 +13,63 @@ from typing import Any
 class BenchmarkArm:
     arm_id: str
     display_name: str
+    backend: str
+    prefix_caching: bool
     policy: str
     request_preemption_policy: str
     expert_roster: tuple[str, ...]
     prefix_closure_mode: str = "off"
 
     def validate(self) -> None:
-        if not self.arm_id:
-            raise ValueError("benchmark arm identity is invalid")
-        if self.policy not in {"lru", "regret2"}:
-            raise ValueError("benchmark arm policy is invalid")
-        if self.request_preemption_policy not in {
-            "native",
-            "sql",
-            "preemption",
-        }:
-            raise ValueError("benchmark arm request-preemption policy is invalid")
-        if len(set(self.expert_roster)) != len(self.expert_roster):
-            raise ValueError("benchmark arm expert roster must be unique")
-        if self.prefix_closure_mode not in {"off", "online"}:
-            raise ValueError("benchmark arm prefix-closure mode is invalid")
-
         signature = (
             self.display_name,
+            self.backend,
+            self.prefix_caching,
             self.policy,
             self.request_preemption_policy,
             self.expert_roster,
             self.prefix_closure_mode,
         )
         expected = {
-            "lru": (
-                "Common last-copy LRU",
-                "lru",
-                "sql",
+            "native": (
+                "Native vLLM without prefix cache",
+                "native",
+                False,
+                "none",
+                "native",
                 (),
                 "off",
             ),
-            "regret2_two": (
-                "Adaptive two-expert Regret2",
-                "regret2",
-                "sql",
-                ("lru", "reuse_prefix"),
+            "vllm_apc": (
+                "vLLM automatic prefix caching",
+                "vllm_apc",
+                True,
+                "lru",
+                "native",
+                (),
                 "off",
             ),
-            "regret2_preemption": (
-                "Adaptive two-expert Regret2",
+            "lmcache": (
+                "LMCache CPU and local-disk offload",
+                "lmcache",
+                True,
+                "lru",
+                "native",
+                (),
+                "off",
+            ),
+            "saver": (
+                "SAVER adaptive two-expert Regret2",
+                "saver",
+                True,
                 "regret2",
-                "preemption",
+                "sql",
                 ("lru", "reuse_prefix"),
                 "off",
             ),
         }.get(self.arm_id)
         if signature != expected:
-            raise ValueError(
-                "benchmark arm differs from its unique registered contract"
-            )
+            raise ValueError("benchmark arm differs from its registered contract")
 
     def contract(self) -> dict[str, Any]:
         self.validate()
@@ -77,36 +79,33 @@ class BenchmarkArm:
 
 
 _ARMS = {
-    "lru": BenchmarkArm(
-        arm_id="lru",
-        display_name="Common last-copy LRU",
-        policy="lru",
-        request_preemption_policy="sql",
-        expert_roster=(),
-    ),
-    "regret2_two": BenchmarkArm(
-        arm_id="regret2_two",
-        display_name="Adaptive two-expert Regret2",
-        policy="regret2",
-        request_preemption_policy="sql",
-        expert_roster=("lru", "reuse_prefix"),
-    ),
-    "regret2_preemption": BenchmarkArm(
-        arm_id="regret2_preemption",
-        display_name="Adaptive two-expert Regret2",
-        policy="regret2",
-        request_preemption_policy="preemption",
-        expert_roster=("lru", "reuse_prefix"),
-    ),
+    arm.arm_id: arm
+    for arm in (
+        BenchmarkArm(
+            "native", "Native vLLM without prefix cache", "native", False,
+            "none", "native", (),
+        ),
+        BenchmarkArm(
+            "vllm_apc", "vLLM automatic prefix caching", "vllm_apc", True,
+            "lru", "native", (),
+        ),
+        BenchmarkArm(
+            "lmcache", "LMCache CPU and local-disk offload", "lmcache", True,
+            "lru", "native", (),
+        ),
+        BenchmarkArm(
+            "saver", "SAVER adaptive two-expert Regret2", "saver", True,
+            "regret2", "sql", ("lru", "reuse_prefix"),
+        ),
+    )
 }
-
 for _arm in _ARMS.values():
     _arm.validate()
 
 BENCHMARK_ARMS: Mapping[str, BenchmarkArm] = MappingProxyType(_ARMS)
-
-
 ARM_RUN_FIELDS = (
+    "backend",
+    "prefix_caching",
     "policy",
     "request_preemption_policy",
     "expert_roster",
@@ -121,12 +120,7 @@ def arm_by_id(arm_id: str) -> BenchmarkArm:
         raise ValueError(f"unknown benchmark arm: {arm_id}") from exc
 
 
-def validate_bound_arm(
-    arm_id: str,
-    run_contract: Mapping[str, Any],
-) -> None:
-    """Fail if native evidence does not contain the exact registered arm."""
-
+def validate_bound_arm(arm_id: str, run_contract: Mapping[str, Any]) -> None:
     arm = arm_by_id(arm_id)
     expected = arm.contract()
     if run_contract.get("benchmark_arm_id") != arm.arm_id:
@@ -144,8 +138,6 @@ def validate_bound_arm(
 
 
 def benchmark_arm_registry_payload() -> list[dict[str, Any]]:
-    """Return one JSON-native arm registry shared by workloads and runtime."""
-
     return [
         {
             "arm_id": arm.arm_id,

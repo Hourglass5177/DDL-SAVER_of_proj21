@@ -32,6 +32,7 @@ from src.runtime.native_runner import (
     compare_common_execution_contract,
     evaluate_tier_pressure_qualification,
     native_result_succeeded,
+    qualify_output_probe,
     qualify_output_isolation,
     replay,
     run_output_isolation,
@@ -313,6 +314,35 @@ def test_same_server_output_probe_is_invalid_until_executed() -> None:
     assert build_output_qualification({"output_probe": {"required": False}})[
         "valid"
     ] is True
+
+
+def test_generic_arm_output_probe_uses_its_own_gpu_reference() -> None:
+    manifest = {"output_probe": {"required": True}}
+    measured = {
+        "success": True,
+        "text": "same",
+        "prompt_tokens": 32,
+        "output_tokens": 4,
+        "cached_tokens": 0,
+    }
+    reference = {
+        "success": True,
+        "text": "same",
+        "prompt_tokens": 32,
+        "output_tokens": 4,
+        "cached_tokens": 16,
+    }
+    qualified = qualify_output_probe(
+        manifest,
+        {
+            "target_request_id": "target",
+            "measured_target": measured,
+            "reference_rows": [{"success": True}, reference],
+        },
+    )
+    assert qualified["valid"] is True
+    assert qualified["measured_cached_tokens"] == 0
+    assert qualified["reference_cached_tokens"] == 16
 
 
 def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -> None:

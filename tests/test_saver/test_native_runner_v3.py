@@ -100,23 +100,23 @@ def test_formal_cli_accepts_only_registered_arm_and_common_profile_fields(tmp_pa
         "--logical-block-bytes",
         "256",
     ]
-    args = parse_args([*base, "--arm", "regret2_two"])
-    assert args.arm == "regret2_two"
+    args = parse_args([*base, "--arm", "saver"])
+    assert args.arm == "saver"
     assert args.logical_block_bytes == 256
     assert args.enable_streaming is False
 
-    candidate_args = parse_args([*base, "--arm", "regret2_preemption"])
-    assert candidate_args.arm == "regret2_preemption"
+    candidate_args = parse_args([*base, "--arm", "lmcache"])
+    assert candidate_args.arm == "lmcache"
 
     streaming_args = parse_args(
-        [*base, "--arm", "regret2_two", "--enable-streaming"]
+        [*base, "--arm", "saver", "--enable-streaming"]
     )
     assert streaming_args.enable_streaming is True
 
     with pytest.raises(SystemExit):
         parse_args([*base, "--policy", "regret2"])
     with pytest.raises(SystemExit):
-        parse_args([*base, "--arm", "regret2_two", "--server-arg=--enforce-eager"])
+        parse_args([*base, "--arm", "saver", "--server-arg=--enforce-eager"])
 
 
 def test_registered_geometry_converts_exact_logical_blocks_to_bytes():
@@ -231,7 +231,7 @@ def test_registered_profiles_fit_real_requests_not_the_model_ceiling(
     )
 
 
-@pytest.mark.parametrize("arm_id", ["lru", "regret2_two", "regret2_preemption"])
+@pytest.mark.parametrize("arm_id", ["native", "vllm_apc", "lmcache", "saver"])
 def test_server_command_receives_the_exact_registered_arm(
     tmp_path: Path,
     arm_id: str,
@@ -250,14 +250,18 @@ def test_server_command_receives_the_exact_registered_arm(
         ssd_root=tmp_path / "ssd",
     )
     command = build_server_command(args, metrics_dir=tmp_path / "events", run_id="r1")
-    transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
-    extra = transfer["kv_connector_extra_config"]
-
-    assert extra["policy_mode"] == arm.policy
-    assert extra["request_preemption_policy"] == arm.request_preemption_policy
-    assert extra["prefix_closure_mode"] == arm.prefix_closure_mode
-    assert extra["cpu_bytes_to_use"] == profile.cpu_bytes
-    assert extra["ssd_bytes_to_use"] == profile.ssd_bytes
+    assert ("--enable-prefix-caching" in command) is arm.prefix_caching
+    if arm.backend == "saver":
+        transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
+        extra = transfer["kv_connector_extra_config"]
+        assert extra["policy_mode"] == arm.policy
+        assert extra["cpu_bytes_to_use"] == profile.cpu_bytes
+        assert extra["ssd_bytes_to_use"] == profile.ssd_bytes
+    elif arm.backend == "lmcache":
+        transfer = json.loads(command[command.index("--kv-transfer-config") + 1])
+        assert transfer == {"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both"}
+    else:
+        assert "--kv-transfer-config" not in command
     assert command[command.index("--tensor-parallel-size") + 1] == str(
         profile.worker_world_size
     )
@@ -271,7 +275,7 @@ def test_global_streaming_option_reaches_connector_config(tmp_path: Path):
     )
     _bind_formal_runtime_args(
         args,
-        arm=arm_by_id("lru"),
+        arm=arm_by_id("saver"),
         profile=_profile(streaming=True),
         ssd_root=tmp_path / "ssd",
     )
@@ -287,7 +291,7 @@ def test_global_streaming_option_reaches_connector_config(tmp_path: Path):
 
 
 def test_run_contract_binds_arm_profile_and_workload_without_paths():
-    arm = arm_by_id("regret2_two")
+    arm = arm_by_id("saver")
     profile = _profile()
     manifest = _manifest()
     snapshot = argparse.Namespace(
@@ -303,7 +307,7 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
         manifest=manifest,
     )
 
-    assert contract["benchmark_arm_id"] == "regret2_two"
+    assert contract["benchmark_arm_id"] == "saver"
     assert contract["run_profile"] == profile.as_dict()
     assert contract["expert_roster"] == ["lru", "reuse_prefix"]
     assert contract["prefix_closure_mode"] == "off"
@@ -312,8 +316,8 @@ def test_run_contract_binds_arm_profile_and_workload_without_paths():
     assert "request_rate" not in contract
 
 
-def test_preemption_candidate_run_contract_is_reachable():
-    arm = arm_by_id("regret2_preemption")
+def test_lmcache_run_contract_is_reachable():
+    arm = arm_by_id("lmcache")
     profile = _profile()
     manifest = _manifest()
     snapshot = argparse.Namespace(
@@ -329,10 +333,11 @@ def test_preemption_candidate_run_contract_is_reachable():
         manifest=manifest,
     )
 
-    assert contract["benchmark_arm_id"] == "regret2_preemption"
-    assert contract["request_preemption_policy"] == "preemption"
-    assert contract["policy"] == "regret2"
-    assert contract["expert_roster"] == ["lru", "reuse_prefix"]
+    assert contract["benchmark_arm_id"] == "lmcache"
+    assert contract["backend"] == "lmcache"
+    assert contract["request_preemption_policy"] == "native"
+    assert contract["policy"] == "lru"
+    assert contract["expert_roster"] == []
 
 
 def test_scored_request_ids_come_only_from_frozen_schedule():

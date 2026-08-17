@@ -24,7 +24,7 @@ from src.runtime.business_matrix import (
 _RUNTIME_CONTRACT = {"logical_block_bytes": 256, "git_commit": "fixture"}
 
 
-def test_full_registered_plan_is_exactly_ten_scenarios_by_ten_points_by_two_arms():
+def test_full_registered_plan_is_ten_progressive_scenarios_by_four_systems():
     plan = build_business_matrix_plan(
         tier_profile_id="tier-b16-g160-c192-s224",
         context_limit=8192,
@@ -37,41 +37,21 @@ def test_full_registered_plan_is_exactly_ten_scenarios_by_ten_points_by_two_arms
     assert plan["arm_order"] == list(MATRIX_ARMS)
     assert plan["reportable"] is True
     assert plan["complete_scorecard_matrix"] is True
-    assert len(plan["working_set_sweep"]) == 10
-    assert len(plan["runs"]) == 10 * 10 * 2
+    assert plan["capacity_axis"] == "progressive_scored_windows"
+    assert plan["maximum_working_set_blocks"] == 704
+    assert len(plan["runs"]) == 10 * 4
     assert len(
         {
             (run["scenario_id"], run["point_id"], run["arm_id"])
             for run in plan["runs"]
         }
     ) == len(plan["runs"])
-    first_two = plan["runs"][:2]
-    assert [run["arm_id"] for run in first_two] == list(MATRIX_ARMS)
-    assert len({run["point_id"] for run in first_two}) == 1
+    first_four = plan["runs"][:4]
+    assert [run["arm_id"] for run in first_four] == list(MATRIX_ARMS)
+    assert len({run["point_id"] for run in first_four}) == 1
 
 
-def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
-    with pytest.raises(ValueError, match="LRU first"):
-        build_business_matrix_plan(
-            tier_profile_id="tier-b16-g160-c192-s224",
-            context_limit=8192,
-            trace_request_count=800,
-            pressure_intensity=1.0,
-            runtime_contract=_RUNTIME_CONTRACT,
-            scenario_ids=("longdoc",),
-            arm_ids=("regret2_two",),
-        )
-    with pytest.raises(ValueError, match="LRU first"):
-        build_business_matrix_plan(
-            tier_profile_id="tier-b16-g160-c192-s224",
-            context_limit=8192,
-            trace_request_count=800,
-            pressure_intensity=1.0,
-            runtime_contract=_RUNTIME_CONTRACT,
-            scenario_ids=("longdoc",),
-            arm_ids=("regret2_two", "lru"),
-        )
-
+def test_subset_preserves_requested_order_and_smoke_is_not_reportable():
     plan = build_business_matrix_plan(
         tier_profile_id="tier-b16-g160-c192-s224",
         context_limit=8192,
@@ -79,15 +59,16 @@ def test_candidate_subset_requires_lru_first_and_smoke_is_not_reportable():
         pressure_intensity=1.0,
         runtime_contract=_RUNTIME_CONTRACT,
         scenario_ids=("longdoc",),
-        arm_ids=("lru", "regret2_two"),
+        arm_ids=("saver", "native"),
     )
     assert plan["reportable"] is False
     assert plan["complete_scorecard_matrix"] is False
-    assert len(plan["runs"]) == 20
+    assert plan["arm_order"] == ["saver", "native"]
+    assert len(plan["runs"]) == 2
 
 
-def test_preemption_candidate_is_opt_in_and_outside_formal_matrix(tmp_path: Path):
-    assert MATRIX_ARMS == ("lru", "regret2_two")
+def test_formal_matrix_uses_four_systems(tmp_path: Path):
+    assert MATRIX_ARMS == ("saver", "lmcache", "native", "vllm_apc")
 
     common = [
         "--model-path",
@@ -112,12 +93,12 @@ def test_preemption_candidate_is_opt_in_and_outside_formal_matrix(tmp_path: Path
         [
             *common,
             "--arm",
-            "lru",
+            "native",
             "--arm",
-            "regret2_preemption",
+            "saver",
         ]
     )
-    assert candidate_args.arms == ("lru", "regret2_preemption")
+    assert candidate_args.arms == ("native", "saver")
 
     plan = build_business_matrix_plan(
         tier_profile_id=candidate_args.tier_profile,
@@ -128,36 +109,23 @@ def test_preemption_candidate_is_opt_in_and_outside_formal_matrix(tmp_path: Path
         scenario_ids=("longdoc",),
         arm_ids=candidate_args.arms,
     )
-    assert plan["arm_order"] == ["lru", "regret2_preemption"]
+    assert plan["arm_order"] == ["native", "saver"]
     assert plan["complete_scorecard_matrix"] is False
 
 
-def test_single_working_set_point_keeps_two_arms_but_is_not_a_scorecard():
+def test_progressive_plan_has_one_run_per_system():
     plan = build_business_matrix_plan(
         tier_profile_id="tier-b16-g160-c192-s224",
         context_limit=8192,
         trace_request_count=800,
         pressure_intensity=1.0,
         runtime_contract=_RUNTIME_CONTRACT,
-        working_set_blocks=(160,),
     )
 
-    assert plan["working_set_sweep"] == [160]
+    assert plan["maximum_working_set_blocks"] == 704
     assert plan["arm_order"] == list(MATRIX_ARMS)
-    assert plan["complete_scorecard_matrix"] is False
-    assert len(plan["runs"]) == len(MATRIX_SCENARIOS) * 2
-
-
-def test_working_set_point_must_be_registered_for_the_tier():
-    with pytest.raises(ValueError, match="registered ten-point sweep"):
-        build_business_matrix_plan(
-            tier_profile_id="tier-b16-g160-c192-s224",
-            context_limit=8192,
-            trace_request_count=160,
-            pressure_intensity=1.0,
-            runtime_contract=_RUNTIME_CONTRACT,
-            working_set_blocks=(999,),
-        )
+    assert plan["complete_scorecard_matrix"] is True
+    assert len(plan["runs"]) == len(MATRIX_SCENARIOS) * 4
 
 
 def test_matrix_plan_is_immutable_on_resume(tmp_path: Path):
@@ -168,13 +136,13 @@ def test_matrix_plan_is_immutable_on_resume(tmp_path: Path):
         pressure_intensity=1.0,
         runtime_contract=_RUNTIME_CONTRACT,
         scenario_ids=("longdoc",),
-        arm_ids=("lru",),
+        arm_ids=("native",),
     )
     path = tmp_path / "matrix-plan.json"
     write_or_validate_matrix_plan(path, plan)
     write_or_validate_matrix_plan(path, plan)
     changed = json.loads(json.dumps(plan))
-    changed["working_set_sweep"] = [352]
+    changed["maximum_working_set_blocks"] = 592
     changed["runtime_contract"]["logical_block_bytes"] = 512
     with pytest.raises(ValueError, match="differs"):
         write_or_validate_matrix_plan(path, changed)
@@ -191,7 +159,7 @@ def test_plan_only_cli_writes_no_execution_artifacts(tmp_path: Path, capsys):
             "--catalog",
             "longdoc",
             "--arm",
-            "lru",
+            "native",
             "--tier-profile",
             "tier-b16-g160-c192-s224",
             "--context-limit",
@@ -202,16 +170,12 @@ def test_plan_only_cli_writes_no_execution_artifacts(tmp_path: Path, capsys):
             "1.0",
             "--logical-block-bytes",
             "256",
-            "--working-set-blocks",
-            "160",
-            "--working-set-blocks",
-            "352",
             "--plan-only",
         ]
     ) == 0
     emitted = json.loads(capsys.readouterr().out)
     assert emitted["complete_scorecard_matrix"] is False
-    assert emitted["working_set_sweep"] == [160, 352]
+    assert emitted["capacity_axis"] == "progressive_scored_windows"
     assert (output / "matrix-plan.json").is_file()
     assert not (output / "results").exists()
     assert not (output / ".scratch").exists()
@@ -242,12 +206,12 @@ def test_native_command_exposes_only_registered_runtime_controls(tmp_path: Path)
         manifest_path=tmp_path / "manifest.json",
         event_path=tmp_path / "events.jsonl",
         output_dir=tmp_path / "result",
-        arm_id="regret2_two",
-        reference_result=tmp_path / "lru" / "result.json",
+        arm_id="saver",
+        reference_result=tmp_path / "native" / "result.json",
     )
 
     assert command[1:3] == ["-m", "src.runtime.native_runner"]
-    assert command[command.index("--arm") + 1] == "regret2_two"
+    assert command[command.index("--arm") + 1] == "saver"
     assert "--reference-result" in command
     assert "--policy" not in command
     assert "--request-rate" not in command
@@ -263,8 +227,8 @@ def test_unqualified_native_result_is_retained_as_last_failure(
     run = {
         "scenario_id": "longdoc",
         "point_id": "point-1",
-        "arm_id": "lru",
-        "result_relative_path": "results/longdoc/point-1/lru/result.json",
+        "arm_id": "native",
+        "result_relative_path": "results/longdoc/point-1/native/result.json",
     }
 
     def fake_run(command, **_kwargs):

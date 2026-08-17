@@ -146,15 +146,15 @@ active-KV 默认关闭，必须通过显式 workload 和同边界 GPU oracle 验
 
 ## 4. Workload 与评价方法
 
-本文默认所称的**有效上下文扩展倍数**，是容量合同下可跨请求保留并再次物理复用的最大工作集边界，
-即候选策略最高通过 blocks 除以同资源 LRU 最高通过 blocks。active-KV 所测的单个在途请求可承载的
+本文默认所称的**跨请求有效上下文扩展倍数**，是容量合同下可跨请求保留并再次物理复用的最大工作集边界，
+即系统最高连续通过 blocks 除以同场景 GPU-only vLLM APC 的最高连续通过 blocks。active-KV 所测的单个在途请求可承载的
 最长 active KV 边界，统一称为**单请求最高有效上下文扩展倍数**。两者分母、生命周期和数据路径不同，
 必须分别报告，不能相乘。
 
 `experiments/workload_generation/` 生成注册式 business-workload v3：精确的
 `requests.jsonl`、`manifest.json` 与全局时间线 `events.jsonl`。目标 tokenizer 在执行前重新生成并
-核对 token/block 身份；parent/dependency 只约束真实依赖，不把各窗口重新归零。三个策略 arm
-共享同一份 trace、arrival、模型、三级容量和服务参数。
+核对 token/block 身份；parent/dependency 只约束真实依赖，不把各窗口重新归零。SAVER、LMCache、
+native 和 vLLM-APC 共享同一份 trace、arrival、模型、GPU 容量和请求参数；外部存储只对实际支持它的系统生效。
 
 正式跨请求测试冻结为“8+2”，旧机制 trace 只作为压力维度注入业务拓扑：
 
@@ -164,18 +164,19 @@ active-KV 默认关闭，必须通过显式 workload 和同边界 GPU oracle 验
 | 2 个退化护栏 | `guardrail-symmetric`、`guardrail-seeded-no-reuse` |
 | 独立 +1 赛道 | 单请求 active-KV 扩展；不进入跨请求 scorecard |
 
-每个场景使用相同的注册实验轴：10 个 working-set 点跨越 GPU、GPU+CPU、三级总容量和 overflow；
+每个场景使用相同的注册实验轴；一条长 trace 的评分窗口依次扩大 reusable working set，跨越
+GPU、GPU+CPU、三级总容量和 overflow；
 trace 长度为 `160/800/1600/2400/3000`，其中 160 仅用于 smoke，至少 800 个请求才可进入正式报告；
 另有 context limit 与 pressure intensity 轴。`scan-drift-return`、`reuse-probability-cost` 和
 `tenant-burst-delayed-branch` 是可复用的正交压力，不是为了单个指标另造的 headline 场景。
 
-每个场景、每个容量点同时输出五类指标，并分别给出绝对值、相对 LRU、相对二专家；禁止跨场景
+每个场景同时输出五类指标，并分别给出绝对值和相对 GPU-only vLLM APC；禁止跨场景
 求平均来掩盖退化：
 
 1. 跨请求有效上下文边界与扩展倍数；
 2. 评分窗口连续物理 prefix 命中率；
 3. 全 trace total-token throughput；
-4. 评分窗口外部 KV 恢复的平均访问延迟（每个 physical key block）；
+4. 评分窗口外部 KV retrieval 的平均访问延迟；没有外部访问的系统为 `N/A`；
 5. CPU/RSS/I/O、GPU 显存和 SSD allocated footprint。
 
 正式结果只接受 [business matrix](src/runtime/business_matrix.py) 编排的 native run，并由

@@ -92,15 +92,26 @@ Shared-prefix 的 400-request 诊断结果：
 
 ## 当前唯一任务
 
-完成 tier-local EWMA 的唯一固定点复验。提交推送后，由固定 Luna-max tester 在
-两台 5090D 上分别只重跑 Shared-prefix 与 Multi-turn 的 Regret2 arm；冻结同场景
-LRU。禁止追加参数扫描或零碎实验。
+固定 Luna-max tester 正在两台 5090D 上分别只重跑 Shared-prefix 与 Multi-turn 的 Regret2 arm；
+冻结同场景 LRU。主 Agent 已将 `79b8dc6` 部署到两台新的干净实验目录，并纠正输入路径为冻结 LRU
+结果内保存的同一 canonical bundle。禁止追加参数扫描或零碎实验。
 
 本机证据：
 
 - tier-local EWMA、Regret2、policy、GPU APC、manager 与 SSD 聚焦回归：
   `197 passed`。
 - 本轮只修改仲裁反馈时钟与对应测试；云端复验前不重复全仓测试。
+
+正式矩阵实现已在本地完成收口，尚未在策略固定点通过前启动：
+
+- 系统顺序固定为 `saver → lmcache → native → vllm_apc`；8 个业务场景优先，随后 2 个护栏。
+- 每个“场景 × 系统”只运行一条内嵌 progressive scored windows 的长 trace，不再逐 WSS 重启服务。
+- 跨请求有效上下文分母固定为 GPU-only vLLM APC；单请求最高有效上下文分母固定为 native GPU-only
+  单请求容量，已闭合证据为 `287/159 = 1.805031x`，两种倍率不相乘。
+- LMCache 0.4.7 使用官方 `LMCacheConnectorV1` 及 CPU/local-disk 配置；native 关闭 APC，vLLM-APC
+  不启用外部存储。四系统各自运行同 prompt 输出探针，不再依赖 native 必须先运行。
+- 本轮合并后的完整 `tests/test_saver` 回归已通过，共收集并执行 `496` 项；compileall、两条 CLI help
+  和 `git diff --check` 同时通过。
 
 ## 实施方案
 
@@ -216,8 +227,8 @@ quiescence。当前只替换 Regret2 仲裁状态，因此 LRU 冻结；下一�
 1. 完成 tier-local EWMA 聚焦回归并提交推送，同步四台 5090D。
 2. 由固定 Luna-max tester 并行复验两个固定点并汇总证据。
 3. 若固定点无严重退化，冻结策略并进入正式 8 场景矩阵；若仍失败，按同轮证据只做一次针对性静态修复。
-4. 正式容量指标冻结为：跨请求有效上下文扩展倍数相对 GPU-only vLLM APC；单请求
-   最高有效上下文扩展倍数相对 native GPU-only 单请求容量。
+4. 固定点通过后提交并部署四系统 progressive matrix，由固定 Luna tester 分发到四台 5090D；先完成
+   8 个业务场景，再运行 2 个护栏。
 
 ## 停止条件
 

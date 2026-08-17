@@ -221,11 +221,6 @@ def _execute_run(
     attempt = scratch / "attempts" / run["scenario_id"] / run["point_id"] / run["arm_id"]
     attempt.parent.mkdir(parents=True, exist_ok=True)
     attempt.mkdir()
-    reference = None
-    if run["arm_id"] != "lru":
-        reference = final_dir.parent / "lru" / "result.json"
-        if not reference.is_file():
-            raise RuntimeError("candidate arm cannot run before its LRU reference")
     log_path = root / "driver-logs" / run["scenario_id"] / run["point_id"]
     log_path.mkdir(parents=True, exist_ok=True)
     log_file = log_path / f"{run['arm_id']}.log"
@@ -236,7 +231,7 @@ def _execute_run(
         event_path=event_path,
         output_dir=attempt,
         arm_id=run["arm_id"],
-        reference_result=reference,
+        reference_result=None,
     )
     with log_file.open("w", encoding="utf-8") as stream:
         completed = subprocess.run(
@@ -408,12 +403,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--tier-profile", choices=tuple(TIER_PROFILE_REGISTRY), required=True
     )
-    parser.add_argument(
-        "--working-set-blocks",
-        action="append",
-        type=int,
-        help="repeat for a registered smoke capacity subset; default selects all ten points",
-    )
     parser.add_argument("--context-limit", type=int, required=True)
     parser.add_argument("--trace-request-count", type=int, required=True)
     parser.add_argument("--pressure-intensity", type=float, required=True)
@@ -456,7 +445,6 @@ def main(argv: list[str] | None = None) -> int:
         runtime_contract=runtime_contract,
         scenario_ids=args.catalogs,
         arm_ids=args.arms,
-        working_set_blocks=args.working_set_blocks,
     )
     write_or_validate_matrix_plan(root / "matrix-plan.json", plan)
     if args.plan_only:

@@ -2,8 +2,8 @@
 
 正式链路固定为：注册 workload → business matrix driver → registry arm → common native profile →
 vLLM/SAVER → raw scorecard。运行前准备 Linux/CUDA、锁定的 vLLM 0.23.0、本地模型快照和仓库补丁。
-正式 arm 只有 `lru`、`regret2_two`；旧 `chain`、offline replay、competition runner 已废弃并
-从活跃实现删除，历史只查 Git。
+正式系统只有 `saver`、`lmcache`、`native`、`vllm_apc`；SAVER 内部固定为
+`LRU + reuse_prefix` 双专家 Regret2。旧第三专家、offline replay、competition runner 不进入矩阵。
 
 ## RTX 5090D / Blackwell 环境
 
@@ -38,8 +38,8 @@ python -m experiments.workload_generation \
 ```
 
 物化结果包含 `requests.jsonl`、`manifest.json`、`events.jsonl`；事件由注册 compiler 的 iterator 生成，
-不以分析标签替换 data plane。正式矩阵 driver 会在 scratch 中按每个容量点重新生成 bundle，不依赖调用方
-手工修改的 trace。
+不以分析标签替换 data plane。正式矩阵 driver 为每个场景生成一条内嵌 progressive capacity windows 的
+长 trace，不依赖调用方手工修改的 trace。
 
 ## 正式 8+2 business matrix
 
@@ -71,11 +71,12 @@ python -m experiments.run_business_benchmark \
   --logical-block-bytes 1048576
 ```
 
-`--catalog`、`--arm` 可重复选择注册子集；省略时分别为完整 8+2 与 `lru`、`regret2_two`。
+`--catalog`、`--arm` 可重复选择注册子集；省略时分别为完整 8+2 与
+`saver`、`lmcache`、`native`、`vllm_apc`，运行顺序也固定如此。
 `--max-runs` 只限制本次执行量，不能把不完整矩阵当作 scorecard。正式 scorecard 要求
-10 个容量点、两臂和全部 8+2 场景，且 `--trace-request-count >= 800`。
+四系统和全部 8+2 场景，且 `--trace-request-count >= 800`。
 
-相同点只允许 arm 改变。两臂的完整参数来自 registry，不能通过命令行改 policy、专家、recovery、GPU/CPU/SSD
+相同场景只允许系统 arm 改变。完整参数来自 registry，不能通过命令行改 policy、专家、recovery、GPU/CPU/SSD
 容量或任意 server argument。`native_runner --help` 的实际单点命令为：
 
 ```bash
@@ -84,14 +85,13 @@ python -m src.runtime.native_runner \
   --trace /path/to/bundle/requests.jsonl \
   --manifest /path/to/bundle/manifest.json \
   --events /path/to/bundle/events.jsonl \
-  --output-dir /path/to/run/lru \
-  --arm lru \
+  --output-dir /path/to/run/saver \
+  --arm saver \
   --logical-block-bytes 1048576
 ```
 
-候选臂把 `--arm` 改为注册 ID；如需诊断性文本对照，可增加
-`--reference-result /path/to/run/lru`，但跨运行文本对照不是性能资格。服务名、host、port、GPU 利用率和
-启动超时只能使用 `native_runner --help` 中列出的 common profile 参数。
+其他系统只修改 `--arm`。每个系统用自己的同 prompt reference probe 做输出资格，不依赖执行顺序。
+服务名、host、port、GPU 利用率和启动超时只能使用 `native_runner --help` 中列出的 common profile 参数。
 
 ## 证据与恢复检查
 
@@ -123,7 +123,8 @@ completion 即使直接令现有计数归零，也由 one-shot latch 强制执�
 
 active-KV 是独立的单请求赛道，不是 8+2 的第 11 个场景。它使用独立 workload、容量/输出 oracle 和资格
 记录；不能把 active-KV 的上下文倍数、额外 GPU scratch 或输出结果乘入 business matrix，也不能把它归因于
-`regret2_two`。本 business runner 的 common profile 固定 `active_kv_streaming=false`；
+Regret2。该指标相对 native GPU-only 单请求容量；当前已闭合下界为 `287/159 = 1.805031x`。
+本 business runner 的 common profile 固定 `active_kv_streaming=false`；
 active-KV 复现应沿其专用注册入口执行。
 
 ## 本地检查

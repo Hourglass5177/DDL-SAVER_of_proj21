@@ -22,7 +22,7 @@ from .scenario_scorecard import NativeResult
 
 MATRIX_PLAN_SCHEMA_VERSION = "saver.business-matrix-plan.v3"
 MATRIX_SCENARIOS = (*BUSINESS_SCENARIO_IDS, *BUSINESS_GUARDRAIL_IDS)
-MATRIX_ARMS = ("lru", "regret2_two")
+MATRIX_ARMS = ("saver", "lmcache", "native", "vllm_apc")
 
 
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -39,7 +39,7 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _working_set_sweep(tier_profile_id: str) -> tuple[int, ...]:
+def _progressive_working_set(tier_profile_id: str) -> int:
     values = tuple(
         point.working_set_blocks
         for point in WORKING_SET_SWEEP_REGISTRY.values()
@@ -47,26 +47,7 @@ def _working_set_sweep(tier_profile_id: str) -> tuple[int, ...]:
     )
     if len(values) != 10 or values != tuple(sorted(set(values))):
         raise ValueError("registered matrix requires one ordered ten-point sweep")
-    return values
-
-
-def _select_working_set_sweep(
-    registered_sweep: tuple[int, ...],
-    working_set_blocks: Sequence[int] | None,
-) -> tuple[int, ...]:
-    if working_set_blocks is None:
-        return registered_sweep
-    requested = tuple(working_set_blocks)
-    if (
-        not requested
-        or len(requested) != len(set(requested))
-        or any(value not in registered_sweep for value in requested)
-    ):
-        raise ValueError(
-            "working-set blocks must be a unique non-empty subset of the "
-            "registered ten-point sweep"
-        )
-    return tuple(value for value in registered_sweep if value in requested)
+    return values[-1]
 
 
 def build_business_matrix_plan(
@@ -78,7 +59,6 @@ def build_business_matrix_plan(
     runtime_contract: Mapping[str, Any],
     scenario_ids: Sequence[str] = MATRIX_SCENARIOS,
     arm_ids: Sequence[str] = MATRIX_ARMS,
-    working_set_blocks: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     scenarios = tuple(scenario_ids)
     arms = tuple(arm_ids)
@@ -92,47 +72,44 @@ def build_business_matrix_plan(
         not arms
         or len(arms) != len(set(arms))
         or any(arm not in BENCHMARK_ARMS for arm in arms)
-        or arms[0] != "lru"
     ):
-        raise ValueError("matrix arms must be registered with LRU first")
+        raise ValueError("matrix arms must be unique registered systems")
     if tier_profile_id not in TIER_PROFILE_REGISTRY:
         raise ValueError("matrix tier profile is not registered")
     runtime = dict(runtime_contract)
     if not runtime:
         raise ValueError("matrix runtime contract is required")
-    registered_sweep = _working_set_sweep(tier_profile_id)
-    sweep = _select_working_set_sweep(registered_sweep, working_set_blocks)
+    progressive_working_set = _progressive_working_set(tier_profile_id)
     runs: list[dict[str, Any]] = []
     for scenario_id in scenarios:
-        for selected_blocks in sweep:
-            point = build_business_workload(
-                scenario_id,
-                tier_profile_id=tier_profile_id,
-                working_set_blocks=selected_blocks,
-                context_limit=context_limit,
-                trace_request_count=trace_request_count,
-                pressure_intensity=pressure_intensity,
+        point = build_business_workload(
+            scenario_id,
+            tier_profile_id=tier_profile_id,
+            working_set_blocks=progressive_working_set,
+            context_limit=context_limit,
+            trace_request_count=trace_request_count,
+            pressure_intensity=pressure_intensity,
+        )
+        selection = point.business_workload.selection
+        selection_payload = {
+            "tier_profile_id": selection.tier_profile_id,
+            "working_set_blocks": selection.working_set_blocks,
+            "context_limit": selection.context_limit,
+            "trace_request_count": selection.trace_request_count,
+            "pressure_intensity": selection.pressure_intensity,
+        }
+        for arm_id in arms:
+            runs.append(
+                {
+                    "scenario_id": scenario_id,
+                    "point_id": point.point_id,
+                    "arm_id": arm_id,
+                    "axis_selection": selection_payload,
+                    "result_relative_path": (
+                        f"results/{scenario_id}/{point.point_id}/{arm_id}/result.json"
+                    ),
+                }
             )
-            selection = point.business_workload.selection
-            selection_payload = {
-                "tier_profile_id": selection.tier_profile_id,
-                "working_set_blocks": selection.working_set_blocks,
-                "context_limit": selection.context_limit,
-                "trace_request_count": selection.trace_request_count,
-                "pressure_intensity": selection.pressure_intensity,
-            }
-            for arm_id in arms:
-                runs.append(
-                    {
-                        "scenario_id": scenario_id,
-                        "point_id": point.point_id,
-                        "arm_id": arm_id,
-                        "axis_selection": selection_payload,
-                        "result_relative_path": (
-                            f"results/{scenario_id}/{point.point_id}/{arm_id}/result.json"
-                        ),
-                    }
-                )
     return {
         "schema_version": MATRIX_PLAN_SCHEMA_VERSION,
         "suite_id": "ddl-saver-business-workloads-8-plus-2.v3",
@@ -145,12 +122,12 @@ def build_business_matrix_plan(
             "pressure_intensity": pressure_intensity,
         },
         "runtime_contract": runtime,
-        "working_set_sweep": list(sweep),
+        "capacity_axis": "progressive_scored_windows",
+        "maximum_working_set_blocks": progressive_working_set,
         "reportable": trace_request_count >= 800,
         "complete_scorecard_matrix": (
             scenarios == MATRIX_SCENARIOS
             and arms == MATRIX_ARMS
-            and sweep == registered_sweep
             and trace_request_count >= 800
         ),
         "runs": runs,

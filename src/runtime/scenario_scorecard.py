@@ -13,10 +13,11 @@ from typing import Any
 from experiments.workload_generation import (
     BUSINESS_GUARDRAIL_IDS,
     BUSINESS_SCENARIO_IDS,
-    WORKING_SET_SWEEP_REGISTRY,
+    TIER_PROFILE_REGISTRY,
 )
 
 from .adaptive_metrics import (
+    build_api_physical_prefix_reuse,
     build_native_external_kv_access_latency,
     build_native_physical_prefix_reuse,
     resolve_canonical_request_id,
@@ -30,19 +31,15 @@ from .benchmark_arms import (
 from .system_metrics import summarize_resource_samples
 
 SCORECARD_SCHEMA_VERSION = "saver.business-scenario-scorecard.v3"
-STRATEGIES = ("lru", "regret2_two")
+STRATEGIES = ("saver", "lmcache", "native", "vllm_apc")
 EXPECTED_SCENARIOS = (*BUSINESS_SCENARIO_IDS, *BUSINESS_GUARDRAIL_IDS)
 
 # Pre-registered capacity qualification.  The primary objective is continuous
 # physical prefix survival.  Throughput and external access latency are lower
 # priority guardrails, not alternate objectives.
 MIN_CONTINUOUS_PREFIX_REUSE_RATE = 0.80
-MIN_THROUGHPUT_VS_LRU = 0.85
-MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU = 1.50
-SYMMETRIC_MAX_HIT_RATE_DROP = 0.05
-SYMMETRIC_MIN_THROUGHPUT_VS_LRU = 0.90
-SYMMETRIC_MAX_LATENCY_VS_LRU = 1.25
-NO_REUSE_MIN_THROUGHPUT_VS_LRU = 0.90
+MIN_THROUGHPUT_VS_APC = 0.85
+MAX_MEAN_TTFT_VS_APC = 1.50
 
 _GROUP_FIELDS = (
     "tier_profile_id",
@@ -157,6 +154,64 @@ def _read_request_artifact(result_path: Path) -> list[dict[str, Any]]:
     return _read_jsonl_artifact(
         result_path.parent / "requests.jsonl", label="native request"
     )
+
+
+def _verify_non_saver_metrics(
+    payload: Mapping[str, Any],
+    request_rows: list[dict[str, Any]],
+    input_rows: list[dict[str, Any]],
+    scored_ids: list[Any],
+    ids_by_window: Mapping[str, Any],
+    roles: Mapping[str, Any],
+    *,
+    result_path: Path,
+) -> None:
+    raw = {
+        "cached_tokens": [row.get("cached_tokens") for row in request_rows],
+        "errors": [row.get("error") for row in request_rows],
+        "input_lens": [row.get("prompt_tokens") for row in request_rows],
+        "output_lens": [row.get("output_tokens") for row in request_rows],
+    }
+    physical = build_api_physical_prefix_reuse(raw, input_rows)
+    if physical != payload.get("physical_prefix_reuse"):
+        raise ValueError("system physical metric is not reproducible from API evidence")
+    if select_physical_prefix_reuse(
+        physical, tuple(map(str, scored_ids)), window_id="all-scored-windows"
+    ) != payload.get("scored_physical_prefix_reuse"):
+        raise ValueError("system scored physical metric is not reproducible")
+    windows = payload.get("scored_windows")
+    if not isinstance(windows, Mapping):
+        raise TypeError("system scored windows are missing")
+    for window_id, request_ids in ids_by_window.items():
+        if roles.get(window_id) != "score":
+            continue
+        window = windows.get(window_id)
+        if not isinstance(window, Mapping) or window.get("request_ids") != request_ids:
+            raise ValueError("system scored-window IDs differ")
+        if window.get("physical_prefix_reuse") != select_physical_prefix_reuse(
+            physical, tuple(map(str, request_ids)), window_id=str(window_id)
+        ):
+            raise ValueError("system window physical metric is not reproducible")
+    resource_interval = _nested(payload, ("run_profile", "resource_sample_interval_s"))
+    samples = _read_jsonl_artifact(
+        result_path.parent / "resource-samples.jsonl", label="native resource sample"
+    )
+    if summarize_resource_samples(samples, interval_s=float(resource_interval)) != payload.get(
+        "resources"
+    ):
+        raise ValueError("system resources are not reproducible")
+    barrier = payload.get("event_barrier")
+    if (
+        not isinstance(barrier, Mapping)
+        or barrier.get("schema_version") != "saver.client-completion-barrier.v1"
+        or barrier.get("valid") is not True
+        or barrier.get("terminal_request_ids")
+        != [row.get("request_id") for row in request_rows]
+    ):
+        raise ValueError("system client completion barrier is invalid")
+    output = payload.get("output_qualification")
+    if not isinstance(output, Mapping) or output.get("valid") is not True:
+        raise ValueError("system output qualification is invalid")
 
 
 def _verify_derived_metrics(
@@ -285,6 +340,17 @@ def _verify_derived_metrics(
     ]
     if list(map(str, scored_ids)) != registered_scored_ids:
         raise ValueError("native scored request IDs differ from registered windows")
+    if payload.get("backend") != "saver":
+        _verify_non_saver_metrics(
+            payload,
+            request_rows,
+            input_rows,
+            scored_ids,
+            ids_by_window,
+            roles,
+            result_path=result_path,
+        )
+        return
     saver = payload.get("saver")
     run_id = saver.get("metrics_run_id") if isinstance(saver, Mapping) else None
     if not isinstance(run_id, str) or not run_id:
@@ -718,10 +784,13 @@ def _throughput(run: _Run) -> float | None:
 
 
 def _latency(run: _Run) -> float | None:
+    if run.arm_id == "lmcache":
+        value = _nested(run.result, ("backend_metrics", "mean_retrieve_latency_us"))
+        return float(value) if _finite_number(value) else None
     metric = run.result.get("scored_external_kv_access_latency_us")
     if not isinstance(metric, Mapping):
         return None
-    value = metric.get("physical_key_block_weighted_mean")
+    value = metric.get("batch_arithmetic_mean")
     return (
         float(value)
         if metric.get("available") is True
@@ -757,9 +826,9 @@ def _adaptation_trajectory(
     windows_by_arm = {
         arm: arms[arm].result["scored_windows"] for arm in STRATEGIES
     }
-    window_ids = tuple(windows_by_arm["lru"])
+    window_ids = tuple(windows_by_arm["native"])
     if any(tuple(windows_by_arm[arm]) != window_ids for arm in STRATEGIES):
-        raise ValueError("two native arms do not share scored windows")
+        raise ValueError("benchmark systems do not share scored windows")
     result: dict[str, dict[str, Any]] = {}
     for window_id in window_ids:
         hit = {
@@ -819,77 +888,6 @@ def _adaptation_trajectory(
     return result
 
 
-def _point_qualification(
-    arms: Mapping[str, _Run],
-) -> dict[str, dict[str, Any]]:
-    lru = arms["lru"]
-    lru_throughput = _throughput(lru)
-    lru_hit = _hit_rate(lru)
-    lru_latency = _latency(lru)
-    result: dict[str, dict[str, Any]] = {}
-    for arm_id in STRATEGIES:
-        run = arms[arm_id]
-        reasons = _run_base_qualification(run)
-        throughput = _throughput(run)
-        hit = _hit_rate(run)
-        latency = _latency(run)
-        if run.scenario_id != "guardrail-seeded-no-reuse" and (
-            hit is None or hit < MIN_CONTINUOUS_PREFIX_REUSE_RATE
-        ):
-            reasons.append("continuous_prefix_reuse_below_threshold")
-        if lru_throughput is None or throughput is None:
-            reasons.append("throughput_guardrail_unavailable")
-        else:
-            minimum = (
-                SYMMETRIC_MIN_THROUGHPUT_VS_LRU
-                if run.scenario_id == "guardrail-symmetric"
-                else NO_REUSE_MIN_THROUGHPUT_VS_LRU
-                if run.scenario_id == "guardrail-seeded-no-reuse"
-                else MIN_THROUGHPUT_VS_LRU
-            )
-            if throughput < lru_throughput * minimum:
-                reasons.append("throughput_guardrail_failed")
-        if run.scenario_id == "guardrail-symmetric" and (
-            hit is None or lru_hit is None or hit < lru_hit - SYMMETRIC_MAX_HIT_RATE_DROP
-        ):
-            reasons.append("symmetric_hit_rate_guardrail_failed")
-        if latency is None:
-            if not _latency_is_legitimate_na(run):
-                reasons.append("external_access_latency_invalid")
-        elif lru_latency is not None:
-            maximum = (
-                SYMMETRIC_MAX_LATENCY_VS_LRU
-                if run.scenario_id == "guardrail-symmetric"
-                else MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU
-            )
-            if latency > lru_latency * maximum:
-                reasons.append("external_access_latency_guardrail_failed")
-        result[arm_id] = {
-            "passed": not reasons,
-            "reasons": reasons,
-            "thresholds": {
-                "minimum_continuous_prefix_reuse_rate": (
-                    None
-                    if run.scenario_id == "guardrail-seeded-no-reuse"
-                    else MIN_CONTINUOUS_PREFIX_REUSE_RATE
-                ),
-                "minimum_throughput_vs_lru": (
-                    SYMMETRIC_MIN_THROUGHPUT_VS_LRU
-                    if run.scenario_id == "guardrail-symmetric"
-                    else NO_REUSE_MIN_THROUGHPUT_VS_LRU
-                    if run.scenario_id == "guardrail-seeded-no-reuse"
-                    else MIN_THROUGHPUT_VS_LRU
-                ),
-                "maximum_external_latency_vs_lru": (
-                    SYMMETRIC_MAX_LATENCY_VS_LRU
-                    if run.scenario_id == "guardrail-symmetric"
-                    else MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU
-                ),
-            },
-        }
-    return result
-
-
 def _relative(value: float | None, baseline: float | None) -> float | None:
     if value is None or baseline is None or float(baseline) == 0.0:
         return None
@@ -908,33 +906,33 @@ def _metric_comparison(
     unit: str,
     percentage_points: bool = False,
 ) -> dict[str, Any]:
-    lru = values.get("lru")
-    two = values.get("regret2_two")
+    apc = values.get("vllm_apc")
+    saver = values.get("saver")
     result: dict[str, Any] = {
         "direction": direction,
         "unit": unit,
         "absolute": {arm: values.get(arm) for arm in STRATEGIES},
-        "vs_lru_relative": {
-            arm: _relative(values.get(arm), lru) for arm in STRATEGIES
+        "vs_vllm_apc_relative": {
+            arm: _relative(values.get(arm), apc) for arm in STRATEGIES
         },
-        "vs_regret2_two_relative": {
-            arm: _relative(values.get(arm), two) for arm in STRATEGIES
+        "vs_saver_relative": {
+            arm: _relative(values.get(arm), saver) for arm in STRATEGIES
         },
     }
     if percentage_points:
-        result["vs_lru_percentage_points"] = {
+        result["vs_vllm_apc_percentage_points"] = {
             arm: (
                 None
-                if values.get(arm) is None or lru is None
-                else 100.0 * (float(values[arm]) - float(lru))
+                if values.get(arm) is None or apc is None
+                else 100.0 * (float(values[arm]) - float(apc))
             )
             for arm in STRATEGIES
         }
-        result["vs_regret2_two_percentage_points"] = {
+        result["vs_saver_percentage_points"] = {
             arm: (
                 None
-                if values.get(arm) is None or two is None
-                else 100.0 * (float(values[arm]) - float(two))
+                if values.get(arm) is None or saver is None
+                else 100.0 * (float(values[arm]) - float(saver))
             )
             for arm in STRATEGIES
         }
@@ -943,7 +941,7 @@ def _metric_comparison(
 
 def _assert_same_point(arms: Mapping[str, _Run]) -> None:
     if set(arms) != set(STRATEGIES):
-        raise ValueError("every native point requires exactly two registered arms")
+        raise ValueError("every point requires all four registered systems")
     runs = [arms[arm] for arm in STRATEGIES]
     reference = runs[0]
     for run in runs[1:]:
@@ -959,29 +957,57 @@ def _assert_same_point(arms: Mapping[str, _Run]) -> None:
             or run.result.get("tokenized_trace_measurement")
             != reference.result.get("tokenized_trace_measurement")
         ):
-            raise ValueError("two native arms do not share one point identity")
+            raise ValueError("benchmark systems do not share one point identity")
 
 
-def _sweep_values(run: _Run) -> tuple[int, ...]:
-    grid = run.workload_contract.get("working_set_grid")
-    points = grid.get("sweep_points") if isinstance(grid, Mapping) else None
-    if not isinstance(points, list) or len(points) != 10:
-        raise ValueError("formal workload must declare the registered ten-point sweep")
-    values = tuple(
-        int(point["working_set_blocks"])
-        for point in points
-        if isinstance(point, Mapping)
+def _progressive_working_sets(run: _Run) -> dict[str, int]:
+    working_set = run.workload_contract.get("working_set")
+    values = (
+        working_set.get("progressive_reusable_blocks_by_window")
+        if isinstance(working_set, Mapping)
+        else None
     )
-    if len(values) != 10 or values != tuple(sorted(set(values))):
-        raise ValueError("registered working-set sweep must be unique and ordered")
-    registered = tuple(
-        point.working_set_blocks
-        for point in WORKING_SET_SWEEP_REGISTRY.values()
-        if point.tier_profile_id == run.selection["tier_profile_id"]
-    )
-    if values != registered:
-        raise ValueError("workload sweep differs from the code-owned registry")
-    return values
+    windows = run.result.get("scored_windows")
+    if not isinstance(values, Mapping) or not isinstance(windows, Mapping):
+        raise ValueError("progressive capacity evidence is missing")
+    result = {window: int(values[window]) for window in windows}
+    ordered = tuple(result.values())
+    if (
+        run.scenario_id != "guardrail-seeded-no-reuse"
+        and any(value <= 0 for value in ordered)
+    ) or ordered != tuple(sorted(ordered)):
+        raise ValueError("progressive reusable working set must grow monotonically")
+    return result
+
+
+def _window_qualification(
+    arms: Mapping[str, _Run], window_id: str
+) -> dict[str, dict[str, Any]]:
+    windows = {arm: arms[arm].result["scored_windows"][window_id] for arm in STRATEGIES}
+    baseline = windows["vllm_apc"]
+    baseline_throughput = _nested(baseline, ("requests", "total_token_throughput"))
+    baseline_ttft = _nested(baseline, ("requests", "mean_ttft_ms"))
+    result: dict[str, dict[str, Any]] = {}
+    for arm_id in STRATEGIES:
+        window = windows[arm_id]
+        reasons = _run_base_qualification(arms[arm_id])
+        hit = _nested(window, ("physical_prefix_reuse", "continuous_reuse_rate"))
+        throughput = _nested(window, ("requests", "total_token_throughput"))
+        ttft = _nested(window, ("requests", "mean_ttft_ms"))
+        if arms[arm_id].scenario_id != "guardrail-seeded-no-reuse" and (
+            hit is None or float(hit) < MIN_CONTINUOUS_PREFIX_REUSE_RATE
+        ):
+            reasons.append("continuous_prefix_reuse_below_threshold")
+        if baseline_throughput is None or throughput is None:
+            reasons.append("throughput_guardrail_unavailable")
+        elif float(throughput) < float(baseline_throughput) * MIN_THROUGHPUT_VS_APC:
+            reasons.append("throughput_guardrail_failed")
+        if ttft is None or baseline_ttft is None:
+            reasons.append("mean_ttft_guardrail_unavailable")
+        elif float(ttft) > float(baseline_ttft) * MAX_MEAN_TTFT_VS_APC:
+            reasons.append("mean_ttft_guardrail_failed")
+        result[arm_id] = {"passed": not reasons, "reasons": reasons}
+    return result
 
 
 def _group_scorecard(
@@ -1000,61 +1026,29 @@ def _group_scorecard(
             for field, value in expected_profile.items()
         ):
             raise ValueError("capacity sweep does not share one runtime profile")
-    by_point: dict[int, dict[str, _Run]] = defaultdict(dict)
+    arms: dict[str, _Run] = {}
     for run in group_runs:
-        if run.arm_id in by_point[run.working_set_blocks]:
-            raise ValueError("duplicate native arm at one working-set point")
-        by_point[run.working_set_blocks][run.arm_id] = run
+        if run.arm_id in arms:
+            raise ValueError("duplicate native arm in progressive scenario")
+        arms[run.arm_id] = run
     reference = group_runs[0]
-    sweep = _sweep_values(reference)
-    if set(by_point) != set(sweep):
-        raise ValueError("native results do not cover the exact registered sweep")
+    _assert_same_point(arms)
+    progressive = _progressive_working_sets(reference)
+    if any(_progressive_working_sets(arms[arm]) != progressive for arm in STRATEGIES):
+        raise ValueError("native arms do not share one progressive capacity axis")
 
-    points: list[dict[str, Any]] = []
-    qualifications: dict[int, dict[str, dict[str, Any]]] = {}
-    for working_set in sweep:
-        arms = by_point[working_set]
-        _assert_same_point(arms)
-        qualification = _point_qualification(arms)
-        qualifications[working_set] = qualification
-        hit_values = {arm: _hit_rate(arms[arm]) for arm in STRATEGIES}
-        throughput_values = {arm: _throughput(arms[arm]) for arm in STRATEGIES}
-        latency_values = {arm: _latency(arms[arm]) for arm in STRATEGIES}
-        resource_values = {arm: _resource_values(arms[arm]) for arm in STRATEGIES}
-        points.append(
+    windows: list[dict[str, Any]] = []
+    qualifications: dict[str, dict[str, dict[str, Any]]] = {}
+    for window_id, working_set in progressive.items():
+        qualification = _window_qualification(arms, window_id)
+        qualifications[window_id] = qualification
+        metrics = _adaptation_trajectory(arms)[window_id]
+        windows.append(
             {
+                "window_id": window_id,
                 "working_set_blocks": working_set,
-                "reusable_working_set_blocks": arms["lru"].reusable_working_set_blocks,
                 "runtime_qualification": qualification,
-                "cache_hit_rate": _metric_comparison(
-                    hit_values,
-                    direction="higher_is_better",
-                    unit="continuous_physical_prefix_fraction",
-                    percentage_points=True,
-                ),
-                "total_token_throughput": _metric_comparison(
-                    throughput_values,
-                    direction="higher_is_better",
-                    unit="tokens_per_second",
-                ),
-                "external_kv_access_latency": _metric_comparison(
-                    latency_values,
-                    direction="lower_is_better",
-                    unit="microseconds_per_physical_key_block",
-                ),
-                "adaptation_trajectory": _adaptation_trajectory(arms),
-                "resource_usage": {
-                    name: _metric_comparison(
-                        {arm: resource_values[arm][name] for arm in STRATEGIES},
-                        direction="lower_is_better",
-                        unit=(
-                            "cpu_cores"
-                            if name == "cpu_cores_mean"
-                            else "bytes"
-                        ),
-                    )
-                    for name in _RESOURCE_PATHS
-                },
+                **metrics,
             }
         )
 
@@ -1064,34 +1058,76 @@ def _group_scorecard(
     else:
         for arm in STRATEGIES:
             boundary: int | None = None
-            for working_set in sweep:
-                if qualifications[working_set][arm]["passed"] is not True:
+            for window_id, working_set in progressive.items():
+                if qualifications[window_id][arm]["passed"] is not True:
                     break
-                boundary = by_point[working_set][arm].reusable_working_set_blocks
+                boundary = working_set
             boundaries[arm] = boundary
-    lru_boundary = boundaries["lru"]
-    two_boundary = boundaries["regret2_two"]
+    measured_apc_boundary = boundaries["vllm_apc"]
+    gpu_capacity_blocks = TIER_PROFILE_REGISTRY[
+        str(reference.selection["tier_profile_id"])
+    ].tier_blocks[0]
+    apc_boundary = measured_apc_boundary or gpu_capacity_blocks
+    saver_boundary = boundaries["saver"]
+    effective_boundaries = dict(boundaries)
+    effective_boundaries["vllm_apc"] = apc_boundary
     capacity = {
         "definition": (
             "tokenizer-measured reusable blocks at the largest continuously "
-            "runtime-passed registered sweep point"
+            "runtime-passed scored window in one progressive trace"
         ),
         "unit": "reusable_working_set_blocks",
         "absolute": boundaries,
-        "vs_lru_factor": {
-            arm: _factor(boundaries[arm], lru_boundary) for arm in STRATEGIES
+        "vllm_apc_reference_blocks": apc_boundary,
+        "vllm_apc_reference_kind": (
+            "measured_progressive_boundary"
+            if measured_apc_boundary is not None
+            else "gpu_physical_capacity_anchor"
+        ),
+        "vs_vllm_apc_factor": {
+            arm: _factor(effective_boundaries[arm], apc_boundary)
+            for arm in STRATEGIES
         },
-        "vs_regret2_two_factor": {
-            arm: _factor(boundaries[arm], two_boundary) for arm in STRATEGIES
+        "vs_saver_factor": {
+            arm: _factor(boundaries[arm], saver_boundary) for arm in STRATEGIES
         },
     }
     return {
         "dimensions": {
             field: reference.selection[field] for field in _GROUP_FIELDS
         },
-        "sweep_working_set_blocks": list(sweep),
+        "capacity_axis": "progressive_scored_windows",
         "cross_request_effective_context": capacity,
-        "points": points,
+        "windows": windows,
+        "scored_summary": {
+            "cache_hit_rate": _metric_comparison(
+                {arm: _hit_rate(arms[arm]) for arm in STRATEGIES},
+                direction="higher_is_better",
+                unit="continuous_physical_prefix_fraction",
+                percentage_points=True,
+            ),
+            "total_token_throughput": _metric_comparison(
+                {arm: _throughput(arms[arm]) for arm in STRATEGIES},
+                direction="higher_is_better",
+                unit="tokens_per_second",
+            ),
+            "external_kv_access_latency": _metric_comparison(
+                {arm: _latency(arms[arm]) for arm in STRATEGIES},
+                direction="lower_is_better",
+                unit="microseconds_per_external_retrieval",
+            ),
+        },
+        "resource_usage": {
+            name: _metric_comparison(
+                {
+                    arm: _resource_values(arms[arm])[name]
+                    for arm in STRATEGIES
+                },
+                direction="lower_is_better",
+                unit="cpu_cores" if name == "cpu_cores_mean" else "bytes",
+            )
+            for name in _RESOURCE_PATHS
+        },
     }
 
 
@@ -1137,10 +1173,8 @@ def build_business_scorecard(
             "minimum_continuous_prefix_reuse_rate": (
                 MIN_CONTINUOUS_PREFIX_REUSE_RATE
             ),
-            "minimum_throughput_vs_lru": MIN_THROUGHPUT_VS_LRU,
-            "maximum_external_access_latency_vs_lru": (
-                MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU
-            ),
+            "minimum_throughput_vs_vllm_apc": MIN_THROUGHPUT_VS_APC,
+            "maximum_mean_ttft_vs_vllm_apc": MAX_MEAN_TTFT_VS_APC,
             "continuity_required_from_smallest_sweep_point": True,
         },
         "scenarios": scenarios,
@@ -1149,9 +1183,9 @@ def build_business_scorecard(
 
 __all__ = [
     "EXPECTED_SCENARIOS",
-    "MAX_EXTERNAL_ACCESS_LATENCY_VS_LRU",
+    "MAX_MEAN_TTFT_VS_APC",
     "MIN_CONTINUOUS_PREFIX_REUSE_RATE",
-    "MIN_THROUGHPUT_VS_LRU",
+    "MIN_THROUGHPUT_VS_APC",
     "SCORECARD_SCHEMA_VERSION",
     "STRATEGIES",
     "NativeResult",

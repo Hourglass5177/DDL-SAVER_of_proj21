@@ -591,7 +591,54 @@ def build_native_physical_prefix_reuse(
     return result
 
 
+def build_api_physical_prefix_reuse(
+    raw: dict[str, Any],
+    requests: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Use vLLM's completed cached-token boundary for non-SAVER systems."""
+    cached = raw.get("cached_tokens")
+    errors = raw.get("errors")
+    input_lens = raw.get("input_lens")
+    output_lens = raw.get("output_lens")
+    if not requests or not all(
+        isinstance(values, list) and len(values) == len(requests)
+        for values in (cached, errors, input_lens, output_lens)
+    ):
+        return _unavailable("native_result_arrays_do_not_align")
+    metric_requests: list[dict[str, Any]] = []
+    for offset, request in enumerate(requests):
+        block_tokens = int(request["block_tokens"])
+        eligible = int(request.get("eligible_reuse_tokens", -1))
+        api_cached = cached[offset]
+        if (
+            eligible < 0
+            or isinstance(api_cached, bool)
+            or not isinstance(api_cached, int)
+            or api_cached < 0
+        ):
+            return _unavailable("cached_tokens_detail_invalid")
+        eligible = eligible // block_tokens * block_tokens
+        api_cached = min(api_cached // block_tokens * block_tokens, eligible)
+        metric_requests.append(
+            {
+                "request_id": str(request["request_id"]),
+                "block_tokens": block_tokens,
+                "eligible_tokens": eligible,
+                "gpu_local_prefix_tokens": api_cached,
+                "expected_kv_groups": 1,
+                "output_correct": (
+                    not errors[offset]
+                    and int(input_lens[offset]) == int(request["prompt_tokens"])
+                    and int(output_lens[offset]) == int(request["output_tokens"])
+                ),
+                "phase": str(request.get("phase") or "unknown"),
+            }
+        )
+    return build_physical_prefix_reuse(requests=metric_requests, completions=[])
+
+
 __all__ = [
+    "build_api_physical_prefix_reuse",
     "build_native_external_kv_access_latency",
     "build_native_physical_prefix_reuse",
     "resolve_canonical_request_id",

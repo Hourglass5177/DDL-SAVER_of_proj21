@@ -5,9 +5,9 @@
 
 ## 注册对象与唯一入口
 
-正式套件固定为 8+2 场景、10 点容量轴和两个 registry arm：`lru`、`regret2_two`。
-arm ID 唯一决定 policy、专家名单、loss/selection semantics、recovery contract、risk budget 和
-prefix-closure 模式；runner 不接受自由覆盖。
+正式套件固定为 8+2 场景、progressive capacity trace 和四个 registry arm：
+`saver`、`lmcache`、`native`、`vllm_apc`。arm ID 唯一决定 backend、APC、policy、专家名单和
+preemption；runner 不接受自由覆盖。
 旧 `chain`、offline replay 与 competition runner 已废弃并从活跃实现删除，历史只保留在 Git。
 
 `native_runner` 只接受当前 `--help` 暴露的输入：模型、trace、可选 manifest/events、输出目录、
@@ -16,7 +16,7 @@ prefix-closure 模式；runner 不接受自由覆盖。
 `--server-arg`。
 
 `native_profile` 从注册 manifest、模型内容、仓库源码、vLLM、环境、SSD mount 和公共服务参数构造一个
-common profile；runner 只把 registry arm 与该 profile 绑定到同一次执行。两臂比较的 trace、tokenizer、
+common profile；runner 只把 registry arm 与该 profile 绑定到同一次执行。四系统比较的 trace、tokenizer、
 arrival、geometry、服务配置、资源采样和 client contract 必须逐字段相同。
 
 ## 输入 bytes 与注册重生成
@@ -42,9 +42,11 @@ quiescence 不满足或 server 提前退出都 fail-closed。
 vLLM patch 将该后台状态计入 `Scheduler.has_unfinished_requests()`，继续执行零请求 drain step；只有 manager
 统一轮询并清空全部状态后才发出一次 quiescence。barrier reducer 同样强制要求 `promotion_work` 字段存在且为零。
 
-barrier 通过后，runner 将稳定的 runtime event namespace 复制为 `events/`，并以它计算正式 SAVER metrics、
+SAVER 的 barrier 通过后，runner 将稳定的 runtime event namespace 复制为 `events/`，并以它计算正式 metrics、
 physical reuse 和外部 KV latency。之后才允许 output probe/isolation；probe 产生的
 `runtime-events-after-formal-cut` 只作资格/诊断，不能回写 `events/` 或改变 formal denominator。
+非 SAVER 系统使用完成请求屏障、API `cached_tokens` 和各自 backend metrics；LMCache 的实际配置与
+retrieval 指标写入结果，native 与 vLLM-APC 不伪造外部访问延迟。
 
 ## 最小 runtime 记录
 
