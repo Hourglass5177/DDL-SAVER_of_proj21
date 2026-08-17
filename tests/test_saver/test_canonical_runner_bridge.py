@@ -988,9 +988,9 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
         served_model_name="test",
         model_route=[],
         model_path=Path("model"),
-        gpu_blocks=4,
+        gpu_blocks=160,
         block_size=16,
-        max_model_len=49,
+        max_model_len=1439,
     )
     request = {
         "request_id": "recall-one",
@@ -1035,22 +1035,31 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
     )
 
     assert resets == [True, True]
-    assert [call["prompt_tokens"] for call in calls] == [208, 48, 16, 1169, 208, 1169]
+    assert [call["prompt_tokens"] for call in calls] == [
+        208,
+        1024,
+        1024,
+        512,
+        1169,
+        208,
+        1169,
+    ]
     assert calls[0]["prompt"] == list(range(208))
-    assert calls[1]["prompt"] == list(range(48))
-    assert calls[2]["prompt"] == list(range(48, 64))
-    assert calls[3]["prompt"] == list(range(1169))
-    assert calls[4]["prompt"] == list(range(208))
-    assert calls[5]["prompt"] == list(range(1169))
-    assert calls[0]["cache_salt"] == calls[3]["cache_salt"]
-    assert calls[4]["cache_salt"] == calls[5]["cache_salt"]
-    assert len({calls[index]["cache_salt"] for index in (0, 1, 2, 4)}) == 4
+    assert calls[1]["prompt"] == list(range(1024))
+    assert calls[2]["prompt"] == [index % 1169 for index in range(1024, 2048)]
+    assert calls[3]["prompt"] == [index % 1169 for index in range(2048, 2560)]
+    assert calls[4]["prompt"] == list(range(1169))
+    assert calls[5]["prompt"] == list(range(208))
+    assert calls[6]["prompt"] == list(range(1169))
+    assert calls[0]["cache_salt"] == calls[4]["cache_salt"]
+    assert calls[5]["cache_salt"] == calls[6]["cache_salt"]
+    assert len({calls[index]["cache_salt"] for index in (0, 1, 2, 3, 5)}) == 5
     assert isolation["expected_cached_tokens"] == 208
     assert isolation["block_tokens"] == 16
     assert isolation["expected_cached_blocks"] == 13
-    assert isolation["filler_block_counts"] == [3, 1]
-    assert isolation["filler_prompt_tokens"] == [48, 16]
-    assert len(isolation["fillers"]) == 2
+    assert isolation["filler_block_counts"] == [64, 64, 32]
+    assert isolation["filler_prompt_tokens"] == [1024, 1024, 512]
+    assert len(isolation["fillers"]) == 3
 
     saver_metrics = {
         "external_gpu_loads": {

@@ -782,7 +782,10 @@ async def run_output_isolation(
     salt_root = f"saver-output-isolation:{target_id}:{root_id}"
     external_salt = f"{salt_root}:external"
     reference_salt = f"{salt_root}:reference"
-    filler_block_limit = (int(args.max_model_len) - 1) // int(args.block_size)
+    filler_block_limit = min(
+        64,
+        (int(args.max_model_len) - 1) // int(args.block_size),
+    )
     filler_block_counts = []
     remaining_filler_blocks = int(args.gpu_blocks)
     while remaining_filler_blocks:

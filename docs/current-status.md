@@ -965,3 +965,13 @@ benchmark 缺陷位于 `replay()` 的客户端 semaphore。请求到达 canonica
 `max-num-seqs` 保留。聚焦 runner 回归为 `85 passed`。该修改改变了 LRU 可见执行语义，因此旧冻结 LRU 与三轮
 候选仅保留为历史诊断，下一步在同一修复版本、同一输入上只运行一次 LRU 与一次请求级 owner Regret2，再决定
 是否继续 Shared 与 Multi-turn。
+
+新语义下的 LRU 首次运行完成 800/800 请求，physical、tier、barrier 与 quiescence 均通过，但 output isolation
+未产生 external replay，故按资格停止且未启动 Regret2。静态事件对账确认实际 GPU override 与 runner 均为
+160 blocks；问题是 vLLM APC victim hook 的单次窗口最多 64 blocks，而原先 89+71-block filler 都走了大请求的
+原生 free-list 路径，绕过 `prepare_native_victims/close_native_victims`。prime 虽被挤出 GPU，却没有经 SAVER
+demotion，external replay 因而为 cold；这不是 target payload、salt 或容量不足。
+
+isolation filler 现同时受 `max_model_len` 与 64-block victim window 限制，160-block geometry 拆为
+64+64+32 blocks，总压力仍精确不变且每片都进入正常 victim hook。聚焦 runner 回归仍为 `85 passed`。下一步
+重新启动同版本 Multi-doc LRU/Regret2 公平 A/B；这次 LRU 故障工件仅用于诊断，不作为冻结基线。
