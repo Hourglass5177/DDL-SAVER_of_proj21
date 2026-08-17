@@ -4884,11 +4884,18 @@ class SAVERPolicyCoordinator:
             self.store_frontier_growth_factor ** max(0, owners - 1)
         )
 
-    def _admit_by_frontier(self, state: _SignalState) -> bool:
+    def _admit_by_frontier(
+        self,
+        state: _SignalState,
+        *,
+        initial_gpu_prefix_blocks: int = 0,
+    ) -> bool:
         owners = state.finished_owners + len(state.active_requests)
+        prefix_tokens = max(0, int(initial_gpu_prefix_blocks)) * self.block_tokens
+        token_start = max(0, state.token_start - prefix_tokens)
         return bool(
             self.store_admission_mode == "all"
-            or state.token_start < self._store_frontier(max(1, owners))
+            or token_start < self._store_frontier(max(1, owners))
         )
 
     def decide_store_prefix(
@@ -4899,9 +4906,17 @@ class SAVERPolicyCoordinator:
         backing_only: bool = False,
     ) -> dict[OffloadKey, SAVERDecision]:
         decisions: dict[OffloadKey, SAVERDecision] = {}
+        initial_gpu_prefix_blocks = (
+            self._initial_gpu_prefix_blocks.get(req_id, 0)
+            if req_id is not None
+            else 0
+        )
         for key in keys:
             state = self._state(key)
-            admit = not backing_only and self._admit_by_frontier(state)
+            admit = not backing_only and self._admit_by_frontier(
+                state,
+                initial_gpu_prefix_blocks=initial_gpu_prefix_blocks,
+            )
             backing = (
                 Tier.SSD
                 if admit

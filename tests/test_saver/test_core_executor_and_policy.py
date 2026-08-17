@@ -1099,6 +1099,59 @@ def test_adaptive_store_frontier_expands_on_second_request() -> None:
     assert second[keys[1]].admit is True
 
 
+def test_adaptive_store_frontier_starts_after_initial_gpu_prefix() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        store_admission_mode="adaptive",
+        store_probation_tokens=16 * 64,
+        store_frontier_growth_factor=4,
+    )
+    large_request = tuple(_key(100 + index) for index in range(93))
+    coordinator.observe_request(large_request, "cold-large")
+    cold = coordinator.decide_store_prefix(large_request, req_id="cold-large")
+    assert sum(decision.admit for decision in cold.values()) == 64
+    assert all(not cold[key].admit for key in large_request[64:])
+    coordinator.finish_request("cold-large")
+
+    prefix = tuple(_key(index) for index in range(64))
+    suffix = tuple(_key(64 + index) for index in range(29))
+    coordinator.observe_request(prefix, "prime")
+    prime = coordinator.decide_store_prefix(prefix, req_id="prime")
+    assert all(decision.admit for decision in prime.values())
+    coordinator.finish_request("prime")
+
+    coordinator.record_initial_gpu_prefix("growth", 64)
+    full_request = (*prefix, *suffix)
+    coordinator.observe_request(full_request, "growth")
+    growth = coordinator.decide_store_prefix(full_request, req_id="growth")
+
+    assert all(growth[key].admit for key in suffix)
+    assert [coordinator.snapshot(key).token_start for key in suffix] == [
+        16 * position for position in range(64, 93)
+    ]
+
+
+def test_adaptive_store_frontier_keeps_absolute_limit_without_initial_prefix() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        store_admission_mode="adaptive",
+        store_probation_tokens=16 * 64,
+        store_frontier_growth_factor=4,
+    )
+    prefix = tuple(_key(120 + index) for index in range(64))
+    suffix = tuple(_key(184 + index) for index in range(29))
+    coordinator.observe_request(prefix, "prefix")
+    coordinator.finish_request("prefix")
+
+    full_request = (*prefix, *suffix)
+    coordinator.observe_request(full_request, "unmarked")
+    decisions = coordinator.decide_store_prefix(full_request, req_id="unmarked")
+
+    assert all(not decisions[key].admit for key in suffix)
+
+
 def test_backing_reserve_counts_backed_and_inflight_cpu_blocks() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16, policy_mode="lru", ssd_enabled=True

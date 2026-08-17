@@ -997,3 +997,14 @@ reset：释放 promotion/load/transfer 引用，关闭并按原配置重建 run-
 isolation 工件直接收敛到 prime step 数组，不保留旧单 prime 格式，strict source/boundary/output 资格不放宽。
 相关 manager/runner 聚焦回归为 `88 passed, 2 warnings`。下一步只重跑受影响的 Shared LRU；其完整合格后才运行
 同版本 Regret2。
+
+Shared LRU 复验确认 external reset、64+29 growth prime 与 quiescence 均实际执行；第二 prime step 命中前
+1024 tokens，但 external replay 仍只能恢复 positions 0--63。事件级根因位于 adaptive store frontier：旧实现以
+绝对 `token_start < 1024` 判定，已有 64-block GPU prefix 后，新增 suffix 从 token 1024 开始，28/29 blocks 被
+`outside_store_frontier` 错误拒绝；仅 1 block CPU store complete，无法形成连续外层前缀。Long Chat 的 19 条
+growth edge 中 11 条超过 64 blocks，Multi-turn 的 24 条中 8 条超过，正式 workload 同样受到影响。
+
+当前 frontier 仍保持每次 64-block 上限，但起点平移到该请求已观测的连续 `initial_gpu_prefix_blocks` 之后；cold
+大请求仍只接收首 64 blocks，已有 64-block prefix 的 29-block suffix 则接收 positions 64--92。该修复不改变
+last-copy、Regret2、专家、迁移或资源上限。策略与 manager 实际 prepare/complete store 链的聚焦验证为
+`4 passed, 2 warnings`。下一步再次运行 Shared LRU/Regret2 同版本 A/B；若通过，再验证 Multi-turn 收益护栏。

@@ -183,6 +183,40 @@ def test_inactive_chain_overflow_keeps_base_admission() -> None:
     )
 
 
+def test_manager_admits_new_suffix_after_initial_gpu_prefix() -> None:
+    manager = _admission_manager()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=1,
+        policy_mode="lru",
+        store_admission_mode="adaptive",
+        store_probation_tokens=16 * 64,
+        store_frontier_growth_factor=4,
+    )
+    manager._coordinator = coordinator
+    manager._policy_mode = "lru"
+    manager._admission_enabled = True
+    manager._num_blocks = 128
+    manager._num_allocated_blocks = 0
+    manager._free_list = []
+    manager._policy = SAVERAdvisoryCachePolicy(128, coordinator)
+
+    prefix = tuple(_key(index) for index in range(64))
+    first = manager.prepare_store(prefix, ReqContext("prime"))
+    assert first is not None
+    assert tuple(first.keys_to_store) == prefix
+    manager.complete_store(prefix, ReqContext("prime"), True)
+
+    suffix = tuple(_key(64 + index) for index in range(29))
+    coordinator.record_initial_gpu_prefix("growth", 64)
+    second = manager.prepare_store(
+        (*prefix, *suffix), ReqContext("growth")
+    )
+
+    assert second is not None
+    assert tuple(second.keys_to_store) == suffix
+
+
 def test_strictly_colder_overflow_vetoes_complete_new_tail_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
