@@ -2596,6 +2596,11 @@ class SAVERPolicyCoordinator:
                 if self._prefix_closure is not None
                 else None
             ),
+            "regret2_policy": (
+                self.regret2_engine.state_summary()
+                if self.regret2_engine is not None
+                else None
+            ),
         }
 
     def emit_feature_summary(self) -> None:

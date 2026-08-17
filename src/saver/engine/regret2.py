@@ -16,7 +16,7 @@ from typing import Any
 REGRET2_POLICY_ID = "tiered-two-expert-regret2.v3"
 REGRET2_EXPERTS = ("lru", "reuse_prefix")
 REGRET2_ETA = 0.5
-REGRET2_DECAY = 63.0 / 64.0
+REGRET2_DECAY = 15.0 / 16.0
 REGRET2_PENDING_CAPACITY = 4096
 REGRET2_LOSS_SEMANTICS = "continuous_prefix_v1"
 _TIERS = ("gpu", "cpu", "ssd")
@@ -217,12 +217,10 @@ class Regret2Engine:
 
     def _weights(self, tier: str) -> tuple[float, float]:
         advantage = self._tiers[tier].advantage
-        signal = (
-            advantage.primary / self._block_tokens
-            if advantage.primary != 0.0
-            else 0.2 * math.tanh(advantage.cost)
+        signal = max(
+            -1.0,
+            min(1.0, advantage.primary + 0.2 * advantage.cost),
         )
-        signal = math.tanh(signal)
         return (
             math.exp(-self.eta * signal),
             math.exp(self.eta * signal),
@@ -605,8 +603,29 @@ class Regret2Engine:
                             * self._block_tokens
                         )
             state = self._tiers[tier]
-            state.advantage.primary += primary_losses[0] - primary_losses[1]
-            state.advantage.cost += costs[0] - costs[1]
+            scope_tokens = float(
+                (prefix_scope_blocks or 0) * self._block_tokens
+            )
+            primary_delta = (
+                0.0
+                if scope_tokens == 0.0
+                else max(
+                    -1.0,
+                    min(
+                        1.0,
+                        (primary_losses[0] - primary_losses[1])
+                        / scope_tokens,
+                    ),
+                )
+            )
+            action_count = len({event.token for event in tier_events})
+            cost_delta = max(
+                -1.0,
+                min(1.0, (costs[0] - costs[1]) / action_count),
+            )
+            update_rate = 1.0 - self.decay
+            state.advantage.primary += update_rate * primary_delta
+            state.advantage.cost += update_rate * cost_delta
             state.feedback_updates += 1
             self._continuous_prefix_loss += sum(primary_losses)
             self._physical_miss_loss += sum(primary_losses)
@@ -718,8 +737,8 @@ class Regret2Engine:
                 "feedback_updates": state.feedback_updates,
                 "paired_advantage_budget": {
                     _BASE_PAIR: {
-                        "primary_tokens": state.advantage.primary,
-                        "recovery_cost": state.advantage.cost,
+                        "normalized_prefix": state.advantage.primary,
+                        "normalized_recovery_cost": state.advantage.cost,
                     }
                 },
                 "paired_advantage_updates": {

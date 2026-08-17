@@ -13,7 +13,35 @@
 
 ## 当前证据与根因
 
-### 已确认收益
+### 最新合格固定点（`492d6a8`，400 requests，WSS 576）
+
+- Shared-prefix：连续物理命中 `80.488% -> 81.251%`（`+0.763pp`），吞吐
+  `+0.06%`；mean TTFT `321.1 -> 417.4 ms`（`+29.97%`），外部访问延迟
+  `+24.78%`。
+- Multi-turn RAG：连续物理命中 `54.366% -> 50.321%`（`-4.045pp`），吞吐
+  `-0.26%`；mean TTFT `327.8 -> 323.6 ms`（`-1.30%`），外部访问延迟
+  `+26.97%`。
+- 两场景均为 clean commit、400/400 请求、280/280 scored、严格 external
+  recovery 输出正确；抢占不是退化根因。
+- Luna 事件审计显示 GPU reuse_prefix 总接管率为 `66.7% / 65.7%`；Multi-turn
+  退化集中在 w03/w04，当时 GPU reuse 份额仍约 `72%--75%`。反馈覆盖 400/400，
+  因而问题是仲裁状态迟滞，而不是反馈缺失。
+- 当前单 WSS 只能报告固定点命中、吞吐、延迟和资源，不能声称有效上下文扩展倍数。
+
+### 本轮静态根因与修复
+
+- `reuse_prefix` 的 suffix-first 次序与历史 `main` 一致，目的是淘汰后缀并保护
+  连续前缀，不是排序错误；正式专家继续保留。
+- 原仲裁把累计 token 差除以一个 block 后直接 `tanh`，一个小前缀差即可让信号
+  饱和；`63/64` 衰减又跨越近一个 workload phase，且只要前缀差非零便完全忽略
+  recovery cost。这会把早期优势固化为后续约 73% 的 GPU reuse 接管。
+- 新实现将每次前缀差按本请求完整 prefix scope 归一化、按动作数归一化恢复成本，
+  使用 `15/16` 衰减，并以“归一化前缀 + 0.2 × 归一化成本”生成平滑 WRR 权重。
+  前缀仍是主目标，但成本不再被非零前缀差完全屏蔽。
+- quiescence 摘要现在直接包含 Regret2 tier 权重、累计选择和 paired advantage，
+  下一轮无需依赖可能缺失的 shutdown event。
+
+### 历史已确认收益
 
 Shared-prefix 的 400-request 诊断结果：
 
@@ -47,14 +75,15 @@ Shared-prefix 的 400-request 诊断结果：
 
 ## 当前唯一任务
 
-runner、双专家、workload、promotion 和 continuous-prefix scope 的结构性批量修复已落盘，第三专家死链已经清除。本机合并验证已闭合；当前提交推送后，并行运行 Shared-prefix 与 Multi-turn 固定点。禁止追加零碎本机实验。
+完成归一化快速适应仲裁的唯一固定点复验。提交推送后，由固定 Luna-max tester 在
+两台 5090D 上分别只重跑 Shared-prefix 与 Multi-turn 的 Regret2 arm；`492d6a8`
+的同场景 LRU 结果冻结复用。禁止追加参数扫描或零碎实验。
 
 本机证据：
 
-- 合并失败集修复后：`95 passed`。
-- 全仓首轮：`494 passed / 2 failed`；两项失败均为旧 promotion retry 断言，与已确认的 fail-open convoy 修复冲突。
-- 更新这两项断言后：`2 passed`，未重复运行 13 分钟全仓。
-- `compileall` 与 `git diff --check` 通过；仓库当前无 `scripts/` 目录。
+- Regret2 engine 聚焦回归：`15 passed`。
+- policy、GPU APC、manager、SSD 受影响回归：`180 passed`。
+- 本轮只修改仲裁数值状态和 quiescence 摘要；云端复验前不重复全仓测试。
 
 ## 实施方案
 
@@ -116,7 +145,8 @@ runner、双专家、workload、promotion 和 continuous-prefix scope 的结构�
 - 主 Agent：Regret2、closure、promotion 热路径与最终集成。
 - Luna-max coder A：runner、output qualification、scorecard 和对应测试。
 - Luna-max coder B：workload/trace 场景语义、no-reuse 和对应测试。
-- Luna-max tester：集中本机回归；候选通过后固定管理两台云机与结果汇总。
+- 固定 Luna-max tester：主 Agent 冻结 commit、命令和参数后，独占两台云机上的实验
+  启动、低频监控、工件读取和关键结果汇总；主 Agent 不重复读取大日志。
 - 各 Agent 写入范围不得重叠；主 Agent 对重要交付做一次必要集成检查，不重复全面审计。
 - 所有实现合并后统一测试，不在中途启动原生性能实验。
 
@@ -137,12 +167,8 @@ runner 与 workload 语义将变化，因此两场景的 LRU 和 Regret2 均重�
 - cloud-1：Shared-prefix，400 requests，WSS 576。
 - cloud-2：Multi-turn RAG，400 requests，WSS 576。
 
-首次运行在两台机器的 LRU arm 同时完成 400/400 请求后，被 output isolation 拒绝；策略性能尚未开始比较。
-Shared-prefix 的 62-block 目标和 Multi-turn RAG 的 48-block 目标都只恢复了前 32 blocks，但恢复输出与
-同边界 GPU reference 完全一致。根因是 isolation 用 160 blocks filler 清空 GPU 时仍允许 filler 写入
-CPU；目标与 filler 合计超过 192-block CPU 容量，probe 自己淘汰了目标的一部分。当前修复只让 filler
-通过 vLLM 原生 `max_offload_tokens=0` 跳过外部存储，目标 prime、完整外部 GPU load 和同边界 reference
-要求保持不变。对应 runner 聚焦回归 `65 passed`，下一次运行只复验这一合并修复。
+`492d6a8` 的两臂已经完成并通过 output isolation、真实 GPU load、输出正确性和
+quiescence。当前只替换 Regret2 仲裁状态，因此 LRU 冻结；下一轮仅运行两个 Regret2 arm。
 
 继续条件：
 

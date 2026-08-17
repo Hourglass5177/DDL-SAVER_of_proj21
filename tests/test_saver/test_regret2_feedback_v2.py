@@ -77,8 +77,8 @@ def test_one_sided_prefix_cut_updates_primary_advantage() -> None:
     budget = engine.state_summary()["tiers"]["gpu"][
         "paired_advantage_budget"
     ]["base_v2_reuse_over_lru"]
-    assert budget["primary_tokens"] == pytest.approx(64.0)
-    assert budget["recovery_cost"] > 0
+    assert budget["normalized_prefix"] == pytest.approx(0.05)
+    assert budget["normalized_recovery_cost"] > 0
 
 
 def test_aborted_recall_does_not_leak_feedback_and_restores_tracking() -> None:
@@ -99,7 +99,67 @@ def test_aborted_recall_does_not_leak_feedback_and_restores_tracking() -> None:
     budget = engine.state_summary()["tiers"]["gpu"][
         "paired_advantage_budget"
     ]["base_v2_reuse_over_lru"]
-    assert budget == {"primary_tokens": 0.0, "recovery_cost": 0.0}
+    assert budget == {
+        "normalized_prefix": 0.0,
+        "normalized_recovery_cost": 0.0,
+    }
+
+
+def test_feedback_adapts_without_saturating_on_one_prefix_cut() -> None:
+    engine = Regret2Engine(block_tokens=16)
+    _apply(engine)
+    engine.observe_access(
+        "recall",
+        b"lru-victim",
+        source="recompute",
+        cost=1.0,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=7,
+    )
+    engine.finish_request(
+        "recall", commit_allowed=True, prefix_scope_blocks=8
+    )
+
+    weights = engine.state_summary()["tiers"]["gpu"][
+        "weights_by_expert"
+    ]
+    assert weights["reuse_prefix"] > weights["lru"]
+    assert weights["reuse_prefix"] / weights["lru"] < 1.1
+
+
+def test_recovery_cost_remains_secondary_when_prefix_feedback_exists() -> None:
+    engine = Regret2Engine(block_tokens=16)
+    _apply(engine)
+    engine.observe_access(
+        "recall",
+        b"lru-victim",
+        source="recompute",
+        cost=0.0,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=4,
+    )
+    engine.finish_request(
+        "recall", commit_allowed=True, prefix_scope_blocks=8
+    )
+    first = engine.state_summary()["tiers"]["gpu"]["weights_by_expert"]
+
+    _apply(engine, "evict-2")
+    engine.observe_access(
+        "recall-2",
+        b"lru-victim",
+        source="recompute",
+        cost=1.0,
+        epoch=1,
+        access_tier="gpu",
+        logical_position=4,
+    )
+    engine.finish_request(
+        "recall-2", commit_allowed=True, prefix_scope_blocks=8
+    )
+    second = engine.state_summary()["tiers"]["gpu"]["weights_by_expert"]
+    assert second["reuse_prefix"] > first["reuse_prefix"]
 
 
 def test_smooth_wrr_never_turns_positive_advantage_into_full_takeover() -> None:
