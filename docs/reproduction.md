@@ -17,6 +17,15 @@ export PATH="$CUDA_HOME/bin:$PATH"
 export VLLM_USE_FLASHINFER_SAMPLER=0
 ```
 
+正式 LMCache 0.4.7 local-disk 对照应用仓库内的透明最小补丁：它阻止 resident key 重复异步覆盖
+同一路径，并在容量拒绝时清除 put-task。该补丁修复已在正式压力 trace 中复现的淘汰/写入竞态，
+不改变 LMCache 的 LRU、容量、chunk size 或命中语义：
+
+```bash
+cd "$CONDA_PREFIX/lib/python3.12/site-packages"
+git apply /path/to/proj21/patches/lmcache/v0.4.7-local-disk-race.patch
+```
+
 这里关闭的只是 FlashInfer top-k/top-p sampler；attention 仍使用 vLLM 选择的 FlashAttention。
 启动前可用 `nvcc --version` 确认当前 compiler 为 CUDA 13.2。不要只设置 sampler 开关而继续使用
 系统 CUDA 12.8，因为其他 FlashInfer JIT 入口仍需要正确的 SM120 compiler。
@@ -54,7 +63,7 @@ python -m experiments.run_business_benchmark \
   --context-limit 8192 \
   --trace-request-count 800 \
   --pressure-intensity 1 \
-  --logical-block-bytes 1048576 \
+  --logical-block-bytes 2359296 \
   --plan-only
 ```
 
@@ -68,7 +77,7 @@ python -m experiments.run_business_benchmark \
   --context-limit 8192 \
   --trace-request-count 800 \
   --pressure-intensity 1 \
-  --logical-block-bytes 1048576
+  --logical-block-bytes 2359296
 ```
 
 `--catalog`、`--arm` 可重复选择注册子集；省略时分别为完整 8+2 与
@@ -87,10 +96,12 @@ python -m src.runtime.native_runner \
   --events /path/to/bundle/events.jsonl \
   --output-dir /path/to/run/saver \
   --arm saver \
-  --logical-block-bytes 1048576
+  --logical-block-bytes 2359296
 ```
 
 其他系统只修改 `--arm`。每个系统用自己的同 prompt reference probe 做输出资格，不依赖执行顺序。
+vLLM 0.23.0 默认开启 prefix caching，因此 `native` arm 会显式传入关闭选项；`vllm_apc`、
+`lmcache` 与 `saver` 则显式开启，不能用“省略参数”表达 native GPU-only 基线。
 服务名、host、port、GPU 利用率和启动超时只能使用 `native_runner --help` 中列出的 common profile 参数。
 
 ## 证据与恢复检查
@@ -104,7 +115,7 @@ python -m src.runtime.native_runner \
 - `events/`：全部 request terminal、`native_run_quiescent` 且 active/transfer/tier pending/primary inflight/
   promotion 全为零后冻结的 formal event namespace；
 - `server.log`：server 关闭后的最终日志；
-- 可选的 `output-probe.json`、`output-isolation.json`、shadow 工件。
+- 可选的 `output-probe.json` 与 `output-isolation.json`。
 
 runner 先等待每个 formal request 的 terminal event，再等待 `native_run_quiescent` 的五项计数归零，之后才复制
 `events/`；probe 只能写入隔离的 `runtime-events-after-formal-cut`，不能污染 formal 指标。`process_start` 必须
