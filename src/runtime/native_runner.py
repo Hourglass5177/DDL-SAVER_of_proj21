@@ -781,15 +781,41 @@ async def run_output_isolation(
     block_tokens = int(target.get("block_tokens") or args.block_size)
     expected_cached_blocks = target_cache_boundary // block_tokens
     root_id = target_id
-    filler_length = int(args.gpu_blocks) * int(args.block_size)
-    filler_token_ids = [
-        target_token_ids[index % len(target_token_ids)]
-        for index in range(filler_length)
-    ]
     salt_root = f"saver-output-isolation:{target_id}:{root_id}"
     external_salt = f"{salt_root}:external"
-    filler_salt = f"{salt_root}:filler"
     reference_salt = f"{salt_root}:reference"
+    filler_block_limit = (int(args.max_model_len) - 1) // int(args.block_size)
+    filler_block_counts = []
+    remaining_filler_blocks = int(args.gpu_blocks)
+    while remaining_filler_blocks:
+        filler_blocks = min(filler_block_limit, remaining_filler_blocks)
+        filler_block_counts.append(filler_blocks)
+        remaining_filler_blocks -= filler_blocks
+    filler_prompt_tokens = [
+        filler_blocks * int(args.block_size)
+        for filler_blocks in filler_block_counts
+    ]
+    fillers = []
+    filler_token_offset = 0
+    for index, prompt_tokens in enumerate(filler_prompt_tokens):
+        filler_token_ids = [
+            target_token_ids[
+                (filler_token_offset + token_offset) % len(target_token_ids)
+            ]
+            for token_offset in range(prompt_tokens)
+        ]
+        filler_token_offset += prompt_tokens
+        filler = dict(target)
+        filler.update(
+            {
+                "request_id": f"probe-filler-{index}-{target_id}-{root_id}",
+                "prompt": filler_token_ids,
+                "prompt_tokens": prompt_tokens,
+                "output_tokens": 1,
+                "cache_salt": f"{salt_root}:filler:{index}",
+            }
+        )
+        fillers.append(filler)
 
     external_prime = dict(target)
     external_prime.update(
@@ -799,16 +825,6 @@ async def run_output_isolation(
             "prompt_tokens": target_cache_boundary,
             "output_tokens": 1,
             "cache_salt": external_salt,
-        }
-    )
-    filler = dict(target)
-    filler.update(
-        {
-            "request_id": f"probe-filler-{target_id}-{root_id}",
-            "prompt": filler_token_ids,
-            "prompt_tokens": filler_length,
-            "output_tokens": 1,
-            "cache_salt": filler_salt,
         }
     )
     external = dict(target)
@@ -840,7 +856,7 @@ async def run_output_isolation(
         }
     )
 
-    rows: dict[str, dict[str, Any]] = {}
+    rows: dict[str, Any] = {}
 
     def result(error: str | None = None) -> dict[str, Any]:
         isolation = {
@@ -851,10 +867,11 @@ async def run_output_isolation(
             "expected_cached_tokens": target_cache_boundary,
             "block_tokens": block_tokens,
             "expected_cached_blocks": expected_cached_blocks,
-            "filler_prompt_tokens": filler_length,
+            "filler_block_counts": filler_block_counts,
+            "filler_prompt_tokens": filler_prompt_tokens,
             "measured_target": dict(measured),
             "external_prime": rows.get("external_prime", {}),
-            "filler": rows.get("filler", {}),
+            "fillers": rows.get("fillers", []),
             "external_row": rows.get("external", {}),
             "reference_prime": rows.get("reference_prime", {}),
             "gpu_reference": rows.get("gpu_reference", {}),
@@ -871,20 +888,37 @@ async def run_output_isolation(
         return result("gpu_prefix_cache_reset_failed")
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        for role, item in (
-            ("external_prime", external_prime),
-            ("filler", filler),
-            ("external", external),
-        ):
+        row = await _completion(
+            session,
+            url=f"http://{args.host}:{args.port}/v1/completions",
+            model=model,
+            request=external_prime,
+        )
+        rows["external_prime"] = row
+        if not row["success"]:
+            return result("external_isolation_request_failed")
+
+        rows["fillers"] = []
+        for filler in fillers:
             row = await _completion(
                 session,
                 url=f"http://{args.host}:{args.port}/v1/completions",
                 model=model,
-                request=item,
+                request=filler,
             )
-            rows[role] = row
+            rows["fillers"].append(row)
             if not row["success"]:
                 return result("external_isolation_request_failed")
+
+        row = await _completion(
+            session,
+            url=f"http://{args.host}:{args.port}/v1/completions",
+            model=model,
+            request=external,
+        )
+        rows["external"] = row
+        if not row["success"]:
+            return result("external_isolation_request_failed")
 
         try:
             reset_succeeded = _reset_gpu_prefix_cache(args)
@@ -917,7 +951,7 @@ def qualify_output_isolation(
     if isolation is None:
         return None
     external_prime = isolation.get("external_prime", {})
-    filler = isolation.get("filler", {})
+    fillers = isolation.get("fillers", [])
     external_row = isolation.get("external_row", {})
     reference_prime = isolation.get("reference_prime", {})
     reference = isolation.get("gpu_reference", {})
@@ -926,7 +960,6 @@ def qualify_output_isolation(
         str(row.get("request_id") or "")
         for row in (
             external_prime,
-            filler,
             external_row,
             reference_prime,
             reference,
@@ -934,6 +967,11 @@ def qualify_output_isolation(
         )
         if row.get("request_id")
     }
+    request_ids.update(
+        str(row.get("request_id") or "")
+        for row in fillers
+        if row.get("request_id")
+    )
     sources_by_request: dict[str, set[str]] = {}
     positions_by_request: dict[str, set[int]] = {}
     external = saver_metrics.get("external_gpu_loads", {})
@@ -966,9 +1004,11 @@ def qualify_output_isolation(
     external_prime_sources = sources_by_request.get(
         str(external_prime.get("request_id") or ""), set()
     )
-    filler_sources = sources_by_request.get(
-        str(filler.get("request_id") or ""), set()
-    )
+    filler_sources = set()
+    for filler in fillers:
+        filler_sources.update(
+            sources_by_request.get(str(filler.get("request_id") or ""), set())
+        )
     reference_prime_sources = sources_by_request.get(
         str(reference_prime.get("request_id") or ""), set()
     )
@@ -999,23 +1039,35 @@ def qualify_output_isolation(
         )
         for row in (
             external_prime,
-            filler,
+            *fillers,
             external_row,
             reference_prime,
             reference,
         )
         if row.get("request_id")
     }
+    planned_filler_prompt_tokens = isolation.get("filler_prompt_tokens")
+    fillers_qualified = (
+        isinstance(fillers, list)
+        and isinstance(planned_filler_prompt_tokens, list)
+        and len(fillers) == len(planned_filler_prompt_tokens)
+        and [row.get("prompt_tokens") for row in fillers]
+        == planned_filler_prompt_tokens
+        and all(
+            row.get("success") is True
+            and row.get("cached_tokens") == 0
+            for row in fillers
+        )
+    )
     prime_reference_qualified = (
         external_prime.get("success") is True
-        and filler.get("success") is True
+        and fillers_qualified
         and reference_prime.get("success") is True
         and reference.get("success") is True
         and external_prime.get("cached_tokens") == 0
         and external_prime.get("prompt_tokens") == expected_cached_tokens
         and reference_prime.get("cached_tokens") == 0
         and reference_prime.get("prompt_tokens") == expected_cached_tokens
-        and filler.get("prompt_tokens") == isolation.get("filler_prompt_tokens")
         and reference.get("cached_tokens") == expected_cached_tokens
     )
     external_boundary_qualified = (

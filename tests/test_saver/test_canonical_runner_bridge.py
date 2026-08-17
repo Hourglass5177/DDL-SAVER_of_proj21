@@ -990,6 +990,7 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
         model_path=Path("model"),
         gpu_blocks=4,
         block_size=16,
+        max_model_len=49,
     )
     request = {
         "request_id": "recall-one",
@@ -1034,18 +1035,22 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
     )
 
     assert resets == [True, True]
-    assert [call["prompt_tokens"] for call in calls] == [208, 64, 1169, 208, 1169]
+    assert [call["prompt_tokens"] for call in calls] == [208, 48, 16, 1169, 208, 1169]
     assert calls[0]["prompt"] == list(range(208))
-    assert calls[1]["prompt"] == list(range(64))
-    assert calls[2]["prompt"] == list(range(1169))
-    assert calls[3]["prompt"] == list(range(208))
-    assert calls[4]["prompt"] == list(range(1169))
-    assert calls[0]["cache_salt"] == calls[2]["cache_salt"]
-    assert calls[3]["cache_salt"] == calls[4]["cache_salt"]
-    assert len({calls[index]["cache_salt"] for index in (0, 1, 3)}) == 3
+    assert calls[1]["prompt"] == list(range(48))
+    assert calls[2]["prompt"] == list(range(48, 64))
+    assert calls[3]["prompt"] == list(range(1169))
+    assert calls[4]["prompt"] == list(range(208))
+    assert calls[5]["prompt"] == list(range(1169))
+    assert calls[0]["cache_salt"] == calls[3]["cache_salt"]
+    assert calls[4]["cache_salt"] == calls[5]["cache_salt"]
+    assert len({calls[index]["cache_salt"] for index in (0, 1, 2, 4)}) == 4
     assert isolation["expected_cached_tokens"] == 208
     assert isolation["block_tokens"] == 16
     assert isolation["expected_cached_blocks"] == 13
+    assert isolation["filler_block_counts"] == [3, 1]
+    assert isolation["filler_prompt_tokens"] == [48, 16]
+    assert len(isolation["fillers"]) == 2
 
     saver_metrics = {
         "external_gpu_loads": {
@@ -1114,7 +1119,7 @@ def test_output_isolation_requires_complete_external_positions(
         "expected_cached_tokens": 32,
         "block_tokens": 16,
         "expected_cached_blocks": 2,
-        "filler_prompt_tokens": 32,
+        "filler_prompt_tokens": [32],
         "measured_target": {**row, "request_id": "target"},
         "external_prime": {
             "request_id": "external-prime",
@@ -1123,13 +1128,15 @@ def test_output_isolation_requires_complete_external_positions(
             "output_tokens": 1,
             "cached_tokens": 0,
         },
-        "filler": {
-            "request_id": "filler",
-            "success": True,
-            "prompt_tokens": 32,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "fillers": [
+            {
+                "request_id": "filler",
+                "success": True,
+                "prompt_tokens": 32,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "external_row": {**row, "request_id": "external"},
         "reference_prime": {
             "request_id": "reference-prime",
@@ -1212,6 +1219,7 @@ def test_output_isolation_accepts_gpu_local_measured_boundary(
         model_path=Path("model"),
         gpu_blocks=4,
         block_size=16,
+        max_model_len=65,
     )
     request = {
         "request_id": "tool-target",
@@ -1269,6 +1277,9 @@ def test_output_isolation_accepts_gpu_local_measured_boundary(
     assert calls[2]["prompt"] == list(range(977))
     assert calls[3]["prompt"] == list(range(192))
     assert calls[4]["prompt"] == list(range(977))
+    assert isolation["filler_block_counts"] == [4]
+    assert isolation["filler_prompt_tokens"] == [64]
+    assert len(isolation["fillers"]) == 1
     assert isolation["expected_source"] == expected_source
     assert isolation["measured_target"] == probe_run["measured_target"]
 
@@ -1352,13 +1363,15 @@ def test_gpu_local_output_isolation_rejects_target_mismatch(failure) -> None:
                 "output_tokens": 1,
                 "cached_tokens": 0,
             },
-            "filler": {
-                "request_id": "filler",
-                "success": True,
-                "prompt_tokens": 64,
-                "output_tokens": 1,
-                "cached_tokens": 0,
-            },
+            "fillers": [
+                {
+                    "request_id": "filler",
+                    "success": True,
+                    "prompt_tokens": 64,
+                    "output_tokens": 1,
+                    "cached_tokens": 0,
+                }
+            ],
             "reference_prime": {
                 "request_id": "reference-prime",
                 "success": True,
@@ -1366,7 +1379,7 @@ def test_gpu_local_output_isolation_rejects_target_mismatch(failure) -> None:
                 "output_tokens": 1,
                 "cached_tokens": 0,
             },
-            "filler_prompt_tokens": 64,
+            "filler_prompt_tokens": [64],
             "gpu_reference": reference,
         },
         {
@@ -1432,6 +1445,7 @@ def test_output_isolation_uses_target_boundary_for_independent_root(
         model_path=Path("model"),
         gpu_blocks=4,
         block_size=16,
+        max_model_len=49,
     )
     request = {
         "request_id": "independent",
@@ -1471,17 +1485,18 @@ def test_output_isolation_uses_target_boundary_for_independent_root(
     assert isolation is not None
     assert isolation["root_request_id"] == "independent"
     assert isolation["expected_cached_tokens"] == 128
-    assert [call["prompt_tokens"] for call in calls] == [128, 64, 129, 128, 129]
+    assert [call["prompt_tokens"] for call in calls] == [128, 48, 16, 129, 128, 129]
     assert [call["prompt"] for call in calls] == [
         list(range(128)),
-        list(range(64)),
+        list(range(48)),
+        list(range(48, 64)),
         list(range(129)),
         list(range(128)),
         list(range(129)),
     ]
-    assert len({call["cache_salt"] for call in calls}) == 3
-    assert calls[0]["cache_salt"] == calls[2]["cache_salt"]
-    assert calls[3]["cache_salt"] == calls[4]["cache_salt"]
+    assert len({call["cache_salt"] for call in calls}) == 4
+    assert calls[0]["cache_salt"] == calls[3]["cache_salt"]
+    assert calls[4]["cache_salt"] == calls[5]["cache_salt"]
 
 
 def test_output_isolation_replays_target_then_gpu_reference(
@@ -1537,6 +1552,7 @@ def test_output_isolation_replays_target_then_gpu_reference(
         model_path=Path("model"),
         gpu_blocks=4,
         block_size=16,
+        max_model_len=49,
     )
     requests = [
         {
@@ -1592,19 +1608,20 @@ def test_output_isolation_replays_target_then_gpu_reference(
         )
     )
     assert resets == [True, True]
-    assert len(calls) == 5
+    assert len(calls) == 6
     assert [call["prompt"] for call in calls] == [
         list(range(48)),
-        list(range(64)),
+        list(range(48)),
+        list(range(48, 64)),
         list(range(64)),
         list(range(48)),
         list(range(64)),
     ]
-    assert [call["prompt_tokens"] for call in calls] == [48, 64, 64, 48, 64]
-    assert [call["output_tokens"] for call in calls] == [1, 1, 2, 1, 2]
-    assert calls[0]["cache_salt"] == calls[2]["cache_salt"]
-    assert calls[3]["cache_salt"] == calls[4]["cache_salt"]
-    assert len({calls[index]["cache_salt"] for index in (0, 1, 3)}) == 3
+    assert [call["prompt_tokens"] for call in calls] == [48, 48, 16, 64, 48, 64]
+    assert [call["output_tokens"] for call in calls] == [1, 1, 1, 2, 1, 2]
+    assert calls[0]["cache_salt"] == calls[3]["cache_salt"]
+    assert calls[4]["cache_salt"] == calls[5]["cache_salt"]
+    assert len({calls[index]["cache_salt"] for index in (0, 1, 2, 4)}) == 4
     assert isolation["root_request_id"] == "B09"
     assert isolation["expected_cached_tokens"] == 48
 
@@ -1637,13 +1654,24 @@ def test_output_isolation_replays_target_then_gpu_reference(
     (
         ("external-prime", ["external-prime"], [True]),
         (
-            "filler",
-            ["external-prime", "filler"],
+            "filler-0",
+            ["external-prime", "filler-0"],
+            [True],
+        ),
+        (
+            "filler-1",
+            ["external-prime", "filler-0", "filler-1"],
             [True],
         ),
         (
             "reference-prime",
-            ["external-prime", "filler", "external", "reference-prime"],
+            [
+                "external-prime",
+                "filler-0",
+                "filler-1",
+                "external",
+                "reference-prime",
+            ],
             [True, True],
         ),
     ),
@@ -1657,12 +1685,12 @@ def test_output_isolation_stops_on_failed_request(
     async def fake_completion(_session, *, request, **_kwargs):
         calls.append(dict(request))
         parts = str(request["request_id"]).split("-")
-        role = (
-            "-".join(parts[1:3])
-            if parts[1] in {"external", "reference"}
-            and parts[2] == "prime"
-            else parts[1]
-        )
+        if parts[1] == "filler":
+            role = f"filler-{parts[2]}"
+        elif parts[1] in {"external", "reference"} and parts[2] == "prime":
+            role = "-".join(parts[1:3])
+        else:
+            role = parts[1]
         success = role != failed_role
         return {
             "request_id": request["request_id"],
@@ -1672,7 +1700,12 @@ def test_output_isolation_stops_on_failed_request(
             "prompt_tokens": request["prompt_tokens"] if success else 0,
             "output_tokens": request["output_tokens"] if success else 0,
             "cached_tokens": 0
-            if role in {"external-prime", "filler", "reference-prime"}
+            if role in {
+                "external-prime",
+                "filler-0",
+                "filler-1",
+                "reference-prime",
+            }
             else 32,
         }
 
@@ -1706,6 +1739,7 @@ def test_output_isolation_stops_on_failed_request(
         model_path=Path("model"),
         gpu_blocks=2,
         block_size=16,
+        max_model_len=17,
     )
     request = {
         "request_id": "target",
@@ -1733,13 +1767,16 @@ def test_output_isolation_stops_on_failed_request(
         )
     )
 
-    assert [
-        "-".join(call["request_id"].split("-")[1:3])
-        if call["request_id"].split("-")[1] in {"external", "reference"}
-        and call["request_id"].split("-")[2] == "prime"
-        else call["request_id"].split("-")[1]
-        for call in calls
-    ] == expected_calls
+    call_roles = []
+    for call in calls:
+        parts = call["request_id"].split("-")
+        if parts[1] == "filler":
+            call_roles.append(f"filler-{parts[2]}")
+        elif parts[1] in {"external", "reference"} and parts[2] == "prime":
+            call_roles.append("-".join(parts[1:3]))
+        else:
+            call_roles.append(parts[1])
+    assert call_roles == expected_calls
     assert resets == expected_resets
     assert isolation["error"] in {
         "external_isolation_request_failed",
@@ -1776,13 +1813,15 @@ def test_output_isolation_rejects_text_or_boundary_divergence(
             "output_tokens": 1,
             "cached_tokens": 0,
         },
-        "filler": {
-            "request_id": "filler",
-            "success": True,
-            "prompt_tokens": 64,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "fillers": [
+            {
+                "request_id": "filler",
+                "success": True,
+                "prompt_tokens": 64,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "reference_prime": {
             "request_id": "reference-prime",
             "success": True,
@@ -1790,7 +1829,7 @@ def test_output_isolation_rejects_text_or_boundary_divergence(
             "output_tokens": 1,
             "cached_tokens": 0,
         },
-        "filler_prompt_tokens": 64,
+        "filler_prompt_tokens": [64],
         "gpu_reference": {**row, "request_id": "reference", field: value},
     }
     qualified = qualify_output_isolation(
@@ -1833,13 +1872,15 @@ def test_output_isolation_requires_valid_source_telemetry() -> None:
             "output_tokens": 1,
             "cached_tokens": 0,
         },
-        "filler": {
-            "request_id": "filler",
-            "success": True,
-            "prompt_tokens": 64,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "fillers": [
+            {
+                "request_id": "filler",
+                "success": True,
+                "prompt_tokens": 64,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "reference_prime": {
             "request_id": "reference-prime",
             "success": True,
@@ -1847,7 +1888,7 @@ def test_output_isolation_requires_valid_source_telemetry() -> None:
             "output_tokens": 1,
             "cached_tokens": 0,
         },
-        "filler_prompt_tokens": 64,
+        "filler_prompt_tokens": [64],
         "gpu_reference": {**row, "request_id": "reference"},
     }
 

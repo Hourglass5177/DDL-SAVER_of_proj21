@@ -939,8 +939,14 @@ Multi-turn 命中优势低于 `+5pp`。通过后才决定是否运行容量轴�
 未闭合。该结果证明策略主修复方向有效，但在新 isolation 通过前不作为正式候选结论。
 
 output isolation 现使用独立 salt 的可控五阶段序列：reset 后 prime measured boundary，发送覆盖 GPU 容量的
-独立 filler 让该边界经正常 victim hook demote，再请求同 salt full target；随后再次 reset，并用另一 salt prime
+一组整块对齐 filler 让该边界经正常 victim hook demote，再请求同 salt full target；随后再次 reset，并用另一 salt prime
 同边界后生成 GPU reference。strict-external 要求 external load 的 logical positions 精确覆盖整个 boundary、
 CPU/SSD source 与 telemetry 有效，其他 prime/filler/reference 均无 external load，且 external 与 GPU reference
 的 prompt/output/text 完全一致。该路径不再依赖正式 run 结束时的偶然 tier 残留，runner bridge 回归为
-`84 passed`。下一步只重跑 Multi-doc 请求级 owner 固定点；资格通过后继续 Shared 与 Multi-turn。
+`85 passed`。
+
+第一次重跑发现单个 2560-token filler 超过当前 1439-token `max_model_len`，因此正式 800 个请求虽再次完成并保持
+命中 `+1.13pp`、吞吐 `+0.14%`、mean TTFT 改善 `67.0%`，isolation 却在 demotion 前即因 filler HTTP 400
+停止，不能计为合格候选。现按每个请求可容纳的完整 block 数拆分 filler；当前 geometry 为 89+71 blocks，合计
+压力仍精确等于 160 个 GPU blocks，且不保留旧单 filler 格式。下一步只重跑 Multi-doc 请求级 owner 固定点；
+资格通过后继续 Shared 与 Multi-turn。
