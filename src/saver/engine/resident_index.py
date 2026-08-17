@@ -1,13 +1,8 @@
-"""Incremental logical resident candidate index for tier policies.
-
-The index stores opaque logical content and opaque physical keys.  It never
-stores allocator slots or block IDs.  LRU and value plans are read from global
-incremental priority queues, then cropped by caller-owned instantaneous legal
-state such as references and protected keys.
-"""
+"""Logical resident candidate index for tier policies."""
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,6 +25,7 @@ class ResidentCandidate:
     lru_event: int
     value: ResidentValue
     event_sequence: int
+    residency_epoch: int
 
 
 @dataclass(frozen=True)
@@ -61,6 +57,7 @@ class _ResidentGroup:
     values: dict[int, ResidentValue] = field(default_factory=dict)
     lru_event: int = 0
     version: int = 0
+    residency_epoch: int = 0
 
     @property
     def complete(self) -> bool:
@@ -164,22 +161,38 @@ class _PriorityQueue:
         self.remove(item[2])
         return item
 
+    def iter_ordered(self) -> Iterable[tuple[Any, int, Hashable]]:
+        """Yield entries in pop order without modifying the queue."""
+        if not self._heap:
+            return
+        frontier = [(self._heap[0], 0)]
+        while frontier:
+            item, index = heapq.heappop(frontier)
+            yield item
+            left = index * 2 + 1
+            right = left + 1
+            if left < len(self._heap):
+                heapq.heappush(frontier, (self._heap[left], left))
+            if right < len(self._heap):
+                heapq.heappush(frontier, (self._heap[right], right))
+
 
 class ResidentCandidateIndex:
-    """Policy-owned, per-tier resident plans without resident table scans."""
+    """Policy-owned, per-tier resident candidate plans."""
 
-    def __init__(self, tiers: Iterable[str] = ("cpu", "ssd")) -> None:
+    def __init__(
+        self,
+        tiers: Iterable[str] = ("cpu", "ssd"),
+    ) -> None:
         tier_names = tuple(str(tier).lower() for tier in tiers)
         self._groups: dict[str, dict[Hashable, _ResidentGroup]] = {
             tier: {} for tier in tier_names
-        }
-        self._lru_heaps: dict[str, _PriorityQueue] = {
-            tier: _PriorityQueue() for tier in tier_names
         }
         self._value_heaps: dict[str, _PriorityQueue] = {
             tier: _PriorityQueue() for tier in tier_names
         }
         self._event_sequence = 0
+        self._residency_epoch_sequence = 0
 
     @property
     def event_sequence(self) -> int:
@@ -193,7 +206,6 @@ class ResidentCandidateIndex:
         tier = str(tier).lower()
         if tier not in self._groups:
             self._groups[tier] = {}
-            self._lru_heaps[tier] = _PriorityQueue()
             self._value_heaps[tier] = _PriorityQueue()
         return tier
 
@@ -215,11 +227,6 @@ class ResidentCandidateIndex:
     ) -> None:
         if not group.complete:
             return
-        self._lru_heaps[tier].set(
-            logical_content_id,
-            group.lru_event,
-            group.version,
-        )
         self._value_heaps[tier].set(
             logical_content_id,
             self._value_priority(group),
@@ -247,6 +254,8 @@ class ResidentCandidateIndex:
         event = self._next_event()
         if not was_complete and group.complete:
             group.lru_event = event
+            self._residency_epoch_sequence += 1
+            group.residency_epoch = self._residency_epoch_sequence
         group.version = event
         self._publish_priority(tier, logical_content_id, group)
         return event
@@ -301,7 +310,6 @@ class ResidentCandidateIndex:
         if not group.physical_keys:
             groups.pop(logical_content_id, None)
         if not group.complete:
-            self._lru_heaps[tier].remove(logical_content_id)
             self._value_heaps[tier].remove(logical_content_id)
         return event
 
@@ -314,6 +322,15 @@ class ResidentCandidateIndex:
                 and group.complete
             )
         )
+
+    def residency_epoch(
+        self, tier: str, logical_content_id: Hashable
+    ) -> int | None:
+        tier = self._tier(tier)
+        group = self._groups[tier].get(logical_content_id)
+        if group is None or not group.complete:
+            return None
+        return group.residency_epoch
 
     def _snapshot(
         self,
@@ -332,9 +349,47 @@ class ResidentCandidateIndex:
             lru_event=group.lru_event,
             value=group.value(),
             event_sequence=group.version,
+            residency_epoch=group.residency_epoch,
         )
 
-    def plan(
+    def snapshot_legal(
+        self,
+        tier: str,
+        legal: Callable[[ResidentCandidate], bool],
+    ) -> tuple[ResidentCandidate, ...]:
+        """Return every current complete candidate accepted by ``legal``.
+
+        Candidates are returned in the value heap's non-mutating pop order.
+        This is a reuse-candidate snapshot, not an LRU plan.  Only entries
+        whose heap version and priority still
+        match the current group are considered.  This is a read-only snapshot:
+        it does not create tiers or modify groups, queues, positions, or event
+        clocks.
+        """
+        tier = str(tier).lower()
+        groups = self._groups.get(tier)
+        heap = self._value_heaps.get(tier)
+        if groups is None or heap is None:
+            return ()
+
+        candidates: list[ResidentCandidate] = []
+        for item in heap.iter_ordered():
+            logical_content_id = item[2]
+            version = item[1]
+            group = groups.get(logical_content_id)
+            if (
+                group is None
+                or not group.complete
+                or group.version != version
+                or item[0] != self._value_priority(group)
+            ):
+                continue
+            candidate = self._snapshot(tier, logical_content_id, group)
+            if legal(candidate):
+                candidates.append(candidate)
+        return tuple(candidates)
+
+    def reuse_plan(
         self,
         tier: str,
         expert: str,
@@ -342,17 +397,15 @@ class ResidentCandidateIndex:
         legal: Callable[[ResidentCandidate], bool],
     ) -> ResidentCandidatePlan | None:
         tier = self._tier(tier)
-        heap = (
-            self._lru_heaps[tier]
-            if expert == "lru"
-            else self._value_heaps[tier]
-        )
-        examined: list[tuple[Any, int, Hashable]] = []
+        expert = str(expert).lower()
+        if expert != "reuse_prefix":
+            raise ValueError(f"unknown resident reuse expert: {expert}")
+        heap = self._value_heaps[tier]
         selected: list[ResidentCandidate] = []
         released = 0
-        while len(heap) and released < required_units:
-            item = heap.pop()
-            assert item is not None
+        for item in heap.iter_ordered():
+            if released >= required_units:
+                break
             logical_content_id = item[2]
             version = item[1]
             group = self._groups[tier].get(logical_content_id)
@@ -362,14 +415,8 @@ class ResidentCandidateIndex:
                 or group.version != version
             ):
                 continue
-            expected_priority: Any = (
-                group.lru_event
-                if expert == "lru"
-                else self._value_priority(group)
-            )
-            if item[0] != expected_priority:
+            if item[0] != self._value_priority(group):
                 continue
-            examined.append(item)
             candidate = self._snapshot(tier, logical_content_id, group)
             if released + candidate.release_units > required_units:
                 continue
@@ -377,23 +424,9 @@ class ResidentCandidateIndex:
                 continue
             selected.append(candidate)
             released += candidate.release_units
-        for item in examined:
-            heap.set(item[2], item[0], item[1])
         if released != required_units:
             return None
         return ResidentCandidatePlan(str(expert), tuple(selected))
-
-    def plans(
-        self,
-        tier: str,
-        required_units: int,
-        legal: Callable[[ResidentCandidate], bool],
-    ) -> tuple[ResidentCandidatePlan, ResidentCandidatePlan] | None:
-        lru = self.plan(tier, "lru", required_units, legal)
-        value = self.plan(tier, "reuse_prefix", required_units, legal)
-        if lru is None or value is None:
-            return None
-        return lru, value
 
     def clear(self) -> None:
         tiers = tuple(self._groups)
@@ -402,13 +435,13 @@ class ResidentCandidateIndex:
     def state_summary(self) -> dict[str, Any]:
         return {
             "event_sequence": self._event_sequence,
+            "residency_epoch_sequence": self._residency_epoch_sequence,
             "tiers": {
                 tier: {
                     "member_groups": len(groups),
                     "complete_groups": sum(
                         group.complete for group in groups.values()
                     ),
-                    "lru_queue_entries": len(self._lru_heaps[tier]),
                     "value_queue_entries": len(self._value_heaps[tier]),
                 }
                 for tier, groups in self._groups.items()

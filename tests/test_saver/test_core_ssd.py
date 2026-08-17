@@ -3,19 +3,59 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+    TransferJobStatus,
+)
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.request_queue import (
+    SchedulingPolicy,
+    create_request_queue,
+)
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import JobMetadata
+from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request
 
+import src.integration.vllm.offloading.metrics as metrics_module
 from src.integration.vllm.offloading import ssd_tier as ssd_module
 from src.integration.vllm.offloading.io_executor import CancelDisposition
-from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
+from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_metrics
+from src.integration.vllm.offloading.policy import (
+    PromotionSourceSlotOffer,
+    SAVERPolicyCoordinator,
+)
 from src.integration.vllm.offloading.ssd_tier import SAVERSSDSecondaryTier
+
+
+def test_ssd_backing_capacity_accounts_for_every_physical_group_slot() -> None:
+    physical_block_bytes = 256
+    logical_blocks = 224
+    groups = 2
+    payload_bytes = logical_blocks * groups * physical_block_bytes
+
+    backing_bytes = ssd_module.ssd_backing_capacity_bytes(
+        payload_bytes,
+        physical_block_bytes,
+    )
+
+    assert backing_bytes // (
+        physical_block_bytes + ssd_module._SLOT_HEADER.size
+    ) == logical_blocks * groups
 
 
 def _key(seed: int, group: int = 0) -> bytes:
@@ -28,13 +68,14 @@ def _job(
     rows: list[int],
     *,
     load: bool = False,
+    req_id: str | None = None,
 ) -> JobMetadata:
     return JobMetadata(
         job_id,
         keys,
         np.asarray(rows),
         load,
-        ReqContext(f"request-{job_id}"),
+        ReqContext(req_id or f"request-{job_id}"),
     )
 
 
@@ -61,6 +102,496 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
                 return result
         time.sleep(0.005)
     raise AssertionError(f"job {job_id} did not finish")
+
+
+class _RecordingMetrics:
+    def __init__(self):
+        self.events = []
+
+    def record(self, event, **fields):
+        self.events.append((event, fields))
+
+    def named(self, event):
+        return [fields for name, fields in self.events if name == event]
+
+
+def test_native_quiescence_follows_async_transfer_drain() -> None:
+    manager = SAVERTieringOffloadingManager.__new__(SAVERTieringOffloadingManager)
+    metrics = _RecordingMetrics()
+    manager._saver_metrics = metrics
+    telemetry = {
+        "prefix_closure_shadow": {"candidate_records": 3},
+    }
+    manager._coordinator = SimpleNamespace(
+        active_request_count=lambda: 0,
+        native_run_telemetry_summary=lambda: telemetry,
+    )
+    manager.primary_tier = SimpleNamespace(has_inflight_blocks=lambda: False)
+    pending = {"jobs": 1}
+    manager.secondary_tiers = (
+        SimpleNamespace(stats=lambda: {"pending_jobs": pending["jobs"]}),
+    )
+    manager._transfer_jobs = {1: object()}
+    manager._promotion_plans = {}
+    manager._promotion_scans = {}
+    manager._promotion_job_tokens = {}
+    manager._promotion_key_jobs = {}
+    manager._promotion_reserved_refs = {}
+    manager._native_run_quiescent = False
+
+    manager._maybe_record_native_run_quiescence()
+    assert metrics.events == []
+
+    manager._transfer_jobs.clear()
+    pending["jobs"] = 0
+    manager._maybe_record_native_run_quiescence()
+    manager._maybe_record_native_run_quiescence()
+    assert [event for event, _fields in metrics.events] == [
+        "native_run_quiescent"
+    ]
+    assert metrics.named("native_run_quiescent")[0][
+        "prefix_closure_shadow"
+    ] == telemetry["prefix_closure_shadow"]
+
+
+def test_final_request_terminal_records_quiescence_without_schedule_step() -> None:
+    manager = SAVERTieringOffloadingManager.__new__(SAVERTieringOffloadingManager)
+    metrics = _RecordingMetrics()
+    manager._saver_metrics = metrics
+    active_requests = {"count": 1}
+
+    def finish_primary(req_context: ReqContext) -> None:
+        active_requests["count"] = 0
+        metrics.record(
+            "native_request_terminal",
+            success=True,
+            request_id=req_context.req_id,
+        )
+
+    manager._coordinator = SimpleNamespace(
+        active_request_count=lambda: active_requests["count"],
+        native_run_telemetry_summary=lambda: {},
+    )
+    manager.primary_tier = SimpleNamespace(
+        on_request_finished=finish_primary,
+        has_inflight_blocks=lambda: False,
+    )
+    secondary = SimpleNamespace(
+        on_request_finished=lambda _req_context: None,
+        stats=lambda: {"pending_jobs": 0},
+    )
+    manager.secondary_tiers = (secondary,)
+    manager._transfer_jobs = {}
+    manager._promotion_plans = {}
+    manager._promotion_scans = {"final": object()}
+    manager._promotion_job_tokens = {}
+    manager._promotion_key_jobs = {}
+    manager._promotion_reserved_refs = {}
+    manager._promotion_bypass = {"final"}
+    manager._external_lookup_position_bases = {"final": 0}
+    manager._external_lookup_initial_prefills = {"final": True}
+    manager._external_lookup_verified_positions = {"final": object()}
+    manager._external_lookup_batch_positions = {"final": {}}
+    manager._direct_ready_prefix_positions = {"final": ({}, True)}
+    manager._external_gpu_load_attributions = {"final": object()}
+    manager._request_level_tiers = {"final": object()}
+    manager._native_run_quiescent = False
+
+    manager.on_request_finished(ReqContext("final"))
+
+    assert [event for event, _fields in metrics.events] == [
+        "native_request_terminal",
+        "native_run_quiescent",
+    ]
+    assert metrics.named("native_run_quiescent") == [
+        {
+            "success": True,
+            "active_requests": 0,
+            "transfer_jobs": 0,
+            "tier_pending_jobs": 0,
+            "primary_inflight_blocks": 0,
+            "promotion_work": 0,
+            "deferred_backing_blocks": 0,
+        }
+    ]
+
+
+def test_vllm_scheduler_keeps_empty_steps_alive_for_connector_drain() -> None:
+    scheduler = object.__new__(Scheduler)
+    scheduler._pause_state = PauseState.UNPAUSED
+    scheduler.waiting = []
+    scheduler.skipped_waiting = []
+    scheduler.running = []
+    scheduler.num_waiting_for_streaming_input = 0
+    pending = {"value": True}
+    scheduler.connector = SimpleNamespace(
+        has_pending_transfers=lambda: pending["value"]
+    )
+
+    assert scheduler.has_unfinished_requests() is True
+    pending["value"] = False
+    assert scheduler.has_unfinished_requests() is False
+
+
+def test_waiting_allocation_failure_skips_only_queue_head_for_step() -> None:
+    empty_blocks = KVCacheBlocks(([],))
+    allocation_calls: list[str] = []
+
+    class KVCacheManager:
+        empty_kv_cache_blocks = empty_blocks
+
+        def new_step_starts(self) -> None:
+            return None
+
+        def get_computed_blocks(self, _request):
+            return empty_blocks, 0
+
+        def allocate_slots(self, request, *_args, **_kwargs):
+            allocation_calls.append(request.request_id)
+            return None if request.request_id == "blocked-head" else empty_blocks
+
+        def get_blocks(self, _request_id):
+            return empty_blocks
+
+        def get_num_common_prefix_blocks(self, _request_id):
+            return [0]
+
+    blocked = Request(
+        "blocked-head",
+        [1, 2],
+        SamplingParams(max_tokens=1),
+        None,
+    )
+    schedulable = Request(
+        "schedulable-next",
+        [3, 4],
+        SamplingParams(max_tokens=1),
+        None,
+    )
+    blocked.prefill_stats = None
+    schedulable.prefill_stats = None
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.current_step = 0
+    scheduler.max_num_scheduled_tokens = 4
+    scheduler.max_num_running_reqs = 2
+    scheduler.max_num_encoder_input_tokens = 0
+    scheduler._pause_state = PauseState.UNPAUSED
+    scheduler.scheduler_config = SimpleNamespace(
+        long_prefill_token_threshold=0,
+        enable_chunked_prefill=True,
+        async_scheduling=False,
+    )
+    scheduler.kv_cache_manager = KVCacheManager()
+    scheduler.policy = SchedulingPolicy.FCFS
+    scheduler.waiting = create_request_queue(scheduler.policy)
+    scheduler.skipped_waiting = create_request_queue(scheduler.policy)
+    scheduler.waiting.add_request(blocked)
+    scheduler.waiting.add_request(schedulable)
+    scheduler.running = []
+    scheduler.requests = {
+        blocked.request_id: blocked,
+        schedulable.request_id: schedulable,
+    }
+    scheduler.lora_config = None
+    scheduler.connector = None
+    scheduler.connector_prefix_cache_stats = None
+    scheduler.ec_connector = None
+    scheduler.need_mamba_block_aligned_split = False
+    scheduler.is_encoder_decoder = False
+    scheduler.use_eagle = False
+    scheduler.num_lookahead_tokens = 0
+    scheduler.scheduler_reserve_full_isl = False
+    scheduler.log_stats = False
+    scheduler._inflight_prefills = set()
+    scheduler.kv_cache_config = SimpleNamespace(kv_cache_groups=(object(),))
+    scheduler.use_v2_model_runner = False
+    scheduler.use_pp = False
+    scheduler.prev_step_scheduled_req_ids = set()
+    scheduler.needs_kv_cache_zeroing = False
+    scheduler.finished_req_ids = set()
+    scheduler.encoder_cache_manager = SimpleNamespace(
+        get_freed_mm_hashes=lambda: set(),
+    )
+    scheduler.enable_return_routed_experts = False
+
+    output = scheduler.schedule()
+
+    assert allocation_calls == ["blocked-head", "schedulable-next"]
+    assert output.num_scheduled_tokens == {"schedulable-next": 2}
+    assert list(scheduler.skipped_waiting) == [blocked]
+    assert list(scheduler.running) == [schedulable]
+
+
+def test_store_admission_none_keeps_cursor_without_job_or_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    advances: list[int] = []
+    group_state = SimpleNamespace(
+        next_stored_block_idx=0,
+        offload_keys=[_key(103)],
+        block_ids=[7],
+    )
+    req_status = SimpleNamespace(
+        req=SimpleNamespace(
+            num_computed_tokens=0,
+            num_tokens=16,
+            num_prompt_tokens=16,
+        ),
+        req_context=ReqContext("best-effort-store"),
+        max_offload_tokens=None,
+        group_states=(group_state,),
+        advance_stored_idx=lambda tokens: advances.append(tokens),
+    )
+    connector = object.__new__(OffloadingConnectorScheduler)
+    connector.config = SimpleNamespace(
+        block_size_factor=1,
+        offload_prompt_only=False,
+        kv_group_configs=(
+            SimpleNamespace(
+                offloaded_block_size=16,
+                alignment_block_count=None,
+                sliding_window_size_in_blocks=None,
+            ),
+        ),
+    )
+    connector.manager = SimpleNamespace(prepare_store=lambda _keys, _context: None)
+    connector._req_status = {"best-effort-store": req_status}
+    connector._jobs = {}
+    caplog.set_level(logging.WARNING)
+
+    jobs = connector._build_store_jobs(
+        SimpleNamespace(num_scheduled_tokens={"best-effort-store": 16})
+    )
+
+    assert jobs == {}
+    assert connector._jobs == {}
+    assert advances == []
+    assert "cannot store blocks" not in caplog.text
+
+
+def test_final_cpu_completion_forces_one_post_completion_drain_step() -> None:
+    trace: list[str] = []
+    manager = SimpleNamespace(
+        complete_store=lambda _keys, _context: trace.append("cpu_store"),
+        has_pending_work=lambda: False,
+        on_schedule_end=lambda: trace.append("manager_drain"),
+    )
+    request = SimpleNamespace(request_id="terminal", is_finished=lambda: True)
+    req_status = SimpleNamespace(
+        req=request,
+        req_context=ReqContext("terminal"),
+        transfer_jobs={9},
+        active_kv_lease=None,
+    )
+    connector = object.__new__(OffloadingConnectorScheduler)
+    connector.manager = manager
+    connector._req_status = {"terminal": req_status}
+    connector._jobs = {
+        9: TransferJobStatus(
+            req_id="terminal",
+            pending_count=1,
+            keys={_key(102)},
+            is_store=True,
+        )
+    }
+    connector._post_completion_drain_pending = False
+    connector._stale_job_threshold = 0
+    connector._block_id_to_pending_jobs = {}
+    connector._blocks_being_loaded = None
+    connector._active_kv_telemetry = {}
+
+    connector.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={9: 1}
+            )
+        )
+    )
+    assert trace == ["cpu_store"]
+    assert connector._jobs == {}
+    assert connector.has_pending_transfers() is True
+
+    scheduler = object.__new__(Scheduler)
+    scheduler._pause_state = PauseState.UNPAUSED
+    scheduler.waiting = []
+    scheduler.skipped_waiting = []
+    scheduler.running = []
+    scheduler.num_waiting_for_streaming_input = 0
+    scheduler.connector = connector
+    assert scheduler.has_unfinished_requests() is True
+
+    connector._advance_manager()
+    assert trace == ["cpu_store", "manager_drain"]
+    assert connector.has_pending_transfers() is False
+    assert scheduler.has_unfinished_requests() is False
+
+
+def test_terminal_connector_output_drain_emits_one_late_quiescence(
+    tmp_path, monkeypatch
+) -> None:
+    """Keep the barrier behind the final vLLM connector completion path."""
+
+    timestamps = iter((100, 200, 300, 400))
+    monkeypatch.setattr(
+        metrics_module.time,
+        "time_ns",
+        lambda: next(timestamps),
+    )
+    metrics = OffloadMetrics(str(tmp_path), "terminal-drain", "scheduler")
+    work = {
+        "active_requests": 0,
+        "tier_pending_jobs": 1,
+        "primary_inflight_blocks": 1,
+        "drain_started": False,
+    }
+    completion_trace: list[str] = []
+
+    manager = SAVERTieringOffloadingManager.__new__(
+        SAVERTieringOffloadingManager
+    )
+    manager._saver_metrics = metrics
+    manager._coordinator = SimpleNamespace(
+        active_request_count=lambda: work["active_requests"],
+        advance_step=lambda: None,
+        native_run_telemetry_summary=lambda: {
+            "prefix_closure_shadow": None,
+        },
+    )
+    manager.primary_tier = SimpleNamespace(
+        has_inflight_blocks=lambda: bool(work["primary_inflight_blocks"]),
+    )
+    manager.secondary_tiers = (
+        SimpleNamespace(
+            stats=lambda: {"pending_jobs": work["tier_pending_jobs"]},
+            on_schedule_end=lambda: None,
+        ),
+    )
+    manager._transfer_jobs = {42: object()}
+    manager._promotion_plans = {
+        "terminal": SimpleNamespace(last_progress_ns=time.monotonic_ns())
+    }
+    manager._promotion_stall_timeout_ns = 30_000_000_000
+    manager._promotion_scans = {}
+    manager._promotion_job_tokens = {}
+    manager._promotion_key_jobs = {}
+    manager._promotion_reserved_refs = {}
+    manager._native_run_quiescent = False
+    manager._processed_jobs_this_step = False
+    manager._finalize_promotion_scans = lambda: None
+    manager._flush_pending_promotions = lambda: None
+    manager._submit_deferred_backing = lambda: None
+    manager._flush_external_lookup_summary = lambda: None
+
+    def process_finished_jobs() -> None:
+        if not work["drain_started"]:
+            return
+        work["drain_started"] = False
+        manager._transfer_jobs.clear()
+        work["tier_pending_jobs"] = 0
+        completion_trace.append("ssd_write")
+        manager._promotion_plans.clear()
+        completion_trace.append("promotion")
+        work["primary_inflight_blocks"] = 0
+        completion_trace.append("primary_ref_release")
+
+    manager._maybe_process_finished_jobs = process_finished_jobs
+
+    def complete_store(_keys, _req_context, success=True) -> None:
+        assert success is True
+        completion_trace.append("cpu_store")
+        work["drain_started"] = True
+
+    manager.complete_store = complete_store
+
+    # The request is terminal, but the CPU store, SSD write, promotion and
+    # primary reference are all still live at this point.
+    metrics.record(
+        "native_request_terminal",
+        success=True,
+        request_id="terminal",
+        commit_allowed=True,
+    )
+    manager.on_schedule_end()
+    assert manager._native_run_work_state() == {
+        "active_requests": 0,
+        "transfer_jobs": 1,
+        "tier_pending_jobs": 1,
+        "primary_inflight_blocks": 1,
+        "promotion_work": 1,
+        "deferred_backing_blocks": 0,
+    }
+    assert manager.has_pending_work() is True
+    assert not any(
+        event.get("event") == "native_run_quiescent"
+        for event in map(json.loads, metrics.path.read_text().splitlines())
+    )
+
+    request = SimpleNamespace(
+        request_id="terminal",
+        is_finished=lambda: True,
+    )
+    req_status = SimpleNamespace(
+        req=request,
+        req_context=ReqContext("terminal"),
+        transfer_jobs={7},
+        active_kv_lease=None,
+    )
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler.manager = manager
+    scheduler._req_status = {"terminal": req_status}
+    scheduler._jobs = {
+        7: TransferJobStatus(
+            req_id="terminal",
+            pending_count=1,
+            keys={_key(101)},
+            is_store=True,
+        )
+    }
+    scheduler._stale_job_threshold = 0
+    scheduler._block_id_to_pending_jobs = {}
+    scheduler._blocks_being_loaded = None
+    scheduler._active_kv_telemetry = {}
+
+    # Exercise the actual vLLM 0.23.0 scheduler callback shape.  It completes
+    # the final CPU store; the following manager step drains the SSD/promotion
+    # and primary-ref state before evaluating the barrier.
+    OffloadingConnectorScheduler.update_connector_output(
+        scheduler,
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={7: 1}
+            )
+        ),
+    )
+    assert completion_trace == ["cpu_store"]
+    assert scheduler._req_status == {}
+    assert scheduler._jobs == {}
+    assert scheduler.has_pending_transfers() is True
+    assert manager.has_pending_work() is True
+
+    scheduler._advance_manager()
+    manager.on_schedule_end()
+    assert completion_trace == [
+        "cpu_store",
+        "ssd_write",
+        "promotion",
+        "primary_ref_release",
+    ]
+    assert manager.has_pending_work() is False
+    assert scheduler.has_pending_transfers() is False
+
+    summary = aggregate_metrics(tmp_path, "terminal-drain")
+    terminal = summary["native_request_terminals"]
+    quiescence = summary["native_run_quiescence"]
+    assert terminal["valid"] is True
+    assert quiescence == {
+        "available": True,
+        "valid": True,
+        "event_count": 1,
+        "last_timestamp_ns": 300,
+    }
+    assert quiescence["last_timestamp_ns"] > terminal["last_timestamp_ns"]
 
 
 def test_last_copy_admission_off_keeps_native_ssd_replacement(tmp_path):
@@ -199,6 +730,9 @@ def test_last_copy_admission_all_skip_is_success_without_payload_io(
         gpu_resident.clear()
         assert coordinator.gpu_is_ready(incoming) is False
         gpu_resident.add(incoming)
+        coordinator.mark_cpu_resident(incoming, True)
+        coordinator.request_urgent_backing([incoming])
+        assert coordinator.urgent_backing_keys() == (incoming,)
         monkeypatch.setattr(
             tier._executor,
             "submit_batch",
@@ -213,6 +747,7 @@ def test_last_copy_admission_all_skip_is_success_without_payload_io(
         assert tier.stats()["pending_jobs"] == 0
         assert tier.stats()["pending_write_bytes"] == 0
         assert coordinator._states[incoming].ssd_backing_attempts == 0
+        assert coordinator.urgent_backing_keys() == ()
         events = [
             json.loads(line)
             for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
@@ -333,7 +868,7 @@ def test_regret2_commits_actual_ssd_eviction_before_store_terminal(
         summary = coordinator.regret2_engine.state_summary()
         assert summary["applied"] == 1
         assert summary["selected_pending"] == 0
-        assert summary["applied_pending_clean"] == 1
+        assert summary["provisional_actions"] == 1
 
         if failure == "cancel":
             assert tier._executor.cancel(2) == CancelDisposition.QUEUED_CANCELED
@@ -346,19 +881,54 @@ def test_regret2_commits_actual_ssd_eviction_before_store_terminal(
         summary = coordinator.regret2_engine.state_summary()
         assert summary["applied"] == 1
         assert summary["selected_pending"] == 0
-        assert summary["applied_pending_clean"] == 1
+        assert summary["provisional_actions"] == 1
 
         coordinator.finish_request(
             "request-2",
             commit_allowed=commit_allowed,
         )
         summary = coordinator.regret2_engine.state_summary()
-        assert summary["applied_pending_clean"] == 0
+        assert summary["provisional_actions"] == 0
         assert summary["open_decisions"] == int(commit_allowed)
         assert summary["clean_commits"] == int(commit_allowed)
         assert summary["aborts"] == int(not commit_allowed)
     finally:
         release.set()
+        tier.shutdown()
+
+
+def test_sleeping_regret2_expert_yields_to_ssd_lru(tmp_path, monkeypatch):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    oldest, newest, incoming = _key(91), _key(92), _key(93)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="regret2",
+        ssd_enabled=True,
+    )
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [oldest, newest], [0, 1]))
+        assert _finished(tier, 1).success
+        coordinator.touch_resident("ssd", (oldest,))
+        monkeypatch.setattr(
+            coordinator,
+            "select_indexed_regret2_eviction",
+            lambda *_args, **_kwargs: None,
+        )
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        assert _finished(tier, 2).success
+
+        assert not tier.lookup(oldest, ReqContext("oldest-evicted"))
+        assert tier.lookup(newest, ReqContext("newest-retained"))
+        assert tier.lookup(incoming, ReqContext("incoming-published"))
+    finally:
         tier.shutdown()
 
 
@@ -729,6 +1299,113 @@ def test_source_slot_exchange_selects_deepest_complete_interleaved_group(tmp_pat
         np.testing.assert_array_equal(rows[6:10], expected)
         assert tier.stats()["active_key_ref_count"] == 0
     finally:
+        tier.shutdown()
+
+
+def test_source_slot_exchange_preserves_payloads_for_reordered_cpu_slots(
+    tmp_path,
+):
+    rows = np.zeros((10, 96), dtype=np.uint8)
+    incoming = [_key(120), _key(121)]
+    token_keys = [incoming[1], incoming[0]]
+    victims = [_key(122), _key(123)]
+    payloads = {
+        incoming[0]: np.full(rows.shape[1], 0x17, dtype=np.uint8),
+        incoming[1]: np.full(rows.shape[1], 0xE3, dtype=np.uint8),
+    }
+    rows[0] = payloads[incoming[0]]
+    rows[1] = payloads[incoming[1]]
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(tmp_path, rows, capacity_bytes=4 * slot_size)
+
+    primary = SimpleNamespace()
+    primary.prepare_read = lambda _keys, _context: SimpleNamespace(
+        block_ids=np.asarray([2, 3], dtype=np.int64)
+    )
+    primary.complete_read = lambda _keys, _context: None
+    primary.complete_write = lambda _keys, _context, _success: None
+
+    allocated = [incoming[0], incoming[1]]
+    cpu_block_ids = [5, 7]
+
+    def reserve_promotion_exact(_keys, _context, offer):
+        assert list(_keys) == token_keys
+        assert offer.victim_keys == tuple(victims)
+        return SimpleNamespace(
+            keys_to_store=allocated,
+            store_spec=SimpleNamespace(
+                block_ids=np.asarray(cpu_block_ids, dtype=np.int64)
+            ),
+            evicted_keys=list(victims),
+        )
+
+    primary.reserve_promotion_exact = reserve_promotion_exact
+
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager.primary_tier = primary
+    manager.secondary_tiers = [tier]
+    manager._saver_metrics = _RecordingMetrics()
+    manager._saver_hash_block_size = 16
+    manager._promotion_plans = {}
+    manager._promotion_reserved_refs = {}
+    manager._promotion_job_tokens = {}
+    manager._promotion_key_jobs = {}
+    manager._promotion_scans = {}
+    manager._promotion_bypass = set()
+    manager._external_lookup_position_bases = {}
+    manager._direct_ready_prefix_positions = {}
+    manager._transfer_jobs = {}
+    manager._job_id_counter = 0
+    manager._backing_block_bytes = rows.shape[1]
+
+    context = ReqContext("reordered-payload")
+    scan = SimpleNamespace(
+        req_context=context,
+        keys=token_keys,
+        logical_position_base=0,
+        initial_prefill=True,
+    )
+    offer = PromotionSourceSlotOffer(
+        victim_keys=tuple(victims),
+        exchange_keys=tuple(victims),
+        initial_safe_blocks=0,
+    )
+    try:
+        tier.submit_store(_job(1, incoming, [0, 1]))
+        assert _finished(tier, 1).success
+
+        manager._start_source_slot_exchange(
+            scan,
+            prefix_keys=set(token_keys),
+            ready_keys=[],
+            load_keys=token_keys,
+            missing_by_tier={tier: token_keys},
+            dependencies={},
+            offer=offer,
+            now_ns=1,
+        )
+        deadline = time.monotonic() + 3
+        while manager._transfer_jobs and time.monotonic() < deadline:
+            manager._process_finished_jobs()
+            time.sleep(0.005)
+        assert manager._transfer_jobs == {}
+
+        np.testing.assert_array_equal(rows[5], payloads[incoming[0]])
+        np.testing.assert_array_equal(rows[7], payloads[incoming[1]])
+        assert not tier.lookup(incoming[0], ReqContext("source-consumed"))
+        assert not tier.lookup(incoming[1], ReqContext("source-consumed"))
+        assert tier.lookup(victims[0], ReqContext("victim-published"))
+        assert tier.lookup(victims[1], ReqContext("victim-published"))
+
+        tier.submit_store(_job(3, incoming, [5, 7]))
+        assert _finished(tier, 3).success
+        rows[8:10].fill(0)
+        tier.submit_load(_job(4, incoming, [8, 9]))
+        assert _finished(tier, 4).success
+        np.testing.assert_array_equal(rows[8], payloads[incoming[0]])
+        np.testing.assert_array_equal(rows[9], payloads[incoming[1]])
+    finally:
+        manager._release_promotion_plan(context.req_id, "test_cleanup")
         tier.shutdown()
 
 

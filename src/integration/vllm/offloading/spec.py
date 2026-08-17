@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 import torch
 from vllm.v1.kv_offload.base import (
@@ -16,13 +17,33 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 
-from .ssd_tier import SAVERSSDSecondaryTier
-from .manager import SAVERPrimaryTierOffloadingManager
-from .manager import SAVERTieringOffloadingManager
+from ..preemption import create_request_preemption_policy
+from .manager import SAVERPrimaryTierOffloadingManager, SAVERTieringOffloadingManager
 from .metrics import OffloadMetrics
 from .policy import SAVERPolicyCoordinator
+from .ssd_tier import SAVERSSDSecondaryTier, ssd_backing_capacity_bytes
 
 logger = logging.getLogger(__name__)
+
+
+def _create_saver_mmap_region(
+    *,
+    instance_id: str,
+    num_blocks: int,
+    rank: int | None,
+    kv_bytes_per_block: int,
+    cpu_page_size: int,
+) -> SharedOffloadRegion:
+    """Create SAVER's CPU region without eager tmpfs page population."""
+    return SharedOffloadRegion(
+        instance_id=instance_id,
+        num_blocks=num_blocks,
+        rank=rank,
+        kv_bytes_per_block=kv_bytes_per_block,
+        cpu_page_size=cpu_page_size,
+        populate_write=False,
+    )
+
 
 class SAVEROffloadingSpec(CPUOffloadingSpec):
     """CPU primary tier plus SAVER's SSD staging and promotion paths."""
@@ -34,14 +55,30 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self._manager: OffloadingManager | None = None
         self._scheduler_mmap: SharedOffloadRegion | None = None
         self._worker_handlers: Any | None = None
+        self._worker_metrics: OffloadMetrics | None = None
         self.active_kv_streaming = bool(
             self.extra_config.get("active_kv_streaming", False)
         )
         self.active_kv_scratch_blocks = int(
-            self.extra_config.get("active_kv_scratch_blocks", 64)
+            self.extra_config.get(
+                "active_kv_scratch_blocks",
+                64 if self.active_kv_streaming else 0,
+            )
         )
+        self.prefix_closure_mode = str(
+            self.extra_config.get("prefix_closure_mode", "off")
+        ).lower()
+        if self.prefix_closure_mode not in {"off", "online"}:
+            raise ValueError("prefix_closure_mode must be off or online")
+        self.request_preemption_policy = str(
+            self.extra_config.get("request_preemption_policy", "native")
+        ).lower()
         if self.active_kv_streaming and self.active_kv_scratch_blocks != 64:
             raise ValueError("active_kv_scratch_blocks must be 64")
+        if not self.active_kv_streaming and self.active_kv_scratch_blocks != 0:
+            raise ValueError(
+                "active_kv_scratch_blocks must be 0 when streaming is disabled"
+            )
         if self.num_blocks < 1:
             raise ValueError("cpu_bytes_to_use cannot hold one complete KV block")
 
@@ -50,6 +87,13 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.ssd_last_copy_admission = bool(
             self.extra_config.get("ssd_last_copy_admission", False)
         )
+        self.promotion_destructive_threshold_blocks = int(
+            self.extra_config.get("promotion_destructive_threshold_blocks", 0)
+        )
+        if self.promotion_destructive_threshold_blocks < 0:
+            raise ValueError(
+                "promotion_destructive_threshold_blocks cannot be negative"
+            )
         if self.ssd_bytes < 0:
             raise ValueError("ssd_bytes_to_use cannot be negative")
         if self.eviction_policy != "lru":
@@ -57,6 +101,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(
             self.extra_config.get("policy_mode", "chain")
         ).lower()
+        self.regret2_hot_path_profiling = bool(
+            self.extra_config.get("regret2_hot_path_profiling", False)
+        )
         if self.policy_mode not in {"chain", "lru", "regret2"}:
             raise ValueError("policy_mode must be chain, lru or regret2")
         self.promotion_max_owners = int(
@@ -116,7 +163,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             "store_probation_tokens"
         )
         if isinstance(raw_store_probation_tokens, bool):
-            raise ValueError("store_probation_tokens must be positive")
+            raise TypeError("store_probation_tokens must be an integer")
         self.store_probation_requested_tokens = (
             None
             if raw_store_probation_tokens is None
@@ -175,9 +222,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     and self.ssd_backing_mode == "deferred"
                 )
                 else 1
-            )
+        )
         if isinstance(raw_frontier_growth_factor, bool):
-            raise ValueError("store_frontier_growth_factor must be positive")
+            raise TypeError("store_frontier_growth_factor must be an integer")
         self.store_frontier_growth_factor = int(raw_frontier_growth_factor)
         if self.store_frontier_growth_factor <= 0:
             raise ValueError("store_frontier_growth_factor must be positive")
@@ -213,7 +260,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         if self._manager is not None:
             return self._manager
 
-        mmap_region = SharedOffloadRegion(
+        mmap_region = _create_saver_mmap_region(
             instance_id=self.vllm_config.instance_id,
             num_blocks=self.num_blocks,
             rank=None,
@@ -243,6 +290,12 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_probation_tokens=self.store_probation_tokens,
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
+            regret2_hot_path_profiling=self.regret2_hot_path_profiling,
+            prefix_closure_mode=self.prefix_closure_mode,
+            logical_group_bytes=(
+                self.kv_bytes_per_offloaded_block
+                * len(self.kv_cache_config.kv_cache_groups)
+            ),
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,
@@ -263,7 +316,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     self,
                     primary.get_kv_memoryview(),
                     root_dir=self.ssd_root,
-                    capacity_bytes=self.ssd_bytes,
+                    capacity_bytes=ssd_backing_capacity_bytes(
+                        self.ssd_bytes,
+                        self.kv_bytes_per_offloaded_block,
+                    ),
                     n_read_threads=int(self.extra_config.get("ssd_read_threads", 0)),
                     n_write_threads=int(self.extra_config.get("ssd_write_threads", 0)),
                     max_pending_jobs=(
@@ -309,7 +365,13 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             ssd_last_copy_admission_enabled=last_copy_enabled,
+            promotion_destructive_threshold_blocks=(
+                self.promotion_destructive_threshold_blocks
+            ),
             coordinator=coordinator,
+            request_preemption_policy=create_request_preemption_policy(
+                self.request_preemption_policy
+            ),
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "
@@ -337,7 +399,16 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
 
     def create_handlers(self, kv_caches: CanonicalKVCaches) -> CpuGpuOffloadingHandlers:
         rank = torch.accelerator.current_device_index()
-        mmap_region = SharedOffloadRegion(
+        world_size = int(self.vllm_config.parallel_config.world_size)
+        self._worker_metrics = OffloadMetrics(
+            str(self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
+            str(self.extra_config.get("metrics_run_id", "unscoped")),
+            f"worker-r{rank}",
+            process_role="worker",
+            process_rank=rank,
+            process_world_size=world_size,
+        )
+        mmap_region = _create_saver_mmap_region(
             instance_id=self.vllm_config.instance_id,
             num_blocks=self.num_blocks,
             rank=rank,

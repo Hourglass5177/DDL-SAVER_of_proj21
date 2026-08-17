@@ -1,63 +1,43 @@
-# DDL-SAVER 当前状态（2026-08-12）
+# DDL-SAVER 当前状态（2026-08-18）
 
-## 已完成且不重做
+本页是动态状态唯一来源；历史过程交给 Git，不在这里重复维护。
 
-当前冻结候选为：
+## 已完成
 
-`last-copy deterministic placement -> per-tier Regret2 residual learning`
+- 正式策略冻结为 GPU/CPU/SSD 三级数据面 + last-copy + `LRU + reuse_prefix` 双专家 Regret2；第三专家与 `reuse_recency` 不进入正式 arm。
+- 8 个主流业务场景已经使用 progressive-capacity 长 trace 完成 SAVER、native GPU-only、vLLM APC 主矩阵；每场 800 requests、560 scored requests。
+- 当前主矩阵获得 29/32 条合格结果：SAVER 8/8、native 8/8、vLLM APC 8/8、LMCache 5/8。
+- LMCache 0.4.7 只应用了公开、最小、透明的 local-disk 竞态补丁；Multi-turn RAG、Long chat、Mixed Production 的 LMCache 失败保留为 N/A，没有修改其内部实现或把失败请求算入收益。
+- vLLM 0.23 的 `native` arm 已修复为显式关闭 APC；输出 probe 已改为按实际测得缓存边界建立 GPU reference，避免 cache miss 被误判成输出错误。
+- 抢占专项数据已纳入 README、PPT 与图表：集合规划总重算 `7811 → 6445 tokens`，相对 native 降低 `17.5%`，抢占次数 `7 → 5`；Agent `4460 → 2149 tokens`。
+- README、答辩 PPT、录制讲解稿、最终汇总 JSON 和 9 张图表已经生成。
 
-- last-copy 与 source-slot 先处理确定性的三级所有权和迁移事务。
-- Regret2 在 GPU、CPU、SSD 分别让 LRU 与 reuse-prefix 两个专家竞争，只选择释放单位相同、完整且
-  可立即终结的计划；实际应用后等待 request clean finish 提交反馈，abort 丢弃。
-- `lru` 是公平基线，`chain` 是冻结的历史学习对照。二者保持 vLLM 原生 GPU LRU。
-- `regret2` 仅在单 KV-group 模式注册有界 GPU APC hook；hybrid 模型保持原生路径。
-- active-KV 是独立数据面能力；FP8 是固定表示。两者的收益均不得计入 Regret2 策略增量。
+## 正式主矩阵摘要
 
-旧 GPU soft-retention、observation-only chain、局部 rank、second-touch、direct SSD→GPU、各类
-active-KV 常驻/协同变体及失败的 placement 公式已经退役。原因和精确过程由 Git 保存，不重做旧矩阵，
-不靠追加 seed、rate、阈值或同一动作空间内的微调复活。
+结果文件为 `experiments/final-matrix-summary.json`，图表在 `figures/final-matrix/`。倍率以同场景 GPU-only vLLM APC 为分母，严格按连续通过命中、吞吐和 mean TTFT 资格条件计算；没有通过完整容量窗口的场景显示 N/A，不跨场景平均。
 
-## 冻结证据
+| 场景 | SAVER 跨请求倍率 | SAVER 命中 | SAVER 吞吐 tok/s | vLLM APC 命中 | native 命中 |
+|---|---:|---:|---:|---:|---:|
+| LongDoc | 2.138× | 74.70% | 5355.0 | 28.38% | 0.00% |
+| Multi-doc RAG | N/A | 30.33% | 4005.6 | 15.51% | 0.00% |
+| Multi-turn RAG | N/A | 45.42% | 8117.9 | 39.76% | 0.00% |
+| Long chat | N/A | 44.36% | 8011.1 | 59.19% | 0.00% |
+| Tool Agent | N/A | 51.19% | 6055.6 | 32.30% | 0.00% |
+| Coding Agent | 2.200× | 67.45% | 3462.2 | 10.70% | 0.00% |
+| Shared prefix | N/A | 78.87% | 7090.0 | 72.96% | 0.00% |
+| Mixed | N/A | 48.73% | 6249.1 | 44.12% | 0.00% |
 
-正式固定点为 Qwen3-4B、FP8/Triton、3 RPS、32 output tokens、16-token block、GPU/CPU/SSD=
-`160/192/224` blocks。`regret2-long-480` 含 64 个会话、10 个连续 48 请求窗口；前 2 个 warmup，
-后 8 个评分，累计完整逻辑工作集为 `768/832/1088/1344/1344 blocks`。
+独立单请求 active-KV 容量为 `287/159 = 1.805×`，不与跨请求倍率相乘。
 
-| run | 评分窗口 continuous physical | 全 trace continuous physical | request throughput | mean/P95 TTFT |
-|---|---:|---:|---:|---:|
-| LRU | `40,960/89,088` | `44,032/95,232` | `2.997461 req/s` | `53.010/102.615 ms` |
-| frozen chain | `36,864/89,088` | `39,936/95,232` | `3.000501 req/s` | `40.295/55.346 ms` |
-| regret2 | `48,896/89,088` | `52,064/95,232` | `2.998284 req/s` | `58.564/101.962 ms` |
-| regret2 repeat | `48,864/89,088` | `52,032/95,232` | `2.998776 req/s` | `56.826/97.263 ms` |
+## 当前唯一收尾任务
 
-- repeat 相对 LRU 为 `+7,904 tokens / +19.296%`，相对 frozen chain 为
-  `+12,000 tokens / +32.552%`；全 trace 相对 LRU 为 `+18.169%`。
-- repeat 吞吐为 LRU 的 `100.044%`，mean/P95 TTFT 为 `107.198%/94.784%`，通过
-  `95%/110%/120%` guardrail。
-- 四个 run 均 `480/480` 成功，physical 与 tier 资格有效。chain 与两次 Regret2 的动态
-  `any_external` 探针证明真实 CPU/SSD 完整 load 的 192-token 边界与同服务 GPU reference 一致。
-- 首轮 Regret2 有 563 次专家分歧选择并全部应用；GPU/CPU 都实际选择过两种专家，反馈均来自 clean finish。
-- 最终 Release 为 `277 passed`，compileall 与 `git diff --check` 通过。
+1. 等 Cloud-1/Cloud-3 的两个护栏 arm 结束并读取结果；护栏只用于检查纯管理开销，不改动主矩阵结论。
+2. 运行一次本地 Release 级最小检查：`tests/test_saver`、compileall、PPT 重开、图表/路径检查与 `git diff --check`。
+3. 提交 gzy，检查 `AGENTS.md`/`CLAUDE.md` 仍存在且逐字一致，然后按用户授权合并 `gzy → develop → main` 并推送。
 
-原始工件保留在云端 `/root/autodl-tmp/regret2-formal-20260812` 的 `bundle/`、`runs/` 和 `release/`；
-它们未镜像到本 checkout。每个可交接 run 目录包含 `result.json`、`requests.jsonl`、`events/`、
-`server.log` 和必要的输出探针。
+## 证据边界
 
-## 其他已闭合能力
-
-- last-copy pairwise 192 点把全 trace 连续物理 prefix 从 `16,896` 提高到 `24,576`（`+45.45%`）；
-  这是确定性放置收益，不是在线学习收益。
-- service-qualified working-set lower bound 为 `>=378/132=2.863636x`；C576 的
-  `>=4.363636x` 未通过绝对 goodput，不得写成服务能力。
-- active-KV 在固定 footprint 下把完整 parent-chain 请求从 159 页扩到 287 页，得到
-  `>=1.805031x` lower bound；GPU oracle 的额外资源不计入候选，也不与策略收益相乘。
-- 旧 chain 六场景矩阵已有五个正确性合格点正收益或非退化；突发多租户点因输出 oracle 失败为 N/A。
-
-命中率只用物理 token counter；TTFT/E2E 是服务延迟，不冒充 KV 访问延迟。多模型、多硬件、统一官方
-benchmark 与任意最大上下文尚无证据。
-
-## 当前唯一任务、下一步与停止条件
-
-当前没有获批的性能冲刺。仓库文档与分支收敛完成后保持冻结；heldout、容量搜索、800 请求扩展、
-`M_working-set`、goodput 边界和新矩阵都必须获得新的书面 Go 才能运行。若未来启动冲刺，只选择一个
-瓶颈、一个主指标、一个固定点、一个 baseline 和一个 guardrail；无预设最小收益立即停止。
+- 当前主矩阵是单模型、单卡 RTX 5090D、固定 tier geometry 的比赛实验，不把它表述成通用生产结论。
+- native 是显式关闭 APC 的 GPU-only 基线；vLLM APC 是显式开启原生 APC 的容量分母。
+- 外部访问延迟只有在真实 CPU/SSD 到 GPU load 遥测可比时报告；不可比系统写 N/A。
+- 命中只使用完整 payload、真实物理 load 与连续前缀计数；失败请求、目录、策略事件和文件数不算命中。
