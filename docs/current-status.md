@@ -984,3 +984,16 @@ mean TTFT 退化 `6.30%`；RSS、CPU、write、GPU 分别降低 `2.61%/5.74%/6.8
 preemption 均为 38。逐窗口差为 `+12.01/+5.21/+13.44/+12.50/-5.92pp`，最终 w06 仍是后续优化线索。
 两臂 dispatch lag mean 仅差 0.221ms、p95 基本相同，旧客户端闭环已消失。下一步在同一版本运行 Shared-prefix
 新 LRU/Regret2 A/B；因 arrival 语义已改变，不继承旧 Shared LRU。
+
+Shared-prefix 新 LRU 完成 800/800 请求且 formal physical/tier/barrier/quiescence/process 均通过，但动态目标的
+1488-token external 输出与 GPU reference 不同，五阶段 isolation 又未能重建外层来源，故资格失败并停止。
+`max_model_len=1535` 来自该场景的 1503 prompt + 32 output，是正确 profile，不应套用 Multi-doc 的 1439。
+
+事件对账发现 93-block isolation prime 触发 deferred store frontier：首 64 blocks accepted，后 29 blocks 以
+`outside_store_frontier` 拒绝；单请求 prime 无法完整物化长边界。现为 tiering manager 实现 quiescent external
+reset：释放 promotion/load/transfer 引用，关闭并按原配置重建 run-scoped SSD，清空 CPU policy/coordinator 与
+请求状态；GPU 仍由 vLLM native reset。runner 在 formal metrics 快照后使用 `reset_external=true`，并将 external
+与 reference prime 都改为同 salt 累计增长链；93 blocks 为 64+29，两步分别等待现有 native quiescence barrier。
+isolation 工件直接收敛到 prime step 数组，不保留旧单 prime 格式，strict source/boundary/output 资格不放宽。
+相关 manager/runner 聚焦回归为 `88 passed, 2 warnings`。下一步只重跑受影响的 Shared LRU；其完整合格后才运行
+同版本 Regret2。

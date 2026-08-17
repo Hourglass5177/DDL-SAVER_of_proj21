@@ -4,6 +4,7 @@ import asyncio
 import json
 import socket
 import sys
+import urllib.request
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ from src.runtime.native_runner import (
     _completion,
     _ensure_server_port_free,
     _model_for_request,
+    _reset_prefix_cache,
     build_output_qualification,
     compare_outputs,
     evaluate_tier_pressure_qualification,
@@ -51,6 +53,32 @@ def test_native_runner_rejects_an_already_listening_server_port() -> None:
     _ensure_server_port_free("127.0.0.1", unused_port)
 
 
+def test_external_prefix_reset_uses_connector_reset_query(monkeypatch) -> None:
+    calls = []
+
+    class _Response:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+
+        def read(self): return b"true"
+
+    def fake_urlopen(request, timeout):
+        calls.append((request.full_url, timeout))
+        return _Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    args = Namespace(
+        host="127.0.0.1",
+        port=8000,
+        request_timeout=3.0,
+    )
+
+    assert _reset_prefix_cache(args, reset_external=True) is True
+    assert calls == [
+        ("http://127.0.0.1:8000/reset_prefix_cache?reset_external=true", 3.0)
+    ]
+
+
 class _CharacterTokenizer:
     name_or_path = "character-tokenizer"
     vocab_size = 256
@@ -58,6 +86,10 @@ class _CharacterTokenizer:
     def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
         del add_special_tokens
         return [ord(character) for character in text]
+
+
+async def _no_quiescence_wait(_request_id: str, _started_ns: int) -> dict:
+    return {}
 
 
 def test_lcp_verification_uses_complete_token_blocks():
@@ -484,7 +516,7 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: events.append("reset") or True,
+        lambda _args, **_kwargs: events.append("reset") or True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -637,7 +669,7 @@ def test_same_server_probe_stops_when_gpu_reset_returns_false(monkeypatch) -> No
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: False,
+        lambda _args, **_kwargs: False,
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._completion", unexpected_completion
@@ -751,7 +783,12 @@ def test_inherited_gpu_oracle_uses_real_target_and_active_terminal(
     assert probe_run["reference_target"] == oracle_target
     assert "reference_rows" not in probe_run
     assert asyncio.run(
-        run_output_isolation(args, [request], probe_run)
+        run_output_isolation(
+            args,
+            [request],
+            probe_run,
+            wait_for_quiescence=_no_quiescence_wait,
+        )
     ) is None
 
     saver = {
@@ -869,7 +906,7 @@ def test_inactive_active_context_probe_primes_parent_boundary(
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: True,
+        lambda _args, **_kwargs: True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -971,7 +1008,7 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: resets.append(True) or True,
+        lambda _args, **_kwargs: resets.append(True) or True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -1031,7 +1068,12 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
         ],
     }
     isolation = asyncio.run(
-        run_output_isolation(args, [request], probe_run)
+        run_output_isolation(
+            args,
+            [request],
+            probe_run,
+            wait_for_quiescence=_no_quiescence_wait,
+        )
     )
 
     assert resets == [True, True]
@@ -1061,6 +1103,155 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
     assert isolation["filler_prompt_tokens"] == [1024, 1024, 512]
     assert len(isolation["fillers"]) == 3
 
+
+def test_output_isolation_grows_large_prime_and_waits_for_store(
+    monkeypatch,
+) -> None:
+    calls = []
+    resets = []
+    waited = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        request_id = str(request["request_id"])
+        if "prime-0" in request_id or "filler" in request_id:
+            cached_tokens = 0
+        elif "prime-1" in request_id:
+            cached_tokens = 1024
+        else:
+            cached_tokens = 1488
+        return {
+            "request_id": request_id,
+            "success": True,
+            "error": "",
+            "text": "same-output",
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
+            "cached_tokens": cached_tokens,
+        }
+
+    async def wait_for_quiescence(request_id, started_ns):
+        waited.append((request_id, started_ns))
+        return {}
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    def fake_reset(_args, **kwargs):
+        resets.append(dict(kwargs))
+        return True
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, _prompt: list(range(1503)),
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        fake_reset,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(
+            ClientTimeout=lambda **_kwargs: None,
+            ClientSession=lambda **_kwargs: _ClientSession(),
+        ),
+    )
+    args = Namespace(
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+        gpu_blocks=160,
+        block_size=16,
+        max_model_len=1535,
+    )
+    request = {
+        "request_id": "shared-target",
+        "phase": "recall",
+        "prompt": "target",
+        "prompt_tokens": 1503,
+        "output_tokens": 32,
+    }
+    probe_run = {
+        "target_request_id": "shared-target",
+        "expected_source": "ssd_promotion",
+            "measured_target": {
+                "request_id": "shared-target",
+                "success": True,
+            "text": "measured-output",
+            "prompt_tokens": 1503,
+            "output_tokens": 32,
+            "cached_tokens": 1488,
+        },
+        "reference_rows": [
+            {
+                "success": True,
+                "text": "reference-output",
+                "prompt_tokens": 1503,
+                "output_tokens": 32,
+                "cached_tokens": 0,
+            },
+            {
+                "success": True,
+                "text": "reference-output",
+                "prompt_tokens": 1503,
+                "output_tokens": 32,
+                "cached_tokens": 1488,
+            },
+        ],
+    }
+
+    isolation = asyncio.run(
+        run_output_isolation(
+            args,
+            [request],
+            probe_run,
+            wait_for_quiescence=wait_for_quiescence,
+        )
+    )
+
+    assert isolation["prime_block_counts"] == [64, 29]
+    assert isolation["prime_prompt_tokens"] == [1024, 1488]
+    assert isolation["filler_block_counts"] == [64, 64, 32]
+    assert [call["prompt_tokens"] for call in calls] == [
+        1024,
+        1488,
+        1024,
+        1024,
+        512,
+        1503,
+        1024,
+        1488,
+        1503,
+    ]
+    assert [row["cached_tokens"] for row in isolation["external_prime_steps"]] == [
+        0,
+        1024,
+    ]
+    assert [row["cached_tokens"] for row in isolation["reference_prime_steps"]] == [
+        0,
+        1024,
+    ]
+    assert resets == [{"reset_external": True}, {}]
+    assert [request_id for request_id, _started in waited] == [
+        call["request_id"] for call in calls
+    ]
+    assert (
+        calls[0]["cache_salt"]
+        == calls[1]["cache_salt"]
+        == calls[5]["cache_salt"]
+    )
+    assert (
+        calls[6]["cache_salt"]
+        == calls[7]["cache_salt"]
+        == calls[8]["cache_salt"]
+    )
+
     saver_metrics = {
         "external_gpu_loads": {
             "valid": True,
@@ -1070,8 +1261,8 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
                     [(0, "cpu_primary")],
                 ),
                 _signature(
-                    "cmpl-probe-external-recall-one-recall-one-0-server",
-                    [(position, "ssd_promotion") for position in range(13)],
+                    "probe-external-shared-target-shared-target",
+                    [(position, "ssd_promotion") for position in range(93)],
                 ),
             ],
         }
@@ -1083,7 +1274,7 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
     assert qualified["observed_external_sources"] == ["ssd_promotion"]
     assert qualified["observed_external_positions"][
         isolation["external_row"]["request_id"]
-    ] == list(range(13))
+    ] == list(range(93))
     assert qualified["observed_prime_sources"] == []
     assert qualified["observed_reference_sources"] == []
     assert qualified["boundary_qualified"] is True
@@ -1094,7 +1285,7 @@ def test_output_isolation_uses_measured_boundary_for_text_mismatch(
         {
             "output_probe": {
                 "required": True,
-                "expected_source": "cpu_primary",
+                "expected_source": "any_reused",
             }
         },
         probe_run,
@@ -1128,15 +1319,18 @@ def test_output_isolation_requires_complete_external_positions(
         "expected_cached_tokens": 32,
         "block_tokens": 16,
         "expected_cached_blocks": 2,
+        "prime_prompt_tokens": [32],
         "filler_prompt_tokens": [32],
         "measured_target": {**row, "request_id": "target"},
-        "external_prime": {
-            "request_id": "external-prime",
-            "success": True,
-            "prompt_tokens": 32,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "external_prime_steps": [
+            {
+                "request_id": "external-prime",
+                "success": True,
+                "prompt_tokens": 32,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "fillers": [
             {
                 "request_id": "filler",
@@ -1147,13 +1341,15 @@ def test_output_isolation_requires_complete_external_positions(
             }
         ],
         "external_row": {**row, "request_id": "external"},
-        "reference_prime": {
-            "request_id": "reference-prime",
-            "success": True,
-            "prompt_tokens": 32,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "reference_prime_steps": [
+            {
+                "request_id": "reference-prime",
+                "success": True,
+                "prompt_tokens": 32,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "gpu_reference": {**row, "request_id": "gpu-reference"},
     }
     signature = _signature(
@@ -1209,7 +1405,7 @@ def test_output_isolation_accepts_gpu_local_measured_boundary(
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: True,
+        lambda _args, **_kwargs: True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -1228,7 +1424,7 @@ def test_output_isolation_accepts_gpu_local_measured_boundary(
         model_path=Path("model"),
         gpu_blocks=4,
         block_size=16,
-        max_model_len=65,
+        max_model_len=979,
     )
     request = {
         "request_id": "tool-target",
@@ -1269,7 +1465,12 @@ def test_output_isolation_accepts_gpu_local_measured_boundary(
         ],
     }
     isolation = asyncio.run(
-        run_output_isolation(args, [request], probe_run)
+        run_output_isolation(
+            args,
+            [request],
+            probe_run,
+            wait_for_quiescence=_no_quiescence_wait,
+        )
     )
 
     assert [call["prompt_tokens"] for call in calls] == [192, 64, 977, 192, 977]
@@ -1359,19 +1560,22 @@ def test_gpu_local_output_isolation_rejects_target_mismatch(failure) -> None:
             "expected_cached_tokens": 192,
             "block_tokens": 16,
             "expected_cached_blocks": 12,
+            "prime_prompt_tokens": [192],
             "measured_target": measured_target,
             "external_row": {
                 **reference,
                 "request_id": "external",
                 "cached_tokens": 0,
             },
-            "external_prime": {
-                "request_id": "prime",
-                "success": True,
-                "prompt_tokens": 192,
-                "output_tokens": 1,
-                "cached_tokens": 0,
-            },
+            "external_prime_steps": [
+                {
+                    "request_id": "prime",
+                    "success": True,
+                    "prompt_tokens": 192,
+                    "output_tokens": 1,
+                    "cached_tokens": 0,
+                }
+            ],
             "fillers": [
                 {
                     "request_id": "filler",
@@ -1381,13 +1585,15 @@ def test_gpu_local_output_isolation_rejects_target_mismatch(failure) -> None:
                     "cached_tokens": 0,
                 }
             ],
-            "reference_prime": {
-                "request_id": "reference-prime",
-                "success": True,
-                "prompt_tokens": 192,
-                "output_tokens": 1,
-                "cached_tokens": 0,
-            },
+            "reference_prime_steps": [
+                {
+                    "request_id": "reference-prime",
+                    "success": True,
+                    "prompt_tokens": 192,
+                    "output_tokens": 1,
+                    "cached_tokens": 0,
+                }
+            ],
             "filler_prompt_tokens": [64],
             "gpu_reference": reference,
         },
@@ -1435,7 +1641,7 @@ def test_output_isolation_uses_target_boundary_for_independent_root(
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: True,
+        lambda _args, **_kwargs: True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -1454,7 +1660,7 @@ def test_output_isolation_uses_target_boundary_for_independent_root(
         model_path=Path("model"),
         gpu_blocks=4,
         block_size=16,
-        max_model_len=49,
+        max_model_len=131,
     )
     request = {
         "request_id": "independent",
@@ -1488,24 +1694,24 @@ def test_output_isolation_uses_target_boundary_for_independent_root(
                     },
                 ],
             },
+            wait_for_quiescence=_no_quiescence_wait,
         )
     )
 
     assert isolation is not None
     assert isolation["root_request_id"] == "independent"
     assert isolation["expected_cached_tokens"] == 128
-    assert [call["prompt_tokens"] for call in calls] == [128, 48, 16, 129, 128, 129]
+    assert [call["prompt_tokens"] for call in calls] == [128, 64, 129, 128, 129]
     assert [call["prompt"] for call in calls] == [
         list(range(128)),
-        list(range(48)),
-        list(range(48, 64)),
+        list(range(64)),
         list(range(129)),
         list(range(128)),
         list(range(129)),
     ]
-    assert len({call["cache_salt"] for call in calls}) == 4
-    assert calls[0]["cache_salt"] == calls[3]["cache_salt"]
-    assert calls[4]["cache_salt"] == calls[5]["cache_salt"]
+    assert len({call["cache_salt"] for call in calls}) == 3
+    assert calls[0]["cache_salt"] == calls[2]["cache_salt"]
+    assert calls[3]["cache_salt"] == calls[4]["cache_salt"]
 
 
 def test_output_isolation_replays_target_then_gpu_reference(
@@ -1542,7 +1748,7 @@ def test_output_isolation_replays_target_then_gpu_reference(
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: resets.append(True) or True,
+        lambda _args, **_kwargs: resets.append(True) or True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -1561,7 +1767,7 @@ def test_output_isolation_replays_target_then_gpu_reference(
         model_path=Path("model"),
         gpu_blocks=4,
         block_size=16,
-        max_model_len=49,
+        max_model_len=66,
     )
     requests = [
         {
@@ -1614,23 +1820,23 @@ def test_output_isolation_replays_target_then_gpu_reference(
                     },
                 ],
             },
+            wait_for_quiescence=_no_quiescence_wait,
         )
     )
     assert resets == [True, True]
-    assert len(calls) == 6
+    assert len(calls) == 5
     assert [call["prompt"] for call in calls] == [
         list(range(48)),
-        list(range(48)),
-        list(range(48, 64)),
+        list(range(64)),
         list(range(64)),
         list(range(48)),
         list(range(64)),
     ]
-    assert [call["prompt_tokens"] for call in calls] == [48, 48, 16, 64, 48, 64]
-    assert [call["output_tokens"] for call in calls] == [1, 1, 1, 2, 1, 2]
-    assert calls[0]["cache_salt"] == calls[3]["cache_salt"]
-    assert calls[4]["cache_salt"] == calls[5]["cache_salt"]
-    assert len({calls[index]["cache_salt"] for index in (0, 1, 2, 4)}) == 4
+    assert [call["prompt_tokens"] for call in calls] == [48, 64, 64, 48, 64]
+    assert [call["output_tokens"] for call in calls] == [1, 1, 2, 1, 2]
+    assert calls[0]["cache_salt"] == calls[2]["cache_salt"]
+    assert calls[3]["cache_salt"] == calls[4]["cache_salt"]
+    assert len({calls[index]["cache_salt"] for index in (0, 1, 3)}) == 3
     assert isolation["root_request_id"] == "B09"
     assert isolation["expected_cached_tokens"] == 48
 
@@ -1725,11 +1931,11 @@ def test_output_isolation_stops_on_failed_request(
     monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
     monkeypatch.setattr(
         "src.runtime.native_runner._prompt_token_ids",
-        lambda _model_path, _prompt: list(range(64)),
+        lambda _model_path, _prompt: list(range(16)),
     )
     monkeypatch.setattr(
         "src.runtime.native_runner._reset_gpu_prefix_cache",
-        lambda _args: resets.append(True) or True,
+        lambda _args, **_kwargs: resets.append(True) or True,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -1754,8 +1960,8 @@ def test_output_isolation_stops_on_failed_request(
         "request_id": "target",
         "phase": "recall",
         "prompt": "target",
-        "prompt_tokens": 64,
-        "output_tokens": 2,
+        "prompt_tokens": 16,
+        "output_tokens": 1,
     }
     isolation = asyncio.run(
         run_output_isolation(
@@ -1767,12 +1973,13 @@ def test_output_isolation_stops_on_failed_request(
                 "measured_target": {
                     "success": True,
                     "text": "measured",
-                    "prompt_tokens": 64,
-                    "output_tokens": 2,
-                    "cached_tokens": 32,
+                    "prompt_tokens": 16,
+                    "output_tokens": 1,
+                    "cached_tokens": 16,
                 },
                 "reference_rows": [{"text": "reference"}, {"text": "reference"}],
             },
+            wait_for_quiescence=_no_quiescence_wait,
         )
     )
 
@@ -1814,14 +2021,17 @@ def test_output_isolation_rejects_text_or_boundary_divergence(
         "expected_cached_tokens": 208,
         "block_tokens": 16,
         "expected_cached_blocks": 13,
+        "prime_prompt_tokens": [208],
         "external_row": {**row, "request_id": "external"},
-        "external_prime": {
-            "request_id": "prime",
-            "success": True,
-            "prompt_tokens": 208,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "external_prime_steps": [
+            {
+                "request_id": "prime",
+                "success": True,
+                "prompt_tokens": 208,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "fillers": [
             {
                 "request_id": "filler",
@@ -1831,13 +2041,15 @@ def test_output_isolation_rejects_text_or_boundary_divergence(
                 "cached_tokens": 0,
             }
         ],
-        "reference_prime": {
-            "request_id": "reference-prime",
-            "success": True,
-            "prompt_tokens": 208,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "reference_prime_steps": [
+            {
+                "request_id": "reference-prime",
+                "success": True,
+                "prompt_tokens": 208,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "filler_prompt_tokens": [64],
         "gpu_reference": {**row, "request_id": "reference", field: value},
     }
@@ -1873,14 +2085,17 @@ def test_output_isolation_requires_valid_source_telemetry() -> None:
         "expected_cached_tokens": 48,
         "block_tokens": 16,
         "expected_cached_blocks": 3,
+        "prime_prompt_tokens": [48],
         "external_row": {**row, "request_id": "external"},
-        "external_prime": {
-            "request_id": "prime",
-            "success": True,
-            "prompt_tokens": 48,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "external_prime_steps": [
+            {
+                "request_id": "prime",
+                "success": True,
+                "prompt_tokens": 48,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "fillers": [
             {
                 "request_id": "filler",
@@ -1890,13 +2105,15 @@ def test_output_isolation_requires_valid_source_telemetry() -> None:
                 "cached_tokens": 0,
             }
         ],
-        "reference_prime": {
-            "request_id": "reference-prime",
-            "success": True,
-            "prompt_tokens": 48,
-            "output_tokens": 1,
-            "cached_tokens": 0,
-        },
+        "reference_prime_steps": [
+            {
+                "request_id": "reference-prime",
+                "success": True,
+                "prompt_tokens": 48,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+            }
+        ],
         "filler_prompt_tokens": [64],
         "gpu_reference": {**row, "request_id": "reference"},
     }

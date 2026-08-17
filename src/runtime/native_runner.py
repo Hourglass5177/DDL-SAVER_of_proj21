@@ -709,9 +709,22 @@ async def run_output_probe(
     }
 
 
-def _reset_gpu_prefix_cache(args: argparse.Namespace) -> bool:
+def _reset_gpu_prefix_cache(
+    args: argparse.Namespace,
+    *,
+    reset_external: bool = False,
+) -> bool:
+    return _reset_prefix_cache(args, reset_external=reset_external)
+
+
+def _reset_prefix_cache(
+    args: argparse.Namespace,
+    *,
+    reset_external: bool,
+) -> bool:
+    suffix = "?reset_external=true" if reset_external else ""
     request = urllib.request.Request(
-        f"http://{args.host}:{args.port}/reset_prefix_cache",
+        f"http://{args.host}:{args.port}/reset_prefix_cache{suffix}",
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=args.request_timeout) as response:
@@ -731,10 +744,73 @@ def _reset_gpu_prefix_cache(args: argparse.Namespace) -> bool:
     return False
 
 
+async def wait_for_native_request_quiescence(
+    proc: subprocess.Popen,
+    metrics_dir: Path,
+    run_id: str,
+    request_id: str,
+    aggregate: Callable[..., dict[str, Any]],
+    *,
+    scored_request_ids: set[str],
+    expected_worker_world_size: int,
+    started_ns: int,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Wait for one probe terminal and a newer zero-work barrier."""
+    deadline = time.monotonic() + timeout_s
+    canonical_ids = {str(request_id)}
+    while True:
+        if proc.poll() is not None:
+            raise RuntimeError("vLLM exited before the probe quiescence barrier")
+        summary = aggregate(
+            metrics_dir,
+            run_id,
+            expected_recovery_scored_request_ids=scored_request_ids,
+            expected_worker_world_size=expected_worker_world_size,
+        )
+        terminal = summary.get("native_request_terminals", {})
+        terminal_ids = terminal.get("request_ids", []) if isinstance(terminal, dict) else []
+        request_seen = any(
+            resolve_canonical_request_id(str(raw_id), canonical_ids) == request_id
+            for raw_id in terminal_ids
+        )
+        quiescence = summary.get("native_run_quiescence", {})
+        quiescence_timestamp = (
+            quiescence.get("last_timestamp_ns")
+            if isinstance(quiescence, dict)
+            else None
+        )
+        terminal_timestamp = (
+            terminal.get("last_timestamp_ns")
+            if isinstance(terminal, dict)
+            else None
+        )
+        if (
+            request_seen
+            and isinstance(quiescence, dict)
+            and quiescence.get("valid") is True
+            and isinstance(quiescence_timestamp, int)
+            and quiescence_timestamp >= started_ns
+            and (
+                not isinstance(terminal_timestamp, int)
+                or quiescence_timestamp >= terminal_timestamp
+            )
+        ):
+            return summary
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "probe native quiescence barrier timed out: "
+                f"request_id={request_id!r}, request_seen={request_seen}"
+            )
+        await asyncio.sleep(0.05)
+
+
 async def run_output_isolation(
     args: argparse.Namespace,
     requests: list[dict[str, Any]],
     probe_run: dict[str, Any] | None,
+    *,
+    wait_for_quiescence: Callable[[str, int], Any],
 ) -> dict[str, Any] | None:
     """Isolate text mismatches or a same-shape cached-boundary mismatch."""
     if not isinstance(probe_run, dict):
@@ -786,6 +862,18 @@ async def run_output_isolation(
         64,
         (int(args.max_model_len) - 1) // int(args.block_size),
     )
+    prime_block_counts = []
+    remaining_prime_blocks = expected_cached_blocks
+    while remaining_prime_blocks:
+        prime_blocks = min(64, remaining_prime_blocks)
+        prime_block_counts.append(prime_blocks)
+        remaining_prime_blocks -= prime_blocks
+    prime_prompt_tokens = []
+    accumulated_prime_blocks = 0
+    for prime_blocks in prime_block_counts:
+        accumulated_prime_blocks += prime_blocks
+        prime_prompt_tokens.append(accumulated_prime_blocks * block_tokens)
+
     filler_block_counts = []
     remaining_filler_blocks = int(args.gpu_blocks)
     while remaining_filler_blocks:
@@ -818,16 +906,35 @@ async def run_output_isolation(
         )
         fillers.append(filler)
 
-    external_prime = dict(target)
-    external_prime.update(
-        {
-            "request_id": f"probe-external-prime-{target_id}-{root_id}",
-            "prompt": target_token_ids[:target_cache_boundary],
-            "prompt_tokens": target_cache_boundary,
-            "output_tokens": 1,
-            "cache_salt": external_salt,
-        }
-    )
+    external_prime_steps = []
+    reference_prime_steps = []
+    for index, prompt_tokens in enumerate(prime_prompt_tokens):
+        external_prime = dict(target)
+        external_prime.update(
+            {
+                "request_id": (
+                    f"probe-external-prime-{index}-{target_id}-{root_id}"
+                ),
+                "prompt": target_token_ids[:prompt_tokens],
+                "prompt_tokens": prompt_tokens,
+                "output_tokens": 1,
+                "cache_salt": external_salt,
+            }
+        )
+        external_prime_steps.append(external_prime)
+        reference_prime = dict(target)
+        reference_prime.update(
+            {
+                "request_id": (
+                    f"probe-reference-prime-{index}-{target_id}-{root_id}"
+                ),
+                "prompt": target_token_ids[:prompt_tokens],
+                "prompt_tokens": prompt_tokens,
+                "output_tokens": 1,
+                "cache_salt": reference_salt,
+            }
+        )
+        reference_prime_steps.append(reference_prime)
     external = dict(target)
     external.update(
         {
@@ -835,16 +942,6 @@ async def run_output_isolation(
             "prompt": target_token_ids,
             "prompt_tokens": len(target_token_ids),
             "cache_salt": external_salt,
-        }
-    )
-    reference_prime = dict(target)
-    reference_prime.update(
-        {
-            "request_id": f"probe-reference-prime-{target_id}-{root_id}",
-            "prompt": target_token_ids[:target_cache_boundary],
-            "prompt_tokens": target_cache_boundary,
-            "output_tokens": 1,
-            "cache_salt": reference_salt,
         }
     )
     gpu_reference = dict(target)
@@ -868,39 +965,69 @@ async def run_output_isolation(
             "expected_cached_tokens": target_cache_boundary,
             "block_tokens": block_tokens,
             "expected_cached_blocks": expected_cached_blocks,
+            "external_reset": True,
+            "prime_block_counts": prime_block_counts,
+            "prime_prompt_tokens": prime_prompt_tokens,
             "filler_block_counts": filler_block_counts,
             "filler_prompt_tokens": filler_prompt_tokens,
             "measured_target": dict(measured),
-            "external_prime": rows.get("external_prime", {}),
+            "external_prime_steps": rows.get("external_prime_steps", []),
             "fillers": rows.get("fillers", []),
             "external_row": rows.get("external", {}),
-            "reference_prime": rows.get("reference_prime", {}),
+            "reference_prime_steps": rows.get("reference_prime_steps", []),
             "gpu_reference": rows.get("gpu_reference", {}),
         }
         if error is not None:
             isolation["error"] = error
         return isolation
 
+    isolation_requests = (
+        *external_prime_steps,
+        *fillers,
+        external,
+        *reference_prime_steps,
+        gpu_reference,
+    )
+    if any(
+        int(item["prompt_tokens"]) + int(item["output_tokens"])
+        > int(args.max_model_len)
+        for item in isolation_requests
+    ):
+        return result("output_isolation_request_exceeds_max_model_len")
+
     try:
-        reset_succeeded = _reset_gpu_prefix_cache(args)
+        reset_succeeded = _reset_gpu_prefix_cache(args, reset_external=True)
     except OSError as exc:
-        return result(f"gpu_prefix_cache_reset_failed: {type(exc).__name__}: {exc}")
+        return result(
+            f"external_cache_reset_failed: {type(exc).__name__}: {exc}"
+        )
     if reset_succeeded is not True:
-        return result("gpu_prefix_cache_reset_failed")
+        return result("external_cache_reset_failed")
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        row = await _completion(
-            session,
-            url=f"http://{args.host}:{args.port}/v1/completions",
-            model=model,
-            request=external_prime,
-        )
-        rows["external_prime"] = row
-        if not row["success"]:
-            return result("external_isolation_request_failed")
+        rows["external_prime_steps"] = []
+        for prime_step in external_prime_steps:
+            started_ns = time.time_ns()
+            row = await _completion(
+                session,
+                url=f"http://{args.host}:{args.port}/v1/completions",
+                model=model,
+                request=prime_step,
+            )
+            rows["external_prime_steps"].append(row)
+            if not row["success"]:
+                return result("external_isolation_request_failed")
+            try:
+                await wait_for_quiescence(row["request_id"], started_ns)
+            except Exception as exc:  # noqa: BLE001
+                return result(
+                    "external_isolation_quiescence_failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
 
         rows["fillers"] = []
         for filler in fillers:
+            started_ns = time.time_ns()
             row = await _completion(
                 session,
                 url=f"http://{args.host}:{args.port}/v1/completions",
@@ -910,7 +1037,15 @@ async def run_output_isolation(
             rows["fillers"].append(row)
             if not row["success"]:
                 return result("external_isolation_request_failed")
+            try:
+                await wait_for_quiescence(row["request_id"], started_ns)
+            except Exception as exc:  # noqa: BLE001
+                return result(
+                    "external_isolation_quiescence_failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
 
+        started_ns = time.time_ns()
         row = await _completion(
             session,
             url=f"http://{args.host}:{args.port}/v1/completions",
@@ -920,6 +1055,13 @@ async def run_output_isolation(
         rows["external"] = row
         if not row["success"]:
             return result("external_isolation_request_failed")
+        try:
+            await wait_for_quiescence(row["request_id"], started_ns)
+        except Exception as exc:  # noqa: BLE001
+            return result(
+                "external_isolation_quiescence_failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
 
         try:
             reset_succeeded = _reset_gpu_prefix_cache(args)
@@ -928,19 +1070,42 @@ async def run_output_isolation(
         if reset_succeeded is not True:
             return result("gpu_prefix_cache_reset_failed")
 
-        for role, item in (
-            ("reference_prime", reference_prime),
-            ("gpu_reference", gpu_reference),
-        ):
+        rows["reference_prime_steps"] = []
+        for reference_prime in reference_prime_steps:
+            started_ns = time.time_ns()
             row = await _completion(
                 session,
                 url=f"http://{args.host}:{args.port}/v1/completions",
                 model=model,
-                request=item,
+                request=reference_prime,
             )
-            rows[role] = row
+            rows["reference_prime_steps"].append(row)
             if not row["success"]:
                 return result("gpu_reference_request_failed")
+            try:
+                await wait_for_quiescence(row["request_id"], started_ns)
+            except Exception as exc:  # noqa: BLE001
+                return result(
+                    "gpu_reference_quiescence_failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        started_ns = time.time_ns()
+        row = await _completion(
+            session,
+            url=f"http://{args.host}:{args.port}/v1/completions",
+            model=model,
+            request=gpu_reference,
+        )
+        rows["gpu_reference"] = row
+        if not row["success"]:
+            return result("gpu_reference_request_failed")
+        try:
+            await wait_for_quiescence(row["request_id"], started_ns)
+        except Exception as exc:  # noqa: BLE001
+            return result(
+                "gpu_reference_quiescence_failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
     return result()
 
 
@@ -951,23 +1116,34 @@ def qualify_output_isolation(
     """Qualify an isolation result without changing diagnostic semantics."""
     if isolation is None:
         return None
-    external_prime = isolation.get("external_prime", {})
+    external_prime_steps = isolation.get("external_prime_steps", [])
     fillers = isolation.get("fillers", [])
     external_row = isolation.get("external_row", {})
-    reference_prime = isolation.get("reference_prime", {})
+    reference_prime_steps = isolation.get("reference_prime_steps", [])
     reference = isolation.get("gpu_reference", {})
     measured_target = isolation.get("measured_target", {})
+    external_prime_steps = (
+        external_prime_steps if isinstance(external_prime_steps, list) else []
+    )
+    reference_prime_steps = (
+        reference_prime_steps
+        if isinstance(reference_prime_steps, list)
+        else []
+    )
     request_ids = {
         str(row.get("request_id") or "")
         for row in (
-            external_prime,
             external_row,
-            reference_prime,
             reference,
             measured_target,
         )
         if row.get("request_id")
     }
+    request_ids.update(
+        str(row.get("request_id") or "")
+        for row in (*external_prime_steps, *reference_prime_steps)
+        if row.get("request_id")
+    )
     request_ids.update(
         str(row.get("request_id") or "")
         for row in fillers
@@ -1002,17 +1178,21 @@ def qualify_output_isolation(
     external_sources = sources_by_request.get(
         str(external_row.get("request_id") or ""), set()
     )
-    external_prime_sources = sources_by_request.get(
-        str(external_prime.get("request_id") or ""), set()
-    )
+    external_prime_sources = set()
+    for row in external_prime_steps:
+        external_prime_sources.update(
+            sources_by_request.get(str(row.get("request_id") or ""), set())
+        )
     filler_sources = set()
     for filler in fillers:
         filler_sources.update(
             sources_by_request.get(str(filler.get("request_id") or ""), set())
         )
-    reference_prime_sources = sources_by_request.get(
-        str(reference_prime.get("request_id") or ""), set()
-    )
+    reference_prime_sources = set()
+    for row in reference_prime_steps:
+        reference_prime_sources.update(
+            sources_by_request.get(str(row.get("request_id") or ""), set())
+        )
     reference_sources = sources_by_request.get(
         str(reference.get("request_id") or ""), set()
     )
@@ -1039,10 +1219,10 @@ def qualify_output_isolation(
             positions_by_request.get(str(row.get("request_id") or ""), set())
         )
         for row in (
-            external_prime,
             *fillers,
             external_row,
-            reference_prime,
+            *external_prime_steps,
+            *reference_prime_steps,
             reference,
         )
         if row.get("request_id")
@@ -1060,15 +1240,39 @@ def qualify_output_isolation(
             for row in fillers
         )
     )
+
+    planned_prime_prompt_tokens = isolation.get("prime_prompt_tokens")
+
+    def growth_prime_qualified(steps: Any) -> bool:
+        if (
+            not isinstance(steps, list)
+            or not steps
+            or not isinstance(planned_prime_prompt_tokens, list)
+            or len(steps) != len(planned_prime_prompt_tokens)
+        ):
+            return False
+        previous_tokens = 0
+        for row, prompt_tokens in zip(
+            steps, planned_prime_prompt_tokens, strict=True
+        ):
+            if not (
+                row.get("success") is True
+                and row.get("prompt_tokens") == prompt_tokens
+                and row.get("output_tokens") == 1
+                and row.get("cached_tokens") == previous_tokens
+                and isinstance(prompt_tokens, int)
+                and prompt_tokens > 0
+                and prompt_tokens % int(isolation["block_tokens"]) == 0
+            ):
+                return False
+            previous_tokens = prompt_tokens
+        return previous_tokens == expected_cached_tokens
+
     prime_reference_qualified = (
-        external_prime.get("success") is True
+        growth_prime_qualified(external_prime_steps)
         and fillers_qualified
-        and reference_prime.get("success") is True
+        and growth_prime_qualified(reference_prime_steps)
         and reference.get("success") is True
-        and external_prime.get("cached_tokens") == 0
-        and external_prime.get("prompt_tokens") == expected_cached_tokens
-        and reference_prime.get("cached_tokens") == 0
-        and reference_prime.get("prompt_tokens") == expected_cached_tokens
         and reference.get("cached_tokens") == expected_cached_tokens
     )
     external_boundary_qualified = (
@@ -2244,8 +2448,30 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     probe_target,
                 )
             )
+
+            async def wait_for_probe_quiescence(
+                request_id: str,
+                started_ns: int,
+            ) -> dict[str, Any]:
+                return await wait_for_native_request_quiescence(
+                    proc,
+                    metrics_dir,
+                    run_id,
+                    request_id,
+                    aggregate_metrics,
+                    scored_request_ids=expected_recovery_scored_request_ids,
+                    expected_worker_world_size=profile.worker_world_size,
+                    started_ns=started_ns,
+                    timeout_s=args.request_timeout,
+                )
+
             output_isolation_run = asyncio.run(
-                run_output_isolation(args, requests, output_probe_run)
+                run_output_isolation(
+                    args,
+                    requests,
+                    output_probe_run,
+                    wait_for_quiescence=wait_for_probe_quiescence,
+                )
             )
         finally:
             if resource_sampler is not None:

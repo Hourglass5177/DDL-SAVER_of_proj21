@@ -35,6 +35,7 @@ from .policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
+from .ssd_tier import SAVERSSDSecondaryTier
 
 
 @dataclass
@@ -352,6 +353,14 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
 
     def reset_cache(self) -> None:
         super().reset_cache()
+        if self.counts is not None:
+            self.counts.clear()
+        if self.events is not None:
+            self.events.clear()
+        self._recent_store_blocks = 0
+        self._backing_burst_ewma = 0.0
+        self._backing_group_defer_signature = None
+        self._promotion_source_slot_offer = None
         if not isinstance(self._policy, SAVERAdvisoryCachePolicy):
             self._coordinator.reset()
 
@@ -2512,11 +2521,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._external_gpu_load_attributions.pop(req_id, None)
         self._maybe_record_native_run_quiescence()
 
-    def shutdown(self) -> None:
-        for req_id in tuple(self._promotion_plans):
-            self._release_promotion_plan(req_id, "shutdown")
-        for tier in self.secondary_tiers:
-            tier.shutdown()
+    def _clear_pending_load_submissions(self) -> None:
+        for pending_by_request in self._pending_load_submissions.values():
+            for pending in pending_by_request.values():
+                self.primary_tier.complete_write(
+                    pending.keys,
+                    pending.req_context,
+                    False,
+                )
+        self._pending_load_submissions.clear()
+
+    def _clear_transfer_state(self) -> None:
+        """Release manager-owned references after a tier has stopped."""
         for job_id, metadata in tuple(self._transfer_jobs.items()):
             if metadata.is_promotion:
                 token = self._promotion_job_tokens.pop(job_id, None)
@@ -2532,11 +2548,112 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         )
                     else:
                         self.primary_tier.complete_write(
-                            metadata.keys, metadata.req_context, False
+                            metadata.keys,
+                            metadata.req_context,
+                            False,
                         )
+                else:
+                    self.primary_tier.complete_write(
+                        metadata.keys,
+                        metadata.req_context,
+                        False,
+                    )
             else:
-                self.primary_tier.complete_read(metadata.keys, metadata.req_context)
+                self.primary_tier.complete_read(
+                    metadata.keys,
+                    metadata.req_context,
+                )
             self._transfer_jobs.pop(job_id, None)
+
+    @staticmethod
+    def _reopened_ssd_tier(
+        tier: SAVERSSDSecondaryTier,
+        primary_kv_view: memoryview,
+        coordinator: SAVERPolicyCoordinator,
+    ) -> SAVERSSDSecondaryTier:
+        """Reopen one run-scoped SSD tier after its existing shutdown primitive."""
+        spec = tier._offloading_spec
+        extra = getattr(spec, "extra_config", {})
+        slab_path = tier._slab_path
+        return SAVERSSDSecondaryTier(
+            spec,
+            primary_kv_view,
+            tier_type=tier.tier_type,
+            root_dir=str(slab_path.parent),
+            capacity_bytes=int(tier._capacity_bytes),
+            n_read_threads=int(extra.get("ssd_read_threads", 0)),
+            n_write_threads=int(extra.get("ssd_write_threads", 0)),
+            max_pending_read_jobs=int(tier._max_pending_read_jobs),
+            max_pending_write_jobs=int(tier._max_pending_write_jobs),
+            max_pending_write_bytes=int(tier._max_pending_write_bytes),
+            last_copy_admission_enabled=bool(
+                tier._last_copy_admission_enabled
+            ),
+            coordinator=coordinator,
+        )
+
+    def reset_cache(self) -> None:
+        """Reset CPU/SSD state while leaving GPU reset to native vLLM."""
+        for req_id in tuple(self._promotion_plans):
+            self._release_promotion_plan(req_id, "external_reset")
+        self._clear_pending_load_submissions()
+
+        old_tiers = tuple(self.secondary_tiers)
+        for tier in old_tiers:
+            if not isinstance(tier, SAVERSSDSecondaryTier):
+                raise RuntimeError("SAVER external reset requires the SAVER SSD tier")
+            tier.shutdown()
+        self._clear_transfer_state()
+
+        self.primary_tier.reset_cache()
+        self._promotion_plans.clear()
+        self._promotion_scans.clear()
+        self._external_lookup_position_bases.clear()
+        self._external_lookup_initial_prefills.clear()
+        self._external_lookup_verified_positions.clear()
+        self._external_lookup_batch_positions.clear()
+        self._direct_ready_prefix_positions.clear()
+        self._promotion_bypass.clear()
+        self._promotion_reserved_refs.clear()
+        self._promotion_job_tokens.clear()
+        self._promotion_key_jobs.clear()
+        self._external_gpu_load_attributions.clear()
+        self._external_lookup_summary = {
+            "lookups": 0,
+            "ready_blocks": 0,
+            "ready_tokens": 0,
+            "pending": 0,
+        }
+        self._job_id_counter = 0
+        self._next_promotion_flight_generation = 0
+        self._processed_jobs_this_step = False
+        self._request_level_tiers.clear()
+        self._backing_pressure_active = False
+        self._backing_pressure_episode = 0
+        self._backing_pressure_credit_blocks = 0
+        self._backing_pressure_initial_deficit = 0
+        self._backing_pressure_best_deficit = 0
+        self._backing_defer_reason = None
+        self._native_run_quiescent = False
+        if self.events is not None:
+            self.events.clear()
+
+        self.secondary_tiers = [
+            self._reopened_ssd_tier(
+                tier,
+                self.primary_tier.get_kv_memoryview(),
+                self._coordinator,
+            )
+            for tier in old_tiers
+        ]
+
+    def shutdown(self) -> None:
+        for req_id in tuple(self._promotion_plans):
+            self._release_promotion_plan(req_id, "shutdown")
+        self._clear_pending_load_submissions()
+        for tier in self.secondary_tiers:
+            tier.shutdown()
+        self._clear_transfer_state()
         self._promotion_plans.clear()
         self._promotion_scans.clear()
         self._external_lookup_position_bases.clear()

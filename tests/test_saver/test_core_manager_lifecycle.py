@@ -494,6 +494,49 @@ def _manager(primary, secondary):
     return manager
 
 
+def test_external_reset_reopens_run_scoped_ssd_and_resets_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ResetTier:
+        tier_type = "fake-ssd"
+
+        def __init__(self, offloading_spec, primary_kv_view, **kwargs):
+            self._offloading_spec = offloading_spec
+            self._primary_kv_view = primary_kv_view
+            self._slab_path = SimpleNamespace(parent="/tmp/saver-reset")
+            self._capacity_bytes = 80
+            self._max_pending_read_jobs = 2
+            self._max_pending_write_jobs = 2
+            self._max_pending_write_bytes = 80
+            self._last_copy_admission_enabled = True
+            self.kwargs = kwargs
+            self.closed = False
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(offloading_manager, "SAVERSSDSecondaryTier", _ResetTier)
+    primary, tier = _Primary(6), _ResetTier(
+        SimpleNamespace(extra_config={}),
+        object(),
+    )
+    primary.reset_calls = 0
+    primary.reset_cache = lambda: setattr(
+        primary, "reset_calls", primary.reset_calls + 1
+    )
+    primary.get_kv_memoryview = lambda: object()
+    manager = _manager(primary, tier)
+
+    manager.reset_cache()
+
+    assert tier.closed is True
+    assert primary.reset_calls == 1
+    assert len(manager.secondary_tiers) == 1
+    assert manager.secondary_tiers[0] is not tier
+    assert manager._transfer_jobs == {}
+    assert manager._pending_load_submissions == {}
+
+
 def test_cache_geometry_and_cpu_store_completion_are_exact():
     primary, tier = _Primary(6), _Secondary([])
     manager = _manager(primary, tier)
