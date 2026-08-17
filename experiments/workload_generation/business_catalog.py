@@ -248,7 +248,7 @@ WORKING_SET_SWEEP_REGISTRY: Mapping[
 if not set(WORKING_SET_ANCHOR_REGISTRY).issubset(WORKING_SET_SWEEP_REGISTRY):
     raise ValueError("every fixed working-set anchor must be a capacity sweep point")
 
-_TRACE_REQUEST_COUNTS = (160, 800, 1600, 2400, 3000)
+_TRACE_REQUEST_COUNTS = (160, 400, 800, 1600, 2400, 3000)
 _PRESSURE_INTENSITIES = (0.5, 1.0, 2.0)
 _LARGE_8192_FULL_GRID_TOPOLOGIES = {
     "longdoc",

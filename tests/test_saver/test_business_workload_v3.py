@@ -120,13 +120,13 @@ def test_axes_are_an_explicit_feasibility_table_with_separate_tier_and_working_s
         "gpu", "gpu_cpu", "gpu_cpu_ssd", "overflow",
         "gpu", "gpu_cpu", "gpu_cpu_ssd", "overflow",
     ]
-    assert len(DEFAULT_AXES.feasible_selections) == 495
-    assert len(set(DEFAULT_AXES.feasible_selections)) == 495
+    assert len(DEFAULT_AXES.feasible_selections) == 594
+    assert len(set(DEFAULT_AXES.feasible_selections)) == 594
     assert sum(
         len(entry.axes.feasible_selections)
         for entry in BUSINESS_WORKLOAD_CATALOG.values()
-    ) == 5325
-    assert DEFAULT_AXES.trace_request_counts == (160, 800, 1600, 2400, 3000)
+    ) == 6390
+    assert DEFAULT_AXES.trace_request_counts == (160, 400, 800, 1600, 2400, 3000)
     assert all(
         not (
             selection.context_limit == 2048
