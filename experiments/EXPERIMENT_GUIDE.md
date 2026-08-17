@@ -10,6 +10,9 @@ business_*.py 注册表 → canonical materialize → run_business_benchmark
 正式 arm 只有 `lru`、`regret2_two`。旧 `chain`、offline replay、competition runner 已废弃并从
 活跃实现删除，历史只保留在 Git。
 
+RTX 5090D 原生运行必须先按 [`docs/reproduction.md`](../docs/reproduction.md) 选择 conda 环境内的
+CUDA 13.2 compiler；系统默认 CUDA 12.8 不能编译 FlashInfer 0.6.12 的 SM120 JIT。
+
 ## 1. 注册 workload 与矩阵
 
 查看 8+2 catalog：

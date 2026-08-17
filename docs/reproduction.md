@@ -5,6 +5,22 @@ vLLM/SAVER → raw scorecard。运行前准备 Linux/CUDA、锁定的 vLLM 0.23.
 正式 arm 只有 `lru`、`regret2_two`；旧 `chain`、offline replay、competition runner 已废弃并
 从活跃实现删除，历史只查 Git。
 
+## RTX 5090D / Blackwell 环境
+
+当前 5090D 镜像的 PyTorch 使用 CUDA 13，而系统默认 `nvcc` 仍是 CUDA 12.8。FlashInfer 0.6.12
+会用实际找到的 `nvcc` 决定 SM120 JIT 架构；CUDA 12.8 会使目标架构为空并在 warmup 失败。该镜像的
+conda 环境已经包含 CUDA 13.2 compiler，运行原生 benchmark 时应显式选择它：
+
+```bash
+export CUDA_HOME=/root/miniconda3/envs/proj21-vllm/lib/python3.12/site-packages/nvidia/cu13
+export PATH="$CUDA_HOME/bin:$PATH"
+export VLLM_USE_FLASHINFER_SAMPLER=0
+```
+
+这里关闭的只是 FlashInfer top-k/top-p sampler；attention 仍使用 vLLM 选择的 FlashAttention。
+启动前可用 `nvcc --version` 确认当前 compiler 为 CUDA 13.2。不要只设置 sampler 开关而继续使用
+系统 CUDA 12.8，因为其他 FlashInfer JIT 入口仍需要正确的 SM120 compiler。
+
 ## 物化 workload
 
 生成器的参数来自注册轴，`160` 只作 smoke，`800` 及以上才可报告：
@@ -94,7 +110,7 @@ runner 先等待每个 formal request 的 terminal event，再等待 `native_run
 `events/`；probe 只能写入隔离的 `runtime-events-after-formal-cut`，不能污染 formal 指标。`process_start` 必须
 覆盖 scheduler 与每个 worker rank，记录实际 Python、SAVER metrics/spec/manager/policy 及 vLLM
 scheduler/worker module path、role、rank、world size 与 PID。git commit/dirty、完整 argv、server/KV 配置、
-环境和工件位置直接写入结果，不生成 hash 或摘要。worker world size 从 run profile 传给 reducer。最后一个
+环境和工件位置直接写入结果，不生成额外内容标识或摘要。worker world size 从 run profile 传给 reducer。最后一个
 request 后如仍有 connector 后台工作，patched vLLM 会继续零请求 drain step；最后一个
 completion 即使直接令现有计数归零，也由 one-shot latch 强制执行一次完整 manager drain，
 不会提前结束 scheduler。scorecard 从输入 requests、输出 `requests.jsonl`、events 和
