@@ -10,18 +10,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-SYSTEMS = ("saver", "lmcache", "native", "vllm_apc")
+SYSTEMS = ("saver", "lmcache", "vllm_apc", "native")
 LABELS = {
     "saver": "DDL-SAVER",
     "lmcache": "LMCache",
-    "native": "Native",
     "vllm_apc": "vLLM APC",
+    "native": "Native",
 }
 COLORS = {
     "saver": "#d1495b",
-    "lmcache": "#00798c",
-    "native": "#edae49",
-    "vllm_apc": "#30638e",
+    "lmcache": "#2a9d8f",
+    "vllm_apc": "#264653",
+    "native": "#a6a6a6",
 }
 
 
@@ -51,6 +51,14 @@ def _value(data: dict, scenario: str, system: str, metric: str) -> float:
     return np.nan if value is None else float(value)
 
 
+def _active_systems(data: dict, scenarios: list[str], metric: str) -> list[str]:
+    return [
+        system
+        for system in SYSTEMS
+        if any(not np.isnan(_value(data, scenario, system, metric)) for scenario in scenarios)
+    ]
+
+
 def _grouped_bars(
     data: dict,
     scenarios: list[str],
@@ -61,12 +69,14 @@ def _grouped_bars(
     scale: float = 1.0,
 ) -> None:
     x = np.arange(len(scenarios))
-    width = 0.19
+    systems = _active_systems(data, scenarios, metric)
+    width = 0.78 / max(1, len(systems))
     fig, ax = plt.subplots(figsize=(13.2, 4.8))
-    for index, system in enumerate(SYSTEMS):
+    center = (len(systems) - 1) / 2
+    for index, system in enumerate(systems):
         values = [_value(data, scenario, system, metric) * scale for scenario in scenarios]
         ax.bar(
-            x + (index - 1.5) * width,
+            x + (index - center) * width,
             values,
             width,
             label=LABELS[system],
@@ -80,7 +90,7 @@ def _grouped_bars(
     )
     ax.set_ylabel(ylabel)
     ax.set_title(title)
-    ax.legend(ncol=4, frameon=False)
+    ax.legend(ncol=len(systems), frameon=False)
     fig.tight_layout()
     fig.savefig(output, bbox_inches="tight")
     plt.close(fig)
@@ -97,12 +107,15 @@ def _resources(data: dict, scenarios: list[str], output: Path) -> None:
     width = 0.19
     fig, axes = plt.subplots(2, 2, figsize=(14, 8.2))
     for ax, (metric, title, scale) in zip(axes.flat, fields, strict=True):
-        for index, system in enumerate(SYSTEMS):
+        systems = _active_systems(data, scenarios, metric)
+        local_width = 0.78 / max(1, len(systems))
+        center = (len(systems) - 1) / 2
+        for index, system in enumerate(systems):
             values = [_value(data, scenario, system, metric) * scale for scenario in scenarios]
             ax.bar(
-                x + (index - 1.5) * width,
+                x + (index - center) * local_width,
                 values,
-                width,
+                local_width,
                 color=COLORS[system],
                 label=LABELS[system],
             )
@@ -138,9 +151,16 @@ def _progressive(data: dict, scenarios: list[str], output: Path) -> None:
     axes[0, 0].set_ylabel("Continuous physical reuse (%)")
     axes[1, 0].set_ylabel("Continuous physical reuse (%)")
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, ncol=4, frameon=False, loc="upper center")
-    fig.suptitle("Progressive pressure curves", y=1.02)
-    fig.tight_layout()
+    fig.suptitle("Progressive pressure curves", y=0.995)
+    fig.legend(
+        handles,
+        labels,
+        ncol=len(labels),
+        frameon=False,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.955),
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.89))
     fig.savefig(output, bbox_inches="tight")
     plt.close(fig)
 
@@ -221,15 +241,18 @@ def _guardrails(data: dict, scenarios: list[str], output: Path) -> None:
     width = 0.19
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.2))
     for ax, (metric, title, scale) in zip(axes.flat, fields, strict=True):
-        for index, system in enumerate(SYSTEMS):
+        systems = _active_systems(data, scenarios, metric)
+        local_width = 0.78 / max(1, len(systems))
+        center = (len(systems) - 1) / 2
+        for index, system in enumerate(systems):
             values = [
                 _value(data, scenario, system, metric) * scale
                 for scenario in scenarios
             ]
             ax.bar(
-                x + (index - 1.5) * width,
+                x + (index - center) * local_width,
                 values,
-                width,
+                local_width,
                 color=COLORS[system],
                 label=LABELS[system],
             )
@@ -255,7 +278,6 @@ def main() -> int:
     _grouped_bars(data, scenarios, "cache_hit_rate", "Continuous physical reuse (%)", "Cache hit rate by business scenario", args.output_dir / "cache-hit-rate.png", 100)
     _grouped_bars(data, scenarios, "throughput_tokens_per_second", "Tokens/s", "Total-token throughput by business scenario", args.output_dir / "throughput.png")
     _grouped_bars(data, scenarios, "mean_ttft_ms", "Milliseconds", "Mean TTFT by business scenario", args.output_dir / "mean-ttft.png")
-    _grouped_bars(data, scenarios, "external_access_latency_us", "Microseconds", "External KV access latency (N/A when unavailable)", args.output_dir / "external-access-latency.png")
     _grouped_bars(data, scenarios, "effective_context_factor", "Factor", "Cross-request effective context vs GPU-only vLLM APC", args.output_dir / "effective-context-factor.png")
     _resources(data, scenarios, args.output_dir / "resource-usage.png")
     _progressive(data, scenarios, args.output_dir / "progressive-pressure.png")

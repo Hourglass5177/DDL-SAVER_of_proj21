@@ -1,5 +1,5 @@
 {
-  "schema_version": "ddl-saver.final-business-matrix.v1",
+  "schema_version": "ddl-saver.final-business-matrix.v2",
   "scenario_order": [
     "longdoc",
     "multi-doc-rag",
@@ -17,8 +17,8 @@
   "system_order": [
     "saver",
     "lmcache",
-    "native",
-    "vllm_apc"
+    "vllm_apc",
+    "native"
   ],
   "cross_scenario_averaging": false,
   "single_request_max_effective_context_factor": 1.8050314465408805,
@@ -77,8 +77,10 @@
               "mean_ttft_ms": 64.57077333082755
             }
           ],
-          "effective_context_boundary_blocks": 342,
-          "effective_context_factor": 2.1375
+          "effective_context_factor": 2.023909758171725,
+          "effective_reusable_working_set_blocks": 410.56733877174076,
+          "service_qualified_boundary_blocks": 342,
+          "service_qualified_context_factor": 2.1375
         },
         "lmcache": {
           "status": "qualified",
@@ -130,8 +132,10 @@
               "mean_ttft_ms": 63.043310141397846
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 202.85852030409788,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -183,8 +187,10 @@
               "mean_ttft_ms": 63.73252049088478
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -236,13 +242,15 @@
               "mean_ttft_ms": 50.95609908716546
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 202.85852030409788,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 202.85852030409788,
+      "service_qualified_reference_blocks": 160
     },
     "multi-doc-rag": {
       "label": "Multi-document RAG",
@@ -298,8 +306,10 @@
               "mean_ttft_ms": 279.41869117526545
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 2.397594554113154,
+          "effective_reusable_working_set_blocks": 246.38688035780842,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
           "status": "qualified",
@@ -351,8 +361,10 @@
               "mean_ttft_ms": 395.93037811832295
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.5252225519287832,
+          "effective_reusable_working_set_blocks": 156.73827160493826,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -404,8 +416,10 @@
               "mean_ttft_ms": 326.51756076763075
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -457,13 +471,15 @@
               "mean_ttft_ms": 309.62052942357127
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 102.76419753086421,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 102.76419753086421,
+      "service_qualified_reference_blocks": 160
     },
     "multi-turn-rag": {
       "label": "Multi-turn RAG",
@@ -519,8 +535,10 @@
               "mean_ttft_ms": 2365.9357208758593
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 0.9249100661861662,
+          "effective_reusable_working_set_blocks": 414.35970965140245,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -572,8 +590,10 @@
               "mean_ttft_ms": 23788.601984073306
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -625,16 +645,22 @@
               "mean_ttft_ms": 1143.7500625020928
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 448.0,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
-          "status": "N/A"
+          "status": "N/A",
+          "effective_reusable_working_set_blocks": null,
+          "effective_context_factor": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 448.0,
+      "service_qualified_reference_blocks": 160
     },
     "long-chat": {
       "label": "Long conversation recovery",
@@ -690,8 +716,10 @@
               "mean_ttft_ms": 23838.258416040077
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 0.9323084300897315,
+          "effective_reusable_working_set_blocks": 392.30734800447595,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -743,8 +771,10 @@
               "mean_ttft_ms": 41880.23265108673
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -796,16 +826,22 @@
               "mean_ttft_ms": 1153.992847342872
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 420.7913769123783,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
-          "status": "N/A"
+          "status": "N/A",
+          "effective_reusable_working_set_blocks": null,
+          "effective_context_factor": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 420.7913769123783,
+      "service_qualified_reference_blocks": 160
     },
     "tool-agent": {
       "label": "Agent tool calling",
@@ -861,8 +897,10 @@
               "mean_ttft_ms": 303.4541205296086
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.760857488241499,
+          "effective_reusable_working_set_blocks": 421.2534586269903,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
           "status": "qualified",
@@ -914,8 +952,10 @@
               "mean_ttft_ms": 315.20862526570755
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 239.23200000000003,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -967,8 +1007,10 @@
               "mean_ttft_ms": 15657.749331566609
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -1020,13 +1062,15 @@
               "mean_ttft_ms": 260.1459939032793
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 239.23200000000003,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 239.23200000000003,
+      "service_qualified_reference_blocks": 160
     },
     "coding-repository-agent": {
       "label": "Agentic coding and repository",
@@ -1082,8 +1126,10 @@
               "mean_ttft_ms": 67.02440803249677
             }
           ],
-          "effective_context_boundary_blocks": 352,
-          "effective_context_factor": 2.2
+          "effective_context_factor": 5.552684117125112,
+          "effective_reusable_working_set_blocks": 401.8434782608696,
+          "service_qualified_boundary_blocks": 352,
+          "service_qualified_context_factor": 2.2
         },
         "lmcache": {
           "status": "qualified",
@@ -1135,8 +1181,10 @@
               "mean_ttft_ms": 82.2770289869772
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.345439491586108,
+          "effective_reusable_working_set_blocks": 97.36842105263158,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -1188,8 +1236,10 @@
               "mean_ttft_ms": 52.28933940331141
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -1241,13 +1291,15 @@
               "mean_ttft_ms": 48.480044988294445
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 72.36923076923077,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 72.36923076923077,
+      "service_qualified_reference_blocks": 160
     },
     "shared-prefix-fanout": {
       "label": "Shared-prefix fan-out",
@@ -1303,8 +1355,10 @@
               "mean_ttft_ms": 25334.441210909023
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.0379785371793897,
+          "effective_reusable_working_set_blocks": 568.1170138076293,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
           "status": "qualified",
@@ -1356,8 +1410,10 @@
               "mean_ttft_ms": 773.1921125410331
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.2160718071043441,
+          "effective_reusable_working_set_blocks": 665.5928411633109,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -1409,8 +1465,10 @@
               "mean_ttft_ms": 35254.09140399554
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -1462,13 +1520,15 @@
               "mean_ttft_ms": 766.507075395849
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 547.3302129651298,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 547.3302129651298,
+      "service_qualified_reference_blocks": 160
     },
     "mixed-production": {
       "label": "Mixed multi-tenant production",
@@ -1524,8 +1584,10 @@
               "mean_ttft_ms": 554.3039726403853
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.1057974283780734,
+          "effective_reusable_working_set_blocks": 350.1790551018298,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -1577,8 +1639,10 @@
               "mean_ttft_ms": 2579.6734877344634
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -1630,16 +1694,22 @@
               "mean_ttft_ms": 478.53181262811023
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 316.6755918536132,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
-          "status": "N/A"
+          "status": "N/A",
+          "effective_reusable_working_set_blocks": null,
+          "effective_context_factor": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 316.6755918536132,
+      "service_qualified_reference_blocks": 160
     },
     "guardrail-symmetric": {
       "label": "Symmetric LRU-friendly guardrail",
@@ -1695,8 +1765,10 @@
               "mean_ttft_ms": 312.790208734158
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.1350514336131237,
+          "effective_reusable_working_set_blocks": 199.9958049292082,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
           "status": "qualified",
@@ -1748,8 +1820,10 @@
               "mean_ttft_ms": 393.51976333806914
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": 1.0927661343820994,
+          "effective_reusable_working_set_blocks": 192.54514480408858,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "qualified",
@@ -1801,8 +1875,10 @@
               "mean_ttft_ms": 439.906621672627
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "qualified",
@@ -1854,13 +1930,15 @@
               "mean_ttft_ms": 286.52054382902054
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": 1.0,
+          "effective_reusable_working_set_blocks": 176.19977298524404,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": 176.19977298524404,
+      "service_qualified_reference_blocks": 160
     },
     "guardrail-seeded-no-reuse": {
       "label": "Seeded no-reuse guardrail",
@@ -1916,8 +1994,10 @@
               "mean_ttft_ms": 15.058826872458061
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "lmcache": {
           "status": "overhead-only",
@@ -1969,8 +2049,10 @@
               "mean_ttft_ms": 14.974821069174343
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "native": {
           "status": "overhead-only",
@@ -2022,8 +2104,10 @@
               "mean_ttft_ms": 13.461454564498531
             }
           ],
-          "effective_context_boundary_blocks": null,
-          "effective_context_factor": null
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         },
         "vllm_apc": {
           "status": "overhead-only",
@@ -2075,13 +2159,15 @@
               "mean_ttft_ms": 14.920377648539013
             }
           ],
-          "effective_context_boundary_blocks": 160,
-          "effective_context_factor": 1.0
+          "effective_context_factor": null,
+          "effective_reusable_working_set_blocks": null,
+          "service_qualified_boundary_blocks": null,
+          "service_qualified_context_factor": null
         }
       },
-      "capacity_reference_blocks": 160,
-      "capacity_reference_kind": "gpu_physical_capacity_anchor",
-      "capacity_reference": "vllm_apc"
+      "effective_context_reference": "vllm_apc",
+      "effective_context_reference_blocks": null,
+      "service_qualified_reference_blocks": 160
     }
   },
   "qualified_result_count": 33,

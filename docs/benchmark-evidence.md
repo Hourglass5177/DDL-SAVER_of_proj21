@@ -73,6 +73,11 @@ metrics/spec/manager/policy module 和 vLLM scheduler/worker module path。sched
 
 任一 raw artifact、声明路径、result payload、输入 snapshot、事件树或派生值不一致，都不能进入 scorecard。
 
+跨请求有效上下文主指标按窗口计算 `reusable WSS × continuous physical prefix reuse rate`，取每个 arm
+的最大等效可复用工作集，再除以同场景 GPU-only `vllm_apc` 的最大等效值。80% 命中、85% 吞吐和
+150% mean TTFT 只用于另行报告 `service_qualified_capacity`，不参与主倍率，也不把低于门槛但存在
+真实复用的结果改写成 N/A。
+
 ## resume
 
 矩阵 driver 按 `scenario × point × arm` 使用明确目录。resume 直接核对 plan 中的场景、容量点、arm、profile

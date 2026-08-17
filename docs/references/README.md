@@ -7,8 +7,10 @@
 
 - vLLM 0.23.0：Apache-2.0；SAVER 在 `src/integration/vllm/offloading/` 实现 SSD tier、策略
   适配和遥测。
-- LMCache：仅作为架构和数据移动设计参考，当前活跃路径不依赖 LMCache 包或其源码。许可证
-  副本保留在 `third_party/LMCache-LICENSE-Apache-2.0.txt`。
+- LMCache：初赛数据面曾抽取并适配其 pinned-memory、内存对象和多层传输机制；当前正式 SAVER
+  数据面已经重构为自研 connector、CPU primary、SSD tier、promotion 与事务遥测，活跃路径不依赖
+  LMCache 包或源码。正式对照使用官方 LMCache 0.4.7 加仓库公开的最小 local-disk 竞态补丁。
+  许可证副本保留在 `third_party/LMCache-LICENSE-Apache-2.0.txt`。
 - 论文与项目链接统一列在 [References.md](References.md)。本地 PDF 不进入仓库。
 
 第三方来源、许可证、用途和本队增量见 `third_party/README.md`。新增复制或改编内容时必须同步

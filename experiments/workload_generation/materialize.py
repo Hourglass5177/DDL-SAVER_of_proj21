@@ -604,11 +604,17 @@ def _build_business_workload_contract(
                 if sweep_point.tier_profile_id
                 == contract.selection.tier_profile_id
             ],
-            "arm_boundary_metric": "maximum_runtime_passed_reusable_blocks",
+            "arm_boundary_metric": "maximum_equivalent_reusable_working_set_blocks",
             "effective_context_extension_metric": {
                 "name": "cross_request_effective_context_extension_multiplier",
-                "numerator": "arm_maximum_runtime_passed_reusable_blocks",
-                "denominator": "same_group_lru_maximum_runtime_passed_reusable_blocks",
+                "numerator": (
+                    "arm_maximum_of_window_reusable_blocks_times_"
+                    "continuous_physical_prefix_reuse_rate"
+                ),
+                "denominator": (
+                    "same_group_vllm_apc_maximum_of_window_reusable_blocks_"
+                    "times_continuous_physical_prefix_reuse_rate"
+                ),
                 "group_by": [
                     "catalog_id",
                     "tier_profile_id",
@@ -616,7 +622,7 @@ def _build_business_workload_contract(
                     "trace_request_count",
                     "pressure_intensity",
                 ],
-                "boundary_source": "physical_runtime_store_load_telemetry",
+                "source": "physical_runtime_store_load_telemetry",
             },
             "same_point_required_across_arms": True,
             "cross_scenario_averaging_allowed": False,

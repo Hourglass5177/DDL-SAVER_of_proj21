@@ -35,8 +35,9 @@
 
 每个场景都记录同一组五个 headline 指标，不跨场景平均：
 
-1. `cross_request_effective_context`：在同一长 trace 的 progressive scored windows 中连续通过后，取 tokenizer
-   实测的最大可复用完整 prefix blocks，并给出相对 GPU-only vLLM APC 的倍率。
+1. `cross_request_effective_context`：对每个 progressive scored window 计算“tokenizer 实测可复用完整
+   prefix blocks × 连续物理前缀复用率”，取最大等效可复用工作集，并除以同场景 GPU-only vLLM APC
+   的最大等效值。该主指标不混入吞吐或 TTFT 门槛。
 2. `cache_hit_rate`：score windows 内的连续物理 prefix reuse fraction；首个物理缺口即停止。
 3. `total_token_throughput`：成功请求的 input+output token / 实测运行时长。
 4. `external_kv_access_latency`：外部 retrieval 的平均访问延迟；没有外部物理负载时为合法 N/A。
@@ -46,6 +47,10 @@
 不是可以替代上述五指标的平均分。比较只允许在同一
 `scenario × tier_profile × context_limit × trace_request_count × pressure_intensity` 组内进行；
 不同场景、不同 tier 或不同轴组合不得汇总成一个平均数。
+
+另外单独报告 `service_qualified_capacity`：连续物理复用率不低于 80%、吞吐不低于同场景 APC 的
+85%、mean TTFT 不高于 APC 的 150% 时，连续通过的最大 WSS。它用于描述服务质量约束，不能替代
+跨请求有效上下文扩展倍数，也不能把未过门槛误写成“没有扩展”。
 
 ## 容量与请求轴
 

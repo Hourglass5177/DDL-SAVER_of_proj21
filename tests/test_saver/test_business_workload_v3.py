@@ -639,10 +639,14 @@ def test_manifest_has_no_generator_execution_and_static_eligibility_is_honest():
     assert len(grid["anchors"]) == 4
     assert len(grid["sweep_points"]) == 10
     metric = grid["effective_context_extension_metric"]
-    assert metric["numerator"] == "arm_maximum_runtime_passed_reusable_blocks"
+    assert metric["numerator"] == (
+        "arm_maximum_of_window_reusable_blocks_times_"
+        "continuous_physical_prefix_reuse_rate"
+    )
     assert (
         metric["denominator"]
-        == "same_group_lru_maximum_runtime_passed_reusable_blocks"
+        == "same_group_vllm_apc_maximum_of_window_reusable_blocks_"
+        "times_continuous_physical_prefix_reuse_rate"
     )
     assert metric["group_by"] == [
         "catalog_id",

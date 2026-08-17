@@ -7,10 +7,14 @@
 - 正式策略冻结为 GPU/CPU/SSD 三级数据面 + last-copy + `LRU + reuse_prefix` 双专家 Regret2；第三专家与 `reuse_recency` 不进入正式 arm。
 - 8 个主流业务场景已经使用 progressive-capacity 长 trace 完成 SAVER、native GPU-only、vLLM APC 主矩阵；每场 800 requests、560 scored requests。
 - 当前主矩阵获得 29/32 条合格结果：SAVER 8/8、native 8/8、vLLM APC 8/8、LMCache 5/8。
-- LMCache 0.4.7 只应用了公开、最小、透明的 local-disk 竞态补丁；Multi-turn RAG、Long chat、Mixed Production 的 LMCache 失败保留为 N/A，没有修改其内部实现或把失败请求算入收益。
+- LMCache 0.4.7 只应用公开、最小、透明的 local-disk 竞态补丁；Multi-turn RAG 与 Mixed Production
+  在严苛低资源配置下失败，Long Chat 此前被前一场失败连带跳过、尚未真正执行。
 - vLLM 0.23 的 `native` arm 已修复为显式关闭 APC；输出 probe 已改为按实际测得缓存边界建立 GPU reference，避免 cache miss 被误判成输出错误。
 - 抢占专项数据已纳入 README、PPT 与图表：集合规划总重算 `7811 → 6445 tokens`，相对 native 降低 `17.5%`，抢占次数 `7 → 5`；Agent `4460 → 2149 tokens`。
-- README、答辩 PPT、录制讲解稿、最终汇总 JSON 和 10 张图表已经生成。
+- 跨请求有效上下文主指标已修正为每窗口 `reusable WSS × continuous physical prefix reuse rate` 的
+  最大值相对同场景 GPU-only vLLM APC；原80%命中/吞吐/TTFT门槛改为独立服务合格容量。
+- README、答辩 PPT、录制讲解稿、最终汇总 JSON 和 9 张图表已按新口径生成；LMCache Long Chat
+  补跑完成后还需统一刷新一次。
 
 ## 正式主矩阵摘要
 
@@ -18,14 +22,14 @@
 
 | 场景 | SAVER 跨请求倍率 | SAVER 命中 | SAVER 吞吐 tok/s | vLLM APC 命中 | native 命中 |
 |---|---:|---:|---:|---:|---:|
-| LongDoc | 2.138× | 74.70% | 5355.0 | 28.38% | 0.00% |
-| Multi-doc RAG | N/A | 30.33% | 4005.6 | 15.51% | 0.00% |
-| Multi-turn RAG | N/A | 45.42% | 8117.9 | 39.76% | 0.00% |
-| Long chat | N/A | 44.36% | 8011.1 | 59.19% | 0.00% |
-| Tool Agent | N/A | 51.19% | 6055.6 | 32.30% | 0.00% |
-| Coding Agent | 2.200× | 67.45% | 3462.2 | 10.70% | 0.00% |
-| Shared prefix | N/A | 78.87% | 7090.0 | 72.96% | 0.00% |
-| Mixed | N/A | 48.73% | 6249.1 | 44.12% | 0.00% |
+| LongDoc | 2.024× | 74.70% | 5355.0 | 28.38% | 0.00% |
+| Multi-doc RAG | 2.398× | 30.33% | 4005.6 | 15.51% | 0.00% |
+| Multi-turn RAG | 0.925× | 45.42% | 8117.9 | 39.76% | 0.00% |
+| Long chat | 0.932× | 44.36% | 8011.1 | 59.19% | 0.00% |
+| Tool Agent | 1.761× | 51.19% | 6055.6 | 32.30% | 0.00% |
+| Coding Agent | 5.553× | 67.45% | 3462.2 | 10.70% | 0.00% |
+| Shared prefix | 1.038× | 78.87% | 7090.0 | 72.96% | 0.00% |
+| Mixed | 1.106× | 48.73% | 6249.1 | 44.12% | 0.00% |
 
 ## 护栏摘要
 
@@ -38,7 +42,8 @@
 
 ## 本轮交付状态
 
-- 8+2 汇总、10 张图表、README、答辩 PPT（36 页）和录制讲解稿已经更新。
+- 8+2 汇总、9 张图表、README、答辩 PPT（42 页）和录制讲解稿已经更新；当前唯一实验任务是
+  在干净冻结版本上单独补跑 LMCache Long Chat。
 - 本轮只做了脚本编译、JSON/图表生成、PPT 重开和路径检查；完整 `tests/test_saver` 曾在此前运行中无新输出而被停止，不能声称本轮全量通过。
 - 本轮成果已按用户授权完成 gzy → develop → main 的提交、合并和推送；分支操作前后均确认 `AGENTS.md`/`CLAUDE.md` 存在、可读且逐字一致。
 

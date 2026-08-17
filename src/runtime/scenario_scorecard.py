@@ -30,8 +30,8 @@ from .benchmark_arms import (
 )
 from .system_metrics import summarize_resource_samples
 
-SCORECARD_SCHEMA_VERSION = "saver.business-scenario-scorecard.v3"
-STRATEGIES = ("saver", "lmcache", "native", "vllm_apc")
+SCORECARD_SCHEMA_VERSION = "saver.business-scenario-scorecard.v4"
+STRATEGIES = ("saver", "lmcache", "vllm_apc", "native")
 EXPECTED_SCENARIOS = (*BUSINESS_SCENARIO_IDS, *BUSINESS_GUARDRAIL_IDS)
 
 # Pre-registered capacity qualification.  The primary objective is continuous
@@ -1071,7 +1071,7 @@ def _group_scorecard(
     saver_boundary = boundaries["saver"]
     effective_boundaries = dict(boundaries)
     effective_boundaries["vllm_apc"] = apc_boundary
-    capacity = {
+    service_qualified_capacity = {
         "definition": (
             "tokenizer-measured reusable blocks at the largest continuously "
             "runtime-passed scored window in one progressive trace"
@@ -1092,12 +1092,39 @@ def _group_scorecard(
             arm: _factor(boundaries[arm], saver_boundary) for arm in STRATEGIES
         },
     }
+    equivalent_blocks: dict[str, float | None] = {}
+    for arm in STRATEGIES:
+        if reference.scenario_id == "guardrail-seeded-no-reuse" or arm == "native":
+            equivalent_blocks[arm] = None
+            continue
+        values = [
+            float(window["working_set_blocks"])
+            * float(window["cache_hit_rate"]["absolute"][arm])
+            for window in windows
+            if window["cache_hit_rate"]["absolute"].get(arm) is not None
+        ]
+        equivalent_blocks[arm] = max(values, default=None)
+    equivalent_reference = equivalent_blocks["vllm_apc"]
+    effective_context = {
+        "definition": (
+            "maximum progressive-window reusable working set multiplied by "
+            "continuous physical prefix reuse rate"
+        ),
+        "unit": "equivalent_reusable_working_set_blocks",
+        "absolute": equivalent_blocks,
+        "vllm_apc_reference_blocks": equivalent_reference,
+        "vs_vllm_apc_factor": {
+            arm: _factor(equivalent_blocks[arm], equivalent_reference)
+            for arm in STRATEGIES
+        },
+    }
     return {
         "dimensions": {
             field: reference.selection[field] for field in _GROUP_FIELDS
         },
         "capacity_axis": "progressive_scored_windows",
-        "cross_request_effective_context": capacity,
+        "cross_request_effective_context": effective_context,
+        "service_qualified_capacity": service_qualified_capacity,
         "windows": windows,
         "scored_summary": {
             "cache_hit_rate": _metric_comparison(

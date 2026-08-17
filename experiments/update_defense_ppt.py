@@ -114,6 +114,14 @@ def _available_count(summary: dict) -> tuple[int, int]:
     return saver, total
 
 
+def _factor(summary: dict, scenario: str) -> float:
+    return float(
+        summary["scenarios"][scenario]["systems"]["saver"][
+            "effective_context_factor"
+        ]
+    )
+
+
 def _find_slide(prs: Presentation, text: str):
     for slide in prs.slides:
         if any(text in getattr(shape, "text", "") for shape in slide.shapes):
@@ -135,7 +143,7 @@ def main() -> int:
     prs = Presentation(args.input)
     saver_count, total_count = _available_count(summary)
 
-    evidence = prs.slides[27]
+    evidence = _find_slide(prs, "正式实验设置与证据边界")
     _set_text(evidence.shapes[2], "正式实验设置与证据边界")
     _set_text(evidence.shapes[3], "22 · NATIVE EVALUATION")
     _set_text(evidence.shapes[7], "同模型、同 trace、同 arrival、同 GPU block geometry 的逐场景原生对照")
@@ -149,90 +157,131 @@ def main() -> int:
         _set_text(evidence.shapes[8 + index * 2], left)
         _set_text(evidence.shapes[9 + index * 2], right)
 
-    comparison = prs.slides[28]
+    comparison = _find_slide(prs, "跨请求复用与有效上下文")
     _remove_after(comparison, 7)
     _set_text(comparison.shapes[2], "跨请求复用与有效上下文")
     _set_text(comparison.shapes[3], "23 · PREFIX REUSE & CAPACITY")
     _picture(comparison, args.figures / "cache-hit-rate.png", 0.55, 1.38, 6.15, 4.85)
     _picture(comparison, args.figures / "effective-context-factor.png", 6.72, 1.38, 6.02, 4.85)
 
-    performance = prs.slides[29]
+    performance = _find_slide(prs, "吞吐量与首 Token 延迟")
     _remove_after(performance, 7)
     _set_text(performance.shapes[2], "吞吐量与首 Token 延迟")
     _set_text(performance.shapes[3], "24 · THROUGHPUT & TTFT")
     _picture(performance, args.figures / "throughput.png", 0.55, 1.38, 6.15, 4.85)
     _picture(performance, args.figures / "mean-ttft.png", 6.72, 1.38, 6.02, 4.85)
 
-    if len(prs.slides) > 31:
-        guardrail = _find_slide(prs, "退化护栏：无信息差与无复用")
-        if guardrail is None:
-            before = _find_slide(prs, "请求抢占：集合规划降低无效重算") or prs.slides[-1]
-            slide = _new_slide(prs, "退化护栏：无信息差与无复用", "27 · PERFORMANCE GUARDRAILS")
-            _picture(slide, args.figures / "guardrail-overhead.png", 1.15, 1.30, 10.9, 5.65)
-            _move_before(prs, slide, before)
-            guardrail = slide
-        for title, kicker in (
-            ("退化护栏：无信息差与无复用", "27 · PERFORMANCE GUARDRAILS"),
-            ("请求抢占：集合规划降低无效重算", "28 · PREEMPTION-AWARE SET PLANNING"),
-            ("两个有效上下文指标必须分开", "29 · EFFECTIVE CONTEXT"),
-            ("总结与展望", "30 · CONCLUSION"),
-        ):
-            slide = _find_slide(prs, title)
-            if slide is not None:
-                shape_index = 3 if title == "总结与展望" else 2
-                _set_text(slide.shapes[shape_index], kicker)
-                if title != "总结与展望" and len(slide.shapes) > 3:
-                    duplicate = slide.shapes[3]
-                    if getattr(duplicate, "text", "") == kicker:
-                        duplicate._element.getparent().remove(duplicate._element)
-        _renumber(prs)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        prs.save(args.output)
-        return 0
+    part_one = _find_slide(prs, "PART 01 / 04")
+    highlights = _find_slide(prs, "先看结果：高压力长上下文收益")
+    if highlights is None:
+        highlights = _new_slide(prs, "先看结果：高压力长上下文收益", "RESULTS FIRST · 8 BUSINESS SCENARIOS")
+        cards = (
+            ("Coding Agent", _factor(summary, "coding-repository-agent"), "仓库回访 + 日志污染 + 分支回退"),
+            ("Multi-doc RAG", _factor(summary, "multi-doc-rag"), "热 corpus 对抗冷检索污染"),
+            ("LongDoc", _factor(summary, "longdoc"), "长文档问答、摘要与版本回访"),
+            ("Tool Agent", _factor(summary, "tool-agent"), "工具等待、长输出与失败重试"),
+        )
+        for index, (name, value, note) in enumerate(cards):
+            column = index % 2
+            row = index // 2
+            x = 0.82 + column * 6.20
+            y = 1.42 + row * 2.45
+            _text(highlights, x, y, 5.48, 0.42, name, 17, MUTED, True)
+            _text(highlights, x, y + 0.46, 2.10, 0.74, f"{value:.2f}×", 31, TEAL, True)
+            _text(highlights, x + 2.05, y + 0.48, 3.40, 0.72, note, 14, INK, True)
+            _text(highlights, x, y + 1.30, 5.45, 0.42, "相对同场景 GPU-only vLLM APC 等效可复用工作集", 11, MUTED)
+        _text(highlights, 0.95, 6.25, 11.35, 0.46, "6 / 8 场景高于 APC；其余两场约 0.92–0.93×，最坏退化低于 8%", 17, INK, True, PP_ALIGN.CENTER)
+        _move_before(prs, highlights, part_one)
 
-    conclusion = prs.slides[-1]
-    additions = []
-    slide = _new_slide(prs, "外部访问延迟与资源占用", "25 · COST OF HIERARCHICAL REUSE")
-    _picture(slide, args.figures / "external-access-latency.png", 0.55, 1.35, 6.15, 4.95)
-    _picture(slide, args.figures / "resource-usage.png", 6.72, 1.35, 6.02, 4.95)
-    additions.append(slide)
+    agent = _find_slide(prs, "Agent 工作负载：SAVER 的独特优势区间")
+    if agent is None:
+        agent = _new_slide(prs, "Agent 工作负载：SAVER 的独特优势区间", "WHY AGENTIC WORKLOADS FIT SAVER")
+        _text(agent, 0.82, 1.42, 4.25, 0.48, "Agent 是多种 KV 压力的交汇点", 21, TEAL, True)
+        _text(agent, 0.82, 2.02, 4.25, 2.72, "长仓库 / 长文档\n+ 检索与工具输出\n+ 多轮历史增长\n+ 工具等待与 delayed return\n+ 失败重试、日志污染和分支回退", 18, INK)
+        _text(agent, 5.55, 1.48, 3.10, 0.52, "Coding Agent", 18, MUTED, True, PP_ALIGN.CENTER)
+        _text(agent, 5.55, 2.05, 3.10, 0.92, f"{_factor(summary, 'coding-repository-agent'):.2f}×", 38, TEAL, True, PP_ALIGN.CENTER)
+        _text(agent, 9.15, 1.48, 3.10, 0.52, "Tool Agent", 18, MUTED, True, PP_ALIGN.CENTER)
+        _text(agent, 9.15, 2.05, 3.10, 0.92, f"{_factor(summary, 'tool-agent'):.2f}×", 38, TEAL, True, PP_ALIGN.CENTER)
+        _text(agent, 5.55, 3.38, 6.70, 0.70, "跨请求等效可复用工作集", 18, INK, True, PP_ALIGN.CENTER)
+        _text(agent, 5.55, 4.35, 6.70, 0.70, "抢占集合规划：总重算量 -17.5%", 21, TEAL, True, PP_ALIGN.CENTER)
+        _text(agent, 1.05, 5.52, 11.15, 0.68, "三级数据层负责长期保留，在线策略适应热点变化，集合抢占减少资源紧张时的重复重算", 17, MUTED, True, PP_ALIGN.CENTER)
+        _move_before(prs, agent, part_one)
 
-    slide = _new_slide(prs, "压力增长曲线与在线适应", "26 · PROGRESSIVE CAPACITY TRACE")
-    _picture(slide, args.figures / "progressive-pressure.png", 0.48, 1.30, 7.38, 5.55)
-    _picture(slide, args.figures / "saver-relative-gain.png", 7.87, 1.30, 4.98, 5.55)
-    additions.append(slide)
+    resource = _find_slide(prs, "外部访问延迟与资源占用") or _find_slide(prs, "资源占用")
+    _remove_after(resource, 7)
+    for shape in resource.shapes:
+        value = getattr(shape, "text", "")
+        if "外部访问延迟与资源占用" in value:
+            _set_text(shape, "资源占用：空间收益的代价")
+        elif "25 · COST OF HIERARCHICAL REUSE" in value:
+            _set_text(shape, "25 · RESOURCE USAGE")
+    _picture(resource, args.figures / "resource-usage.png", 1.05, 1.30, 11.25, 5.65)
 
-    slide = _new_slide(prs, "退化护栏：无信息差与无复用", "27 · PERFORMANCE GUARDRAILS")
-    _picture(slide, args.figures / "guardrail-overhead.png", 1.15, 1.30, 10.9, 5.65)
-    additions.append(slide)
+    progressive = _find_slide(prs, "压力增长曲线与在线适应")
+    _remove_after(progressive, 7)
+    _picture(progressive, args.figures / "progressive-pressure.png", 0.45, 1.30, 7.55, 5.55)
+    _picture(progressive, args.figures / "saver-relative-gain.png", 8.03, 1.30, 4.82, 5.55)
 
-    slide = _new_slide(prs, "请求抢占：集合规划降低无效重算", "28 · PREEMPTION-AWARE SET PLANNING")
-    _picture(slide, args.figures / "preemption-strategy.png", 0.68, 1.36, 8.0, 5.25)
-    _text(slide, 9.0, 1.65, 3.35, 0.65, "总重算量", 16, MUTED, True)
-    _text(slide, 9.0, 2.20, 3.35, 0.70, "7811 → 6445", 28, TEAL, True)
-    _text(slide, 9.0, 3.12, 3.35, 0.65, "相对 Native 降低 17.5%", 16, INK, True)
-    _text(slide, 9.0, 4.08, 3.35, 0.65, "抢占次数", 16, MUTED, True)
-    _text(slide, 9.0, 4.62, 3.35, 0.70, "旧策略 7 → 集合规划 5", 19, INK, True)
-    _text(slide, 9.0, 5.46, 3.35, 0.66, "Agent：4460 → 2149 tokens", 16, TEAL, True)
-    additions.append(slide)
+    guardrail = _find_slide(prs, "退化护栏：无信息差与无复用")
+    _remove_after(guardrail, 7)
+    _picture(guardrail, args.figures / "guardrail-overhead.png", 1.15, 1.30, 10.9, 5.65)
 
-    slide = _new_slide(prs, "两个有效上下文指标必须分开", "29 · EFFECTIVE CONTEXT")
-    _text(slide, 0.85, 1.65, 5.65, 0.55, "跨请求有效上下文扩展倍数", 22, TEAL, True)
-    _text(slide, 0.85, 2.30, 5.65, 1.05, "同场景最大合格 reusable WSS\n÷ GPU-only vLLM APC 边界", 19, INK, True)
-    _text(slide, 0.85, 3.68, 5.65, 1.10, "Progressive trace 一次覆盖从 GPU 内\n到三级容量与 overflow 的完整压力轴", 16, MUTED)
-    _text(slide, 6.80, 1.65, 5.35, 0.55, "单请求最高有效上下文扩展倍数", 22, TEAL, True)
-    _text(slide, 6.80, 2.34, 5.35, 0.84, "287 / 159 = 1.805×", 28, INK, True)
-    _text(slide, 6.80, 3.54, 5.35, 1.22, "相对 native GPU-only 单请求容量；\n属于 active-KV 数据面能力，不与跨请求倍率相乘", 16, MUTED)
-    additions.append(slide)
+    effective = _find_slide(prs, "两个有效上下文指标必须分开")
+    _remove_after(effective, 7)
+    _text(effective, 0.85, 1.55, 5.65, 0.55, "跨请求有效上下文扩展倍数", 22, TEAL, True)
+    _text(effective, 0.85, 2.18, 5.65, 1.18, "max（窗口 reusable WSS ×\n连续物理前缀复用率）\n÷ 同场景 GPU-only vLLM APC", 18, INK, True)
+    _text(effective, 0.85, 3.72, 5.65, 1.12, "吞吐与 TTFT 独立报告；80% 命中等门槛\n只属于“服务合格容量”，不制造主指标 N/A", 15, MUTED)
+    _text(effective, 6.80, 1.55, 5.35, 0.55, "单请求最高有效上下文扩展倍数", 22, TEAL, True)
+    _text(effective, 6.80, 2.34, 5.35, 0.84, "287 / 159 = 1.805×", 28, INK, True)
+    _text(effective, 6.80, 3.54, 5.35, 1.22, "相对 native GPU-only 单请求容量；\n属于 active-KV 数据层能力，不与跨请求倍率相乘", 16, MUTED)
 
-    for slide in additions:
-        _move_before(prs, slide, conclusion)
+    architecture = _find_slide(prs, "数据层、策略层与反馈接口")
+    if architecture is None:
+        architecture = _new_slide(prs, "数据层、策略层与反馈接口", "08 · TWO-LAYER CONTROL LOOP")
+        _text(architecture, 0.78, 1.48, 5.25, 0.50, "数据层：存得下、取回来", 22, TEAL, True)
+        _text(architecture, 0.78, 2.05, 5.25, 2.15, "• vLLM-owned GPU allocator / APC\n• SAVER CPU primary 与 SSD fixed-slot tier\n• 完整 group、promotion、last-copy\n• 真实 store/load 与物理命中遥测", 17, INK)
+        _text(architecture, 7.10, 1.48, 5.05, 0.50, "策略层：决定淘汰谁", 22, TEAL, True)
+        _text(architecture, 7.10, 2.05, 5.05, 2.15, "• tier-local LRU + reuse-prefix\n• Regret2 平滑在线调整专家份额\n• 只选择完整、合法、等释放单位计划\n• 不拥有 slot，不修改 ref count", 17, INK)
+        _text(architecture, 0.95, 4.68, 11.35, 0.90, "PolicySignals  →  SAVERDecision  →  vLLM / 数据层执行  →  exact-applied feedback", 20, WHITE, True, PP_ALIGN.CENTER)
+        band = architecture.shapes[-1]
+        band.fill.solid(); band.fill.fore_color.rgb = TEAL; band.line.fill.background()
+        _text(architecture, 1.35, 5.72, 10.55, 0.60, "未来 trace、phase 标签不进入策略输入；只有真实动作结果反馈连续前缀损失与恢复成本", 15, MUTED, False, PP_ALIGN.CENTER)
+        _move_before(prs, architecture, _find_slide(prs, "整体架构与 vLLM 接入"))
 
-    _set_text(conclusion.shapes[7], "DDL-SAVER 在 vLLM 原生数据面上实现了可恢复、可学习、可复核的三级 KV Cache")
-    _set_text(conclusion.shapes[8], "数据能力\nGPU / CPU / SSD\n完整迁移与恢复")
-    _set_text(conclusion.shapes[9], "策略能力\nlast-copy + 双专家 Regret2\n在线适应")
-    _set_text(conclusion.shapes[10], "评测能力\n8+2 场景 + Progressive WSS\n真实物理事件")
-    _set_text(conclusion.shapes[11], "证据边界：单模型、单卡 5090D、固定 tier geometry；失败与 N/A 不用跨场景平均掩盖。")
+    lmcache = _find_slide(prs, "LMCache 对照：低资源压力与失败边界")
+    if lmcache is None:
+        lmcache = _new_slide(prs, "LMCache 对照：低资源压力与失败边界", "23 · BASELINE DISCLOSURE")
+        _text(lmcache, 0.82, 1.48, 5.55, 0.48, "独立基线，不是 SAVER 数据层", 21, TEAL, True)
+        _text(lmcache, 0.82, 2.06, 5.55, 1.86, "官方 LMCache 0.4.7 wheel\n+ LMCacheConnectorV1 / 256-token chunk\n+ 公开最小 local-disk race patch\n不接入 Regret2、SAVER CPU/SSD manager", 16, INK)
+        _text(lmcache, 6.92, 1.48, 5.30, 0.48, "本次是极严苛低资源配置", 21, TEAL, True)
+        _text(lmcache, 6.92, 2.06, 5.30, 2.22, "CPU ≈ 453 MiB，SSD ≈ 528 MiB，并发 32\n单个 LMCache chunk ≈ 37.7 MiB\nCPU 仅容纳约十余个 chunk\n失败保留 N/A，不计入吞吐或命中", 16, INK)
+        _text(lmcache, 0.92, 4.72, 11.32, 1.05, "Multi-turn / Mixed 暴露 pin 与 eviction 生命周期问题；Long Chat 曾被串行失败连带跳过，现改为单场独立补跑。该结论不外推到 LMCache 常规数 GiB CPU 配置。", 16, MUTED, False, PP_ALIGN.CENTER)
+        _move_before(prs, lmcache, comparison)
+
+    attribution = _find_slide(prs, "借鉴边界与本队增量")
+    if attribution is None:
+        attribution = _new_slide(prs, "借鉴边界与本队增量", "30 · ATTRIBUTION & ORIGINAL WORK")
+        _text(attribution, 0.80, 1.48, 5.45, 0.50, "参考与借鉴", 22, TEAL, True)
+        _text(attribution, 0.80, 2.08, 5.45, 2.65, "• vLLM / PagedAttention：allocator、APC、调度生命周期\n• LMCache：初赛分层数据移动原型与正式独立基线\n• LongBench、LMCache Bench、vLLM Bench：业务拓扑\n• 在线学习与异构内存相关论文：策略与分层设计参考", 16, INK)
+        _text(attribution, 6.90, 1.48, 5.40, 0.50, "本队创新与增量", 22, TEAL, True)
+        _text(attribution, 6.90, 2.08, 5.40, 2.65, "• 自研 SAVER connector、CPU primary、SSD tier 与 promotion\n• last-copy + tier-local 双专家 Regret2 闭环\n• vLLM 窄 victim hook 与请求集合抢占\n• 8+2 progressive workload、真实物理指标与统一 runner", 16, INK)
+        _text(attribution, 1.05, 5.26, 11.05, 0.68, "初赛 LMCache-derived → 当前独立 SAVER 数据层；许可证、补丁和参考资料均在仓库公开", 17, MUTED, True, PP_ALIGN.CENTER)
+        _move_before(prs, attribution, _find_slide(prs, "总结与展望"))
+
+    ai = _find_slide(prs, "AI 辅助使用说明")
+    if ai is None:
+        ai = _new_slide(prs, "AI 辅助使用说明", "31 · RESPONSIBLE AI ASSISTANCE")
+        _text(ai, 0.88, 1.48, 11.55, 1.72, "数据清理  ·  局部代码辅助  ·  论文/官方资料筛选\n辅助制图与排版  ·  实验监控与结果提取  ·  批量测试", 21, TEAL, True, PP_ALIGN.CENTER)
+        _text(ai, 1.18, 3.55, 10.90, 1.20, "AI 作为批量处理、检索和实现助手；不替代队员理解赛题、冻结参数、决定架构、采信实验或完成最终提交。", 19, INK, True, PP_ALIGN.CENTER)
+        _text(ai, 1.42, 5.16, 10.42, 0.80, "AI 产出的代码与材料进入相同的人工复核、聚焦测试和原生实验流程；无真实工件的建议不写成性能结论。", 16, MUTED, False, PP_ALIGN.CENTER)
+        _move_before(prs, ai, _find_slide(prs, "总结与展望"))
+
+    conclusion = _find_slide(prs, "总结与展望")
+    _set_text(conclusion.shapes[7], "DDL-SAVER 将自研三级数据层与在线策略层闭环连接，并公开借鉴、AI 使用和实验边界")
+    _set_text(conclusion.shapes[8], "数据层\nGPU / CPU / SSD\n完整迁移与恢复")
+    _set_text(conclusion.shapes[9], "策略层\nlast-copy + 双专家 Regret2\n在线适应")
+    _set_text(conclusion.shapes[10], "评测层\n8+2 Progressive WSS\n真实物理事件")
+    _set_text(conclusion.shapes[11], "证据边界：单模型、单卡 5090D、固定 tier geometry；失败与 N/A 不跨场景平均掩盖。")
 
     _renumber(prs)
     args.output.parent.mkdir(parents=True, exist_ok=True)

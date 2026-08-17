@@ -132,6 +132,10 @@ completion 即使直接令现有计数归零，也由 one-shot latch 强制执�
 
 ## active-KV +1 赛道
 
+跨请求有效上下文扩展倍数使用每个 progressive window 的 `reusable WSS × continuous physical prefix
+reuse rate`，取最大值并相对同场景 GPU-only `vllm_apc` 归一化。服务质量门槛形成独立的
+`service_qualified_capacity`；两者不得混用。
+
 active-KV 是独立的单请求赛道，不是 8+2 的第 11 个场景。它使用独立 workload、容量/输出 oracle 和资格
 记录；不能把 active-KV 的上下文倍数、额外 GPU scratch 或输出结果乘入 business matrix，也不能把它归因于
 Regret2。该指标相对 native GPU-only 单请求容量；当前已闭合下界为 `287/159 = 1.805031x`。

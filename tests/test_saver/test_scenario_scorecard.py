@@ -636,16 +636,22 @@ def test_complete_scorecard_reports_four_systems_on_one_progressive_axis(
     )
     capacity = group["cross_request_effective_context"]
     assert capacity["absolute"] == {
+        "saver": pytest.approx(576.0),
+        "lmcache": pytest.approx(704.0),
+        "vllm_apc": pytest.approx(704.0),
         "native": None,
-        "vllm_apc": 704,
-        "lmcache": 704,
-        "saver": 576,
     }
     assert "vs_lru_factor" not in capacity
     assert capacity["vs_vllm_apc_factor"]["vllm_apc"] == pytest.approx(1.0)
     assert capacity["vs_vllm_apc_factor"]["saver"] == pytest.approx(
         576 / 704
     )
+    assert group["service_qualified_capacity"]["absolute"] == {
+        "saver": 576,
+        "lmcache": 704,
+        "vllm_apc": 704,
+        "native": None,
+    }
 
     first_window = group["windows"][0]
     assert first_window["cache_hit_rate"]["absolute"] == {
@@ -686,11 +692,11 @@ def test_capacity_boundary_requires_continuous_pass_not_later_recovery(
     assert "continuous_prefix_reuse_below_threshold" in failed[
         "runtime_qualification"
     ]["saver"]["reasons"]
-    assert group["cross_request_effective_context"]["absolute"] == {
-        "native": None,
-        "vllm_apc": 704,
-        "lmcache": 704,
+    assert group["service_qualified_capacity"]["absolute"] == {
         "saver": 576,
+        "lmcache": 704,
+        "vllm_apc": 704,
+        "native": None,
     }
 
 

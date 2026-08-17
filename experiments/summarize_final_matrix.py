@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
-SYSTEMS = ("saver", "lmcache", "native", "vllm_apc")
+SYSTEMS = ("saver", "lmcache", "vllm_apc", "native")
 MAIN_SCENARIOS = (
     "longdoc",
     "multi-doc-rag",
@@ -42,6 +42,7 @@ def _args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, action="append", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--base-summary", type=Path)
     return parser.parse_args()
 
 
@@ -120,7 +121,9 @@ def _metric(result: dict[str, Any], arm: str) -> dict[str, Any]:
     }
 
 
-def _capacity(systems: dict[str, dict[str, Any]]) -> tuple[str | None, dict[str, int | None]]:
+def _service_qualified_capacity(
+    systems: dict[str, dict[str, Any]],
+) -> tuple[str | None, dict[str, int | None]]:
     reference = "vllm_apc" if "vllm_apc" in systems else (
         "lmcache" if "lmcache" in systems else None
     )
@@ -152,10 +155,20 @@ def _capacity(systems: dict[str, dict[str, Any]]) -> tuple[str | None, dict[str,
     return reference, boundaries
 
 
+def _equivalent_reusable_working_set(metrics: dict[str, Any]) -> float | None:
+    values = [
+        float(window["working_set_blocks"]) * float(window["cache_hit_rate"])
+        for window in metrics.get("windows", [])
+        if window.get("working_set_blocks") is not None
+        and window.get("cache_hit_rate") is not None
+    ]
+    return max(values, default=None)
+
+
 def main() -> int:
     args = _args()
     summary: dict[str, Any] = {
-        "schema_version": "ddl-saver.final-business-matrix.v1",
+        "schema_version": "ddl-saver.final-business-matrix.v2",
         "scenario_order": list(MAIN_SCENARIOS),
         "guardrail_order": list(GUARDRAILS),
         "system_order": list(SYSTEMS),
@@ -170,6 +183,14 @@ def main() -> int:
             for scenario in SCENARIOS
         },
     }
+    if args.base_summary:
+        previous = json.loads(args.base_summary.read_text(encoding="utf-8"))
+        for scenario in SCENARIOS:
+            summary["scenarios"][scenario]["systems"].update(
+                previous.get("scenarios", {})
+                .get(scenario, {})
+                .get("systems", {})
+            )
     for root in args.root:
         for path in root.rglob("result.json"):
             result = json.loads(path.read_text(encoding="utf-8"))
@@ -180,24 +201,37 @@ def main() -> int:
             summary["scenarios"][scenario]["systems"][arm] = _metric(result, arm)
     for scenario in SCENARIOS:
         systems = summary["scenarios"][scenario]["systems"]
-        reference, boundaries = _capacity(systems)
-        denominator = boundaries.get(reference) if reference else None
-        reference_kind = "measured_progressive_boundary"
-        if reference == "vllm_apc" and denominator is None:
-            denominator = systems[reference].get("gpu_capacity_blocks")
-            reference_kind = "gpu_physical_capacity_anchor"
-        summary["scenarios"][scenario]["capacity_reference_blocks"] = denominator
-        summary["scenarios"][scenario]["capacity_reference_kind"] = reference_kind
-        summary["scenarios"][scenario]["capacity_reference"] = reference
-        for system, metrics in systems.items():
-            boundary = boundaries[system]
-            effective_boundary = (
-                denominator if system == reference and boundary is None else boundary
+        reference, qualified_boundaries = _service_qualified_capacity(systems)
+        equivalent = {
+            system: (
+                None
+                if system == "native"
+                else _equivalent_reusable_working_set(metrics)
             )
-            metrics["effective_context_boundary_blocks"] = effective_boundary
+            for system, metrics in systems.items()
+        }
+        denominator = equivalent.get("vllm_apc")
+        qualified_denominator = qualified_boundaries.get(reference) if reference else None
+        if reference == "vllm_apc" and qualified_denominator is None:
+            qualified_denominator = systems[reference].get("gpu_capacity_blocks")
+        scenario_summary = summary["scenarios"][scenario]
+        scenario_summary["effective_context_reference"] = "vllm_apc"
+        scenario_summary["effective_context_reference_blocks"] = denominator
+        scenario_summary["service_qualified_reference_blocks"] = qualified_denominator
+        for system, metrics in systems.items():
+            metrics.pop("effective_context_boundary_blocks", None)
+            reusable_blocks = equivalent[system]
+            metrics["effective_reusable_working_set_blocks"] = reusable_blocks
             metrics["effective_context_factor"] = (
-                effective_boundary / denominator
-                if effective_boundary is not None and denominator
+                reusable_blocks / denominator
+                if reusable_blocks is not None and denominator
+                else None
+            )
+            qualified_boundary = qualified_boundaries[system]
+            metrics["service_qualified_boundary_blocks"] = qualified_boundary
+            metrics["service_qualified_context_factor"] = (
+                qualified_boundary / qualified_denominator
+                if qualified_boundary is not None and qualified_denominator
                 else None
             )
         for system in SYSTEMS:
