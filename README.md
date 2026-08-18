@@ -148,6 +148,14 @@ SSD 采用固定大小 slot、显式 reservation、pending bytes 与后台 job �
 
 ## 4. SAVER 在线学习策略
 
+**All you need is Regret.**
+
+三级数据层解决“缓存放在哪里、怎样完整恢复”，Regret2 解决“资源不足时应该淘汰谁”。SAVER 不预先
+假定 LRU 或复用策略永远占优，而是把两者作为长期在线专家：每次只比较同一 tier、释放容量相同的
+合法计划，根据动作真正执行后造成的连续前缀损失更新相对优势，再把优势平滑地转化为后续选择份额。
+因此策略可以在规则短周期、长文档回访、热点漂移和深层恢复成本不同的阶段之间持续调整，而不需要
+workload 标签、未来请求或离线训练。
+
 ### 4.1 last-copy：学习前的确定性基础
 
 last-copy 先解决“这一动作会不会丢失最后一个可恢复副本”这个有确定答案的问题：
@@ -164,23 +172,67 @@ last-copy 先解决“这一动作会不会丢失最后一个可恢复副本”�
 正式策略只保留两个专家：
 
 - `lru`：遵循 vLLM/当前 tier 的原生最近最少使用次序；
-- `reuse_prefix`：依据在线观察到的复用价值，优先驱逐后缀并保护连续前缀。
+- `reuse_prefix`：依据在线观察到的前缀复用价值形成 prefix-closure 计划，优先驱逐低价值后缀，避免
+  淘汰前驱后留下暂时无法利用的后继碎片。
 
-两个专家只有在释放单位相同、group 完整且动作即时合法时才进入 smooth weighted rotation。Regret2
-始终保留 LRU 曝光，不使用“正优势即 100% 接管”的二值开关。反馈按 GPU、CPU、SSD 分层维护，
-某一层的廉价恢复收益不能授权另一层破坏关键 GPU 前缀。
+候选首先经过动作等价约束：两个计划必须 group 完整、立即合法、释放单位相同，而且实际 victim 集合
+确实存在分歧。这样 Regret2 比较的是“同样释放这些空间，哪种淘汰对象更好”，而不是让某个专家通过
+少释放容量获得虚假优势。GPU 仍受 vLLM 原生有界 victim window 约束；CPU/SSD 可以利用增量 resident
+index 形成完整 group，但策略始终不拥有物理 slot 或 ref count。
 
-### 4.3 反馈闭环
+### 4.3 从遗憾到选择份额
 
-一次动作从 planned、applied、clean/abort 持续到后续访问或终结。反馈同时记录：
+每个 tier 分别维护 reuse-prefix 相对 LRU 的 paired advantage（配对优势），避免 CPU 的廉价恢复收益
+授权 GPU 做破坏关键前缀的动作。正式主损失是 `continuous_prefix_v1`：若淘汰某块导致连续可复用
+前缀在位置 `p` 截断，其后失效的完整 prefix tokens 都计入损失；这比普通“缓存里还剩多少块”更贴近
+vLLM APC 必须从开头连续命中的真实语义。恢复成本只作为次级信号，不能用少搬几个块掩盖关键前缀
+被截断。
+
+一次 clean feedback 的更新过程为：
+
+```text
+prefix advantage = normalized(loss_LRU - loss_reuse)
+cost advantage   = normalized(cost_LRU - cost_reuse)
+online signal    = prefix advantage + 0.2 × cost advantage
+expert weight    = exp(± η × signal), η = 0.5
+```
+
+优势采用 `15/16` 的指数衰减，只在本 tier 收到可信反馈时老化。热点改变后，旧阶段积累的优势会逐步
+退出；稳定热点下，新证据又会持续提高有效专家的份额。最终仲裁使用 deterministic smooth weighted
+rotation（确定性平滑加权轮转），而不是“优势为正就 100% 接管”的二值开关，因此 LRU 与 reuse-prefix
+始终保留与在线证据相称的曝光机会。
+
+### 4.4 事务反馈闭环
+
+缓存替换会改变后续系统状态，只有“计划被提出”远远不足以成为学习样本。SAVER 把一次动作拆成
+选择、真实应用和后续访问三个阶段：
+
+1. 两个专家生成计划，Regret2 选择其一；未应用的选择直接丢弃；
+2. manager 回传 exact-applied group 后建立 provisional action；动作所属请求 clean 才正式发布，
+   abort/rollback 则删除；
+3. 后续请求真正访问相关内容时，记录事实恢复和动作时可用的 fallback 反事实；反馈请求 clean 后提交，
+   abort 时重新等待下一次可信访问。
+
+反馈记录：
 
 - 动作截断的连续物理前缀 token；
 - chosen 与 counterfactual 动作的恢复来源；
 - CPU、SSD load 或 recompute 的实际成本；
-- overlap、世代失配和未发生动作。
+- overlap、逻辑世代失配和未发生动作。
 
 只有 exact-applied 且来源可信的事务进入 paired advantage；缺失信息被 censor，而不是写成零损失。
 每个 tier 只在收到本 tier 的 clean feedback 时更新一次 EWMA，从而避免全局请求时钟把稀疏证据双重衰减。
+
+### 4.5 在线适应而非静态接管
+
+Regret2 优化的是不断变化的完整运行轨迹，不宣称任何单次 reuse 动作都优于 LRU，也不把内部 advantage
+直接冒充端到端收益。它的预期行为是：低压力和证据不足时接近 LRU；稳定复用形成后逐步增加
+reuse-prefix 份额；热点漂移时通过新反馈与衰减降低旧优势；在高压力、长复用间隔下利用 CPU/SSD
+保留的前缀扩大有效工作集。
+
+为检验这种行为，正式 trace 同时包含 warmup、逐级容量压力、热点变化和 delayed return，并额外保留
+对称 LRU-friendly 与 no-reuse 两个护栏。README 报告的收益全部来自相同 trace 上的真实物理结果，
+不使用策略内部 loss 或离线回放替代缓存命中、吞吐和延迟。
 
 ## 5. Workload 与 Trace 设计
 
