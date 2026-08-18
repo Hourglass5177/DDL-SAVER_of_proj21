@@ -303,7 +303,7 @@ RTX 5090D、arrival、trace、GPU blocks、输出长度和采样配置。
 
 实验环境：4 台同配置 RTX 5090D 32GB、24 vCPU、90GB 可分配内存，Qwen3-4B、vLLM 0.23.0、
 LMCache 0.4.7、CUDA compiler 13.2、16-token vLLM block；固定逻辑容量为 GPU/CPU/SSD =
-`160/192/224` blocks，CPU/SSD字节预算约为453/528 MiB。每场800 requests，其中560个scored
+`160/192/224` blocks，CPU/SSD 字节预算约为 453/528 MB（432/504 MiB）。每场800 requests，其中560个scored
 requests，并发32；同场景四系统共享trace、arrival、输出长度和采样参数，单机内部串行执行。
 
 当前已获得29/32条主场景结果：SAVER、native与vLLM-APC的8个主场景全部闭合；LMCache的
@@ -401,7 +401,8 @@ reusable token，因此命中率和容量倍率为N/A。
 
 ### 7.5 LMCache 对照的低资源边界
 
-四系统按相同字节预算比较：LMCache 的 CPU 层约 453 MiB、local-disk 层约 528 MiB，并发为 32；
+四系统按相同字节预算比较：LMCache 的 CPU 层约 453 MB（432 MiB）、local-disk 层约 528 MB
+（504 MiB），并发为 32；
 其默认 256-token chunk 在当前模型上单块约 37.7 MiB，因此 CPU 层只能容纳约十余个 chunk。这个配置
 用于检验极低资源下的缓存能力，明显严于 LMCache 常见的数 GiB CPU 配置。Multi-turn RAG 和 Mixed
 Production 在该压力下暴露 pin/eviction 生命周期失败，保留为 N/A；失败请求不计入吞吐或命中。
@@ -436,24 +437,180 @@ SSD fixed-slot tier、promotion、last-copy 与事务遥测；实现分 tier 双
 批量测试与实验监控、结果整理、制图及文档排版。赛题理解、架构决策、参数冻结、异常采信、代码
 合并和最终材料均由队员复核。完整说明见 [`docs/ai-usage/README.md`](docs/ai-usage/README.md)。
 
-## 10. 开发历程与关键演进
+## 10. 开发历史、历程与关键演进
 
-项目经历了从初赛原型到当前正式系统的多轮重构：
+### 10.1 从初赛原型到正式系统
 
-1. **Connector 原型：** 打通 vLLM、CPU offload 与基础 KV 回填，建立真实 GPU load 语义；
-2. **三级数据面：** 引入完整 group、SSD fixed-slot、reservation、shared flight 与 promotion；
-3. **物理所有权收敛：** 删除平行 allocator 设想，让 vLLM 始终拥有 slot、ref count 与 free queue；
-4. **last-copy 事务：** 将唯一副本、source-slot 与普通 replacement 分离；
-5. **在线策略演进：** 从早期 Ghost/FTRL 与多专家探索，收敛为 LRU + reuse-prefix 双专家 Regret2；
-6. **反馈质量修复：** 建立 exact-applied、chosen/counterfactual、真实 tier 来源和 continuous-prefix 反馈；
-7. **热路径优化：** 引入 resident index、不可行计划短路、tier-local EWMA，去除重复 resident 扫描；
-8. **Workload v3：** 从机制型小 trace 重构为 8+2 业务场景与 progressive capacity 长 trace；
-9. **正式矩阵：** 在四台同配置 RTX 5090D 上比较 SAVER、LMCache、native 与 vLLM APC。
+项目没有沿着最初方案简单堆叠功能，而是围绕真实 vLLM 数据路径、在线策略和评测口径持续重构：
+
+| 阶段 | 主要工作 | 形成的认识与结果 |
+|---|---|---|
+| 1. Connector 原型 | 打通 vLLM、CPU offload 与基础 KV 回填 | 首先证明外部 KV 能真实回到 GPU，建立后续工作的物理数据面基础 |
+| 2. 三级数据层 | 加入 SSD fixed-slot、完整 group、reservation、shared flight 与 promotion | 从“保存一份文件”升级为有容量、生命周期和并发边界的三级缓存 |
+| 3. 所有权收敛 | 放弃平行 allocator，让 vLLM 始终拥有 slot、ref count 与 free queue | 避免两套物理状态失配，SAVER 只管理逻辑内容、SSD 和决策 |
+| 4. last-copy 事务 | 区分 backed/unique，增加 source-slot exchange | 在线探索之前先保证最后完整副本不会被普通替换破坏 |
+| 5. 在线策略探索 | 先后尝试 Ghost/FTRL、多专家、reuse-recency 与恢复成本专家 | 认识到专家更多不等于收益更好，最终收敛为可解释的两专家 Regret2 |
+| 6. 反馈与目标对齐 | 建立 exact-applied、clean/abort、事实/反事实来源和连续前缀损失 | 学习目标从零散块和代理成本转向真实 APC 连续前缀价值 |
+| 7. 热路径优化 | 增量 resident index、不可行计划短路、tier-local EWMA | 去除重复 resident 扫描和无收益的候选复杂化 |
+| 8. Workload v3 | 从机制型小 trace 重构为 8+2 业务场景和 progressive-capacity 长 trace | 在同一场景同时测容量、命中、吞吐、延迟和资源，并观察在线适应过程 |
+| 9. 请求抢占 | 从队尾选择扩展到低重算单请求与 CPU-backed 集合规划 | 将块级驱逐之外的请求级显存释放纳入系统优化 |
+| 10. 正式矩阵与交付 | 四台同配置 RTX 5090D，完成四系统 8+2 原生矩阵、图表和复现链 | 用真实请求、物理事件和资源采样形成可审核结论 |
 
 初赛 README 中的 Ghost+FTRL 八维评分、packed MLT、压缩矩阵和纯 out-of-tree connector 是历史探索，
 不代表当前正式路径。历史由 Git 保留，当前架构以 [`docs/design.md`](docs/design.md) 为准。
 
-## 11. 仓库结构
+### 10.2 遇到的主要问题与解决方法
+
+#### 问题一：逻辑命中不等于真实复用
+
+早期实现容易把 catalog 存在、lookup positive 或策略事件当成命中，但这些状态并不能证明 payload
+完整，更不能证明数据已经加载到 GPU。为此我们建立了 CPU-primary/SSD-promotion 的物理来源事件，
+只有完整 group 真正完成 GPU load 才计入命中；连续前缀在第一个物理缺口处停止，scorecard 再从 raw
+requests、events 与资源采样重算。这解决了“指标很好看，但数据面并未真实受益”的测量问题。
+
+#### 问题二：复制 vLLM 物理状态会导致所有权混乱
+
+如果 SAVER 自己维护另一套 allocator、ref count 或物理 block ID，状态会在异步 store/load、释放和
+取消时失配。最终设计让 vLLM 始终拥有 GPU/CPU 物理生命周期，SAVER 只把 OffloadKey 当作不透明逻辑
+身份，通过锁定版本的窄 hook 在原生合法候选中选择。这一重构减少了侵入范围，也使策略与物理执行闭合。
+
+#### 问题三：promotion 可能为了恢复新数据而覆盖唯一副本
+
+CPU 满载时，从 SSD 恢复前缀需要腾出 CPU 槽；若只按普通 LRU 处理，可能覆盖尚无其他 backing 的内容，
+造成 last-copy 丢失或 source-slot 循环依赖。我们把唯一副本保护从学习器中剥离，先执行 backing-safe
+完整组选择和 source-slot exchange，无法安全预留时回退重算，不让在线权重越过可恢复性底线。
+
+#### 问题四：反馈记账更完整，却没有转化为有效上下文
+
+只优化单块恢复成本会偏好“搬运更少”的动作，但一次靠前的缺口可能让大量后继块失去连续复用价值；
+动作时的 hypothetical fallback 若忽略实际 demotion，也会高估反事实损失。我们将正式反馈改为
+`continuous_prefix_v1`，以连续物理前缀截断为主损失、真实恢复成本为次级信号，并使用 residency epoch、
+exact-applied 与 clean/abort 事务排除未发生动作和错误世代。
+
+#### 问题五：在线仲裁一度从平滑学习退化为二值接管
+
+“优势为正就几乎全部选择 reuse 专家”会在热点切换后保留过时优势，造成长时间错误接管。我们恢复
+deterministic smooth weighted rotation，按 tier 维护 paired advantage，以 `15/16` 衰减和持续曝光
+让新阶段证据能够纠偏；同时从实验性的 reuse-recency 回到历史证据更充分的 reuse-prefix。
+
+#### 问题六：策略热路径和重复规划抬高 TTFT
+
+调度器重试会反复访问相同 resident 集合，完整扫描和无条件构造第二专家计划带来不必要开销。我们引入
+增量 resident index，在 LRU 计划已经不可行时直接短路，并按 tier 聚合反馈；没有可见收益的复杂 GPU
+快路则从最终版本撤回，避免用代码复杂度换不可重复的小波动。
+
+#### 问题七：小而对称的 trace 无法代表真实业务
+
+固定循环、等大对象和相同频率让 recency 几乎成为最优信号，也无法体现 Agent、RAG 和 delayed return。
+我们将其降为 LRU-friendly 护栏，重新构建 8 个业务场景；冷扫描、热点漂移、成本差异和 burst 作为
+正交压力注入多个场景。每条长 trace 内逐步增大工作集，一次运行得到完整压力曲线。
+
+#### 问题八：Blackwell 环境与基线实现存在现实故障
+
+RTX 5090D 上系统 CUDA 12.8 无法完成 FlashInfer SM120 JIT，我们显式选择 conda 环境中的 CUDA 13.2
+compiler；LMCache 0.4.7 local-disk 在正式压力下出现重复异步写入竞态，则只应用公开、最小、透明的
+锁定版本补丁。环境、补丁和完整命令现统一记录在 [`docs/reproduction.md`](docs/reproduction.md)。
+
+#### 问题九：原生请求抢占可能产生较多重算或超额释放
+
+队尾请求不一定是恢复代价最低的请求，释放整个请求也可能远超当前显存缺口。正式 SAVER arm 使用轻量
+SQL 单请求选择；进一步实现的 opt-in 集合规划按 shortfall 寻找 victim 组合，并考虑 CPU-ready 前缀、
+重复抢占、已计算 Token 和超额释放。专项实验将总重算量从 7811 降到 6445 Token。
+
+## 11. 应用前景与主要优势
+
+### 11.1 应用前景
+
+- **代码与工具 Agent：** 仓库文件、编译日志、工具输出、失败分支和旧约束反复进入上下文，复用间隔长且
+  热点不断变化；这是当前结果中最明显的优势区间，Coding Agent 有效工作集达到 APC 的 5.55 倍。
+- **企业知识库与多文档 RAG：** 少量热文档与大量一次性检索结果竞争 GPU，三级存储可降低冷检索污染，
+  并为跨请求文档回访提供更长保留时间。
+- **长文档分析与多轮助手：** 合同、论文、日志和会话历史超过显存工作集后，可用 CPU/SSD 保存阶段性
+  不活跃前缀，在用户延迟返回时恢复。
+- **低资源私有化部署：** 单卡工作站、边缘节点和受限云实例无法无限增加显存，SAVER 提供以普通内存和
+  本地 SSD 换取有效上下文的工程路径。
+- **多租户推理服务：** 不同租户的活跃度、上下文长度和返回间隔变化明显，在线策略比永久固定一种驱逐
+  规则更有适应潜力。
+- **系统研究与评测平台：** 8+2 workload、原生 runner、物理前缀 reducer 和 raw scorecard 可继续用于
+  比较新的驱逐、预取、压缩和异构内存方案。
+
+### 11.2 主要优势
+
+1. **容量、策略与证据形成闭环。** 不只提出一个评分公式，而是完成 GPU/CPU/SSD 的真实存取、在线选择、
+   请求抢占和物理指标重算。
+2. **KV Cache 语义感知。** 完整 group、连续 prefix、last-copy 和恢复来源直接进入数据层与反馈，不把它
+   当作普通文件缓存。
+3. **在线而非场景硬编码。** Regret2 不读取业务标签和未来 trace，在不同 tier 根据真实 clean feedback
+   调整 LRU/reuse-prefix 份额。
+4. **保留成熟系统所有权。** vLLM 继续管理 allocator、ref count 和 slot；SAVER 通过窄接口扩展，降低重写
+   调度器和内存管理器的风险。
+5. **细粒度与低资源适应。** 正式 Qwen3-4B 使用 16-token 逻辑 block，相比 LMCache 默认 256-token chunk
+   更适合本次约 453/528 MB（432/504 MiB）的极低 CPU/SSD 预算。
+6. **收益和退化同时公开。** 逐场景报告容量、命中、吞吐、TTFT 和资源，保留 N/A、对称护栏和 no-reuse
+   开销，不用跨场景平均掩盖失败。
+7. **Agent 场景潜力突出。** Coding Agent、Tool Agent、Multi-doc RAG 和 LongDoc 分别达到 5.55×、
+   1.76×、2.40× 和 2.02× 的跨请求等效工作集。
+8. **可复现、可追溯。** 环境、依赖、补丁、模型几何、CLI、原始工件与第三方边界均在仓库中明确记录。
+
+这些优势对应赛题关注的 KV Cache 感知、自适应迁移、性能提升、系统开销、创新性和工程质量；同时，
+当前支持范围尚未完全覆盖赛题提出的多模型、多框架和多种 CPU/GPU 硬件，这些差距在下一节明确说明。
+
+## 12. 不足之处与可改进点
+
+| 当前不足 | 影响 | 后续改进方向 |
+|---|---|---|
+| 单模型、单卡 RTX 5090D、固定 tier geometry | 结论不能直接泛化到其他模型、显卡和容量比例 | 增加不同 KV head/layer 结构、A/H 系列 GPU、CPU/SSD 配比和多卡实验 |
+| 依赖锁定版本 vLLM 补丁 | 尚未达到“完全无需修改框架”的理想透明集成，也有版本迁移成本 | 推动 hook 上游化，收敛为稳定插件接口并增加版本适配层 |
+| 当前只验证 NVIDIA + Intel CPU 环境 | 尚未覆盖赛题期望的 AMD GPU/CPU、国产硬件或 NVLink/HCCS | 抽象传输后端，适配 ROCm、国产异构运行时和高速互联 |
+| Multi-turn RAG 与 Long Chat 为 0.925×/0.932× | 两类增长会话尚未把额外驻留稳定转化为连续前缀收益 | 改进增长链价值传播、会话恢复调度和热点切换后的衰减速度 |
+| Long Chat 等深层恢复 TTFT 较高 | CPU/SSD 命中增加了 staging、预留和传输等待 | 做 I/O 与计算 overlap、批量 promotion、异步预取和 C++/CUDA 热路径下沉 |
+| 在线路径仍包含 Python 调度与事务记账 | 高并发下可能成为 scheduler 热路径开销 | 将 resident plan、批量反馈和关键索引下沉到更低开销实现 |
+| SSD 为 run-scoped identity codec | 不支持跨服务重启复用，也未利用压缩减少容量和带宽 | 增加稳定 namespace/restart 恢复，并从完整块 codec 边界接入可验证压缩 |
+| active-KV 只有独立冻结边界 | 尚未形成与 8+2 同等级的一键容量搜索和多模型矩阵 | 注册单请求容量轴、输出 oracle 与自动边界搜索，独立报告吞吐/延迟代价 |
+| CPU-backed 集合抢占只完成专项实验 | 17.5% 重算收益尚未进入正式 8+2 arm | 在相同 commit 和 trace 下重跑正式矩阵，测量规划开销与 SSD-ready 成本 |
+| workload 主要由生成器构造 | 业务结构可控，但与真实生产日志仍有分布差距 | 在合规脱敏前提下加入公开会话、RAG 和 Agent trace 回放 |
+| LMCache 对照使用极低容量 | 能体现受限资源边界，但不能代表其常规大内存配置 | 增加常规数 GiB geometry，分别报告低资源与常规部署结果 |
+
+## 13. 比赛收获
+
+### 13.1 对系统问题的理解
+
+我们从“给 KV Cache 增加一层存储”逐步认识到，真正困难的是所有权、异步生命周期和可复核收益：数据
+必须完整发布，最后副本必须受保护，策略计划必须闭合到真实 applied，后台任务必须排空，命中还必须
+落实为 GPU load。这个过程加深了我们对 vLLM Scheduler、PagedAttention、APC、CPU offloading 和
+异构存储协同的理解。
+
+### 13.2 对算法落地的理解
+
+在线学习理论只有与正确反馈目标结合才能产生系统收益。我们经历了多专家、恢复成本和 reuse-recency
+等探索，也经历了“反馈覆盖更完整但端到端指标反而退化”。最终学会先检查动作空间、状态所有权和测量
+合同，再调整算法；也认识到简单、可解释、能够获得持续反馈的两专家系统往往优于未经验证的复杂模型。
+
+### 13.3 对性能实验的理解
+
+逻辑回放、目录命中和小规模 micro test 都不能代替原生 GPU 实验。我们学会固定模型、trace、arrival、
+geometry 和资源，区分跨请求容量与单请求 active-KV，保留失败与 N/A，并从 raw artifacts 重算指标。
+8+2 progressive workload 的重构也让“测试是否真的覆盖目标场景”成为与代码实现同等重要的问题。
+
+### 13.4 对工程协作与开源规范的理解
+
+项目需要多人并行处理策略、数据层、抢占、实验和答辩材料。我们通过明确模块所有权、Git 分阶段提交、
+环境复现文档和结果合同减少协作冲突；同时区分 vLLM、LMCache、公开论文带来的启发与本队增量，保留
+许可证和补丁，正面回应比赛对独立完成度、创新性和可重现性的要求。
+
+### 13.5 对取舍与诚实表达的理解
+
+比赛不仅是追求一个最好看的数字。我们学会撤回没有稳定收益的复杂候选，公开两个退化场景、LMCache
+的 N/A 和当前硬件边界，也不把 active-KV、集合抢占专项或压缩设想混入 Regret2 主收益。对收益、代价、
+局限和借鉴边界的准确表达，本身也是系统研究与工程交付的重要组成部分。
+
+### 13.6 AI 辅助下的团队能力提升
+
+AI 帮助我们进行代码检索、局部实现、批量测试、论文筛选、实验监控和制图，但最终的赛题理解、架构
+决策、参数冻结、异常采信和提交仍由队员完成。团队由此积累了如何验证 AI 产出、如何用真实证据纠正
+错误建议、以及如何在时间受限的系统项目中组织自动化工具的经验。
+
+## 14. 仓库结构
 
 | 路径 | 内容 |
 |---|---|
@@ -467,9 +624,9 @@ SSD fixed-slot tier、promotion、last-copy 与事务遥测；实现分 tier 双
 | [`tests/test_saver/`](tests/test_saver/) | 策略、数据面、runner、workload 与指标测试 |
 | [`docs/`](docs/) | 设计、策略合同、证据语义、复现和动态状态 |
 
-## 12. 快速复现
+## 15. 快速复现
 
-### 12.1 实机演示前端
+### 15.1 实机演示前端
 
 录制功能演示可使用薄前端查看系统、场景和固定参数；它复用正式 `run_business_benchmark`，不另造一套
 数据路径：
@@ -503,7 +660,7 @@ python -m experiments.run_business_benchmark \
 单系统或单场景可重复指定 `--arm` 与 `--catalog`。结果目录必须位于仓库外；runner 会保存完整 argv、
 环境摘要、请求结果、物理事件、资源采样与失败诊断。
 
-## 13. 测试与证据边界
+## 16. 测试与证据边界
 
 ```bash
 python -m pytest tests/test_saver -q
@@ -517,7 +674,7 @@ git diff --check
 正式结果仍受单模型、单卡 5090D、固定 tier geometry 和 800-request trace 限制；N/A 与失败场景不会
 被跨场景平均隐藏。最新动态资格与工件位置见 [`docs/current-status.md`](docs/current-status.md)。
 
-## 14. 第三方边界
+## 17. 第三方边界
 
 - vLLM 与 LMCache 均遵循 Apache-2.0；仓库只保存锁定版本的最小补丁，不复制完整上游源码。
 - GPU allocator、ref count 与 slot 生命周期由 vLLM 保持所有权。
