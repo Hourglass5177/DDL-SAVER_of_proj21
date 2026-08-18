@@ -9,6 +9,7 @@ import pytest
 from experiments.run_business_benchmark import (
     _execute_run,
     _native_command,
+    _print_live_result,
     parse_args,
 )
 from experiments.run_business_benchmark import (
@@ -22,6 +23,36 @@ from src.runtime.business_matrix import (
 )
 
 _RUNTIME_CONTRACT = {"logical_block_bytes": 256, "git_commit": "fixture"}
+
+
+def test_live_result_is_printed_as_readable_chinese_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = {
+        "requests": {"successful": 160, "total": 160, "duration_s": 12.5},
+        "scored_requests": {"total_token_throughput": 4321.0},
+        "scored_physical_prefix_reuse": {
+            "continuous_reuse_rate": 0.75,
+            "continuous_reused_tokens": 750,
+            "eligible_tokens": 1000,
+        },
+        "request_performance": {"ttft_s": {"mean": 0.0123}},
+        "resources": {
+            "process_tree": {"cpu_cores_mean": 1.5, "rss_peak_bytes": 2 * 1024**3},
+            "gpu_process_memory": {"memory_peak_bytes": 8 * 1024**3},
+            "storage_footprint": {"allocated_peak_bytes": 512 * 1024**2},
+        },
+    }
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(result), encoding="utf-8")
+
+    _print_live_result(path)
+
+    output = capsys.readouterr().out
+    assert "SAVER 演示结果" in output
+    assert "连续物理命中率    75.00%" in output
+    assert "计分区间吞吐量    4321.0 词元/秒" in output
+    assert "平均首词元延迟    12.30 毫秒" in output
 
 
 def test_full_registered_plan_is_ten_progressive_scenarios_by_four_systems():

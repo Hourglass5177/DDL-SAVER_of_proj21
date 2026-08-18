@@ -12,10 +12,23 @@ from experiments.workload_generation.business_catalog import BUSINESS_WORKLOAD_C
 from src.runtime.benchmark_arms import BENCHMARK_ARMS
 
 SYSTEMS = {
-    "saver": "SAVER · GPU/CPU/SSD + Regret2",
-    "lmcache": "LMCache · CPU/local-disk baseline",
-    "vllm_apc": "vLLM APC · GPU-only prefix cache",
-    "native": "Native · GPU-only without APC",
+    "saver": "SAVER · 显存/内存/固态硬盘三级缓存 + Regret2 在线学习",
+    "lmcache": "LMCache · 内存/本地磁盘基线",
+    "vllm_apc": "vLLM APC · 仅显存前缀缓存",
+    "native": "原生系统 · 仅显存且关闭前缀缓存",
+}
+
+SCENARIOS = {
+    "longdoc": "长文档重复问答与摘要",
+    "multi-doc-rag": "多文档检索增强生成",
+    "multi-turn-rag": "多轮检索增强生成",
+    "long-chat": "长对话与会话恢复",
+    "tool-agent": "工具智能体",
+    "coding-repository-agent": "代码仓库智能体",
+    "shared-prefix-fanout": "共享前缀扇出",
+    "mixed-production": "多租户混合生产负载",
+    "guardrail-symmetric": "对称最近最少使用护栏",
+    "guardrail-seeded-no-reuse": "无复用开销护栏",
 }
 
 
@@ -56,7 +69,8 @@ def _show_list() -> None:
     print("  3. run --arm vllm_apc：对照 GPU-only APC")
     print("  4. run --arm native：说明纯 GPU 基线的边界")
     print("\n场景")
-    print("  " + "、".join(BUSINESS_WORKLOAD_CATALOG))
+    for catalog_id in BUSINESS_WORKLOAD_CATALOG:
+        print(f"  {catalog_id:<30} {SCENARIOS[catalog_id]}")
 
 
 def _command(args: argparse.Namespace, *, plan_only: bool) -> list[str]:
@@ -99,19 +113,22 @@ def main(argv: list[str] | None = None) -> int:
         args.max_runs = 1
         args.command = "run"
     if args.command == "plan":
-        print("演示配置（160 请求 smoke；正式结论使用 800+ 请求）")
-        print("  system:", SYSTEMS[args.arm])
-        print("  catalog:", args.catalog)
-        print("  geometry:", args.tier_profile, "block-bytes=", args.logical_block_bytes)
-        print("  context:", args.context_limit, "trace:", args.trace_request_count)
-        print("  command:", " ".join(_command(args, plan_only=True)))
+        print("演示配置（160 请求快速演示；正式结论使用 800 个以上请求）")
+        print("  系统：", SYSTEMS[args.arm])
+        print("  场景：", SCENARIOS[args.catalog], f"（{args.catalog}）")
+        print("  三级容量配置：", args.tier_profile)
+        print("  每个逻辑块字节数：", args.logical_block_bytes)
+        print("  上下文上限：", args.context_limit)
+        print("  轨迹请求数：", args.trace_request_count)
+        print("  实际命令：", " ".join(_command(args, plan_only=True)))
         return 0
     print("DDL-SAVER 实机演示启动", flush=True)
-    print("  system:", SYSTEMS[args.arm])
-    print("  scenario:", args.catalog)
-    print("  trace:", args.trace_request_count, "requests; output:", args.output_root)
+    print("  系统：", SYSTEMS[args.arm])
+    print("  场景：", SCENARIOS[args.catalog], f"（{args.catalog}）")
+    print("  请求数：", args.trace_request_count)
+    print("  输出目录：", args.output_root)
     print(
-        "  正在复用正式 runner，结果与正式 scorecard 使用同一物理命中语义。\n",
+        "  正在调用正式运行器，结果与正式评分卡使用同一物理命中语义。\n",
         flush=True,
     )
     return subprocess.call(_command(args, plan_only=False))

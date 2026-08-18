@@ -2164,7 +2164,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     from transformers import AutoTokenizer
 
     if args.live_progress:
-        print("[SAVER progress] 正在准备 tokenizer 与业务轨迹…", flush=True)
+        print("[SAVER progress] 正在准备分词器与业务轨迹…", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(
         args.model_path,
         local_files_only=True,
@@ -2695,7 +2695,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         summary["tier_pressure_qualification"] = tier_pressure
     _write_json(output_dir / "result.json", summary)
     if args.live_progress:
-        print("[SAVER progress] 演示运行完成，结果已写入 result.json", flush=True)
+        print("[SAVER progress] 演示运行完成，结果已写入 result.json（结果文件）", flush=True)
     return summary
 
 

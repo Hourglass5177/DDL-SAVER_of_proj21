@@ -59,6 +59,41 @@ def _atomic_json(path: Path, payload: Any) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _gib(value: int | float) -> str:
+    return f"{float(value) / 1024**3:.2f} GiB"
+
+
+def _print_live_result(result_path: Path) -> None:
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    requests = result["requests"]
+    scored = result["scored_requests"]
+    physical = result["scored_physical_prefix_reuse"]
+    latency = result["request_performance"]["ttft_s"]
+    resources = result["resources"]
+    process = resources["process_tree"]
+    gpu = resources["gpu_process_memory"]
+    storage = resources["storage_footprint"]
+
+    print("\n┌──────────────── SAVER 演示结果 ────────────────┐")
+    print(
+        f"  请求完成          {requests['successful']}/{requests['total']} 成功"
+    )
+    print(
+        "  连续物理命中率    "
+        f"{physical['continuous_reuse_rate'] * 100:.2f}% "
+        f"（{physical['continuous_reused_tokens']}/{physical['eligible_tokens']} 词元）"
+    )
+    print(f"  计分区间吞吐量    {scored['total_token_throughput']:.1f} 词元/秒")
+    print(f"  平均首词元延迟    {latency['mean'] * 1000:.2f} 毫秒")
+    print(f"  请求回放耗时      {requests['duration_s']:.2f} 秒")
+    print(f"  平均处理器占用    {process['cpu_cores_mean']:.2f} 核")
+    print(f"  峰值常驻内存      {_gib(process['rss_peak_bytes'])}")
+    print(f"  峰值显存          {_gib(gpu['memory_peak_bytes'])}")
+    print(f"  峰值固态硬盘占用  {_gib(storage['allocated_peak_bytes'])}")
+    print(f"  完整结果文件      {result_path}")
+    print("└───────────────────────────────────────────────┘")
+
+
 def _require_external_output_root(root: Path) -> None:
     resolved = root.resolve()
     try:
@@ -476,16 +511,18 @@ def main(argv: list[str] | None = None) -> int:
         action = "复用已有合格结果" if summary["executed_runs"] == 0 else "完成真实运行"
         print(
             f"[SAVER progress] {action}："
-            f"{summary['completed_runs']}/{summary['total_runs']} runs；"
+            f"{summary['completed_runs']}/{summary['total_runs']} 项运行；"
             f"输出目录 {root}",
             flush=True,
         )
         if summary["scorecard"] is None:
             print(
-                "[SAVER progress] 单系统演示不生成多系统 scorecard（评分卡），"
+                "[SAVER progress] 单系统演示不生成多系统评分卡，"
                 "这是正常结果。",
                 flush=True,
             )
+        if len(plan["runs"]) == 1:
+            _print_live_result(root / plan["runs"][0]["result_relative_path"])
     else:
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0
