@@ -63,7 +63,7 @@ class BenchmarkArm:
                 "saver",
                 True,
                 "regret2",
-                "sql",
+                "preemption",
                 ("lru", "reuse_prefix"),
                 "off",
             ),
@@ -95,7 +95,7 @@ _ARMS = {
         ),
         BenchmarkArm(
             "saver", "SAVER adaptive two-expert Regret2", "saver", True,
-            "regret2", "sql", ("lru", "reuse_prefix"),
+            "regret2", "preemption", ("lru", "reuse_prefix"),
         ),
     )
 }

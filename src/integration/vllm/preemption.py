@@ -86,10 +86,10 @@ class NativeRequestPreemptionPolicy:
         ).request_id
 
 
-class SQLRequestPreemptionPolicy:
+class PreemptionRequestPreemptionPolicy:
     """Prefer the least completed work using current physical relief only."""
 
-    name = "sql"
+    name = "preemption"
 
     def select_victim(
         self,
@@ -231,10 +231,10 @@ def _minimum_recompute_cover(
     )
 
 
-class PreemptionRequestPreemptionPolicy:
+class PreemptionSetRequestPreemptionPolicy:
     """Opt-in planning that prefers recoverable CPU-backed victim prefixes."""
 
-    name = "preemption"
+    name = "preemption_set"
 
     def plan_victims(
         self,
@@ -305,7 +305,7 @@ class InstrumentedRequestPreemptionHook:
         candidates: Sequence[RequestPreemptionCandidate],
     ) -> tuple[RequestPreemptionCandidate, ...]:
         snapshot = tuple(candidates)
-        if self.policy.name != "preemption":
+        if self.policy.name != "preemption_set":
             return snapshot
         provider = self._cpu_backed_prefix_provider
         if provider is None:
@@ -455,12 +455,12 @@ def create_request_preemption_policy(name: str) -> RequestPreemptionPolicy:
     normalized = str(name).strip().lower()
     if normalized == "native":
         return NativeRequestPreemptionPolicy()
-    if normalized == "sql":
-        return SQLRequestPreemptionPolicy()
     if normalized == "preemption":
         return PreemptionRequestPreemptionPolicy()
+    if normalized == "preemption_set":
+        return PreemptionSetRequestPreemptionPolicy()
     raise ValueError(
-        "request_preemption_policy must be native, sql or preemption"
+        "request_preemption_policy must be native, preemption or preemption_set"
     )
 
 
@@ -468,8 +468,8 @@ __all__ = [
     "InstrumentedRequestPreemptionHook",
     "NativeRequestPreemptionPolicy",
     "PreemptionRequestPreemptionPolicy",
+    "PreemptionSetRequestPreemptionPolicy",
     "RequestPreemptionCandidate",
     "RequestPreemptionPolicy",
-    "SQLRequestPreemptionPolicy",
     "create_request_preemption_policy",
 ]

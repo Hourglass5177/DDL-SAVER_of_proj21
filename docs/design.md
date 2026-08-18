@@ -58,7 +58,7 @@ resident index 选择完整 backing-safe group，GPU 始终受原生候选窗口
 
 正式 8+2 矩阵包含四个独立系统：
 
-- `saver`：三级数据面、SQL 抢占和 LRU + reuse-prefix 双专家 Regret2；
+- `saver`：三级数据面、轻量单请求 preemption 和 LRU + reuse-prefix 双专家 Regret2；
 - `lmcache`：LMCache 0.4.7 CPU/local-disk offload 对照；
 - `native`：关闭 APC 的原生 GPU-only vLLM；
 - `vllm_apc`：开启原生 APC 的 GPU-only vLLM，也是跨请求容量倍率分母。

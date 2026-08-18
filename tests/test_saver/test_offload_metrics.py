@@ -99,7 +99,7 @@ def test_request_preemption_is_reduced_to_compact_scalar_totals(tmp_path):
     metrics.record(
         "request_preemption_applied",
         success=True,
-        policy="sql",
+        policy="preemption",
         scheduling_policy="fcfs",
         candidate_count=3,
         shortfall_blocks=2,
@@ -113,7 +113,7 @@ def test_request_preemption_is_reduced_to_compact_scalar_totals(tmp_path):
     metrics.record(
         "request_preemption_applied",
         success=True,
-        policy="sql",
+        policy="preemption",
         scheduling_policy="priority",
         candidate_count=2,
         shortfall_blocks=4,
@@ -141,7 +141,7 @@ def test_request_preemption_is_reduced_to_compact_scalar_totals(tmp_path):
             "applied_releasable_blocks": 5,
             "fallback": 0,
         },
-        "policies": {"sql": 2},
+        "policies": {"preemption": 2},
         "scheduling_policies": {"fcfs": 1, "priority": 1},
     }
     raw = metrics.path.read_text()

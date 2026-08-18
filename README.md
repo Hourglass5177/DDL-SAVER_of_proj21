@@ -515,7 +515,7 @@ compiler；LMCache 0.4.7 local-disk 在正式压力下出现重复异步写入�
 #### 问题九：原生请求抢占可能产生较多重算或超额释放
 
 队尾请求不一定是恢复代价最低的请求，释放整个请求也可能远超当前显存缺口。正式 SAVER arm 使用轻量
-SQL 单请求选择；进一步实现的 opt-in 集合规划按 shortfall 寻找 victim 组合，并考虑 CPU-ready 前缀、
+preemption 单请求选择；进一步实现的 opt-in `preemption_set` 集合规划按 shortfall 寻找 victim 组合，并考虑 CPU-ready 前缀、
 重复抢占、已计算 Token 和超额释放。专项实验将总重算量从 7811 降到 6445 Token。
 
 ## 11. 应用前景与主要优势
