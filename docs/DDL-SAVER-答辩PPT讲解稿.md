@@ -150,7 +150,7 @@ vLLM 0.23.0，CUDA compiler 13.2；GPU/CPU/SSD为160/192/224 blocks，CPU/SSD约
 
 LMCache 基线是官方 0.4.7 加公开最小 local-disk 竞态补丁，不是 SAVER 数据层。本次 CPU 约453 MiB、
 SSD约528 MiB、并发32，而单个256-token chunk约37.7 MiB，属于极严苛低资源压力。失败只代表该
-geometry；Long Chat 曾被前一场失败连带跳过，本轮单独补跑。
+geometry；Long Chat 已单独补跑，但因37.7 MiB块持续无法分配且无可驱逐 candidate 失败，保留 N/A。
 
 ## 33｜命中与跨请求有效上下文
 
@@ -200,3 +200,10 @@ AI辅助数据清理、局部代码、论文与官方资料筛选、批量测试
 
 DDL-SAVER在保留vLLM物理所有权的前提下，形成自研三级数据层与在线策略层闭环，并通过8+2长trace
 公开报告容量收益、性能代价、借鉴边界和AI使用范围。
+
+## 附｜实机演示 CLI 参数
+
+功能演示在云电脑执行，WSL 只做 `list`、`plan` 和编译烟测。进入云电脑后激活 `proj21-vllm`，运行
+`python -m experiments.demo_cli list` 查看系统和场景；使用 `plan` 展示固定参数，使用 `cloud` 直接采用
+标准模型、CUDA 和输出目录运行 160-request smoke trace。正式 800-request 矩阵仍直接使用
+`run_business_benchmark`，不能把演示结果当成正式性能数据。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +25,8 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("list", help="列出系统、业务场景和推荐演示顺序")
     plan = sub.add_parser("plan", help="展示一次可复核的短演示配置")
     _common(plan, require_model=True, require_output=True)
+    cloud = sub.add_parser("cloud", help="使用标准云机路径和 CUDA 环境运行短演示")
+    _common(cloud, require_model=False, require_output=False)
     run = sub.add_parser("run", help="运行一次短 trace 实机演示")
     _common(run, require_model=True, require_output=True)
     run.add_argument("--max-runs", type=int, default=1, help="演示最多执行多少个 system run")
@@ -73,6 +76,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "list":
         _show_list()
         return 0
+    if args.command == "cloud":
+        args.model_path = Path(
+            args.model_path or os.environ.get(
+                "SAVER_MODEL_PATH", "/root/autodl-tmp/Qwen3-4B-model"
+            )
+        )
+        args.output_root = Path(
+            args.output_root
+            or os.environ.get(
+                "SAVER_DEMO_ROOT", f"/root/autodl-tmp/ddl-saver-demo-{args.arm}"
+            )
+        )
+        cuda_home = os.environ.get(
+            "CUDA_HOME",
+            "/root/miniconda3/envs/proj21-vllm/lib/python3.12/site-packages/nvidia/cu13",
+        )
+        os.environ.setdefault("CUDA_HOME", cuda_home)
+        os.environ["PATH"] = f"{cuda_home}/bin:" + os.environ.get("PATH", "")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        args.max_runs = 1
+        args.command = "run"
     if args.command == "plan":
         print("演示配置（160 请求 smoke；正式结论使用 800+ 请求）")
         print("  system:", SYSTEMS[args.arm])

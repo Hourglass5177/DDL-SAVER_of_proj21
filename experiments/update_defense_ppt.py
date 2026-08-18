@@ -168,7 +168,7 @@ def main() -> int:
     if cli is None:
         cli = _new_slide(prs, "实机演示：CLI 与参数", "LIVE DEMO · REPRODUCIBLE ENTRYPOINT")
         _text(cli, 0.82, 1.45, 5.55, 0.48, "三步完成一次演示", 21, TEAL, True)
-        _text(cli, 0.82, 2.05, 5.55, 2.55, "1  python -m experiments.demo_cli list\n2  ... demo_cli plan ...\n3  ... demo_cli run ...", 18, INK)
+        _text(cli, 0.82, 2.05, 5.55, 2.55, "1  python -m experiments.demo_cli list\n2  ... demo_cli plan ...\n3  ... demo_cli cloud ...", 18, INK)
         _text(cli, 6.82, 1.45, 5.35, 0.48, "参数控制什么", 21, TEAL, True)
         _text(cli, 6.82, 2.05, 5.35, 2.55, "model-path：模型快照\noutput-root：仓库外结果目录\ncatalog / arm：场景与系统\ntier-profile / block-bytes：容量 geometry\ncontext / trace / pressure：负载轴", 17, INK)
         _text(cli, 0.95, 5.40, 11.25, 0.82, "demo_cli 只做可读展示和参数转发；实际执行复用正式 runner，160 请求用于录屏，800+ 请求才用于正式结论。", 17, MUTED, True, PP_ALIGN.CENTER)
@@ -265,7 +265,7 @@ def main() -> int:
         _text(lmcache, 0.82, 2.06, 5.55, 1.86, "官方 LMCache 0.4.7 wheel\n+ LMCacheConnectorV1 / 256-token chunk\n+ 公开最小 local-disk race patch\n不接入 Regret2、SAVER CPU/SSD manager", 16, INK)
         _text(lmcache, 6.92, 1.48, 5.30, 0.48, "本次是极严苛低资源配置", 21, TEAL, True)
         _text(lmcache, 6.92, 2.06, 5.30, 2.22, "CPU ≈ 453 MiB，SSD ≈ 528 MiB，并发 32\n单个 LMCache chunk ≈ 37.7 MiB\nCPU 仅容纳约十余个 chunk\n失败保留 N/A，不计入吞吐或命中", 16, INK)
-        _text(lmcache, 0.92, 4.72, 11.32, 1.05, "Multi-turn / Mixed 暴露 pin 与 eviction 生命周期问题；Long Chat 曾被串行失败连带跳过，现改为单场独立补跑。该结论不外推到 LMCache 常规数 GiB CPU 配置。", 16, MUTED, False, PP_ALIGN.CENTER)
+        _text(lmcache, 0.92, 4.72, 11.32, 1.05, "Multi-turn / Mixed / Long Chat 均保留 N/A；Long Chat 已独立补跑，但 37.7 MiB 块持续无法分配且无可驱逐 candidate。该结论不外推到 LMCache 常规数 GiB CPU 配置。", 16, MUTED, False, PP_ALIGN.CENTER)
         _move_before(prs, lmcache, comparison)
 
     attribution = _find_slide(prs, "借鉴边界与本队增量")

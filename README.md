@@ -256,8 +256,8 @@ requests，并发32；同场景四系统共享trace、arrival、输出长度和�
 
 当前已获得29/32条主场景结果：SAVER、native与vLLM-APC的8个主场景全部闭合；LMCache的
 LongDoc、Multi-doc RAG、Tool Agent、Coding Agent与Shared-prefix Fan-out合格，Multi-turn RAG和
-Mixed Production因进程生命周期失败记为N/A。Long Chat此前没有真正执行，正在单场补跑，不能
-归类为运行失败。另有4个对称护栏结果合格、4个no-reuse护栏结果完成开销测量；后者按定义没有
+Mixed Production因进程生命周期失败记为N/A。Long Chat 已实际独立补跑，但在当前极严苛低资源配置下
+持续出现37.7 MiB内存块分配失败且无可驱逐 candidate，未产出合格 result，因此记为N/A。另有4个对称护栏结果合格、4个no-reuse护栏结果完成开销测量；后者按定义没有
 reusable token，因此命中率和容量倍率为N/A。
 
 跨请求倍率的分母是同场景 GPU-only vLLM APC 最大等效可复用工作集；`1.000×` 是 APC 自身。
@@ -326,12 +326,12 @@ reusable token，因此命中率和容量倍率为N/A。
 |---|---|---:|---:|---:|---:|---:|
 | Symmetric | saver | 24.66% | 4381.7 | 315.8 | 0.77 | 4.53 |
 | Symmetric | LMCache | 25.69% | 4381.7 | 401.7 | 0.94 | 3.98 |
-| Symmetric | native | 0.00% | 4381.6 | 440.9 | 0.72 | 3.56 |
 | Symmetric | vLLM APC | 25.03% | 4381.6 | 287.1 | 0.56 | 3.55 |
+| Symmetric | native | 0.00% | 4381.6 | 440.9 | 0.72 | 3.56 |
 | No reuse | saver | N/A | 252.1 | 14.6 | 0.85 | 3.98 |
 | No reuse | LMCache | N/A | 252.1 | 13.8 | 0.85 | 4.00 |
-| No reuse | native | N/A | 252.1 | 13.0 | 0.85 | 3.56 |
 | No reuse | vLLM APC | N/A | 252.1 | 14.5 | 0.85 | 3.55 |
+| No reuse | native | N/A | 252.1 | 13.0 | 0.85 | 3.56 |
 
 ![退化护栏](figures/final-matrix/guardrail-overhead.png)
 
@@ -353,8 +353,8 @@ reusable token，因此命中率和容量倍率为N/A。
 其默认 256-token chunk 在当前模型上单块约 37.7 MiB，因此 CPU 层只能容纳约十余个 chunk。这个配置
 用于检验极低资源下的缓存能力，明显严于 LMCache 常见的数 GiB CPU 配置。Multi-turn RAG 和 Mixed
 Production 在该压力下暴露 pin/eviction 生命周期失败，保留为 N/A；失败请求不计入吞吐或命中。
-Long Chat 此前因串行 driver 被前一场失败连带跳过，已改为单场独立补跑。以上现象只说明本次固定
-geometry 下的结果，不泛化为 LMCache 在常规配置下不可用。
+Long Chat 已改为单场独立补跑，仍因持续内存块分配失败与无可驱逐 candidate 未完成。以上现象只说明本次
+固定 geometry 下的结果，不泛化为 LMCache 在常规配置下不可用。
 
 ### 7.6 请求抢占专项实验
 

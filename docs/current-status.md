@@ -7,14 +7,15 @@
 - 正式策略冻结为 GPU/CPU/SSD 三级数据面 + last-copy + `LRU + reuse_prefix` 双专家 Regret2；第三专家与 `reuse_recency` 不进入正式 arm。
 - 8 个主流业务场景已经使用 progressive-capacity 长 trace 完成 SAVER、native GPU-only、vLLM APC 主矩阵；每场 800 requests、560 scored requests。
 - 当前主矩阵获得 29/32 条合格结果：SAVER 8/8、native 8/8、vLLM APC 8/8、LMCache 5/8。
-- LMCache 0.4.7 只应用公开、最小、透明的 local-disk 竞态补丁；Multi-turn RAG 与 Mixed Production
-  在严苛低资源配置下失败，Long Chat 此前被前一场失败连带跳过、尚未真正执行。
+- LMCache 0.4.7 只应用公开、最小、透明的 local-disk 竞态补丁；Multi-turn RAG、Mixed Production 与
+  Long Chat 均在严苛低资源配置下失败。Long Chat 已实际独立补跑，日志显示持续内存块分配失败且无可驱逐
+  candidate，未产出合格 result，因此仍记为 N/A。
 - vLLM 0.23 的 `native` arm 已修复为显式关闭 APC；输出 probe 已改为按实际测得缓存边界建立 GPU reference，避免 cache miss 被误判成输出错误。
 - 抢占专项数据已纳入 README、PPT 与图表：集合规划总重算 `7811 → 6445 tokens`，相对 native 降低 `17.5%`，抢占次数 `7 → 5`；Agent `4460 → 2149 tokens`。
 - 跨请求有效上下文主指标已修正为每窗口 `reusable WSS × continuous physical prefix reuse rate` 的
   最大值相对同场景 GPU-only vLLM APC；原80%命中/吞吐/TTFT门槛改为独立服务合格容量。
-- README、答辩 PPT、录制讲解稿、最终汇总 JSON 和 9 张图表已按新口径生成；LMCache Long Chat
-  补跑完成后还需统一刷新一次。
+- README、答辩 PPT、录制讲解稿、最终汇总 JSON 和 9 张图表已按新口径生成；Long Chat 的实际失败证据
+  已统一写入材料，不能把 N/A 描述成“未执行”。
 
 ## 正式主矩阵摘要
 
@@ -42,8 +43,8 @@
 
 ## 本轮交付状态
 
-- 8+2 汇总、9 张图表、README、答辩 PPT（42 页）和录制讲解稿已经更新；当前唯一实验任务是
-  在干净冻结版本上单独补跑 LMCache Long Chat。
+- 8+2 汇总、9 张图表、README、答辩 PPT（43 页）和录制讲解稿已经更新；Long Chat 独立补跑已完成失败
+  取证，当前只需保留 N/A 并同步材料口径。
 - 本轮只做了脚本编译、JSON/图表生成、PPT 重开和路径检查；完整 `tests/test_saver` 曾在此前运行中无新输出而被停止，不能声称本轮全量通过。
 - 本轮成果已按用户授权完成 gzy → develop → main 的提交、合并和推送；分支操作前后均确认 `AGENTS.md`/`CLAUDE.md` 存在、可读且逐字一致。
 
