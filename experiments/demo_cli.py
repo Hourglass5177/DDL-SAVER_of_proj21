@@ -68,6 +68,7 @@ def _command(args: argparse.Namespace, *, plan_only: bool) -> list[str]:
     command.append("--plan-only" if plan_only else "--max-runs")
     if not plan_only:
         command.append(str(args.max_runs))
+        command.append("--live-progress")
     return command
 
 
@@ -105,11 +106,14 @@ def main(argv: list[str] | None = None) -> int:
         print("  context:", args.context_limit, "trace:", args.trace_request_count)
         print("  command:", " ".join(_command(args, plan_only=True)))
         return 0
-    print("DDL-SAVER 实机演示启动")
+    print("DDL-SAVER 实机演示启动", flush=True)
     print("  system:", SYSTEMS[args.arm])
     print("  scenario:", args.catalog)
     print("  trace:", args.trace_request_count, "requests; output:", args.output_root)
-    print("  正在复用正式 runner，结果与正式 scorecard 使用同一物理命中语义。\n")
+    print(
+        "  正在复用正式 runner，结果与正式 scorecard 使用同一物理命中语义。\n",
+        flush=True,
+    )
     return subprocess.call(_command(args, plan_only=False))
 
 

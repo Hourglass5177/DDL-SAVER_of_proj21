@@ -247,6 +247,7 @@ def test_unqualified_native_result_is_retained_as_last_failure(
         served_model_name="saver-model",
         gpu_memory_utilization=0.9,
         startup_timeout=300.0,
+        live_progress=False,
     )
     with pytest.raises(RuntimeError, match="diagnostics retained"):
         _execute_run(

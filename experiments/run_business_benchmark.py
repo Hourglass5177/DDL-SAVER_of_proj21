@@ -200,6 +200,8 @@ def _native_command(
     ]
     if reference_result is not None:
         command.extend(("--reference-result", str(reference_result.resolve())))
+    if args.live_progress:
+        command.append("--live-progress")
     return command
 
 
@@ -234,13 +236,31 @@ def _execute_run(
         reference_result=None,
     )
     with log_file.open("w", encoding="utf-8") as stream:
-        completed = subprocess.run(
-            command,
-            cwd=REPO,
-            stdout=stream,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+        if args.live_progress:
+            process = subprocess.Popen(
+                command,
+                cwd=REPO,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert process.stdout is not None
+            for line in process.stdout:
+                stream.write(line)
+                stream.flush()
+                if line.startswith("[SAVER progress]"):
+                    print(line, end="", flush=True)
+            returncode = process.wait()
+            completed = subprocess.CompletedProcess(command, returncode)
+        else:
+            completed = subprocess.run(
+                command,
+                cwd=REPO,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
     attempt_result = attempt / "result.json"
     if completed.returncode or not attempt_result.is_file():
         failure = root / "failures" / (
@@ -414,6 +434,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--startup-timeout", type=float, default=300.0)
     parser.add_argument("--max-runs", type=int)
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--live-progress", action="store_true")
     args = parser.parse_args(argv)
     if args.logical_block_bytes <= 0:
         parser.error("--logical-block-bytes must be positive")
@@ -451,7 +472,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, ensure_ascii=False, sort_keys=True))
         return 0
     summary = execute_matrix(args, plan)
-    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+    if args.live_progress:
+        action = "复用已有合格结果" if summary["executed_runs"] == 0 else "完成真实运行"
+        print(
+            f"[SAVER progress] {action}："
+            f"{summary['completed_runs']}/{summary['total_runs']} runs；"
+            f"输出目录 {root}",
+            flush=True,
+        )
+        if summary["scorecard"] is None:
+            print(
+                "[SAVER progress] 单系统演示不生成多系统 scorecard（评分卡），"
+                "这是正常结果。",
+                flush=True,
+            )
+    else:
+        print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0
 
 

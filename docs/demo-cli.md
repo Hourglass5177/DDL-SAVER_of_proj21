@@ -44,6 +44,14 @@ python -m experiments.demo_cli run --model-path /models/Qwen3-4B \
 `demo_cli` 只负责可读展示和参数转发，不复制策略、数据层或 scorecard 逻辑。正式实验请直接使用
 `experiments.run_business_benchmark`，并遵循 [`reproduction.md`](reproduction.md) 的 800-request 合同。
 
+真实运行会依次显示轨迹准备、模型加载、服务就绪、分窗口请求进度、事件排空和结果写入状态。模型首次
+加载期间每 10 秒报告一次等待时间；请求阶段的进度条按真实完成的 workload 窗口推进，不使用估算进度。
+完整 runner 输出仍保存在输出目录的 `driver-logs/` 中。
+
+输出目录支持断点续跑：如果同目录已有同配置合格结果，结尾会显示“复用已有合格结果”，此时
+`executed_runs` 为 0。录制完整执行过程时请指定一个新的 `--output-root`。单系统演示不会生成多系统
+`scorecard`（评分卡），显示为空属于正常情况。
+
 
 
 

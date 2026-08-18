@@ -256,9 +256,16 @@ def validate_native_geometry(
 
 
 def _wait_for_server(
-    proc: subprocess.Popen, host: str, port: int, timeout: float
+    proc: subprocess.Popen,
+    host: str,
+    port: int,
+    timeout: float,
+    *,
+    live_progress: bool = False,
 ) -> None:
+    started = time.monotonic()
     deadline = time.monotonic() + timeout
+    next_update = started + 10.0
     url = f"http://{host}:{port}/health"
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -269,6 +276,13 @@ def _wait_for_server(
                     return
         except OSError:
             pass
+        if live_progress and time.monotonic() >= next_update:
+            elapsed = int(time.monotonic() - started)
+            print(
+                f"[SAVER progress] 模型仍在加载：已等待 {elapsed} 秒",
+                flush=True,
+            )
+            next_update += 10.0
         time.sleep(0.5)
     raise TimeoutError("vLLM startup timed out")
 
@@ -560,6 +574,17 @@ async def replay(
             for index in indices:
                 assert results[index] is not None
                 results[index]["window_index"] = window_index
+            if args.live_progress:
+                completed = window.request_end_index
+                total = len(requests)
+                width = 24
+                filled = min(width, width * completed // total)
+                bar = "█" * filled + "░" * (width - filled)
+                print(
+                    f"[SAVER progress] 请求回放 [{bar}] "
+                    f"{completed}/{total} ({completed * 100 // total}%)",
+                    flush=True,
+                )
     return [result for result in results if result is not None]
 
 
@@ -2138,6 +2163,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     from transformers import AutoTokenizer
 
+    if args.live_progress:
+        print("[SAVER progress] 正在准备 tokenizer 与业务轨迹…", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(
         args.model_path,
         local_files_only=True,
@@ -2182,6 +2209,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     _write_bytes(inputs_dir / "manifest.json", snapshot.manifest_bytes)
     _write_bytes(inputs_dir / "events.jsonl", snapshot.event_bytes)
     schedule = build_execution_schedule(requests, manifest)
+    if args.live_progress:
+        print(
+            f"[SAVER progress] 轨迹就绪：{len(requests)} 个请求，"
+            f"{len(schedule.windows)} 个压力窗口",
+            flush=True,
+        )
     scored_ids_by_window = _scored_request_ids(schedule)
     scored_request_ids = tuple(
         request_id
@@ -2254,6 +2287,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     from src.integration.vllm.offloading.metrics import aggregate_metrics
 
     _ensure_server_port_free(args.host, args.port)
+    if args.live_progress:
+        print("[SAVER progress] 正在启动模型服务，首次加载通常最慢…", flush=True)
     with server_log.open("w", encoding="utf-8") as log:
         proc = subprocess.Popen(
             command,
@@ -2265,7 +2300,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             text=True,
         )
         try:
-            _wait_for_server(proc, args.host, args.port, args.startup_timeout)
+            _wait_for_server(
+                proc,
+                args.host,
+                args.port,
+                args.startup_timeout,
+                live_progress=args.live_progress,
+            )
+            if args.live_progress:
+                print("[SAVER progress] 模型服务已就绪，开始请求回放", flush=True)
             resource_sampler = SystemMetricsSampler(
                 proc.pid,
                 interval_s=args.resource_sample_interval_s,
@@ -2273,6 +2316,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             )
             resource_sampler.start()
             results = asyncio.run(replay(args, schedule))
+            if args.live_progress:
+                print("[SAVER progress] 请求已完成，正在排空缓存事件并汇总结果…", flush=True)
             backend_metrics = read_backend_metrics(args.host, args.port)
             barrier_metrics = wait_for_native_event_barrier(
                 proc,
@@ -2649,6 +2694,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if tier_pressure is not None:
         summary["tier_pressure_qualification"] = tier_pressure
     _write_json(output_dir / "result.json", summary)
+    if args.live_progress:
+        print("[SAVER progress] 演示运行完成，结果已写入 result.json", flush=True)
     return summary
 
 
@@ -2700,6 +2747,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--served-model-name", default="saver-model")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--startup-timeout", type=float, default=300.0)
+    parser.add_argument("--live-progress", action="store_true")
     parser.add_argument(
         "--enable-streaming",
         action="store_true",
