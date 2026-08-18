@@ -164,6 +164,16 @@ def main() -> int:
     _picture(comparison, args.figures / "cache-hit-rate.png", 0.55, 1.38, 6.15, 4.85)
     _picture(comparison, args.figures / "effective-context-factor.png", 6.72, 1.38, 6.02, 4.85)
 
+    cli = _find_slide(prs, "实机演示：CLI 与参数")
+    if cli is None:
+        cli = _new_slide(prs, "实机演示：CLI 与参数", "LIVE DEMO · REPRODUCIBLE ENTRYPOINT")
+        _text(cli, 0.82, 1.45, 5.55, 0.48, "三步完成一次演示", 21, TEAL, True)
+        _text(cli, 0.82, 2.05, 5.55, 2.55, "1  python -m experiments.demo_cli list\n2  ... demo_cli plan ...\n3  ... demo_cli run ...", 18, INK)
+        _text(cli, 6.82, 1.45, 5.35, 0.48, "参数控制什么", 21, TEAL, True)
+        _text(cli, 6.82, 2.05, 5.35, 2.55, "model-path：模型快照\noutput-root：仓库外结果目录\ncatalog / arm：场景与系统\ntier-profile / block-bytes：容量 geometry\ncontext / trace / pressure：负载轴", 17, INK)
+        _text(cli, 0.95, 5.40, 11.25, 0.82, "demo_cli 只做可读展示和参数转发；实际执行复用正式 runner，160 请求用于录屏，800+ 请求才用于正式结论。", 17, MUTED, True, PP_ALIGN.CENTER)
+        _move_before(prs, cli, comparison)
+
     performance = _find_slide(prs, "吞吐量与首 Token 延迟")
     _remove_after(performance, 7)
     _set_text(performance.shapes[2], "吞吐量与首 Token 延迟")
