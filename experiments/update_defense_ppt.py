@@ -247,7 +247,7 @@ def main() -> int:
 
     architecture = _find_slide(prs, "数据层、策略层与反馈接口")
     if architecture is None:
-        architecture = _new_slide(prs, "数据层、策略层与反馈接口", "08 · TWO-LAYER CONTROL LOOP")
+        architecture = _new_slide(prs, "数据层、策略层与反馈接口", "TWO-LAYER CONTROL LOOP")
         _text(architecture, 0.78, 1.48, 5.25, 0.50, "数据层：存得下、取回来", 22, TEAL, True)
         _text(architecture, 0.78, 2.05, 5.25, 2.15, "• vLLM-owned GPU allocator / APC\n• SAVER CPU primary 与 SSD fixed-slot tier\n• 完整 group、promotion、last-copy\n• 真实 store/load 与物理命中遥测", 17, INK)
         _text(architecture, 7.10, 1.48, 5.05, 0.50, "策略层：决定淘汰谁", 22, TEAL, True)
@@ -260,7 +260,7 @@ def main() -> int:
 
     lmcache = _find_slide(prs, "LMCache 对照：低资源压力与失败边界")
     if lmcache is None:
-        lmcache = _new_slide(prs, "LMCache 对照：低资源压力与失败边界", "23 · BASELINE DISCLOSURE")
+        lmcache = _new_slide(prs, "LMCache 对照：低资源压力与失败边界", "BASELINE DISCLOSURE")
         _text(lmcache, 0.82, 1.48, 5.55, 0.48, "独立基线，不是 SAVER 数据层", 21, TEAL, True)
         _text(lmcache, 0.82, 2.06, 5.55, 1.86, "官方 LMCache 0.4.7 wheel\n+ LMCacheConnectorV1 / 256-token chunk\n+ 公开最小 local-disk race patch\n不接入 Regret2、SAVER CPU/SSD manager", 16, INK)
         _text(lmcache, 6.92, 1.48, 5.30, 0.48, "本次是极严苛低资源配置", 21, TEAL, True)
@@ -270,7 +270,7 @@ def main() -> int:
 
     attribution = _find_slide(prs, "借鉴边界与本队增量")
     if attribution is None:
-        attribution = _new_slide(prs, "借鉴边界与本队增量", "30 · ATTRIBUTION & ORIGINAL WORK")
+        attribution = _new_slide(prs, "借鉴边界与本队增量", "ATTRIBUTION & ORIGINAL WORK")
         _text(attribution, 0.80, 1.48, 5.45, 0.50, "参考与借鉴", 22, TEAL, True)
         _text(attribution, 0.80, 2.08, 5.45, 2.65, "• vLLM / PagedAttention：allocator、APC、调度生命周期\n• LMCache：初赛分层数据移动原型与正式独立基线\n• LongBench、LMCache Bench、vLLM Bench：业务拓扑\n• 在线学习与异构内存相关论文：策略与分层设计参考", 16, INK)
         _text(attribution, 6.90, 1.48, 5.40, 0.50, "本队创新与增量", 22, TEAL, True)
@@ -280,7 +280,7 @@ def main() -> int:
 
     ai = _find_slide(prs, "AI 辅助使用说明")
     if ai is None:
-        ai = _new_slide(prs, "AI 辅助使用说明", "31 · RESPONSIBLE AI ASSISTANCE")
+        ai = _new_slide(prs, "AI 辅助使用说明", "RESPONSIBLE AI ASSISTANCE")
         _text(ai, 0.88, 1.48, 11.55, 1.72, "数据清理  ·  局部代码辅助  ·  论文/官方资料筛选\n辅助制图与排版  ·  实验监控与结果提取  ·  批量测试", 21, TEAL, True, PP_ALIGN.CENTER)
         _text(ai, 1.18, 3.55, 10.90, 1.20, "AI 作为批量处理、检索和实现助手；不替代队员理解赛题、冻结参数、决定架构、采信实验或完成最终提交。", 19, INK, True, PP_ALIGN.CENTER)
         _text(ai, 1.42, 5.16, 10.42, 0.80, "AI 产出的代码与材料进入相同的人工复核、聚焦测试和原生实验流程；无真实工件的建议不写成性能结论。", 16, MUTED, False, PP_ALIGN.CENTER)
