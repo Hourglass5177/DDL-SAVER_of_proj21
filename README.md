@@ -1,7 +1,7 @@
 # DDL-SAVER：面向AI推理负载的异构KVCache存储管理系统
 
 **D**ata-**D**riven **L**ayered **S**cenario-**A**daptive **V**ersatile
-**E**viction, **R**eloading
+**E**viction and **R**eloading
 —— 数据驱动的异构层级化情境自适应KVCache驱逐与加载策略
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：
@@ -26,14 +26,14 @@ allocator、ref count 与物理页生命周期继续交给 vLLM，只在完整 K
 工作集在 8 个主场景中有 6 个高于 GPU-only vLLM APC。优势集中在最符合系统定位的低资源、
 高压力、长上下文和 Agent 工作负载：
 
-| 场景 | 相对 GPU-only vLLM APC | 观察到的系统潜力 |
-|---|---:|---|
-| Coding Agent | **5.55×** | 仓库文件回访、编译日志污染与分支回退同时存在时，三级长期保留价值最高 |
-| Multi-doc RAG | **2.40×** | 热 corpus 与一次性冷检索竞争时，减少 GPU APC 污染 |
-| LongDoc | **2.02×** | 长文档反复问答、摘要与版本回访中保留更大有效工作集 |
-| Tool Agent | **1.76×** | 工具等待、长输出、失败重试期间维持可恢复前缀 |
-| Shared-prefix / Mixed | **1.04× / 1.11×** | 在共享前缀和混合生产流量中保持小幅收益 |
-| Multi-turn RAG / Long Chat | **0.92× / 0.93×** | 未体现容量优势，但相对退化控制在 8% 以内 |
+| 场景                         | 相对 GPU-only vLLM APC | 观察到的系统潜力                           |
+| -------------------------- | --------------------:| ---------------------------------- |
+| Coding Agent               | **5.55×**            | 仓库文件回访、编译日志污染与分支回退同时存在时，三级长期保留价值最高 |
+| Multi-doc RAG              | **2.40×**            | 热 corpus 与一次性冷检索竞争时，减少 GPU APC 污染  |
+| LongDoc                    | **2.02×**            | 长文档反复问答、摘要与版本回访中保留更大有效工作集          |
+| Tool Agent                 | **1.76×**            | 工具等待、长输出、失败重试期间维持可恢复前缀             |
+| Shared-prefix / Mixed      | **1.04× / 1.11×**    | 在共享前缀和混合生产流量中保持小幅收益                |
+| Multi-turn RAG / Long Chat | **0.92× / 0.93×**    | 未体现容量优势，但相对退化控制在 8% 以内             |
 
 这组结果显示，SAVER 在当前热门的 Agentic Coding 与 Tool Agent 场景具有独特潜力：Agent 同时包含
 长文档、RAG、长对话、工具等待、日志污染和 delayed return，恰好能利用三级数据层与在线策略的
@@ -97,11 +97,11 @@ LMCache 和 GPU APC 主要提供确定性缓存机制；SAVER 进一步关心：
 
 ### 3.1 数据层、策略层与闭环接口
 
-| 层次 | 负责内容 | 不负责内容 |
-|---|---|---|
-| 数据层 | GPU/CPU/SSD resident 状态、完整 group store/load、SSD slot、promotion、last-copy、真实物理事件 | 不预测未来访问，不决定专家份额 |
-| 策略层 | 按 tier 比较 LRU 与 reuse-prefix、维护 paired advantage、选择合法 victim plan | 不分配物理 slot，不修改 ref count，不伪造 demotion 结果 |
-| 闭环接口 | `PolicySignals → SAVERDecision → exact-applied feedback`，反馈连续前缀损失、真实恢复来源和成本 | phase/tenant 标签和未来 trace 不进入策略输入 |
+| 层次   | 负责内容                                                                            | 不负责内容                                    |
+| ---- | ------------------------------------------------------------------------------- | ---------------------------------------- |
+| 数据层  | GPU/CPU/SSD resident 状态、完整 group store/load、SSD slot、promotion、last-copy、真实物理事件 | 不预测未来访问，不决定专家份额                          |
+| 策略层  | 按 tier 比较 LRU 与 reuse-prefix、维护 paired advantage、选择合法 victim plan               | 不分配物理 slot，不修改 ref count，不伪造 demotion 结果 |
+| 闭环接口 | `PolicySignals → SAVERDecision → exact-applied feedback`，反馈连续前缀损失、真实恢复来源和成本     | phase/tenant 标签和未来 trace 不进入策略输入         |
 
 数据层先将当前完整、可执行的候选及其恢复来源交给策略层；策略层只返回计划；vLLM/数据层完成
 真实动作后再回传 applied 或 abort。这样既能让策略在线适应，也避免学习器越过 allocator 和
@@ -125,11 +125,11 @@ flowchart TB
 
 ### 3.2 三层所有权
 
-| 层级 | 当前实现 | 所有权与职责 |
-|---|---|---|
-| GPU | vLLM GPU APC / block pool | vLLM 拥有 allocator、ref count、slot 与真实 load 生命周期；SAVER 只在有界 hook 内排序合法候选。 |
-| CPU | vLLM `SharedOffloadRegion` | 保存完整 CPU primary block，承担 SSD promotion 的提交目标和 GPU load 来源。 |
-| SSD | `SAVERSSDSecondaryTier` | run-scoped 固定槽 slab，只发布完整逻辑 block/group，提供 last-copy backing。 |
+| 层级  | 当前实现                       | 所有权与职责                                                                  |
+| --- | -------------------------- | ----------------------------------------------------------------------- |
+| GPU | vLLM GPU APC / block pool  | vLLM 拥有 allocator、ref count、slot 与真实 load 生命周期；SAVER 只在有界 hook 内排序合法候选。 |
+| CPU | vLLM `SharedOffloadRegion` | 保存完整 CPU primary block，承担 SSD promotion 的提交目标和 GPU load 来源。             |
+| SSD | `SAVERSSDSecondaryTier`    | run-scoped 固定槽 slab，只发布完整逻辑 block/group，提供 last-copy backing。           |
 
 外部恢复链固定为：
 
@@ -240,16 +240,16 @@ reuse-prefix 份额；热点漂移时通过新反馈与衰减降低旧优势；�
 scan-drift-return、reuse-probability-cost、tenant-burst-delayed-branch 被作为正交压力注入多个业务
 拓扑。
 
-| 场景 | 真实复用形态与压力 |
-|---|---|
-| LongDoc 重复问答与摘要 | 热/冷长文档、section growth、revision、旧版本回归与冷扫描污染 |
-| 多文档 RAG | 热 corpus、冷检索、文档组合变化与排列变化 |
-| Multi-turn RAG | 完整历史增长、检索结果增加/替换/重排、暂停后返回 |
-| 长对话与会话恢复 | 活跃、间歇、休眠会话，共享 system prefix 与私有历史 |
-| Agent 工具调用 | 工具等待、长输出、failure/retry、branch rollback |
-| Agentic Coding | 仓库文件回访、编译日志污染、失败分支与旧约束回归 |
+| 场景                    | 真实复用形态与压力                                           |
+| --------------------- | --------------------------------------------------- |
+| LongDoc 重复问答与摘要       | 热/冷长文档、section growth、revision、旧版本回归与冷扫描污染          |
+| 多文档 RAG               | 热 corpus、冷检索、文档组合变化与排列变化                            |
+| Multi-turn RAG        | 完整历史增长、检索结果增加/替换/重排、暂停后返回                           |
+| 长对话与会话恢复              | 活跃、间歇、休眠会话，共享 system prefix 与私有历史                   |
+| Agent 工具调用            | 工具等待、长输出、failure/retry、branch rollback              |
+| Agentic Coding        | 仓库文件回访、编译日志污染、失败分支与旧约束回归                            |
 | Shared-prefix Fan-out | system prompt、few-shot、tool schema 的高 fan-out 与版本切换 |
-| 多租户混合生产负载 | LongDoc、RAG、chat、Agent、短请求、burst 与热点漂移共池竞争 |
+| 多租户混合生产负载             | LongDoc、RAG、chat、Agent、短请求、burst 与热点漂移共池竞争          |
 
 场景分类参考了 [LMCache serving benchmark](https://docs.lmcache.ai/cli/bench.html)、
 [LongBench](https://github.com/THUDM/LongBench) 与
@@ -279,12 +279,12 @@ warmup -> w02 -> w03 -> w04 -> w05 -> w06
 正式系统固定为：`saver`、`lmcache`、`vllm_apc`、`native`。四者共享相同 Qwen3-4B 模型、
 RTX 5090D、arrival、trace、GPU blocks、输出长度和采样配置。
 
-| 系统 | 缓存边界 |
-|---|---|
-| native | GPU-only，显式关闭 APC 与外部 KV 存储 |
-| vLLM APC | GPU-only，显式开启原生 Automatic Prefix Caching |
-| LMCache | GPU APC + CPU/local-disk offload |
-| DDL-SAVER | GPU APC + CPU/SSD 三级数据面 + 双专家 Regret2 |
+| 系统        | 缓存边界                                     |
+| --------- | ---------------------------------------- |
+| native    | GPU-only，显式关闭 APC 与外部 KV 存储              |
+| vLLM APC  | GPU-only，显式开启原生 Automatic Prefix Caching |
+| LMCache   | GPU APC + CPU/local-disk offload         |
+| DDL-SAVER | GPU APC + CPU/SSD 三级数据面 + 双专家 Regret2    |
 
 每个场景分别输出以下指标，禁止跨场景平均掩盖退化：
 
@@ -316,40 +316,41 @@ reusable token，因此命中率和容量倍率为N/A。
 吞吐与 TTFT 不进入该倍率，而是在同一场景并列报告。没有真实运行结果或没有可复用 token 时才显示
 `N/A`。
 
-| 场景 | 系统 | 跨请求倍率 | 连续物理命中 | 吞吐 tok/s | mean TTFT ms | CPU cores | RSS GiB | GPU GiB | SSD MiB |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| LongDoc | saver | 2.024× | 74.70% | 5355.0 | 59.8 | 1.64 | 4.40 | 8.92 | 504.0 |
-| LongDoc | lmcache | 1.000× | 32.39% | 5354.9 | 58.2 | 1.38 | 3.91 | 8.99 | 552.0 |
-| LongDoc | vllm_apc | 1.000× | 28.38% | 5354.9 | 45.1 | 1.13 | 3.47 | 8.90 | 0.0 |
-| LongDoc | native | N/A | 0.00% | 5354.7 | 61.0 | 1.12 | 3.45 | 8.90 | 0.0 |
-| Multi-doc RAG | saver | 2.398× | 30.33% | 4005.6 | 298.1 | 0.78 | 4.61 | 9.08 | 504.0 |
-| Multi-doc RAG | lmcache | 1.525× | 19.18% | 4005.5 | 370.2 | 0.89 | 3.91 | 9.11 | 536.0 |
-| Multi-doc RAG | vllm_apc | 1.000× | 15.51% | 4005.4 | 285.9 | 0.57 | 3.47 | 9.07 | 0.0 |
-| Multi-doc RAG | native | N/A | 0.00% | 4005.5 | 359.4 | 0.69 | 3.46 | 9.07 | 0.0 |
-| Multi-turn RAG | saver | 0.925× | 45.42% | 8117.9 | 813.0 | 1.14 | 4.54 | 9.10 | 504.0 |
-| Multi-turn RAG | lmcache | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
-| Multi-turn RAG | vllm_apc | 1.000× | 39.76% | 8165.5 | 525.4 | 1.05 | 3.47 | 9.17 | 0.0 |
-| Multi-turn RAG | native | N/A | 0.00% | 6210.6 | 4196.4 | 1.09 | 3.46 | 9.17 | 0.0 |
-| Long chat | saver | 0.932× | 44.36% | 8011.1 | 8177.0 | 1.08 | 4.42 | 9.05 | 504.0 |
-| Long chat | lmcache | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
-| Long chat | vllm_apc | 1.000× | 59.19% | 9704.7 | 587.0 | 0.98 | 3.46 | 9.16 | 0.0 |
-| Long chat | native | N/A | 0.00% | 7102.8 | 10814.7 | 1.11 | 3.56 | 9.12 | 0.0 |
-| Tool Agent | saver | 1.761× | 51.19% | 6055.6 | 283.1 | 1.34 | 4.99 | 9.05 | 504.0 |
-| Tool Agent | lmcache | 1.000× | 34.29% | 6055.0 | 243.8 | 1.29 | 3.94 | 9.14 | 532.0 |
-| Tool Agent | vllm_apc | 1.000× | 32.30% | 6055.2 | 181.8 | 0.90 | 3.45 | 9.02 | 0.0 |
-| Tool Agent | native | N/A | 0.00% | 5507.8 | 5270.6 | 1.01 | 3.45 | 9.02 | 0.0 |
-| Coding Agent | saver | 5.553× | 67.45% | 3462.2 | 53.9 | 1.31 | 4.41 | 8.93 | 504.0 |
-| Coding Agent | lmcache | 1.345× | 13.29% | 3462.2 | 58.6 | 1.26 | 3.89 | 9.02 | 520.0 |
-| Coding Agent | vllm_apc | 1.000× | 10.70% | 3462.1 | 38.6 | 0.97 | 3.45 | 9.01 | 0.0 |
-| Coding Agent | native | N/A | 0.00% | 3462.2 | 40.9 | 0.98 | 3.47 | 9.01 | 0.0 |
-| Shared prefix | saver | 1.038× | 78.87% | 7090.0 | 4825.8 | 1.07 | 4.93 | 9.02 | 504.0 |
-| Shared prefix | lmcache | 1.216× | 85.71% | 9476.5 | 634.3 | 1.08 | 3.96 | 9.04 | 552.0 |
-| Shared prefix | vllm_apc | 1.000× | 72.96% | 9475.8 | 563.8 | 0.89 | 3.55 | 9.02 | 0.0 |
-| Shared prefix | native | N/A | 0.00% | 7557.1 | 10584.0 | 1.10 | 3.46 | 9.08 | 0.0 |
-| Mixed | saver | 1.106× | 48.73% | 6249.1 | 370.4 | 0.91 | 4.51 | 9.17 | 504.0 |
-| Mixed | lmcache | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
-| Mixed | vllm_apc | 1.000× | 44.12% | 6249.5 | 343.6 | 0.67 | 3.55 | 9.10 | 0.0 |
-| Mixed | native | N/A | 0.00% | 6143.7 | 1324.0 | 0.99 | 3.45 | 9.10 | 0.0 |
+| 场景             | 系统       | 跨请求倍率  | 连续物理命中 | 吞吐 tok/s | mean TTFT ms | CPU cores | RSS GiB | GPU GiB | SSD MiB |
+| -------------- | -------- | ------:| ------:| --------:| ------------:| ---------:| -------:| -------:| -------:|
+| LongDoc        | saver    | 2.024× | 74.70% | 5355.0   | 59.8         | 1.64      | 4.40    | 8.92    | 504.0   |
+| LongDoc        | lmcache  | 1.000× | 32.39% | 5354.9   | 58.2         | 1.38      | 3.91    | 8.99    | 552.0   |
+| LongDoc        | vllm_apc | 1.000× | 28.38% | 5354.9   | 45.1         | 1.13      | 3.47    | 8.90    | 0.0     |
+| LongDoc        | native   | N/A    | 0.00%  | 5354.7   | 61.0         | 1.12      | 3.45    | 8.90    | 0.0     |
+| Multi-doc RAG  | saver    | 2.398× | 30.33% | 4005.6   | 298.1        | 0.78      | 4.61    | 9.08    | 504.0   |
+| Multi-doc RAG  | lmcache  | 1.525× | 19.18% | 4005.5   | 370.2        | 0.89      | 3.91    | 9.11    | 536.0   |
+| Multi-doc RAG  | vllm_apc | 1.000× | 15.51% | 4005.4   | 285.9        | 0.57      | 3.47    | 9.07    | 0.0     |
+| Multi-doc RAG  | native   | N/A    | 0.00%  | 4005.5   | 359.4        | 0.69      | 3.46    | 9.07    | 0.0     |
+| Multi-turn RAG | saver    | 0.925× | 45.42% | 8117.9   | 813.0        | 1.14      | 4.54    | 9.10    | 504.0   |
+| Multi-turn RAG | lmcache  | N/A    | N/A    | N/A      | N/A          | N/A       | N/A     | N/A     | N/A     |
+| Multi-turn RAG | vllm_apc | 1.000× | 39.76% | 8165.5   | 525.4        | 1.05      | 3.47    | 9.17    | 0.0     |
+| Multi-turn RAG | native   | N/A    | 0.00%  | 6210.6   | 4196.4       | 1.09      | 3.46    | 9.17    | 0.0     |
+| Long chat      | saver    | 0.932× | 44.36% | 8011.1   | 8177.0       | 1.08      | 4.42    | 9.05    | 504.0   |
+| Long chat      | lmcache  | N/A    | N/A    | N/A      | N/A          | N/A       | N/A     | N/A     | N/A     |
+| Long chat      | vllm_apc | 1.000× | 59.19% | 9704.7   | 587.0        | 0.98      | 3.46    | 9.16    | 0.0     |
+| Long chat      | native   | N/A    | 0.00%  | 7102.8   | 10814.7      | 1.11      | 3.56    | 9.12    | 0.0     |
+| Tool Agent     | saver    | 1.761× | 51.19% | 6055.6   | 283.1        | 1.34      | 4.99    | 9.05    | 504.0   |
+| Tool Agent     | lmcache  | 1.000× | 34.29% | 6055.0   | 243.8        | 1.29      | 3.94    | 9.14    | 532.0   |
+| Tool Agent     | vllm_apc | 1.000× | 32.30% | 6055.2   | 181.8        | 0.90      | 3.45    | 9.02    | 0.0     |
+| Tool Agent     | native   | N/A    | 0.00%  | 5507.8   | 5270.6       | 1.01      | 3.45    | 9.02    | 0.0     |
+| Coding Agent   | saver    | 5.553× | 67.45% | 3462.2   | 53.9         | 1.31      | 4.41    | 8.93    | 504.0   |
+| Coding Agent   | lmcache  | 1.345× | 13.29% | 3462.2   | 58.6         | 1.26      | 3.89    | 9.02    | 520.0   |
+| Coding Agent   | vllm_apc | 1.000× | 10.70% | 3462.1   | 38.6         | 0.97      | 3.45    | 9.01    | 0.0     |
+| Coding Agent   | native   | N/A    | 0.00%  | 3462.2   | 40.9         | 0.98      | 3.47    | 9.01    | 0.0     |
+| Shared prefix  | saver    | 1.038× | 78.87% | 7090.0   | 4825.8       | 1.07      | 4.93    | 9.02    | 504.0   |
+| Shared prefix  | lmcache  | 1.216× | 85.71% | 9476.5   | 634.3        | 1.08      | 3.96    | 9.04    | 552.0   |
+| Shared prefix  | vllm_apc | 1.000× | 72.96% | 9475.8   | 563.8        | 0.89      | 3.55    | 9.02    | 0.0     |
+| Shared prefix  | native   | N/A    | 0.00%  | 7557.1   | 10584.0      | 1.10      | 3.46    | 9.08    | 0.0     |
+| Mixed          | saver    | 1.106× | 48.73% | 6249.1   | 370.4        | 0.91      | 4.51    | 9.17    | 504.0   |
+| Mixed          | lmcache  | N/A    | N/A    | N/A      | N/A          | N/A       | N/A     | N/A     | N/A     |
+| Mixed          | vllm_apc | 1.000× | 44.12% | 6249.5   | 343.6        | 0.67      | 3.55    | 9.10    | 0.0     |
+| Mixed          | native   | N/A    | 0.00%  | 6143.7   | 1324.0       | 0.99      | 3.45    | 9.10    | 0.0     |
+
 ### 7.1 分场景图表
 
 ![跨请求有效上下文扩展倍数](figures/final-matrix/effective-context-factor.png)
@@ -374,16 +375,16 @@ reusable token，因此命中率和容量倍率为N/A。
 吞吐、mean TTFT 和资源开销，不把零样本写成 0% 命中。对称护栏中 SAVER 的吞吐为 `4381.7 tok/s`，
 与 vLLM APC 的 `4381.6 tok/s` 基本一致；no-reuse 中四系统吞吐均约 `252.1 tok/s`。
 
-| 护栏 | 系统 | 连续物理命中 | 吞吐 tok/s | mean TTFT ms | CPU cores | RSS GiB |
-|---|---|---:|---:|---:|---:|---:|
-| Symmetric | saver | 24.66% | 4381.7 | 315.8 | 0.77 | 4.53 |
-| Symmetric | LMCache | 25.69% | 4381.7 | 401.7 | 0.94 | 3.98 |
-| Symmetric | vLLM APC | 25.03% | 4381.6 | 287.1 | 0.56 | 3.55 |
-| Symmetric | native | 0.00% | 4381.6 | 440.9 | 0.72 | 3.56 |
-| No reuse | saver | N/A | 252.1 | 14.6 | 0.85 | 3.98 |
-| No reuse | LMCache | N/A | 252.1 | 13.8 | 0.85 | 4.00 |
-| No reuse | vLLM APC | N/A | 252.1 | 14.5 | 0.85 | 3.55 |
-| No reuse | native | N/A | 252.1 | 13.0 | 0.85 | 3.56 |
+| 护栏        | 系统       | 连续物理命中 | 吞吐 tok/s | mean TTFT ms | CPU cores | RSS GiB |
+| --------- | -------- | ------:| --------:| ------------:| ---------:| -------:|
+| Symmetric | saver    | 24.66% | 4381.7   | 315.8        | 0.77      | 4.53    |
+| Symmetric | LMCache  | 25.69% | 4381.7   | 401.7        | 0.94      | 3.98    |
+| Symmetric | vLLM APC | 25.03% | 4381.6   | 287.1        | 0.56      | 3.55    |
+| Symmetric | native   | 0.00%  | 4381.6   | 440.9        | 0.72      | 3.56    |
+| No reuse  | saver    | N/A    | 252.1    | 14.6         | 0.85      | 3.98    |
+| No reuse  | LMCache  | N/A    | 252.1    | 13.8         | 0.85      | 4.00    |
+| No reuse  | vLLM APC | N/A    | 252.1    | 14.5         | 0.85      | 3.55    |
+| No reuse  | native   | N/A    | 252.1    | 13.0         | 0.85      | 3.56    |
 
 ![退化护栏](figures/final-matrix/guardrail-overhead.png)
 
@@ -391,11 +392,11 @@ reusable token，因此命中率和容量倍率为N/A。
 
 独立 active-KV 原生实验已闭合的容量边界为：
 
-| 系统 | 单请求最高有效上下文 |
-|---|---:|
+| 系统              | 单请求最高有效上下文 |
+| --------------- | ----------:|
 | native GPU-only | 159 blocks |
 | SAVER active-KV | 287 blocks |
-| 扩展倍数 | **1.805×** |
+| 扩展倍数            | **1.805×** |
 
 该结果属于单请求数据面能力，不归因于 Regret2，也不与跨请求有效上下文倍率相乘。
 
@@ -443,18 +444,18 @@ SSD fixed-slot tier、promotion、last-copy 与事务遥测；实现分 tier 双
 
 项目没有沿着最初方案简单堆叠功能，而是围绕真实 vLLM 数据路径、在线策略和评测口径持续重构：
 
-| 阶段 | 主要工作 | 形成的认识与结果 |
-|---|---|---|
-| 1. Connector 原型 | 打通 vLLM、CPU offload 与基础 KV 回填 | 首先证明外部 KV 能真实回到 GPU，建立后续工作的物理数据面基础 |
-| 2. 三级数据层 | 加入 SSD fixed-slot、完整 group、reservation、shared flight 与 promotion | 从“保存一份文件”升级为有容量、生命周期和并发边界的三级缓存 |
-| 3. 所有权收敛 | 放弃平行 allocator，让 vLLM 始终拥有 slot、ref count 与 free queue | 避免两套物理状态失配，SAVER 只管理逻辑内容、SSD 和决策 |
-| 4. last-copy 事务 | 区分 backed/unique，增加 source-slot exchange | 在线探索之前先保证最后完整副本不会被普通替换破坏 |
-| 5. 在线策略探索 | 先后尝试 Ghost/FTRL、多专家、reuse-recency 与恢复成本专家 | 认识到专家更多不等于收益更好，最终收敛为可解释的两专家 Regret2 |
-| 6. 反馈与目标对齐 | 建立 exact-applied、clean/abort、事实/反事实来源和连续前缀损失 | 学习目标从零散块和代理成本转向真实 APC 连续前缀价值 |
-| 7. 热路径优化 | 增量 resident index、不可行计划短路、tier-local EWMA | 去除重复 resident 扫描和无收益的候选复杂化 |
-| 8. Workload v3 | 从机制型小 trace 重构为 8+2 业务场景和 progressive-capacity 长 trace | 在同一场景同时测容量、命中、吞吐、延迟和资源，并观察在线适应过程 |
-| 9. 请求抢占 | 从队尾选择扩展到低重算单请求与 CPU-backed 集合规划 | 将块级驱逐之外的请求级显存释放纳入系统优化 |
-| 10. 正式矩阵与交付 | 四台同配置 RTX 5090D，完成四系统 8+2 原生矩阵、图表和复现链 | 用真实请求、物理事件和资源采样形成可审核结论 |
+| 阶段              | 主要工作                                                             | 形成的认识与结果                            |
+| --------------- | ---------------------------------------------------------------- | ----------------------------------- |
+| 1. Connector 原型 | 打通 vLLM、CPU offload 与基础 KV 回填                                    | 首先证明外部 KV 能真实回到 GPU，建立后续工作的物理数据面基础  |
+| 2. 三级数据层        | 加入 SSD fixed-slot、完整 group、reservation、shared flight 与 promotion | 从“保存一份文件”升级为有容量、生命周期和并发边界的三级缓存      |
+| 3. 所有权收敛        | 放弃平行 allocator，让 vLLM 始终拥有 slot、ref count 与 free queue           | 避免两套物理状态失配，SAVER 只管理逻辑内容、SSD 和决策    |
+| 4. last-copy 事务 | 区分 backed/unique，增加 source-slot exchange                         | 在线探索之前先保证最后完整副本不会被普通替换破坏            |
+| 5. 在线策略探索       | 先后尝试 Ghost/FTRL、多专家、reuse-recency 与恢复成本专家                        | 认识到专家更多不等于收益更好，最终收敛为可解释的两专家 Regret2 |
+| 6. 反馈与目标对齐      | 建立 exact-applied、clean/abort、事实/反事实来源和连续前缀损失                     | 学习目标从零散块和代理成本转向真实 APC 连续前缀价值        |
+| 7. 热路径优化        | 增量 resident index、不可行计划短路、tier-local EWMA                        | 去除重复 resident 扫描和无收益的候选复杂化          |
+| 8. Workload v3  | 从机制型小 trace 重构为 8+2 业务场景和 progressive-capacity 长 trace           | 在同一场景同时测容量、命中、吞吐、延迟和资源，并观察在线适应过程    |
+| 9. 请求抢占         | 从队尾选择扩展到低重算单请求与 CPU-backed 集合规划                                  | 将块级驱逐之外的请求级显存释放纳入系统优化               |
+| 10. 正式矩阵与交付     | 四台同配置 RTX 5090D，完成四系统 8+2 原生矩阵、图表和复现链                            | 用真实请求、物理事件和资源采样形成可审核结论              |
 
 初赛 README 中的 Ghost+FTRL 八维评分、packed MLT、压缩矩阵和纯 out-of-tree connector 是历史探索，
 不代表当前正式路径。历史由 Git 保留，当前架构以 [`docs/design.md`](docs/design.md) 为准。
@@ -557,19 +558,19 @@ SQL 单请求选择；进一步实现的 opt-in 集合规划按 shortfall 寻找
 
 ## 12. 不足之处与可改进点
 
-| 当前不足 | 影响 | 后续改进方向 |
-|---|---|---|
-| 单模型、单卡 RTX 5090D、固定 tier geometry | 结论不能直接泛化到其他模型、显卡和容量比例 | 增加不同 KV head/layer 结构、A/H 系列 GPU、CPU/SSD 配比和多卡实验 |
-| 依赖锁定版本 vLLM 补丁 | 尚未达到“完全无需修改框架”的理想透明集成，也有版本迁移成本 | 推动 hook 上游化，收敛为稳定插件接口并增加版本适配层 |
-| 当前只验证 NVIDIA + Intel CPU 环境 | 尚未覆盖赛题期望的 AMD GPU/CPU、国产硬件或 NVLink/HCCS | 抽象传输后端，适配 ROCm、国产异构运行时和高速互联 |
-| Multi-turn RAG 与 Long Chat 为 0.925×/0.932× | 两类增长会话尚未把额外驻留稳定转化为连续前缀收益 | 改进增长链价值传播、会话恢复调度和热点切换后的衰减速度 |
-| Long Chat 等深层恢复 TTFT 较高 | CPU/SSD 命中增加了 staging、预留和传输等待 | 做 I/O 与计算 overlap、批量 promotion、异步预取和 C++/CUDA 热路径下沉 |
-| 在线路径仍包含 Python 调度与事务记账 | 高并发下可能成为 scheduler 热路径开销 | 将 resident plan、批量反馈和关键索引下沉到更低开销实现 |
-| SSD 为 run-scoped identity codec | 不支持跨服务重启复用，也未利用压缩减少容量和带宽 | 增加稳定 namespace/restart 恢复，并从完整块 codec 边界接入可验证压缩 |
-| active-KV 只有独立冻结边界 | 尚未形成与 8+2 同等级的一键容量搜索和多模型矩阵 | 注册单请求容量轴、输出 oracle 与自动边界搜索，独立报告吞吐/延迟代价 |
-| CPU-backed 集合抢占只完成专项实验 | 17.5% 重算收益尚未进入正式 8+2 arm | 在相同 commit 和 trace 下重跑正式矩阵，测量规划开销与 SSD-ready 成本 |
-| workload 主要由生成器构造 | 业务结构可控，但与真实生产日志仍有分布差距 | 在合规脱敏前提下加入公开会话、RAG 和 Agent trace 回放 |
-| LMCache 对照使用极低容量 | 能体现受限资源边界，但不能代表其常规大内存配置 | 增加常规数 GiB geometry，分别报告低资源与常规部署结果 |
+| 当前不足                                       | 影响                                      | 后续改进方向                                              |
+| ------------------------------------------ | --------------------------------------- | --------------------------------------------------- |
+| 单模型、单卡 RTX 5090D、固定 tier geometry          | 结论不能直接泛化到其他模型、显卡和容量比例                   | 增加不同 KV head/layer 结构、A/H 系列 GPU、CPU/SSD 配比和多卡实验    |
+| 依赖锁定版本 vLLM 补丁                             | 尚未达到“完全无需修改框架”的理想透明集成，也有版本迁移成本          | 推动 hook 上游化，收敛为稳定插件接口并增加版本适配层                       |
+| 当前只验证 NVIDIA + Intel CPU 环境                | 尚未覆盖赛题期望的 AMD GPU/CPU、国产硬件或 NVLink/HCCS | 抽象传输后端，适配 ROCm、国产异构运行时和高速互联                         |
+| Multi-turn RAG 与 Long Chat 为 0.925×/0.932× | 两类增长会话尚未把额外驻留稳定转化为连续前缀收益                | 改进增长链价值传播、会话恢复调度和热点切换后的衰减速度                         |
+| Long Chat 等深层恢复 TTFT 较高                    | CPU/SSD 命中增加了 staging、预留和传输等待           | 做 I/O 与计算 overlap、批量 promotion、异步预取和 C++/CUDA 热路径下沉 |
+| 在线路径仍包含 Python 调度与事务记账                     | 高并发下可能成为 scheduler 热路径开销                | 将 resident plan、批量反馈和关键索引下沉到更低开销实现                  |
+| SSD 为 run-scoped identity codec            | 不支持跨服务重启复用，也未利用压缩减少容量和带宽                | 增加稳定 namespace/restart 恢复，并从完整块 codec 边界接入可验证压缩     |
+| active-KV 只有独立冻结边界                         | 尚未形成与 8+2 同等级的一键容量搜索和多模型矩阵              | 注册单请求容量轴、输出 oracle 与自动边界搜索，独立报告吞吐/延迟代价              |
+| CPU-backed 集合抢占只完成专项实验                     | 17.5% 重算收益尚未进入正式 8+2 arm                | 在相同 commit 和 trace 下重跑正式矩阵，测量规划开销与 SSD-ready 成本     |
+| workload 主要由生成器构造                          | 业务结构可控，但与真实生产日志仍有分布差距                   | 在合规脱敏前提下加入公开会话、RAG 和 Agent trace 回放                 |
+| LMCache 对照使用极低容量                           | 能体现受限资源边界，但不能代表其常规大内存配置                 | 增加常规数 GiB geometry，分别报告低资源与常规部署结果                   |
 
 ## 13. 比赛收获
 
@@ -612,17 +613,17 @@ AI 帮助我们进行代码检索、局部实现、批量测试、论文筛选�
 
 ## 14. 仓库结构
 
-| 路径 | 内容 |
-|---|---|
-| [`src/saver/`](src/saver/) | Regret2、resident index、事务反馈与策略信号 |
-| [`src/integration/vllm/`](src/integration/vllm/) | SAVER offloading spec/connector、SSD tier、promotion 与 active-KV |
-| [`src/runtime/`](src/runtime/) | 正式 runner、物理指标、资源采样与 scorecard |
-| [`experiments/workload_generation/`](experiments/workload_generation/) | 8+2 workload IR、graph、compiler 与物化入口 |
-| [`experiments/run_business_benchmark.py`](experiments/run_business_benchmark.py) | 四系统 progressive matrix driver |
-| [`patches/vllm/`](patches/vllm/) | 锁定 vLLM 0.23.0 的窄 GPU APC/active-KV patch |
-| [`patches/lmcache/`](patches/lmcache/) | LMCache 0.4.7 local-disk 最小竞态补丁 |
-| [`tests/test_saver/`](tests/test_saver/) | 策略、数据面、runner、workload 与指标测试 |
-| [`docs/`](docs/) | 设计、策略合同、证据语义、复现和动态状态 |
+| 路径                                                                               | 内容                                                             |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| [`src/saver/`](src/saver/)                                                       | Regret2、resident index、事务反馈与策略信号                               |
+| [`src/integration/vllm/`](src/integration/vllm/)                                 | SAVER offloading spec/connector、SSD tier、promotion 与 active-KV |
+| [`src/runtime/`](src/runtime/)                                                   | 正式 runner、物理指标、资源采样与 scorecard                                 |
+| [`experiments/workload_generation/`](experiments/workload_generation/)           | 8+2 workload IR、graph、compiler 与物化入口                           |
+| [`experiments/run_business_benchmark.py`](experiments/run_business_benchmark.py) | 四系统 progressive matrix driver                                  |
+| [`patches/vllm/`](patches/vllm/)                                                 | 锁定 vLLM 0.23.0 的窄 GPU APC/active-KV patch                      |
+| [`patches/lmcache/`](patches/lmcache/)                                           | LMCache 0.4.7 local-disk 最小竞态补丁                                |
+| [`tests/test_saver/`](tests/test_saver/)                                         | 策略、数据面、runner、workload 与指标测试                                   |
+| [`docs/`](docs/)                                                                 | 设计、策略合同、证据语义、复现和动态状态                                           |
 
 ## 15. 快速复现
 
