@@ -102,10 +102,10 @@ python -m experiments.run_business_benchmark \
   --context-limit 8192 \
   --trace-request-count 800 \
   --pressure-intensity 1 \
-  --logical-block-bytes 123456
+  --logical-block-bytes 2359296
 ```
 
 `--catalog` 和 `--arm` 可重复以运行注册子集；省略时分别选择完整 8+2 与
 `saver/lmcache/native/vllm_apc`。输出根目录必须在仓库外。矩阵完成后才生成 `scorecard.json`；中断恢复必须
-保留完整结果目录；恢复时直接核对场景、arm、profile 和完成状态。`--logical-block-bytes` 应替换为
-实际校准的单个完整逻辑 KV block 字节数。
+保留完整结果目录；恢复时直接核对场景、arm、profile 和完成状态。上述 `2359296` 是正式
+Qwen3-4B、BF16、16-token block 的单个完整逻辑 KV block 字节数；更换模型配置时重新计算。

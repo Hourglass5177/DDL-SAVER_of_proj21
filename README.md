@@ -430,13 +430,9 @@ python -m experiments.demo_cli run --catalog longdoc --arm saver \
   --model-path /path/to/Qwen3-4B --output-root /tmp/ddl-saver-demo-saver
 ```
 
-演示用 `160` 请求 smoke trace，正式性能结论仍使用 `800+` 请求 progressive trace。完整录制脚本见
-[`docs/demo-recording-script.md`](docs/demo-recording-script.md)。
-
-常用参数说明见 [`docs/demo-cli.md`](docs/demo-cli.md)：`--model-path` 指本地模型，`--output-root` 必须放在
-仓库外，`--catalog` 选择业务场景，`--arm` 选择 SAVER/LMCache/vLLM APC/native，`--tier-profile`、
-`--context-limit`、`--pressure-intensity` 和 `--logical-block-bytes` 固定运行 geometry，`--trace-request-count`
-控制 trace 长度，`--max-runs` 只限制演示执行数量。
+演示用 `160` 请求 smoke trace，正式性能结论仍使用 `800+` 请求 progressive trace。运行
+`python -m experiments.demo_cli --help` 或对应子命令的 `--help` 可查看参数；`--model-path` 指本地模型，
+`--output-root` 必须放在仓库外，`--catalog` 选择场景，`--arm` 选择系统，其他参数固定运行 geometry。
 
 完整环境和命令见 [`docs/reproduction.md`](docs/reproduction.md) 与
 [`experiments/EXPERIMENT_GUIDE.md`](experiments/EXPERIMENT_GUIDE.md)。正式入口示例：

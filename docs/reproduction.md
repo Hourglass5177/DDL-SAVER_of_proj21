@@ -1,64 +1,132 @@
-# 复现
+# 环境与复现
 
-正式链路固定为：注册 workload → business matrix driver → registry arm → common native profile →
-vLLM/SAVER → raw scorecard。运行前准备 Linux/CUDA、锁定的 vLLM 0.23.0、本地模型快照和仓库补丁。
-正式系统只有 `saver`、`lmcache`、`native`、`vllm_apc`；SAVER 内部固定为
-`LRU + reuse_prefix` 双专家 Regret2。旧第三专家、offline replay、competition runner 不进入矩阵。
+本文是环境安装和正式实验复现的唯一入口。正式链路为：注册 workload → business matrix driver →
+四系统 registry → common native profile → vLLM/SAVER → raw scorecard。SAVER 内部固定使用
+`LRU + reuse_prefix` 双专家 Regret2。
 
-## RTX 5090D / Blackwell 环境
+## 1. 正式环境
 
-当前 5090D 镜像的 PyTorch 使用 CUDA 13，而系统默认 `nvcc` 仍是 CUDA 12.8。FlashInfer 0.6.12
-会用实际找到的 `nvcc` 决定 SM120 JIT 架构；CUDA 12.8 会使目标架构为空并在 warmup 失败。该镜像的
-conda 环境已经包含 CUDA 13.2 compiler，运行原生 benchmark 时应显式选择它：
+正式矩阵使用以下配置：
+
+| 项目 | 配置 |
+|---|---|
+| 操作系统 | Ubuntu 22.04 Linux |
+| GPU | 单卡 RTX 5090D 32GB |
+| CPU / 内存 | 24 vCPU / 90GB 可分配内存 |
+| Python | 3.12 |
+| PyTorch | 2.11.0，CUDA 13.0 wheel |
+| vLLM / LMCache | 0.23.0 / 0.4.7 |
+| FlashInfer | 0.6.12 |
+| JIT CUDA compiler | 13.2，支持 SM120 |
+| 模型 | `Qwen/Qwen3-4B` 本地快照，BF16 KV，16-token block |
+| 正式 tier | GPU/CPU/SSD = 160/192/224 blocks |
+
+vLLM 0.23.0 支持 Python 3.12，但 CUDA、PyTorch 与 vLLM wheel 必须匹配。RTX 5090D 上系统自带的
+CUDA 12.8 `nvcc` 不能完成本环境 FlashInfer 的 SM120 JIT，因此正式运行显式使用 conda 环境中的
+CUDA 13.2 compiler。
+
+## 2. 创建环境并应用补丁
+
+从仓库根目录执行：
 
 ```bash
-export CUDA_HOME=/root/miniconda3/envs/proj21-vllm/lib/python3.12/site-packages/nvidia/cu13
+conda create -n proj21-vllm python=3.12 -y
+conda activate proj21-vllm
+python -m pip install -r requirements-inference.txt
+python -m pip install -r requirements.txt
+
+export SAVER_REPO="$PWD"
+cd "$CONDA_PREFIX/lib/python3.12/site-packages"
+git apply "$SAVER_REPO/patches/vllm/v0.23.0-gpu-apc-hook.patch"
+git apply "$SAVER_REPO/patches/lmcache/v0.4.7-local-disk-race.patch"
+cd "$SAVER_REPO"
+```
+
+两个补丁都基于未修改的 vLLM 0.23.0、LMCache 0.4.7 wheel。vLLM 补丁提供 SAVER 所需的有界
+GPU APC hook、请求抢占和 active-KV 接口；LMCache 补丁只修复 local-disk 重复异步写入竞态。
+
+随后选择 conda 环境内的 CUDA 13.2 compiler：
+
+```bash
+export CUDA_HOME="$CONDA_PREFIX/lib/python3.12/site-packages/nvidia/cu13"
 export PATH="$CUDA_HOME/bin:$PATH"
 export VLLM_USE_FLASHINFER_SAMPLER=0
+nvcc --version
 ```
 
-正式 LMCache 0.4.7 local-disk 对照应用仓库内的透明最小补丁：它阻止 resident key 重复异步覆盖
-同一路径，并在容量拒绝时清除 put-task。该补丁修复已在正式压力 trace 中复现的淘汰/写入竞态，
-不改变 LMCache 的 LRU、容量、chunk size 或命中语义：
+如果镜像没有 `$CUDA_HOME/bin/nvcc`，先安装 CUDA 13.2 compiler；不要退回系统 CUDA 12.8 运行
+5090D 正式实验。`VLLM_USE_FLASHINFER_SAMPLER=0` 只关闭 FlashInfer sampler，attention 仍由 vLLM
+选择 FlashAttention。
+
+最小环境核对：
 
 ```bash
-cd "$CONDA_PREFIX/lib/python3.12/site-packages"
-git apply /path/to/proj21/patches/lmcache/v0.4.7-local-disk-race.patch
+python - <<'PY'
+import importlib.metadata as md
+import torch
+for package in ("vllm", "lmcache", "flashinfer-python"):
+    print(package, md.version(package))
+print("torch", torch.__version__)
+print("cuda runtime", torch.version.cuda)
+PY
+python -m src.runtime.native_runner --help
+python -m experiments.run_business_benchmark --help
 ```
 
-这里关闭的只是 FlashInfer top-k/top-p sampler；attention 仍使用 vLLM 选择的 FlashAttention。
-启动前可用 `nvcc --version` 确认当前 compiler 为 CUDA 13.2。不要只设置 sampler 开关而继续使用
-系统 CUDA 12.8，因为其他 FlashInfer JIT 入口仍需要正确的 SM120 compiler。
+预期核心版本为 vLLM 0.23.0、LMCache 0.4.7、FlashInfer 0.6.12 和 PyTorch 2.11.0+cu130。
 
-## 物化 workload
+## 3. 模型与逻辑块校准
 
-生成器的参数来自注册轴，`160` 只作 smoke，`800` 及以上才可报告：
+四系统必须使用同一个 `Qwen/Qwen3-4B` 本地快照；模型目录至少包含 `config.json`、tokenizer 配置和权重。
+不要在矩阵中途替换模型目录内容。正式 `--logical-block-bytes 2359296` 来自：
+
+```text
+36 layers × 2(K/V) × 8 KV heads × 128 head dimension
+× 16 tokens/block × 2 bytes(BF16) = 2359296 bytes
+```
+
+更换模型、KV dtype 或 block size 时，按实际模型配置重新计算；不能沿用正式值。可直接读取本地配置核对：
+
+```bash
+MODEL_PATH=/path/to/Qwen3-4B
+python - "$MODEL_PATH" <<'PY'
+import sys
+from transformers import AutoConfig
+c = AutoConfig.from_pretrained(sys.argv[1], local_files_only=True)
+head_dim = getattr(c, "head_dim", c.hidden_size // c.num_attention_heads)
+block_bytes = c.num_hidden_layers * 2 * c.num_key_value_heads * head_dim * 16 * 2
+print(c.model_type, c.num_hidden_layers, c.num_key_value_heads, head_dim)
+print("logical block bytes", block_bytes)
+PY
+```
+
+## 4. 物化 workload
+
+`160` 请求只用于 smoke，`800` 及以上才可进入正式 scorecard：
 
 ```bash
 python -m experiments.workload_generation \
   --catalog all \
-  --model-path /path/to/model \
+  --model-path /path/to/Qwen3-4B \
   --tier-profile tier-b16-g160-c192-s224 \
   --context-limit 8192 \
   --trace-request-count 800 \
   --pressure-intensity 1 \
   --format canonical \
-  --output-dir /path/to/workloads
+  --output-dir /data/ddl-saver-workloads
 ```
 
-物化结果包含 `requests.jsonl`、`manifest.json`、`events.jsonl`；事件由注册 compiler 的 iterator 生成，
-不以分析标签替换 data plane。正式矩阵 driver 为每个场景生成一条内嵌 progressive capacity windows 的
-长 trace，不依赖调用方手工修改的 trace。
+bundle 包含 `requests.jsonl`、`manifest.json`、`events.jsonl`。正式 driver 会按同一注册定义生成每个
+场景的一条 progressive-capacity 长 trace，不需要手工修改这些文件。
 
-## 正式 8+2 business matrix
+## 5. 正式 8+2 矩阵
 
-先确认源码树干净，结果根目录放在仓库外；driver 会拒绝脏树、仓库内 output root 和不完整的恢复状态。
-先规划而不启动 server：
+结果目录必须位于仓库外，执行时源码树必须干净。先生成计划：
 
 ```bash
 python -m experiments.run_business_benchmark \
-  --model-path /path/to/model \
-  --output-root /path/to/business-matrix \
+  --model-path /path/to/Qwen3-4B \
+  --output-root /data/ddl-saver-matrix \
   --tier-profile tier-b16-g160-c192-s224 \
   --context-limit 8192 \
   --trace-request-count 800 \
@@ -67,87 +135,56 @@ python -m experiments.run_business_benchmark \
   --plan-only
 ```
 
-执行完整矩阵：
+去掉 `--plan-only` 执行完整矩阵。默认顺序为 `saver`、`lmcache`、`native`、`vllm_apc`，完整
+8+2 共 40 个独立 run。`--catalog`、`--arm` 可重复选择子集；`--max-runs` 只限制本次执行量，不能
+把不完整矩阵写成完整 scorecard。
 
-```bash
-python -m experiments.run_business_benchmark \
-  --model-path /path/to/model \
-  --output-root /path/to/business-matrix \
-  --tier-profile tier-b16-g160-c192-s224 \
-  --context-limit 8192 \
-  --trace-request-count 800 \
-  --pressure-intensity 1 \
-  --logical-block-bytes 2359296
-```
-
-`--catalog`、`--arm` 可重复选择注册子集；省略时分别为完整 8+2 与
-`saver`、`lmcache`、`native`、`vllm_apc`，运行顺序也固定如此。
-`--max-runs` 只限制本次执行量，不能把不完整矩阵当作 scorecard。正式 scorecard 要求
-四系统和全部 8+2 场景，且 `--trace-request-count >= 800`。
-
-相同场景只允许系统 arm 改变。完整参数来自 registry，不能通过命令行改 policy、专家、recovery、GPU/CPU/SSD
-容量或任意 server argument。`native_runner --help` 的实际单点命令为：
+单场景、单系统入口为：
 
 ```bash
 python -m src.runtime.native_runner \
-  --model-path /path/to/model \
-  --trace /path/to/bundle/requests.jsonl \
-  --manifest /path/to/bundle/manifest.json \
-  --events /path/to/bundle/events.jsonl \
-  --output-dir /path/to/run/saver \
+  --model-path /path/to/Qwen3-4B \
+  --trace /data/bundle/requests.jsonl \
+  --manifest /data/bundle/manifest.json \
+  --events /data/bundle/events.jsonl \
+  --output-dir /data/run/saver \
   --arm saver \
   --logical-block-bytes 2359296
 ```
 
-其他系统只修改 `--arm`。每个系统用自己的同 prompt reference probe 做输出资格，不依赖执行顺序。
-vLLM 0.23.0 默认开启 prefix caching，因此 `native` arm 会显式传入关闭选项；`vllm_apc`、
-`lmcache` 与 `saver` 则显式开启，不能用“省略参数”表达 native GPU-only 基线。
-服务名、host、port、GPU 利用率和启动超时只能使用 `native_runner --help` 中列出的 common profile 参数。
+其他系统只修改 `--arm`。四系统共享模型、trace、arrival、GPU blocks、请求参数与采样配置；native
+显式关闭 APC，vLLM APC 为 GPU-only 容量分母，LMCache 和 SAVER 使用各自的数据层。
 
-## 证据与恢复检查
+## 6. 结果与断点恢复
 
-每个 native result 至少应有：
+每个合格 run 至少保留：
 
-- `result.json`：common profile、arm、请求汇总和 score 指标；
-- `inputs/requests.jsonl`、`inputs/manifest.json`、`inputs/events.jsonl`：实际执行的输入 bytes；
-- `requests.jsonl`：逐请求完成结果；
-- `resource-samples.jsonl`：必需的原始资源采样；
-- `events/`：全部 request terminal、`native_run_quiescent` 且 active/transfer/tier pending/primary inflight/
-  promotion 全为零后冻结的 formal event namespace；
-- `server.log`：server 关闭后的最终日志；
-- 可选的 `output-probe.json` 与 `output-isolation.json`。
+- `result.json`：完整 argv、commit/dirty、环境、arm、geometry 和汇总；
+- `inputs/`：实际执行的三份 canonical 输入；
+- `requests.jsonl`：逐请求结果；
+- `resource-samples.jsonl`：原始资源采样；
+- `events/`：formal 物理事件和最终 quiescent 事件；
+- `server.log`：完整服务日志。
 
-runner 先等待每个 formal request 的 terminal event，再等待 `native_run_quiescent` 的五项计数归零，之后才复制
-`events/`；probe 只能写入隔离的 `runtime-events-after-formal-cut`，不能污染 formal 指标。`process_start` 必须
-覆盖 scheduler 与每个 worker rank，记录实际 Python、SAVER metrics/spec/manager/policy 及 vLLM
-scheduler/worker module path、role、rank、world size 与 PID。git commit/dirty、完整 argv、server/KV 配置、
-环境和工件位置直接写入结果，不生成额外内容标识或摘要。worker world size 从 run profile 传给 reducer。最后一个
-request 后如仍有 connector 后台工作，patched vLLM 会继续零请求 drain step；最后一个
-completion 即使直接令现有计数归零，也由 one-shot latch 强制执行一次完整 manager drain，
-不会提前结束 scheduler。scorecard 从输入 requests、输出 `requests.jsonl`、events 和
-`resource-samples.jsonl` 重算 throughput、physical、外部 KV latency 与 resources，不接受手工编辑的汇总数字。
+scorecard 只从输入、请求结果、formal events 和资源采样重算。恢复时复用完整 output root；不要只复制
+`result.json`，也不要覆盖已有不同配置的 `matrix-plan.json`。
 
-矩阵恢复直接核对 plan、scenario/point/arm、profile、结果状态和必需 raw artifacts。不要覆盖结果目录或只复制
-`result.json`。
+跨请求有效上下文倍率取每个 progressive window 的 `reusable WSS × continuous physical prefix reuse
+rate` 最大值，并相对同场景 GPU-only `vllm_apc` 归一化。服务合格容量是单独指标。
 
-## active-KV +1 赛道
+## 7. Active-KV 边界
 
-跨请求有效上下文扩展倍数使用每个 progressive window 的 `reusable WSS × continuous physical prefix
-reuse rate`，取最大值并相对同场景 GPU-only `vllm_apc` 归一化。服务质量门槛形成独立的
-`service_qualified_capacity`；两者不得混用。
+active-KV 是独立单请求实验，不属于 8+2 business matrix。实现入口是 `native_runner --enable-streaming`，
+但当前仓库没有把原容量搜索 trace 注册为一键矩阵，因此 `287/159 = 1.805×` 是已冻结实验结果，而不是
+可由上述 8+2 命令重新推导的数值。复现新的 active-KV 容量结论时必须另行保存单请求 trace、native/SAVER
+边界命令、输出 oracle 和完整原始结果，不能把该倍率与跨请求倍率相乘。
 
-active-KV 是独立的单请求赛道，不是 8+2 的第 11 个场景。它使用独立 workload、容量/输出 oracle 和资格
-记录；不能把 active-KV 的上下文倍数、额外 GPU scratch 或输出结果乘入 business matrix，也不能把它归因于
-Regret2。该指标相对 native GPU-only 单请求容量；当前已闭合下界为 `287/159 = 1.805031x`。
-本 business runner 的 common profile 固定 `active_kv_streaming=false`；
-active-KV 复现应沿其专用注册入口执行。
-
-## 本地检查
+## 8. 本地检查
 
 ```bash
-python -m src.runtime.native_runner --help
-python -m experiments.run_business_benchmark --help
 python -m pytest tests/test_saver -q
 python -m compileall -q src experiments tests/test_saver
 git diff --check
 ```
+
+正式运行的进一步证据语义见[基准证据](benchmark-evidence.md)，场景定义见[业务负载](business-workloads.md)。

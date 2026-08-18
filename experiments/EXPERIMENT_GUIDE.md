@@ -66,14 +66,14 @@ python -m experiments.run_business_benchmark \
   --context-limit 8192 \
   --trace-request-count 800 \
   --pressure-intensity 1 \
-  --logical-block-bytes 1048576 \
+  --logical-block-bytes 2359296 \
   --plan-only
 ```
 
 确认 plan 后去掉 `--plan-only` 执行。默认 `--catalog all` 和全部四个系统；`--catalog`、`--arm` 可重复选择
 注册子集。`--output-root` 必须在仓库外；driver 要求源码树干净，并把未完成 attempt 放在自有 scratch 中。
-完整矩阵在一个固定 tier/轴组合执行 40 个长 run；`--logical-block-bytes` 必须换成实际校准值。
-当前文档只定义复现入口和证据门槛，不代表矩阵已有性能结果。
+完整矩阵在一个固定 tier/轴组合执行 40 个长 run。Qwen3-4B、BF16、16-token block 的正式校准值
+固定为 `2359296`；更换模型、KV dtype 或 block size 时必须重新计算，不能沿用该值。
 
 单点 native runner 的真实参数是：
 
@@ -85,7 +85,7 @@ python -m src.runtime.native_runner \
   --events /path/to/bundle/events.jsonl \
   --output-dir /path/to/run/saver \
   --arm saver \
-  --logical-block-bytes 1048576
+  --logical-block-bytes 2359296
 ```
 
 runner 只从 `--arm` 查 registry，并从 manifest/模型/仓库/环境/SSD 构造 common profile。不存在自由

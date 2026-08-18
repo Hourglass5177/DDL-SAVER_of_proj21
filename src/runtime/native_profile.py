@@ -250,7 +250,14 @@ def _runtime_module_paths(repo: Path) -> dict[str, str]:
 
 def runtime_environment(*, repo: Path | None = None) -> dict[str, Any]:
     packages: dict[str, str] = {}
-    for name in ("vllm", "torch", "transformers", "aiohttp"):
+    for name in (
+        "vllm",
+        "lmcache",
+        "torch",
+        "flashinfer-python",
+        "transformers",
+        "aiohttp",
+    ):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
