@@ -148,10 +148,10 @@ def main() -> int:
     _set_text(evidence.shapes[3], "22 · NATIVE EVALUATION")
     _set_text(evidence.shapes[7], "同模型、同 trace、同 arrival、同 GPU block geometry 的逐场景原生对照")
     rows = (
-        ("实验平台", "4 × RTX 5090D 32GB；Qwen3-4B；vLLM 0.23.0"),
-        ("容量配置", "GPU / CPU / SSD = 160 / 192 / 224 blocks；每场 800 requests"),
-        ("系统矩阵", f"8+2 × 4 系统；已获得 {total_count}/40 条可报告结果"),
-        ("报告原则", f"SAVER 共 {saver_count}/10 场；no-reuse 仅报告开销，不跨场景平均"),
+        ("硬件", "RTX 5090D 32GB；24 vCPU；可分配内存 90GB；四机分场景、单机串行"),
+        ("软件", "Qwen3-4B；vLLM 0.23.0；LMCache 0.4.7；CUDA compiler 13.2"),
+        ("缓存资源", "GPU / CPU / SSD = 160 / 192 / 224 blocks；16-token block；CPU≈453MiB，SSD≈528MiB"),
+        ("负载合同", f"每场800请求 / 560 scored；并发32；同trace、arrival与采样；{total_count}/40条可报告"),
     )
     for index, (left, right) in enumerate(rows):
         _set_text(evidence.shapes[8 + index * 2], left)

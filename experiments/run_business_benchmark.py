@@ -281,7 +281,7 @@ def execute_matrix(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, 
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
-        args.model_path,
+        args.model_path.resolve(),
         trust_remote_code=True,
         local_files_only=True,
     )

@@ -224,7 +224,7 @@ warmup -> w02 -> w03 -> w04 -> w05 -> w06
 
 ## 6. 评价指标与实验合同
 
-正式系统固定为：`saver`、`lmcache`、`native`、`vllm_apc`。四者共享相同 Qwen3-4B 模型、
+正式系统固定为：`saver`、`lmcache`、`vllm_apc`、`native`。四者共享相同 Qwen3-4B 模型、
 RTX 5090D、arrival、trace、GPU blocks、输出长度和采样配置。
 
 | 系统 | 缓存边界 |
@@ -249,11 +249,16 @@ RTX 5090D、arrival、trace、GPU blocks、输出长度和采样配置。
 
 ## 7. 正式实验结果
 
-实验环境：4 台同配置 RTX 5090D 32GB、90GB 可用内存、Qwen3-4B、vLLM 0.23.0、
-LMCache 0.4.7、16-token vLLM block；固定逻辑容量为 GPU/CPU/SSD = `160/192/224` blocks，
-每场 800 requests，其中 560 个 scored requests。
+实验环境：4 台同配置 RTX 5090D 32GB、24 vCPU、90GB 可分配内存，Qwen3-4B、vLLM 0.23.0、
+LMCache 0.4.7、CUDA compiler 13.2、16-token vLLM block；固定逻辑容量为 GPU/CPU/SSD =
+`160/192/224` blocks，CPU/SSD字节预算约为453/528 MiB。每场800 requests，其中560个scored
+requests，并发32；同场景四系统共享trace、arrival、输出长度和采样参数，单机内部串行执行。
 
-当前 8 个主场景矩阵获得 29/32 条合格结果：SAVER、native 与 vLLM-APC 的 8 个主场景全部闭合；LMCache 的 LongDoc、Multi-doc RAG、Tool Agent、Coding Agent 与 Shared-prefix Fan-out 合格，Multi-turn RAG、Long chat、Mixed Production 因 LMCache 进程生命周期失败记为 N/A，不将失败请求转成性能数字。另有 4 个对称护栏结果合格、4 个 no-reuse 护栏结果完成开销测量；后者按定义没有 reusable token，因此命中率和容量倍率为 N/A。
+当前已获得29/32条主场景结果：SAVER、native与vLLM-APC的8个主场景全部闭合；LMCache的
+LongDoc、Multi-doc RAG、Tool Agent、Coding Agent与Shared-prefix Fan-out合格，Multi-turn RAG和
+Mixed Production因进程生命周期失败记为N/A。Long Chat此前没有真正执行，正在单场补跑，不能
+归类为运行失败。另有4个对称护栏结果合格、4个no-reuse护栏结果完成开销测量；后者按定义没有
+reusable token，因此命中率和容量倍率为N/A。
 
 跨请求倍率的分母是同场景 GPU-only vLLM APC 最大等效可复用工作集；`1.000×` 是 APC 自身。
 吞吐与 TTFT 不进入该倍率，而是在同一场景并列报告。没有真实运行结果或没有可复用 token 时才显示
@@ -411,6 +416,22 @@ SSD fixed-slot tier、promotion、last-copy 与事务遥测；实现分 tier 双
 | [`docs/`](docs/) | 设计、策略合同、证据语义、复现和动态状态 |
 
 ## 12. 快速复现
+
+### 12.1 实机演示前端
+
+录制功能演示可使用薄前端查看系统、场景和固定参数；它复用正式 `run_business_benchmark`，不另造一套
+数据路径：
+
+```bash
+python -m experiments.demo_cli list
+python -m experiments.demo_cli plan --catalog longdoc --arm saver \
+  --model-path /path/to/Qwen3-4B --output-root /tmp/ddl-saver-demo
+python -m experiments.demo_cli run --catalog longdoc --arm saver \
+  --model-path /path/to/Qwen3-4B --output-root /tmp/ddl-saver-demo-saver
+```
+
+演示用 `160` 请求 smoke trace，正式性能结论仍使用 `800+` 请求 progressive trace。完整录制脚本见
+[`docs/demo-recording-script.md`](docs/demo-recording-script.md)。
 
 完整环境和命令见 [`docs/reproduction.md`](docs/reproduction.md) 与
 [`experiments/EXPERIMENT_GUIDE.md`](experiments/EXPERIMENT_GUIDE.md)。正式入口示例：

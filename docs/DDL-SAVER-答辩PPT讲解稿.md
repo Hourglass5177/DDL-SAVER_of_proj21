@@ -142,8 +142,9 @@ active-KV 用 CPU↔GPU 传输换容量，原生边界从 159 blocks 提升到 2
 
 ## 31｜实验设置
 
-四台同配置 5090D 分担场景，每台内部串行。四系统共享模型、trace、arrival 和 GPU blocks；失败与
-N/A 原样保留。
+四台同配置5090D 32GB、24 vCPU、90GB可分配内存分担场景，每台内部串行。模型为Qwen3-4B，
+vLLM 0.23.0，CUDA compiler 13.2；GPU/CPU/SSD为160/192/224 blocks，CPU/SSD约453/528MiB。
+每场800请求、560个scored、并发32，四系统共享trace、arrival和采样；失败与N/A原样保留。
 
 ## 32｜LMCache低资源边界
 
