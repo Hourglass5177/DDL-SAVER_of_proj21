@@ -20,10 +20,10 @@
 
 | 能力 | 上游提供 | 本项目实现 |
 |---|---|---|
-| GPU KV 生命周期 | vLLM allocator、ref count、free queue、APC | 已实现的窄 admission/victim 决策 hook；仅Regret2单组模式启用 |
+| GPU KV 生命周期 | vLLM allocator、ref count、free queue、APC | 窄 admission/victim 决策 hook；SAVER 单组模式启用 |
 | CPU offload | vLLM shared offload region 与 tier manager | policy coordinator、完整 group 动作和反馈 |
 | SSD backing | 无本项目专用实现 | run-scoped slab、完整批发布、staged load、promotion |
-| 策略和指标 | vLLM 基础 LRU/APC 事件 | chain对照、per-tier Regret2、tier exchange、物理连续 prefix reducer |
+| 策略和指标 | vLLM 基础 LRU/APC 事件 | LRU/reuse-prefix Regret2、tier exchange、连续物理 prefix reducer |
 
 SAVER 不复制上游 allocator 或直接修改 ref count；补丁只暴露有界候选和实际应用回执，具体所有权以
 `docs/design.md` 和 `docs/current-status.md` 为准。

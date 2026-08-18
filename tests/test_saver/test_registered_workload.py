@@ -93,7 +93,7 @@ def test_registered_workload_regenerates_exact_rows_manifest_events(tmp_path):
             event_path=tmp_path / "events.jsonl",
         ),
         registered_workload=registered,
-        arm_id="regret2_two",
+        arm_id="saver",
         run_profile=profile,
         tokenizer=tokenizer,
     )
