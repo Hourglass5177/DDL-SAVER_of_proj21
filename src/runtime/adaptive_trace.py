@@ -679,160 +679,20 @@ def load_event_stream(
     return rows
 
 
-def _fixture_prompt(row: Mapping[str, Any], adapter_name: str, request_id: str) -> str:
-    for field in ("prompt", "text", "input", "query"):
-        value = row.get(field)
-        if isinstance(value, str) and value:
-            return value
-    messages = row.get("messages") or row.get("conversations")
-    if isinstance(messages, list):
-        parts = []
-        for item in messages:
-            if isinstance(item, Mapping):
-                value = item.get("content") or item.get("value") or item.get("text")
-                if value:
-                    parts.append(str(value))
-            elif item:
-                parts.append(str(item))
-        if parts:
-            return "\n".join(parts)
-    length = int(row.get("input_length", row.get("prompt_tokens", 1)) or 1)
-    return " ".join(f"{adapter_name}-{request_id}-{index}" for index in range(length))
-
-
-class _FixtureAdapter:
-    name = "fixture"
-
-    def adapt(self, records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        previous_by_session: dict[str, str] = {}
-        for index, raw in enumerate(records):
-            row = dict(raw)
-            request_id = str(
-                row.get("request_id") or row.get("id") or f"{self.name}-{index:04d}"
-            )
-            session_id = str(
-                row.get("session_id")
-                or row.get("conversation_id")
-                or row.get("conversation")
-                or row.get("tenant_id")
-                or "shared"
-            )
-            prompt = _fixture_prompt(row, self.name, request_id)
-            arrival = row.get("arrival_offset_ms")
-            if arrival is None:
-                arrival = row.get("timestamp_ms", row.get("timestamp", index))
-            output_tokens = int(
-                row.get("output_tokens", row.get("output_length", row.get("completion_tokens", 32)))
-                or 32
-            )
-            phase = str(row.get("phase") or row.get("stage") or "fixture")
-            prompt_tokens = int(
-                row.get("prompt_tokens", row.get("input_length", 0)) or 0
-            )
-            if prompt_tokens <= 0:
-                prompt_tokens = len(prompt)
-            parent_id = row.get("parent_request_id") or row.get("parent_id")
-            if parent_id is None and session_id in previous_by_session and row.get("turn") is not None:
-                parent_id = previous_by_session[session_id]
-            normalized = {
-                "request_id": request_id,
-                "arrival_offset_ms": float(arrival),
-                "prompt": prompt,
-                "prompt_tokens": prompt_tokens,
-                "output_tokens": output_tokens,
-                "phase": phase,
-                "scenario": self.name,
-                "tenant_id": str(row.get("tenant_id") or session_id),
-                "session_id": session_id,
-                "parent_request_id": str(parent_id or ""),
-                "depends_on_request_id": str(row.get("depends_on_request_id") or parent_id or ""),
-                "adapter": self.name,
-                "fixture_only": True,
-            }
-            result.append(normalized)
-            previous_by_session[session_id] = request_id
-        return result
-
-
-class TraceLabAdapter(_FixtureAdapter):
-    name = "tracelab"
-
-
-class MooncakeAdapter(_FixtureAdapter):
-    name = "mooncake"
-
-
-class ShareGPTAdapter(_FixtureAdapter):
-    name = "sharegpt"
-
-
-def adapter_for(name: str) -> _FixtureAdapter:
-    adapters = {
-        "tracelab": TraceLabAdapter,
-        "trace-lab": TraceLabAdapter,
-        "mooncake": MooncakeAdapter,
-        "sharegpt": ShareGPTAdapter,
-        "share-gpt": ShareGPTAdapter,
-    }
-    try:
-        return adapters[str(name).lower()]()
-    except KeyError as exc:
-        raise ValueError(f"unknown local trace adapter: {name}") from exc
-
-
-def load_trace_fixture(path: Path, *, adapter: str) -> list[dict[str, Any]]:
-    """Load a caller-provided fixture; adapters never fetch source datasets."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(payload, Mapping):
-        records = payload.get("requests") or payload.get("data")
-        if records is None:
-            conversations = payload.get("conversations")
-            if isinstance(conversations, list) and conversations and all(
-                isinstance(item, Mapping)
-                and (
-                    "content" in item
-                    or "value" in item
-                    or "text" in item
-                )
-                for item in conversations
-            ):
-                records = [payload]
-            else:
-                records = conversations or []
-    else:
-        records = payload
-    if not isinstance(records, list):
-        raise TypeError("trace fixture must contain a list of records")
-    return adapter_for(adapter).adapt(records)
-
-
-def adapt_trace_fixture(
-    records: Sequence[Mapping[str, Any]], *, adapter: str
-) -> list[dict[str, Any]]:
-    return adapter_for(adapter).adapt(records)
-
-
 __all__ = [
     "BUSINESS_WORKLOAD_ROW_SCHEMA_VERSION",
     "BUSINESS_WORKLOAD_TRACE_SCHEMA_VERSION",
     "POLICY_WORKLOAD_EVENT_SCHEMA_VERSION",
     "ExecutionSchedule",
-    "MooncakeAdapter",
     "ScheduledRequest",
     "ScheduledWindow",
-    "ShareGPTAdapter",
     "TraceEvent",
-    "TraceLabAdapter",
-    "adapt_trace_fixture",
-    "adapter_for",
     "build_execution_schedule",
     "build_scored_windows",
     "iter_event_stream",
     "load_event_stream",
     "load_execution_schedule",
     "load_trace",
-    "load_trace_fixture",
     "summarize_event_stream",
     "verify_canonical_token_lcp",
 ]

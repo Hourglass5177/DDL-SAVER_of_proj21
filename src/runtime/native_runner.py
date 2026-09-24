@@ -1478,6 +1478,8 @@ def _reference_result_path(path: Path) -> Path:
 def compare_common_execution_contract(
     reference_path: Path | None,
     current_contract: dict[str, Any] | None = None,
+    *,
+    current_inputs: Path | None = None,
 ) -> dict[str, Any]:
     if reference_path is None:
         return {
@@ -1499,7 +1501,12 @@ def compare_common_execution_contract(
         reference_summary = json.loads(
             result_path.read_text(encoding="utf-8")
         )
-    except (OSError, json.JSONDecodeError) as exc:
+        reference = _execution_comparison_fields(
+            reference_summary["common_execution_contract"],
+            result_path.parent / "inputs",
+        )
+        current = _execution_comparison_fields(current_contract, current_inputs)
+    except (OSError, ValueError, KeyError) as exc:
         return {
             "reference": str(reference_path),
             "comparison_executed": False,
@@ -1509,12 +1516,45 @@ def compare_common_execution_contract(
         }
     return {
         "reference": str(reference_path),
-        "contract_match": (
-            reference_summary.get("common_execution_contract") == current_contract
-        ),
+        "contract_match": reference == current,
         "comparison_executed": True,
         "diagnostic_only": True,
     }
+
+
+def _execution_comparison_fields(
+    contract: dict[str, Any] | None, inputs_dir: Path | None
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    """Compare legacy inline inputs and current saved inputs as the same objects."""
+    if contract is None:
+        raise ValueError("common execution contract is missing")
+    version = contract["schema_version"]
+    if version == "saver.native-common-execution-contract.v1":
+        rows, manifest, events = (
+            contract["trace"], contract["manifest"], contract["events"]
+        )
+    elif version == "saver.native-common-execution-contract.v2":
+        if inputs_dir is None:
+            raise ValueError("saved execution inputs are required")
+        files = read_native_input_files(
+            trace_path=inputs_dir / "requests.jsonl",
+            manifest_path=inputs_dir / "manifest.json",
+            event_path=inputs_dir / "events.jsonl",
+        )
+        rows, manifest, events = files.rows(), files.manifest(), files.events()
+    else:
+        raise ValueError("unknown common execution contract version")
+    common_manifest = dict(manifest)
+    if "business_workload" in common_manifest:
+        common_manifest["business_workload"] = {
+            key: value for key, value in common_manifest["business_workload"].items()
+            if key != "benchmark_arms"
+        }
+    metadata = {
+        key: value for key, value in contract.items()
+        if key not in {"schema_version", "inputs", "trace", "manifest", "events"}
+    }
+    return metadata, rows, common_manifest, events
 
 
 def compare_reference_outputs(
@@ -1571,17 +1611,10 @@ def build_common_execution_contract(
     snapshot: NativeInputSnapshot,
     manifest: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Describe only inputs shared by all arms and code revisions."""
-    profile.validate()
-    common_manifest = json.loads(json.dumps(dict(manifest), ensure_ascii=False))
-    business = common_manifest.get("business_workload")
-    if isinstance(business, dict):
-        business.pop("benchmark_arms", None)
+    """Describe common settings; canonical inputs are stored once in inputs/."""
     return {
-        "schema_version": "saver.native-common-execution-contract.v1",
-        "trace": list(snapshot.rows),
-        "manifest": common_manifest,
-        "events": list(snapshot.events),
+        "schema_version": "saver.native-common-execution-contract.v2",
+        "inputs": "inputs/",
         "model": {
             "model_path": profile.model_path,
             "served_model_name": profile.served_model_name,
@@ -2422,6 +2455,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     common_execution_comparison = compare_common_execution_contract(
         args.reference_result,
         common_execution_contract if args.reference_result else None,
+        current_inputs=inputs_dir,
     )
     probe_saver_metrics = (
         aggregate_metrics(

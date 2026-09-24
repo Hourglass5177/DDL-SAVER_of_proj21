@@ -30,7 +30,6 @@ from src.integration.vllm.offloading.policy import (
     Tier,
 )
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
-from src.saver.engine.chain_survival import ChainSurvivalEvictionGroup
 
 
 def _key(seed: int, group: int = 0) -> bytes:
@@ -54,14 +53,14 @@ def _admission_manager() -> SAVERPrimaryTierOffloadingManager:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         expected_kv_groups=2,
-        policy_mode="chain",
+        policy_mode="regret2",
         ssd_enabled=True,
         backing_mode="deferred",
         store_admission_mode="adaptive",
     )
     manager = object.__new__(SAVERPrimaryTierOffloadingManager)
     manager._hash_block_size = 16
-    manager._policy_mode = "chain"
+    manager._policy_mode = "regret2"
     manager._admission_enabled = False
     manager._coordinator = coordinator
     manager._policy = SAVERAdvisoryCachePolicy(2, coordinator)
@@ -101,30 +100,6 @@ def test_single_group_lru_uses_shared_gpu_last_copy_hook() -> None:
     assert manager.gpu_apc_hook is manager._coordinator
 
 
-def _activate_admission_chain(manager: SAVERPrimaryTierOffloadingManager) -> None:
-    engine = manager._coordinator.eviction_engine
-    assert engine is not None
-    content = b"admission-recalled"
-    physical = (b"admission-evicted-0", b"admission-evicted-1")
-    engine.begin_chain(0)
-    engine.stage_access(0, content, 0, 2)
-    assert engine.close_eviction_decision(
-        0,
-        (
-            ChainSurvivalEvictionGroup(
-                content,
-                physical,
-                2,
-                2,
-                (0, 1),
-            ),
-        ),
-        physical,
-    ) == 1
-    assert engine.complete_access(0, content, reused=False)
-    assert engine.finish_chain(0, commit_allowed=True)
-
-
 def _seed_admission_resident(
     manager: SAVERPrimaryTierOffloadingManager,
 ) -> tuple[bytes, bytes]:
@@ -137,37 +112,7 @@ def _seed_admission_resident(
     return resident
 
 
-@pytest.mark.parametrize("incoming_priority", ((1.0, 0), (2.0, 0)))
-def test_equal_or_hotter_chain_overflow_keeps_base_admission(
-    monkeypatch: pytest.MonkeyPatch,
-    incoming_priority: tuple[float, int],
-) -> None:
-    manager = _admission_manager()
-    resident = _seed_admission_resident(manager)
-    incoming = (_key(71, 0), _key(71, 1))
-    _activate_admission_chain(manager)
-    priorities = {
-        manager._coordinator.content_id(resident[0]): (1.0, 0),
-        manager._coordinator.content_id(incoming[0]): incoming_priority,
-    }
-    monkeypatch.setattr(
-        manager._coordinator,
-        "placement_priority",
-        lambda key, *, req_id: priorities[manager._coordinator.content_id(key)],
-    )
-
-    result = manager.prepare_store(incoming, ReqContext("warm-overflow"))
-
-    assert result is not None
-    assert tuple(result.keys_to_store) == incoming
-    assert tuple(result.evicted_keys) == resident
-    assert not any(
-        event == "chain_admission_veto"
-        for event, _fields in manager._metrics.events
-    )
-
-
-def test_inactive_chain_overflow_keeps_base_admission() -> None:
+def test_regret2_overflow_keeps_complete_base_admission() -> None:
     manager = _admission_manager()
     resident = _seed_admission_resident(manager)
     incoming = (_key(72, 0), _key(72, 1))
@@ -177,10 +122,6 @@ def test_inactive_chain_overflow_keeps_base_admission() -> None:
     assert result is not None
     assert tuple(result.keys_to_store) == incoming
     assert tuple(result.evicted_keys) == resident
-    assert not any(
-        event == "chain_admission_veto"
-        for event, _fields in manager._metrics.events
-    )
 
 
 def test_growth_suffix_uses_reuse_for_natural_deferred_backing() -> None:
@@ -236,52 +177,6 @@ def test_growth_suffix_uses_reuse_for_natural_deferred_backing() -> None:
     coordinator.finish_request("growth-reuse")
     coordinator.finish_request("growth-reuse-again")
     assert coordinator.active_request_count() == 0
-
-
-def test_strictly_colder_overflow_vetoes_complete_new_tail_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manager = _admission_manager()
-    resident = _seed_admission_resident(manager)
-    first = (_key(73, 0), _key(73, 1))
-    second = (_key(74, 0), _key(74, 1))
-    incoming = (first[0], second[0], first[1], second[1])
-    _activate_admission_chain(manager)
-    priorities = {
-        manager._coordinator.content_id(resident[0]): (1.0, 0),
-        manager._coordinator.content_id(first[0]): (0.5, 0),
-    }
-    monkeypatch.setattr(
-        manager._coordinator,
-        "placement_priority",
-        lambda key, *, req_id: priorities[manager._coordinator.content_id(key)],
-    )
-    engine = manager._coordinator.eviction_engine
-    assert engine is not None
-    ghost_before = engine.state_summary()["ghost"].copy()
-
-    result = manager.prepare_store(incoming, ReqContext("cold-overflow"))
-
-    assert result is not None
-    assert result.keys_to_store == []
-    assert result.evicted_keys == []
-    assert tuple(manager._policy.blocks) == resident
-    ghost_after = engine.state_summary()["ghost"]
-    assert ghost_after == ghost_before
-    vetoes = [
-        fields
-        for event, fields in manager._metrics.events
-        if event == "chain_admission_veto"
-    ]
-    assert vetoes == [
-        {
-            "request_id": "cold-overflow",
-            "comparisons": 1,
-            "incoming_rejections": 1,
-            "rejected_blocks": 4,
-            "rejected_groups": 2,
-        }
-    ]
 
 
 class _Coordinator:

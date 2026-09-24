@@ -99,13 +99,13 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         if self.eviction_policy != "lru":
             raise ValueError("eviction_policy must be lru")
         self.policy_mode = str(
-            self.extra_config.get("policy_mode", "chain")
+            self.extra_config.get("policy_mode", "regret2")
         ).lower()
         self.regret2_hot_path_profiling = bool(
             self.extra_config.get("regret2_hot_path_profiling", False)
         )
-        if self.policy_mode not in {"chain", "lru", "regret2"}:
-            raise ValueError("policy_mode must be chain, lru or regret2")
+        if self.policy_mode not in {"lru", "regret2"}:
+            raise ValueError("policy_mode must be lru or regret2")
         self.promotion_max_owners = int(
             self.extra_config.get("promotion_max_owners", 2)
         )

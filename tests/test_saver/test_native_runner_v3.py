@@ -27,6 +27,7 @@ from src.runtime.native_runner import (
     _copy_stable_metric_cut,
     _scored_request_ids,
     build_common_execution_contract,
+    compare_common_execution_contract,
     build_run_contract,
     build_server_command,
     native_result_succeeded,
@@ -190,7 +191,70 @@ def test_common_execution_contract_ignores_commit_and_policy_arm():
     )
 
     assert first == second
-    assert "benchmark_arms" not in first["manifest"]["business_workload"]
+    assert first["inputs"] == "inputs/"
+    assert not {"trace", "manifest", "events"}.intersection(first)
+
+
+@pytest.mark.parametrize("reference_version", (1, 2))
+@pytest.mark.parametrize("change", (None, "trace", "manifest", "events", "geometry"))
+def test_common_execution_compares_saved_inputs_with_both_formats(
+    tmp_path: Path, reference_version: int, change: str | None,
+) -> None:
+    rows = [{"request_id": "one", "prompt": "same", "prompt_token_ids": [1, 2]}]
+    manifest = {"business_workload": {"catalog_id": "longdoc", "benchmark_arms": ["old"]}}
+    events = [{"event_seq": 0, "request_id": "one"}]
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    reference_contract = {
+        "schema_version": f"saver.native-common-execution-contract.v{reference_version}",
+        "geometry": {"gpu_blocks": 160},
+    }
+    if reference_version == 1:
+        reference_contract.update(trace=rows, manifest=manifest, events=events)
+    else:
+        reference_contract["inputs"] = "inputs/"
+    current_contract = {
+        "schema_version": "saver.native-common-execution-contract.v2",
+        "inputs": "inputs/", "geometry": {"gpu_blocks": 160},
+    }
+    for directory in (reference / "inputs", tmp_path / "current" / "inputs"):
+        directory.mkdir(parents=True)
+        (directory / "requests.jsonl").write_text(json.dumps(rows[0]) + "\n")
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        (directory / "events.jsonl").write_text(json.dumps(events[0]) + "\n")
+    (reference / "result.json").write_text(json.dumps({
+        "common_execution_contract": reference_contract,
+    }))
+    current_inputs = tmp_path / "current" / "inputs"
+    manifest["business_workload"]["benchmark_arms"] = ["new"]
+    if change == "trace":
+        rows[0]["prompt_token_ids"] = [1, 3]
+    elif change == "manifest":
+        manifest["business_workload"]["catalog_id"] = "long-chat"
+    elif change == "events":
+        events[0]["request_id"] = "two"
+    elif change == "geometry":
+        current_contract["geometry"]["gpu_blocks"] = 192
+    (current_inputs / "requests.jsonl").write_text(json.dumps(rows[0]) + "\n")
+    (current_inputs / "manifest.json").write_text(json.dumps(manifest))
+    (current_inputs / "events.jsonl").write_text(json.dumps(events[0]) + "\n")
+    comparison = compare_common_execution_contract(
+        reference / "result.json", current_contract, current_inputs=current_inputs,
+    )
+    assert comparison["comparison_executed"] is True
+    assert comparison["contract_match"] is (change is None)
+
+
+def test_common_execution_cannot_match_without_saved_inputs(tmp_path: Path) -> None:
+    contract = {
+        "schema_version": "saver.native-common-execution-contract.v2",
+        "inputs": "inputs/", "geometry": {"gpu_blocks": 160},
+    }
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"common_execution_contract": contract}))
+    comparison = compare_common_execution_contract(result, contract, current_inputs=tmp_path / "inputs")
+    assert comparison["comparison_executed"] is False
+    assert comparison["contract_match"] is False
 
 
 @pytest.mark.parametrize(

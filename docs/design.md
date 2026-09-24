@@ -1,71 +1,95 @@
-# 设计
+# 设计：在线策略与三级 KV 数据面
 
-## 分层与所有权
+SAVER的算法特色是Regret2：针对不断变化的复用形态，在LRU与reuse-prefix之间在线调整选择。
+GPU/CPU/SSD三级存储提供跨请求保留空间。last-copy、promotion和完整块事务负责将选择落实为可恢复的数据移动。
+当前结果证明整套系统的业务收益，尚未单独隔离Regret2相对同数据面LRU的贡献。
 
-DDL-SAVER 由数据层和策略层组成。vLLM 拥有 GPU/CPU allocator、ref count、free queue、物理槽和
-真实 load/store；SAVER 不复制这些状态，只通过锁定版本 vLLM 的窄 hook 选择完整 KV group 的
-keep/demote/drop，并管理 SSD、promotion、策略状态和物理遥测。
+## 在线学习
 
-```text
-请求与 vLLM 调度
-       |
-       v
-GPU APC <---- CPU primary <----> SSD slab
-   ^                |                  |
-   +------ promotion / GPU load -------+
-                    |
-       last-copy 放置 + 双专家 Regret2
-```
+正式 `saver` arm固定 `policy=regret2`、专家 `lru/reuse_prefix`；内部保留LRU用于基线与聚焦测试。
+历史Ghost-evidence chain引擎已移除。策略不读取未来、场景或租户标签，也不解析prompt语义。
 
-逻辑内容与物理槽分离。SAVER 直接把 vLLM 产生的 `OffloadKey` 当作不透明键，不从物理 block ID
-派生策略身份。`SharedOffloadRegion` 是 CPU primary；SSD 使用当前 run 独占的固定槽 slab，每槽保存
-原生 key、group、payload length 与 CRC32。完整批次发布后才能命中，load 先进入 staging，整组完成后
-才提交 CPU 并由 vLLM 加载到 GPU。pending job、bytes、staging 和后台写均有固定上限。
+输入是当前可见的不透明内容键、完整KV group、逻辑前缀位置、访问统计、LRU顺序、驻留状态与恢复成本。
+GPU只能在vLLM提供的最旧64项候选窗口内选择；CPU/SSD通过增量resident index构造合法完整group。
+策略不拥有allocator slot或ref count。
 
-promotion 先 pin 已就绪的 CPU 块；SSD 缺失块只有在完整 prefix 可预留时进入共享 flight。资源不足
-直接 miss/recompute，最后 consumer 离开时取消未完成 flight。GPU load 完成后只发布真实物理事件，
-catalog、文件或策略判断不算命中。
-
-## 确定性放置与在线学习
-
-正式 SAVER 组合为：
+LRU计划保持当前物理层的可逐出顺序。CPU/SSD的reuse-prefix按以下元组升序取候选，直到恰好达到所需释放量：
 
 ```text
-last-copy 确定性放置
-  -> 每 tier 的 LRU / reuse-prefix 完整计划
-  -> Regret2 平滑加权仲裁
-  -> manager 执行并回传 exact-applied
-  -> clean request 提交 continuous-prefix 反馈
+(reuse_count, request_seen_count, -token_start, last_access_step, lru_event)
 ```
 
-last-copy 先保护唯一的下层副本并闭合 source-slot 事务；已有确定答案的位置不交给学习器。剩余动作
-由每个 tier 独立的 LRU 与 reuse-prefix 专家竞争。reuse-prefix 使用增量 resident index 生成完整、
-合法、释放单位相同的 prefix-closure 计划，避免淘汰前驱后留下不可用后缀。index 只保存逻辑 group、
-tier 与排序信息，不拥有物理槽。
+较少复用、较少请求使用的内容先淘汰；只有前两项相同时，位置更深的内容先淘汰。
+这是在线统计与深度排序，不等于对整棵prefix图执行严格闭包求解。GPU使用当前有界窗口内的对应价值排序。
+两个计划须完整、合法、释放单位相同且victim不同，才进入专家仲裁；计划相同或没有合法替代时使用基础计划。
 
-正式反馈语义是 `continuous_prefix_v1`：主损失为动作造成的连续物理前缀截断，恢复成本仅作同主损失
-时的次级信号。每个 tier 维护配对优势并随 clean feedback 老化；平滑加权轮转把优势转换为曝光份额，
-平局或证据不足时选择 LRU。策略不读取未来、phase、scenario 或 tenant 标签。
+### 前缀损失与分层状态
 
-## GPU hook
+`continuous_prefix_v1`以淘汰后首次需要重算的位置为截断点，计算到本次已观测完整前缀末尾的损失。
+相对优势为LRU损失减reuse-prefix损失，前缀差值按scope tokens归一化，恢复成本差值按动作数归一化；各自限制在[-1,1]。
+GPU、CPU、SSD分别维护两个优势，收到本tier可信反馈时以15/16衰减更新。
 
-vLLM 补丁不替换 scheduler 或 cache manager。free queue 先产生可逐出候选，hook 只收到最旧 64 项内
-的不透明 key、窗口位置和容量需求，返回 admission/victim 位置，再接收实际 applied 结果。未注册 hook、
-单次需求超过窗口或无法完整释放时保持 vLLM 原行为；hybrid KV 模型走原生路径。CPU/SSD 可借助全局
-resident index 选择完整 backing-safe group，GPU 始终受原生候选窗口约束。
+```text
+signal = clip(prefix_advantage + 0.2 × cost_advantage, -1, 1)
+weights = (exp(-0.5 × signal), exp(0.5 × signal))
+```
 
-## 基准系统与指标
+恢复成本持续作为较小权重的辅助项参与，并非仅在前缀损失相等时参与。
+确定性平滑加权轮转将权重转换成选择次数；轮转累积值平局时选择LRU，等权长期运行则两者交替，不能描述为无证据时始终LRU。
 
-正式 8+2 矩阵包含四个独立系统：
+### 反馈生命周期
 
-- `saver`：三级数据面、轻量单请求 preemption 和 LRU + reuse-prefix 双专家 Regret2；
-- `lmcache`：LMCache 0.4.7 CPU/local-disk offload 对照；
-- `native`：关闭 APC 的原生 GPU-only vLLM；
-- `vllm_apc`：开启原生 APC 的 GPU-only vLLM，也是跨请求容量倍率分母。
+```text
+在线观察 → 两个合法计划 → 选择 → manager实际应用
+         → exact-applied登记 → 动作请求clean提交
+         → 后续物理访问 → 反馈请求clean提交 → 更新本tier优势
+```
 
-每个系统、每个场景运行一条内嵌 progressive-capacity 窗口的长 trace。scorecard 从输入请求、输出、
-formal events 和资源采样重算有效工作集、连续物理命中、吞吐、平均访问延迟与资源占用。跨请求有效
-上下文扩展倍数相对同场景 vLLM APC；单请求 active-KV 倍率独立相对 native GPU-only，二者不相乘。
+未应用的选择不登记动作。abort/rollback删除未提交动作；反馈请求失败时重新等待可信访问。
+反馈结合事实恢复来源和动作时记录的fallback来源、逻辑世代与位置，避免用未发生的demotion作为已有副本。
+`regret2_plan_selected/applied`记录选择和应用，`regret2_clean_feedback`记录提交，quiescent事件的
+`regret2_policy.tiers`保存权重、选择次数、`normalized_prefix`和`normalized_recovery_cost`。
 
-稳定策略接口见[策略合同](policy-contract.md)，场景和矩阵见[业务负载](business-workloads.md)，当前
-已完成结果见[当前状态](current-status.md)。失败路线与退役实现只由 Git 保存。
+`prefix_closure.py`与adapter是保留的可选诊断：记录clean连续请求和各tier就绪状态，分析前驱被逐出后的后继影响。
+正式arm设置 `prefix_closure_mode=off`，Regret2反馈与resident排序不依赖启用该诊断。
+
+## 数据流与所有权
+
+```text
+vLLM请求调度 → SAVEROffloadingConnector → SAVEROffloadingSpec
+                                         ↓
+                               CPU primary / tiering manager
+                                         ↕
+                                    SSD fixed-slot
+```
+
+GPU/CPU allocator、ref count、free queue和物理槽由vLLM管理。SAVER通过窄hook返回候选位置，
+管理SSD、promotion和逻辑策略状态；不复制scheduler或allocator。逻辑内容直接使用vLLM键，不从物理block ID构造身份。
+
+GPU产生的KV先store到 `SharedOffloadRegion` CPU primary，再由deferred backing写入SSD。
+SSD采用run-scoped固定槽slab，槽包含原生key、group、payload length与CRC32，完整写入后发布。
+线上仅有 `IdentityCodec(identity-v1)`，字节页不代表量化。
+
+恢复链为：`SSD → bounded staging → CPU primary → vLLM GPU load`。
+读完并校验所有stripe后提交CPU；CPU ready以后才能参与GPU load。只有load完成回调才发布
+`external_gpu_load_completed`，事件保留逻辑位置、完整group和CPU/SSD来源。
+
+promotion按完整前缀预留CPU，相同内容共享flight；owner、队列、pending bytes与staging有资源上限。
+没有资源或等待无进展时回退重算。取消不提前复用仍被I/O持有的slot。
+last-copy放置优先保护唯一可恢复副本，必要时通过source-slot exchange交换来源槽；允许丢弃的路径显式回到重算。
+这些机制服务于迁移和恢复，不作为独立学习算法介绍。
+
+## 请求级能力
+
+正式业务arm使用轻量单victim `preemption`：在可释放足够块的请求中优先选择已完成计算少的请求。
+`preemption_set`保留集合规划和CPU-backed前缀支持，属于独立抢占专项。
+active-KV为单个超大请求保留scratch并流式使用外部KV；业务矩阵关闭它，单请求容量使用独立trace和输出资格。
+
+## 模块边界
+
+- `saver/engine`：Regret2、resident候选与可选prefix诊断；不移动payload。
+- `integration/vllm/offloading`：connector/spec装配、策略适配、manager、SSD、I/O与物理遥测。
+- `integration/vllm/preemption.py`：请求抢占选择及应用结果记录。
+- `runtime`：输入、四系统配置、原生回放、输出探针和指标重算。
+
+正式系统、场景与指标见[业务负载](business-workloads.md)，环境与工件见[复现](reproduction.md)。

@@ -1,12 +1,5 @@
 """Shared SAVER policy engines that do not own payload movement."""
 
-from .chain_survival import (
-    EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID,
-    ChainSurvivalCandidate,
-    ChainSurvivalDecision,
-    ChainSurvivalEvictionGroup,
-    EvidenceGatedChainSurvivalEngine,
-)
 from .regret2 import (
     REGRET2_DECAY,
     REGRET2_ETA,
@@ -24,11 +17,6 @@ from .resident_index import (
     ResidentValue,
 )
 __all__ = [
-    "EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID",
-    "ChainSurvivalCandidate",
-    "ChainSurvivalDecision",
-    "ChainSurvivalEvictionGroup",
-    "EvidenceGatedChainSurvivalEngine",
     "REGRET2_DECAY",
     "REGRET2_ETA",
     "REGRET2_EXPERTS",

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from experiments.workload_generation.business_catalog import BUSINESS_WORKLOAD_CATALOG
 from src.runtime.benchmark_arms import BENCHMARK_ARMS
+from src.runtime.result_display import render_result, render_summary
 
 SYSTEMS = {
     "saver": "SAVER · 显存/内存/固态硬盘三级缓存 + Regret2 在线学习",
@@ -43,6 +44,11 @@ def _parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="运行一次短 trace 实机演示")
     _common(run, require_model=True, require_output=True)
     run.add_argument("--max-runs", type=int, default=1, help="演示最多执行多少个 system run")
+    report = sub.add_parser("report", help="离线阅读已有单次结果或 8+2 汇总")
+    source = report.add_mutually_exclusive_group(required=True)
+    source.add_argument("--result", type=Path, help="result.json 或其所在目录")
+    source.add_argument("--summary", type=Path, help="final-matrix-summary.json")
+    report.add_argument("--catalog", help="仅显示汇总中的一个注册场景")
     return parser
 
 
@@ -68,6 +74,7 @@ def _show_list() -> None:
     print("  2. run --arm saver：观察三级迁移、恢复和在线策略事件")
     print("  3. run --arm vllm_apc：对照 GPU-only APC")
     print("  4. run --arm native：说明纯 GPU 基线的边界")
+    print("  5. report：离线查看已有结果，无需模型或 GPU")
     print("\n场景")
     for catalog_id in BUSINESS_WORKLOAD_CATALOG:
         print(f"  {catalog_id:<30} {SCENARIOS[catalog_id]}")
@@ -91,6 +98,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "list":
         _show_list()
         return 0
+    if args.command == "report":
+        if args.catalog and args.result:
+            print("--catalog 只适用于 --summary", file=sys.stderr)
+            return 2
+        try:
+            print(render_result(args.result) if args.result else render_summary(args.summary, args.catalog))
+        except ValueError as exc:
+            print(f"报告读取失败：{exc}", file=sys.stderr)
+            return 2
+        return 0
     if args.command == "cloud":
         args.model_path = Path(
             args.model_path or os.environ.get(
@@ -113,7 +130,11 @@ def main(argv: list[str] | None = None) -> int:
         args.max_runs = 1
         args.command = "run"
     if args.command == "plan":
-        print("演示配置（160 请求快速演示；正式结论使用 800 个以上请求）")
+        count = args.trace_request_count
+        kind = "快速 smoke 演示" if count == 160 else "候选观察" if count == 400 else (
+            "正式可报告规模" if count >= 800 else "探索运行"
+        )
+        print(f"演示配置（{count} 请求，{kind}；正式结论使用至少 800 请求）")
         print("  系统：", SYSTEMS[args.arm])
         print("  场景：", SCENARIOS[args.catalog], f"（{args.catalog}）")
         print("  三级容量配置：", args.tier_profile)

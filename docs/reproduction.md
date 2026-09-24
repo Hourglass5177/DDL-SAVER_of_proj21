@@ -102,7 +102,13 @@ PY
 
 ## 4. 物化 workload
 
-`160` 请求只用于 smoke，`800` 及以上才可进入正式 scorecard：
+`160` 请求只用于 smoke，`800` 及以上才可进入正式 scorecard。查看注册的 8+2 catalog：
+
+```bash
+python -m experiments.workload_generation --list
+```
+
+生成 canonical bundle：
 
 ```bash
 python -m experiments.workload_generation \
@@ -116,12 +122,15 @@ python -m experiments.workload_generation \
   --output-dir /data/ddl-saver-workloads
 ```
 
-bundle 包含 `requests.jsonl`、`manifest.json`、`events.jsonl`。正式 driver 会按同一注册定义生成每个
-场景的一条 progressive-capacity 长 trace，不需要手工修改这些文件。
+bundle 包含 `requests.jsonl`、`manifest.json`、`events.jsonl`：分别是按全局 arrival offset 排序的请求、
+注册轴与窗口/score IDs、同一请求和 tokenizer 生成的输入事件。正式 driver 会按同一注册定义生成每个
+场景的一条 progressive-capacity 长 trace，不需要手工修改这些文件。runner 稳定读取三份原始输入，
+核对注册内容，并把实际执行的字节保存到结果目录的 `inputs/`。
 
 ## 5. 正式 8+2 矩阵
 
-结果目录必须位于仓库外，执行时源码树必须干净。先生成计划：
+结果目录必须位于仓库外。探索运行可使用脏工作树，但结果必须记录 commit/dirty、环境、完整命令与
+原始工件位置；正式发布的结果须绑定明确版本。先生成计划：
 
 ```bash
 python -m experiments.run_business_benchmark \
@@ -153,7 +162,8 @@ python -m src.runtime.native_runner \
 ```
 
 其他系统只修改 `--arm`。四系统共享模型、trace、arrival、GPU blocks、请求参数与采样配置；native
-显式关闭 APC，vLLM APC 为 GPU-only 容量分母，LMCache 和 SAVER 使用各自的数据层。
+显式关闭 APC，vLLM APC 为 GPU-only 容量分母，LMCache 和 SAVER 使用各自的数据层。注册 arm 决定
+backend/APC/策略配置；common native profile 记录公共 runtime 参数，不能用旧式自由策略参数改变比较轴。
 
 ## 6. 结果与断点恢复
 
@@ -166,11 +176,26 @@ python -m src.runtime.native_runner \
 - `events/`：formal 物理事件和最终 quiescent 事件；
 - `server.log`：完整服务日志。
 
-scorecard 只从输入、请求结果、formal events 和资源采样重算。恢复时复用完整 output root；不要只复制
-`result.json`，也不要覆盖已有不同配置的 `matrix-plan.json`。
+`common_execution_contract` v2 在 `result.json` 中记录模型、geometry、arrival、sampling 等公共设置，
+并以 `inputs: "inputs/"` 指向同目录原始输入；不再把 trace、manifest、events 嵌入合同。reference 比较
+同时支持旧 v1 合同中的嵌入输入和 v2 结果旁的 `inputs/`，旧工件无需改写。
+
+所有正式请求先完成 terminal，SAVER 还需等到 `native_run_quiescent` 与后台任务清空，才把正式物理事件冻结
+到 `events/` 并计算指标。之后的输出 probe 使用隔离事件目录，不能修改正式计分事件或分母。输出正确性
+探针与同缓存边界的 GPU reference 比较；资源不足重算不产生物理命中。
+
+scorecard 从注册输入和原始 `requests.jsonl` 重算成功数、吞吐及窗口指标；SAVER 的连续物理复用和
+外部访问延迟由冻结的 `events/` 重算，其他 arm 使用各自真实的 API/backend 遥测；资源从
+`resource-samples.jsonl` 重算。不采信 `result.json` 中现成的派生数字。
+失败请求不贡献吞吐；没有外部物理访问时延迟为 N/A。恢复时复用完整 output root，核对 plan 的场景、
+point、arm、profile、状态及必需原始工件；不要只复制 `result.json`，也不要覆盖不同配置的
+`matrix-plan.json`。
 
 跨请求有效上下文倍率取每个 progressive window 的 `reusable WSS × continuous physical prefix reuse
-rate` 最大值，并相对同场景 GPU-only `vllm_apc` 归一化。服务合格容量是单独指标。
+rate` 最大值，并相对同场景 GPU-only `vllm_apc` 的最大值归一化。服务合格容量是单独指标：连续
+物理命中率至少 80%、吞吐至少为 APC 的 85%、mean TTFT 至多为 APC 的 150%。吞吐与命中只用
+800 请求中注册的 560 个 score requests；mean TTFT 覆盖全部 800 个 formal requests，且不包含
+dispatch lag。比较时另看 dispatch lag，避免客户端排队掩盖服务退化。
 
 ## 7. Active-KV 边界
 
@@ -179,7 +204,21 @@ active-KV 是独立单请求实验，不属于 8+2 business matrix。实现入�
 可由上述 8+2 命令重新推导的数值。复现新的 active-KV 容量结论时必须另行保存单请求 trace、native/SAVER
 边界命令、输出 oracle 和完整原始结果，不能把该倍率与跨请求倍率相乘。
 
-## 8. 本地检查
+## 8. CLI 演示与离线结果查看
+
+```bash
+python -m experiments.demo_cli list
+python -m experiments.demo_cli report --result /path/to/run
+python -m experiments.demo_cli report --summary experiments/final-matrix-summary.json --catalog coding-repository-agent
+```
+
+`report --result` 接受 `result.json` 或其目录；`--summary` 读取冻结矩阵摘要，省略 `--catalog` 时逐场景显示。
+这两个入口不加载模型、不使用 GPU；它们显示历史结果，不代表新运行或重新取得原生资格。无样本为 N/A，真实零值保留为 0。
+
+`plan/run/cloud` 保留原有模型、输出目录和场景参数，`plan` 只显示配置与实际命令，`run/cloud` 调用正式运行器。
+160 请求为 smoke，400 为候选观察，注册的 800 请求及以上才具有正式报告规模；运行结果仍须满足原有测量要求。
+
+## 9. 本地检查
 
 ```bash
 python -m pytest tests/test_saver -q
@@ -187,4 +226,5 @@ python -m compileall -q src experiments tests/test_saver
 git diff --check
 ```
 
-正式运行的进一步证据语义见[基准证据](benchmark-evidence.md)，场景定义见[业务负载](business-workloads.md)。
+场景、窗口和四系统定义见[业务负载](business-workloads.md)；常见测量陷阱见
+[原生测量注意事项](../experiments/BENCHMARK_PITFALLS.md)。

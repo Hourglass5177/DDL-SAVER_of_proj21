@@ -1672,6 +1672,12 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
 def test_reference_result_file_uses_sibling_requests_and_common_contract(tmp_path):
     reference = tmp_path / "reference"
     reference.mkdir()
+    contract = {
+        "schema_version": "saver.native-common-execution-contract.v1",
+        "trace": [{"request_id": "one"}],
+        "manifest": {"point_id": "shared"},
+        "events": [{"event_seq": 0}],
+    }
     (reference / "requests.jsonl").write_text(
         json.dumps({"request_id": "one", "text": "expected"}) + "\n",
         encoding="utf-8",
@@ -1681,7 +1687,7 @@ def test_reference_result_file_uses_sibling_requests_and_common_contract(tmp_pat
             {
                 "arm_id": "lru",
                 "git": {"commit": "reference", "dirty": False},
-                "common_execution_contract": {"point_id": "shared"},
+                "common_execution_contract": contract,
             }
         )
         + "\n",
@@ -1689,7 +1695,7 @@ def test_reference_result_file_uses_sibling_requests_and_common_contract(tmp_pat
     )
     comparison = compare_common_execution_contract(
         reference / "result.json",
-        {"point_id": "shared"},
+        contract,
     )
 
     assert comparison["contract_match"] is True
@@ -1795,6 +1801,7 @@ def test_replay_keeps_arrival_dispatch_open_and_enforces_phase_barrier(monkeypat
         ),
     )
     args = Namespace(
+        live_progress=False,
         max_concurrency=1,
         request_timeout=5.0,
         host="127.0.0.1",
@@ -1893,6 +1900,7 @@ def test_replay_waits_for_parent_but_keeps_independent_session_concurrent(monkey
         ),
     )
     args = Namespace(
+        live_progress=False,
         max_concurrency=3,
         request_timeout=5.0,
         host="127.0.0.1",

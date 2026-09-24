@@ -1,4 +1,4 @@
-"""Small scheduler-side policy adapter for LRU and chain replacement."""
+"""Scheduler-side policy adapter for LRU and Regret2 replacement."""
 
 from __future__ import annotations
 
@@ -18,12 +18,6 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus, CachePolicy
 
-from src.saver.engine.chain_survival import (
-    CHAIN_SURVIVAL_CANDIDATE_WINDOW,
-    ChainSurvivalCandidate,
-    ChainSurvivalEvictionGroup,
-    EvidenceGatedChainSurvivalEngine,
-)
 from src.saver.engine.regret2 import (
     REGRET2_EXPERTS,
     Regret2Engine,
@@ -148,7 +142,7 @@ def _accumulate_hot_path(
 
 
 class SAVERPolicyCoordinator:
-    """Own request observations, SSD staging state and chain feedback."""
+    """Own online observations, tier residency and transactional Regret2 feedback."""
 
     admission_enabled = False
 
@@ -165,7 +159,7 @@ class SAVERPolicyCoordinator:
         store_frontier_growth_factor: int | None = None,
         expected_kv_groups: int = 1,
         max_entries: int = 64_000,
-        policy_mode: str = "chain",
+        policy_mode: str = "regret2",
         regret2_hot_path_profiling: bool = False,
         prefix_closure_mode: str = "off",
         logical_group_bytes: int | None = None,
@@ -211,19 +205,14 @@ class SAVERPolicyCoordinator:
         else:
             self.logical_group_bytes = None
         self.policy_mode = str(policy_mode).lower()
-        if self.policy_mode not in {"lru", "chain", "regret2"}:
-            raise ValueError("policy_mode must be lru, chain or regret2")
+        if self.policy_mode not in {"lru", "regret2"}:
+            raise ValueError("policy_mode must be lru or regret2")
         if self.backing_mode not in {"eager", "deferred"}:
             raise ValueError("backing_mode must be eager or deferred")
         if self.store_admission_mode not in {"all", "adaptive"}:
             raise ValueError("store_admission_mode must be all or adaptive")
         if self.store_frontier_growth_factor < 1:
             raise ValueError("store_frontier_growth_factor must be positive")
-        self.eviction_engine = (
-            EvidenceGatedChainSurvivalEngine()
-            if self.policy_mode == "chain"
-            else None
-        )
         self.regret2_engine = (
             Regret2Engine(
                 block_tokens=self.block_tokens,
@@ -252,8 +241,6 @@ class SAVERPolicyCoordinator:
         self._ready_keys: dict[str, set[OffloadKey]] = {}
         self._ready_groups: dict[str, dict[bytes, set[int]]] = {}
         self._request_reused: dict[str, dict[bytes, bool]] = {}
-        self._chain_generations: dict[str, int] = {}
-        self._chain_generation_seq = 0
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
         self._inflight_backing: set[OffloadKey] = set()
         self._recompute_profiles: dict[str, _RecomputeProfile] = {}
@@ -804,7 +791,6 @@ class SAVERPolicyCoordinator:
             "regret2_indexed_expert",
         )
 
-
     def select_indexed_cold_last_copy(
         self,
         required_units: int,
@@ -1012,7 +998,6 @@ class SAVERPolicyCoordinator:
             )
         return selected, decision.token, "regret2_expert"
 
-
     def close_regret2_eviction(
         self,
         token: int | None,
@@ -1159,7 +1144,6 @@ class SAVERPolicyCoordinator:
                 logical_position=logical_position,
             )
         return staged
-
 
     def latest_request_id(self, keys: Iterable[OffloadKey]) -> str:
         for key in keys:
@@ -1408,7 +1392,6 @@ class SAVERPolicyCoordinator:
             selected_keys,
             applied_keys,
         )
-
 
     def _stage_gpu_access(
         self,
@@ -1665,7 +1648,6 @@ class SAVERPolicyCoordinator:
                 (finished_ns - profile_started_ns) / 1_000.0,
             )
 
-
     def observe_prefix_closure_access(
         self,
         request_id: str,
@@ -1692,11 +1674,6 @@ class SAVERPolicyCoordinator:
     def begin_request(self, req_id: str) -> bool:
         created = req_id not in self._active_request_ids
         self._active_request_ids.add(req_id)
-        if created and self.eviction_engine is not None:
-            self._chain_generation_seq += 1
-            generation = self._chain_generation_seq
-            self._chain_generations[req_id] = generation
-            self.eviction_engine.begin_chain(generation)
         return created
 
     def record_initial_gpu_prefix(self, req_id: str, blocks: int) -> None:
@@ -1756,14 +1733,6 @@ class SAVERPolicyCoordinator:
                 )
                 order.append(content)
                 positions[content] = position
-                generation = self._chain_generations.get(req_id)
-                if generation is not None and self.eviction_engine is not None:
-                    self.eviction_engine.stage_access(
-                        generation,
-                        content,
-                        position,
-                        self.expected_kv_groups,
-                    )
             state = self._state(key)
             state.token_start = position * block_tokens
             state.token_count = block_tokens
@@ -1804,19 +1773,11 @@ class SAVERPolicyCoordinator:
             groups.add(int(get_offload_group_idx(key)))
             if groups != set(range(self.expected_kv_groups)):
                 continue
-            ghost_recalled = False
-            generation = self._chain_generations.get(req_id)
-            if generation is not None and self.eviction_engine is not None:
-                ghost_recalled = self.eviction_engine.complete_access(
-                    generation,
-                    content,
-                    reused=self._request_reused[req_id][content],
-                )
             for group_key in self._keys_by_content.get(content, ()):
                 group_state = self._states.get(group_key)
                 if group_state is not None:
                     group_state.reuse_count += int(
-                        self._request_reused[req_id][content] or ghost_recalled
+                        self._request_reused[req_id][content]
                     )
 
     def finish_request(self, req_id: str, *, commit_allowed: bool = True) -> None:
@@ -1870,12 +1831,6 @@ class SAVERPolicyCoordinator:
         self._ready_keys.pop(req_id, None)
         self._ready_groups.pop(req_id, None)
         self._request_reused.pop(req_id, None)
-        generation = self._chain_generations.pop(req_id, None)
-        if generation is not None and self.eviction_engine is not None:
-            self.eviction_engine.finish_chain(
-                generation,
-                commit_allowed=commit_allowed,
-            )
         if was_active and self.regret2_engine is not None:
             before_loss = self.regret2_engine.loss_components
             before_counts = (
@@ -1964,9 +1919,6 @@ class SAVERPolicyCoordinator:
             if self._prefix_closure is not None:
                 self._prefix_closure.abort_request_start(req_id)
             self._active_request_ids.discard(req_id)
-            generation = self._chain_generations.pop(req_id, None)
-            if generation is not None and self.eviction_engine is not None:
-                self.eviction_engine.abort_chain(generation)
             self._request_order.pop(req_id, None)
             self._request_positions.pop(req_id, None)
             self._request_authoritative_positions.pop(req_id, None)
@@ -2429,28 +2381,6 @@ class SAVERPolicyCoordinator:
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
 
-    def placement_takeover_active(self, *, req_id: str) -> bool:
-        return bool(
-            self.eviction_engine is not None
-            and self.eviction_engine.placement_takeover_active(
-                pressure=self._cpu_pressure,
-                generation=self._chain_generations.get(req_id),
-            )
-        )
-
-    def placement_priority(
-        self, key: OffloadKey, *, req_id: str
-    ) -> tuple[float, int]:
-        engine = self.eviction_engine
-        return cast(
-            tuple[float, int],
-            engine.placement_priority(
-                self.content_id(key),
-                pressure=self._cpu_pressure,
-                generation=self._chain_generations.get(req_id),
-            ),
-        )
-
     def update_ssd_stats(self, stats: dict[str, Any]) -> None:
         del stats
 
@@ -2474,81 +2404,6 @@ class SAVERPolicyCoordinator:
     def advance_step(self) -> None:
         self._step += 1
 
-    def rank_eviction_candidates(
-        self,
-        candidates: list[tuple[OffloadKey, BlockStatus]],
-        n: int,
-        generation: int | None,
-    ) -> list[OffloadKey]:
-        if self.eviction_engine is None:
-            return [key for key, _block in candidates[:n]]
-        projected = self._chain_candidates(candidates)
-        decision = self.eviction_engine.select_victims(
-            projected,
-            n,
-            pressure=self._cpu_pressure,
-            generation=generation,
-        )
-        selected = list(decision.physical_keys)
-        if decision.lru_fallback or len(selected) != n:
-            return [key for key, _block in candidates[:n]]
-        candidate_keys = {key for key, _block in candidates}
-        if len(set(selected)) != n or any(key not in candidate_keys for key in selected):
-            return [key for key, _block in candidates[:n]]
-        return selected
-
-    def _chain_candidates(
-        self, candidates: Iterable[tuple[OffloadKey, BlockStatus]]
-    ) -> tuple[ChainSurvivalCandidate, ...]:
-        grouped: OrderedDict[bytes, tuple[list[OffloadKey], list[int]]] = (
-            OrderedDict()
-        )
-        for key, _block in candidates:
-            keys, groups = grouped.setdefault(self.content_id(key), ([], []))
-            keys.append(key)
-            groups.append(int(get_offload_group_idx(key)))
-        return tuple(
-            ChainSurvivalCandidate(
-                content,
-                tuple(keys),
-                len(keys),
-                self.expected_kv_groups,
-                tuple(groups),
-            )
-            for content, (keys, groups) in grouped.items()
-        )
-
-    def close_eviction(
-        self,
-        selected: Iterable[OffloadKey],
-        applied: Iterable[OffloadKey],
-        generation: int | None,
-    ) -> int:
-        if self.eviction_engine is None:
-            return 0
-        selected_keys = tuple(selected)
-        applied_keys = tuple(applied)
-        groups = tuple(
-            ChainSurvivalEvictionGroup(
-                candidate.logical_content_id,
-                candidate.physical_keys,
-                candidate.release_units,
-                candidate.expected_group_count,
-                candidate.group_indices,
-            )
-            for candidate in self._chain_candidates(
-                (key, None) for key in selected_keys  # type: ignore[arg-type]
-            )
-            if candidate.complete
-        )
-        committed = self.eviction_engine.close_eviction_decision(
-            generation,
-            groups,
-            applied_keys,
-            selected_physical_keys=selected_keys,
-        )
-        return committed
-
     def record_eviction(self, key: OffloadKey) -> None:
         self.mark_cpu_resident(key, False)
 
@@ -2566,7 +2421,6 @@ class SAVERPolicyCoordinator:
         self._ready_keys.clear()
         self._ready_groups.clear()
         self._request_reused.clear()
-        self._chain_generations.clear()
         self._gpu_access_staged.clear()
         self._recompute_feedback_epochs.clear()
         self._recompute_started_ns.clear()
@@ -2584,8 +2438,6 @@ class SAVERPolicyCoordinator:
         self._ssd_store_cost_us = None
         self._recompute_cost_us = None
         self.resident_candidates.clear()
-        if self.eviction_engine is not None:
-            self.eviction_engine.reset()
         if self.regret2_engine is not None:
             self.regret2_engine.reset()
 
@@ -2626,7 +2478,7 @@ class SAVERPolicyCoordinator:
 
 
 class SAVERAdvisoryCachePolicy(CachePolicy):
-    """vLLM-owned block map with an oldest-64 advisory victim window."""
+    """vLLM-owned CPU block map with LRU and indexed Regret2 victim plans."""
 
     def __init__(
         self,
@@ -2635,12 +2487,11 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     ) -> None:
         self.blocks: OrderedDict[OffloadKey, BlockStatus] = OrderedDict()
         self.coordinator = coordinator or SAVERPolicyCoordinator(
-            block_tokens=16, policy_mode="chain"
+            block_tokens=16, policy_mode="regret2"
         )
         self.cache_capacity = int(cache_capacity)
         self._pending_source_slot_offer: PromotionSourceSlotOffer | None = None
         self._pending_eviction_request_id = ""
-        self._pending_eviction_generation: int | None = None
         self._pending_promotion_eviction = False
         self._pending_destructive_promotion = False
         self._eviction_shortfall: dict[str, int | str] | None = None
@@ -2656,16 +2507,12 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         destructive_promotion: bool = False,
     ) -> None:
         self._pending_eviction_request_id = req_id
-        self._pending_eviction_generation = self.coordinator._chain_generations.get(
-            req_id
-        )
         self._pending_source_slot_offer = plan
         self._pending_promotion_eviction = promotion
         self._pending_destructive_promotion = destructive_promotion
 
     def discard_staged_eviction(self) -> None:
         self._pending_eviction_request_id = ""
-        self._pending_eviction_generation = None
         self._pending_source_slot_offer = None
         self._pending_promotion_eviction = False
         self._pending_destructive_promotion = False
@@ -2813,46 +2660,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 touched.append(key)
         self.coordinator.touch_resident(Tier.CPU, touched)
 
-    def first_admission_reference(
-        self,
-        offered: Collection[OffloadKey],
-        *,
-        req_id: str,
-    ) -> tuple[tuple[OffloadKey, ...], tuple[float, int]] | None:
-        offered_keys = set(offered)
-        grouped: OrderedDict[
-            bytes, list[tuple[OffloadKey, BlockStatus]]
-        ] = OrderedDict()
-        for key, block in islice(
-            self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW
-        ):
-            grouped.setdefault(self.coordinator.content_id(key), []).append(
-                (key, block)
-            )
-        expected = self.coordinator.expected_kv_groups
-        for entries in grouped.values():
-            keys = tuple(key for key, _block in entries)
-            if (
-                len(keys) == expected
-                and {int(get_offload_group_idx(key)) for key in keys}
-                == set(range(expected))
-                and all(
-                    block.ref_cnt == 0 and key not in offered_keys
-                    for key, block in entries
-                )
-                and all(
-                    self.coordinator.can_evict_without_backing(key)
-                    for key in keys
-                )
-            ):
-                return (
-                    keys,
-                    self.coordinator.placement_priority(
-                        keys[0], req_id=req_id
-                    ),
-                )
-        return None
-
     def evict(
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:
@@ -2861,12 +2668,10 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self._promotion_source_slot_offer = None
         exact_plan = self._pending_source_slot_offer
         request_id = self._pending_eviction_request_id
-        generation = self._pending_eviction_generation
         promotion = self._pending_promotion_eviction
         destructive_promotion = self._pending_destructive_promotion
         self._pending_source_slot_offer = None
         self._pending_eviction_request_id = ""
-        self._pending_eviction_generation = None
         self._pending_promotion_eviction = False
         self._pending_destructive_promotion = False
         if n == 0:
@@ -2909,18 +2714,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 )
             if destructive_promotion and indexed_cold_last_copy is None:
                 return None
-        physical_window = (
-            ()
-            if indexed_cold_last_copy is not None
-            else tuple(
-                islice(self.blocks.items(), CHAIN_SURVIVAL_CANDIDATE_WINDOW)
-            )
-        )
-        window_candidates = [
-            (key, block)
-            for key, block in physical_window
-            if block.ref_cnt == 0 and key not in protected
-        ]
         if exact_plan is not None:
             selected = list(exact_plan.victim_keys)
             selected_set = set(selected)
@@ -2951,25 +2744,13 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         else:
             selected: list[OffloadKey] | None = None
             regret2_token: int | None = None
-            chain_window = (
-                self.coordinator.policy_mode == "chain"
-                and (
-                    len(window_candidates) >= n
-                    or (
-                        promotion
-                        and self.coordinator.backing_mode == "deferred"
-                        and n <= CHAIN_SURVIVAL_CANDIDATE_WINDOW
-                    )
-                )
-            )
-            candidates = window_candidates
             if promotion and self.coordinator.policy_mode == "regret2":
                 candidates = [
                     (key, block)
                     for key, block in self.blocks.items()
                     if block.ref_cnt == 0 and key not in protected
                 ]
-            elif not chain_window:
+            else:
                 candidates = list(
                     islice(
                         (
@@ -2989,58 +2770,14 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                     for candidate in candidates
                     if self.coordinator.can_evict_without_backing(candidate[0])
                 ]
-                if promotion and chain_window:
-                    safe_keys = {key for key, _block in safe}
-                    complete_safe = [
-                        candidate
-                        for candidate in safe
-                        if (
-                            complete := self.coordinator.complete_content_keys(
-                                candidate[0]
-                            )
-                        )
-                        is not None
-                        and all(key in safe_keys for key in complete)
-                    ]
-                    if len(complete_safe) >= n:
-                        candidates = complete_safe
-                    else:
-                        self.coordinator.request_urgent_backing(
-                            key
-                            for key, _block in candidates
-                            if key not in safe_keys
-                        )
-                        offer_candidates = candidates[:n]
-                        offer_safe = [
-                            candidate
-                            for candidate in offer_candidates
-                            if candidate[0] in safe_keys
-                        ]
-                        offer = self._build_promotion_source_slot_offer(
-                            offer_candidates,
-                            offer_safe,
-                        )
-                        if offer is not None:
-                            self._promotion_source_slot_offer = offer
-                            return None
-                        self._capture_eviction_shortfall(
-                            n,
-                            protected,
-                            candidates,
-                            safe,
-                        )
-                        return None
-                elif len(safe) < n:
+                if len(safe) < n:
                     safe_keys = {key for key, _block in safe}
                     self.coordinator.request_urgent_backing(
                         key
                         for key, _block in candidates
                         if key not in safe_keys
                     )
-                    if promotion and self.coordinator.policy_mode in {
-                        "lru",
-                        "regret2",
-                    }:
+                    if promotion:
                         selected = list(
                             islice(
                                 (
@@ -3054,11 +2791,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                             )
                         )
                     if selected is None or len(selected) < n:
-                        offer_allowed = promotion and (
-                            self.coordinator.policy_mode in {"lru", "regret2"}
-                            or n > CHAIN_SURVIVAL_CANDIDATE_WINDOW
-                        )
-                        if offer_allowed:
+                        if promotion:
                             offer = self._build_promotion_source_slot_offer(
                                 candidates,
                                 safe,
@@ -3081,15 +2814,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 else:
                     candidates = safe
             if selected is None:
-                selected = (
-                    self.coordinator.rank_eviction_candidates(
-                        candidates,
-                        n,
-                        generation,
-                    )
-                    if chain_window
-                    else [key for key, _block in candidates[:n]]
-                )
+                selected = [key for key, _block in candidates[:n]]
         if (
             exact_plan is None
             and indexed_cold_last_copy is None
@@ -3132,7 +2857,6 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             selected,
             applied,
         )
-        self.coordinator.close_eviction(selected, applied, generation)
         return victims
 
     def clear(self) -> None:

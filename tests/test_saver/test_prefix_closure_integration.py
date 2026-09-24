@@ -48,7 +48,7 @@ def _coordinator(
     metrics: _Metrics | None = None,
     *,
     groups: int = 1,
-    policy_mode: str = "chain",
+    policy_mode: str = "regret2",
     diagnostic: bool = True,
 ) -> SAVERPolicyCoordinator:
     return SAVERPolicyCoordinator(
@@ -359,7 +359,7 @@ def test_candidate_shadow_is_censored_for_multi_group_and_unbounded_batch() -> N
     assert metrics.events == []
 
 
-@pytest.mark.parametrize("policy_mode", ("lru", "chain", "regret2"))
+@pytest.mark.parametrize("policy_mode", ("lru", "regret2"))
 def test_external_prefix_position_observation_is_adapter_only(
     policy_mode: str,
 ) -> None:
@@ -375,7 +375,7 @@ def test_external_prefix_position_observation_is_adapter_only(
     assert _non_adapter_state(off) == _non_adapter_state(shadow)
 
 
-@pytest.mark.parametrize("policy_mode", ("lru", "chain", "regret2"))
+@pytest.mark.parametrize("policy_mode", ("lru", "regret2"))
 def test_production_hook_shadow_is_live_state_and_action_equivalent(
     policy_mode: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -428,9 +428,6 @@ def test_production_hook_shadow_is_live_state_and_action_equivalent(
     applied = rows[:1]
     off.close_native_victims("decision", off_action[0], selected, applied)
     shadow.close_native_victims("decision", shadow_action[0], selected, applied)
-    assert off.placement_takeover_active(req_id="decision") == (
-        shadow.placement_takeover_active(req_id="decision")
-    )
     off.finish_request("seed", commit_allowed=True)
     shadow.finish_request("seed", commit_allowed=True)
     assert _non_adapter_state(off) == _non_adapter_state(shadow)

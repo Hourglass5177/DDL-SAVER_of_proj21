@@ -37,7 +37,7 @@ class _Metrics:
         self.events.append((event, fields))
 
 
-def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
+def _manager(policy_mode: str = "regret2") -> SAVERPrimaryTierOffloadingManager:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         expected_kv_groups=1,
@@ -119,27 +119,26 @@ def test_deferred_store_burst_uses_actual_output_and_target_is_read_only() -> No
 
 
 @pytest.mark.parametrize("operation", ("store", "promotion"))
-def test_interleaved_cpu_eviction_closes_earlier_request_generation(
+def test_interleaved_cpu_eviction_keeps_request_owner(
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
 ) -> None:
     manager = _manager()
-    manager._coordinator.backing_mode = "eager"
+    coordinator = manager._coordinator
+    coordinator.backing_mode = "eager"
     resident, incoming = _key(60), _key(61)
     _insert(manager, [resident])
-    engine = manager._coordinator.eviction_engine
-    assert engine is not None
-    closed_generations: list[int | None] = []
-    close_eviction = engine.close_eviction_decision
+    owners: list[str] = []
+    select = coordinator.select_indexed_regret2_eviction
 
-    def capture_close(generation, *args, **kwargs):
-        closed_generations.append(generation)
-        return close_eviction(generation, *args, **kwargs)
+    def capture_selection(*args, **kwargs):
+        owners.append(kwargs["request_id"])
+        return select(*args, **kwargs)
 
-    monkeypatch.setattr(engine, "close_eviction_decision", capture_close)
+    monkeypatch.setattr(coordinator, "select_indexed_regret2_eviction", capture_selection)
 
     def interleaved_prepare(self, keys, req_context):
-        self._coordinator.begin_request("later")
+        coordinator.begin_request("later")
         victims = self._policy.evict(1, set())
         assert victims is not None
         return SimpleNamespace(
@@ -147,23 +146,17 @@ def test_interleaved_cpu_eviction_closes_earlier_request_generation(
             evicted_keys=[key for key, _block in victims],
         )
 
-    monkeypatch.setattr(
-        CPUPrimaryTierOffloadingManager,
-        "prepare_store",
-        interleaved_prepare,
-    )
+    monkeypatch.setattr(CPUPrimaryTierOffloadingManager, "prepare_store", interleaved_prepare)
     if operation == "store":
         result = manager.prepare_store([incoming], ReqContext("earlier"))
     else:
-        manager._coordinator.begin_request("earlier")
+        coordinator.begin_request("earlier")
         result = manager.reserve_promotion([incoming], ReqContext("earlier"))
 
-    earlier_generation = manager._coordinator._chain_generations["earlier"]
-    later_generation = manager._coordinator._chain_generations["later"]
     assert result is not None
-    assert closed_generations == [earlier_generation]
-    assert closed_generations != [later_generation]
-    assert manager._policy._pending_eviction_generation is None
+    assert owners == ["earlier"]
+    assert manager._policy._pending_eviction_request_id == ""
+
 
 
 def test_failed_promotion_reserve_exposes_exact_source_slot_offer() -> None:
